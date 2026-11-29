@@ -73,18 +73,7 @@ async fn capture(
     let (parts, body) = req.into_parts();
     let method = parts.method.to_string();
     let uri = parts.uri.to_string();
-    let host = parts
-        .headers
-        .get("host")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_string();
-    let full_host = host
-        .split(':')
-        .next()
-        .unwrap_or(&host)
-        .trim()
-        .to_ascii_lowercase();
+    let full_host = callback_host(&parts);
 
     let mut raw = format!("{method} {uri}\n");
     for (k, v) in parts.headers.iter() {
@@ -118,4 +107,52 @@ async fn capture(
     }
 
     ([("content-type", "text/plain")], "ok")
+}
+
+/// The host a callback was sent to, lower case and without a port.
+///
+/// HTTP/1.1 names it in the Host header. HTTP/2 sends `:authority` instead, which
+/// hyper puts in the URI, so a callback from a browser over HTTPS has no Host
+/// header at all and was dropped as unregistered.
+fn callback_host(parts: &axum::http::request::Parts) -> String {
+    let host = parts
+        .headers
+        .get("host")
+        .and_then(|v| v.to_str().ok())
+        .or_else(|| parts.uri.authority().map(|a| a.as_str()))
+        .unwrap_or("")
+        .to_string();
+    host.split(':')
+        .next()
+        .unwrap_or(&host)
+        .trim()
+        .to_ascii_lowercase()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::callback_host;
+    use axum::http::Request;
+
+    #[test]
+    fn an_http1_callback_names_its_host() {
+        let (parts, _) = Request::get("/x")
+            .header("host", "Abc.OAST.example:443")
+            .body(())
+            .unwrap()
+            .into_parts();
+        assert_eq!(callback_host(&parts), "abc.oast.example");
+    }
+
+    // Over HTTP/2 the host arrives as `:authority`, which hyper puts in the URI, and there
+    // is no Host header. Every browser speaks HTTP/2 to an HTTPS callback.
+    #[test]
+    fn an_http2_callback_names_its_host() {
+        let (parts, _) = Request::get("https://Abc.OAST.example/x")
+            .version(axum::http::Version::HTTP_2)
+            .body(())
+            .unwrap()
+            .into_parts();
+        assert_eq!(callback_host(&parts), "abc.oast.example");
+    }
 }
