@@ -105,44 +105,115 @@ async fn flush(
     if batch.is_empty() && !ended {
         return Shipped::Delivered;
     }
-    let payload = serde_json::json!({
-        "workflow_id": workflow_id,
-        "token": token,
-        "events": &*batch,
-        "ended": ended,
-    });
-    let n = batch.len() as u64;
-    match client.post(url).json(&payload).send().await {
-        Ok(res) if res.status().is_success() => {
-            log::info!("ingested {} events (ended={ended})", batch.len());
-            crate::stats::INGEST_SENT.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
-            crate::stats::mark_sent(last_seq);
-            batch.clear();
-            Shipped::Delivered
-        }
-        Ok(res) if res.status() == reqwest::StatusCode::UNAUTHORIZED => {
-            log::warn!("ingest refused the session token: HTTP 401; sending stops");
-            crate::stats::inc(&crate::stats::INGEST_REJECTED);
-            crate::stats::TOKEN_REFUSED.store(1, std::sync::atomic::Ordering::Relaxed);
-            crate::stats::set_last_error(
-                "the server no longer accepts this session's token (HTTP 401)".into(),
-            );
-            batch.clear();
-            Shipped::Refused
-        }
-        Ok(res) => {
-            log::warn!("ingest rejected: HTTP {}", res.status());
-            crate::stats::inc(&crate::stats::INGEST_REJECTED);
-            crate::stats::set_last_error(format!("server rejected ingest: HTTP {}", res.status()));
-            Shipped::Kept
-        }
-        Err(e) => {
-            log::warn!("ingest post failed: {e}");
-            crate::stats::inc(&crate::stats::INGEST_FAILED);
-            crate::stats::set_last_error(format!("ingest send failed: {e}"));
-            Shipped::Kept
+    // Parts still to send, the next one last. A part the server finds too large is split in two
+    // and both halves go back, so one heavy response costs a few extra requests rather than the
+    // whole session: a refused batch used to be kept and grown, so every later one was refused
+    // too, and nothing captured after it ever arrived.
+    let mut parts = vec![std::mem::take(batch)];
+    let mut sent = 0u64;
+    while let Some(mut part) = parts.pop() {
+        // Only the last part closes the session.
+        let closing = ended && parts.is_empty();
+        let payload = serde_json::json!({
+            "workflow_id": workflow_id,
+            "token": token,
+            "events": &part,
+            "ended": closing,
+        });
+        match client.post(url).json(&payload).send().await {
+            Ok(res) if res.status().is_success() => {
+                log::info!("ingested {} events (ended={closing})", part.len());
+                sent += part.len() as u64;
+            }
+            Ok(res) if res.status() == reqwest::StatusCode::UNAUTHORIZED => {
+                log::warn!("ingest refused the session token: HTTP 401; sending stops");
+                crate::stats::inc(&crate::stats::INGEST_REJECTED);
+                crate::stats::TOKEN_REFUSED.store(1, std::sync::atomic::Ordering::Relaxed);
+                crate::stats::set_last_error(
+                    "the server no longer accepts this session's token (HTTP 401)".into(),
+                );
+                crate::stats::INGEST_SENT.fetch_add(sent, std::sync::atomic::Ordering::Relaxed);
+                return Shipped::Refused;
+            }
+            Ok(res) if res.status() == reqwest::StatusCode::PAYLOAD_TOO_LARGE && part.len() > 1 => {
+                log::warn!(
+                    "ingest: {} events too large together, sending in halves",
+                    part.len()
+                );
+                let back = part.split_off(part.len() / 2);
+                parts.push(back);
+                parts.push(part);
+            }
+            Ok(res)
+                if res.status() == reqwest::StatusCode::PAYLOAD_TOO_LARGE
+                    && cut_bodies(&mut part[0]) =>
+            {
+                log::warn!(
+                    "ingest: {} too large alone, sending it without its bodies",
+                    part[0].url
+                );
+                parts.push(part);
+            }
+            Ok(res) if res.status() == reqwest::StatusCode::PAYLOAD_TOO_LARGE => {
+                // Too large even with no bodies: its headers alone. Dropped, so it cannot hold
+                // up the rest, and counted so the phone says something did not arrive.
+                log::warn!(
+                    "ingest: dropped {}, too large even without its bodies",
+                    part[0].url
+                );
+                crate::stats::inc(&crate::stats::INGEST_REJECTED);
+                crate::stats::set_last_error(
+                    "one request was too large to upload, even without its bodies".into(),
+                );
+            }
+            other => {
+                match other {
+                    Ok(res) => {
+                        log::warn!("ingest rejected: HTTP {}", res.status());
+                        crate::stats::inc(&crate::stats::INGEST_REJECTED);
+                        crate::stats::set_last_error(format!(
+                            "server rejected ingest: HTTP {}",
+                            res.status()
+                        ));
+                    }
+                    Err(e) => {
+                        log::warn!("ingest post failed: {e}");
+                        crate::stats::inc(&crate::stats::INGEST_FAILED);
+                        crate::stats::set_last_error(format!("ingest send failed: {e}"));
+                    }
+                }
+                // Kept, in capture order, and sent again with the next batch.
+                *batch = part
+                    .into_iter()
+                    .chain(parts.into_iter().rev().flatten())
+                    .collect();
+                crate::stats::INGEST_SENT.fetch_add(sent, std::sync::atomic::Ordering::Relaxed);
+                return Shipped::Kept;
+            }
         }
     }
+    crate::stats::INGEST_SENT.fetch_add(sent, std::sync::atomic::Ordering::Relaxed);
+    crate::stats::mark_sent(last_seq);
+    Shipped::Delivered
+}
+
+/// Replace an event's bodies with a note of their size, keeping its URL and headers, which are
+/// what replaying it needs. False when there was nothing left to cut.
+fn cut_bodies(e: &mut TraceEvent) -> bool {
+    let mut cut = false;
+    for body in [&mut e.req_body, &mut e.resp_body] {
+        if let Some(b) = body
+            .as_ref()
+            .filter(|b| !b.is_empty() && !b.starts_with("[not uploaded: "))
+        {
+            *body = Some(format!(
+                "[not uploaded: {} bytes, over the upload limit]",
+                b.len()
+            ));
+            cut = true;
+        }
+    }
+    cut
 }
 
 #[cfg(test)]
@@ -161,6 +232,80 @@ mod tests {
         }
     }
 
+    /// Read one HTTP request off `s` and return its body, or None when the peer went away first.
+    async fn read_body(s: &mut tokio::net::TcpStream) -> Option<Vec<u8>> {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 8192];
+        let body_at = loop {
+            let k = s.read(&mut chunk).await.ok()?;
+            if k == 0 {
+                return None;
+            }
+            buf.extend_from_slice(&chunk[..k]);
+            if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break i + 4;
+            }
+        };
+        let head = String::from_utf8_lossy(&buf[..body_at]).to_ascii_lowercase();
+        let len: usize = head
+            .lines()
+            .find_map(|l| l.strip_prefix("content-length:"))
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(0);
+        while buf.len() < body_at + len {
+            let k = s.read(&mut chunk).await.ok()?;
+            if k == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..k]);
+        }
+        Some(buf.split_off(body_at))
+    }
+
+    /// An ingest that answers 413 to any request body over `limit` bytes, as crossfyre.io's
+    /// did on 2026-11-30, and otherwise takes the batch. Returns the events it took, in order,
+    /// and whether a batch carrying `ended: true` arrived.
+    async fn limited(
+        limit: usize,
+    ) -> (
+        String,
+        Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+        Arc<AtomicUsize>,
+    ) {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        let took = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let ended = Arc::new(AtomicUsize::new(0));
+        let (t, e) = (Arc::clone(&took), Arc::clone(&ended));
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                let (t, e) = (Arc::clone(&t), Arc::clone(&e));
+                tokio::spawn(async move {
+                    let Some(body) = read_body(&mut s).await else {
+                        return;
+                    };
+                    let status = if body.len() > limit {
+                        "413 Payload Too Large"
+                    } else {
+                        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                        if v["ended"] == true {
+                            e.fetch_add(1, Ordering::SeqCst);
+                        }
+                        t.lock()
+                            .unwrap()
+                            .extend(v["events"].as_array().unwrap().iter().cloned());
+                        "200 OK"
+                    };
+                    let reply = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = s.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+        (url, took, ended)
+    }
+
     /// An ingest that turns every batch away as it does a token it no longer takes, and counts
     /// the requests it reads.
     async fn refusing() -> (String, Arc<AtomicUsize>) {
@@ -172,34 +317,8 @@ mod tests {
             while let Ok((mut s, _)) = l.accept().await {
                 let seen = Arc::clone(&seen);
                 tokio::spawn(async move {
-                    let mut buf = Vec::new();
-                    let mut chunk = [0u8; 8192];
-                    let body_at = loop {
-                        let Ok(k) = s.read(&mut chunk).await else {
-                            return;
-                        };
-                        if k == 0 {
-                            return;
-                        }
-                        buf.extend_from_slice(&chunk[..k]);
-                        if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                            break i + 4;
-                        }
-                    };
-                    let head = String::from_utf8_lossy(&buf[..body_at]).to_ascii_lowercase();
-                    let len: usize = head
-                        .lines()
-                        .find_map(|l| l.strip_prefix("content-length:"))
-                        .and_then(|v| v.trim().parse().ok())
-                        .unwrap_or(0);
-                    while buf.len() < body_at + len {
-                        let Ok(k) = s.read(&mut chunk).await else {
-                            return;
-                        };
-                        if k == 0 {
-                            break;
-                        }
-                        buf.extend_from_slice(&chunk[..k]);
+                    if read_body(&mut s).await.is_none() {
+                        return;
                     }
                     seen.fetch_add(1, Ordering::SeqCst);
                     let body = r#"{"status":401,"message":"Invalid session token","errors":[],"data":null}"#;
@@ -291,6 +410,72 @@ mod tests {
         // Still counted as captured, so the phone can say what never left it.
         assert_eq!(s["events"], (many + 5) as u64, "{s}");
         assert!(s["last_error"].as_str().unwrap().contains("401"), "{s}");
+        crate::stats::reset();
+    }
+
+    /// A full-capture event whose response body is `size` bytes.
+    fn heavy(i: usize, size: usize) -> TraceEvent {
+        TraceEvent {
+            full_url: Some(format!("https://api.example.test/r/{i}")),
+            req_headers: Some(vec![["authorization".into(), format!("Bearer t-{i}")]]),
+            req_body: Some(String::new()),
+            resp_headers: Some(vec![]),
+            resp_body: Some("x".repeat(size)),
+            ..event(i)
+        }
+    }
+
+    // Measured on 2026-11-30: the first burst after an app signed in went over the server's
+    // limit, the refused batch was kept and grew, and nothing captured after it ever arrived.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn a_batch_too_large_for_the_server_is_split_and_nothing_is_lost() {
+        let _held = crate::stats::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        crate::stats::reset();
+        let (url, took, ended) = limited(64 * 1024).await;
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let shipper = tokio::spawn(run(rx, url, "wf-1".into(), "token-1".into()));
+        // A burst of 50 at 4 KB is one batch of about 200 KB, and one event is too big alone.
+        for i in 0..MAX_BATCH {
+            tx.send(heavy(i, 4 * 1024)).unwrap();
+        }
+        tx.send(heavy(MAX_BATCH, 200 * 1024)).unwrap();
+        tokio::time::sleep(FLUSH_EVERY + Duration::from_millis(700)).await;
+        // Captured after the refusal: these must not be held behind it.
+        for i in 0..3 {
+            tx.send(heavy(MAX_BATCH + 1 + i, 100)).unwrap();
+        }
+        drop(tx);
+        tokio::time::timeout(Duration::from_secs(20), shipper)
+            .await
+            .expect("the shipper ends when capture stops")
+            .unwrap();
+        let took = took.lock().unwrap();
+        let urls: Vec<&str> = took
+            .iter()
+            .map(|e| e["full_url"].as_str().unwrap())
+            .collect();
+        let want: Vec<String> = (0..MAX_BATCH + 4)
+            .map(|i| format!("https://api.example.test/r/{i}"))
+            .collect();
+        assert_eq!(urls, want, "every event arrives once, in order");
+        // The one too big alone arrives with its headers, which replay needs, and without the body.
+        let big = &took[MAX_BATCH];
+        assert_eq!(big["req_headers"][0][1], format!("Bearer t-{MAX_BATCH}"));
+        assert!(
+            big["resp_body"].as_str().unwrap().len() < 200,
+            "{}",
+            big["resp_body"]
+        );
+        assert_eq!(
+            ended.load(Ordering::SeqCst),
+            1,
+            "the session is closed exactly once"
+        );
+        let s: serde_json::Value = serde_json::from_str(&crate::stats::snapshot_json()).unwrap();
+        assert_eq!(s["ingest_sent"], (MAX_BATCH + 4) as u64, "{s}");
         crate::stats::reset();
     }
 }
