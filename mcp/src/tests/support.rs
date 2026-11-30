@@ -731,6 +731,7 @@ pub(crate) struct Build {
     workbench: WorkbenchMode,
     workbench_dir: Option<PathBuf>,
     closed: Vec<ClosedPort>,
+    oast: Option<crate::oast::Endpoint>,
 }
 
 /// A scope file with these entries and any extra lines.
@@ -755,7 +756,16 @@ impl Build {
             workbench: WorkbenchMode::Auto,
             workbench_dir: None,
             closed: vec![toolmark, plessor],
+            oast: None,
         }
+    }
+    /// The OAST server the oast tools register with.
+    pub(crate) fn oast(mut self, domains: &[&str], api: &str) -> Self {
+        self.oast = Some(crate::oast::Endpoint {
+            domains: domains.iter().map(|d| d.to_string()).collect(),
+            api: api.trim_end_matches('/').to_string(),
+        });
+        self
     }
     pub(crate) fn toolmark(mut self, port: u16) -> Self {
         self.toolmark = port;
@@ -830,6 +840,7 @@ impl Build {
             policy_dir: dir.path().to_path_buf(),
             call_burst: self.burst,
             calls_per_minute: self.per_minute,
+            oast: self.oast,
         };
         let mcp = Mcp::new(
             settings,

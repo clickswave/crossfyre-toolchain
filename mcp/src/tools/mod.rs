@@ -11,6 +11,7 @@ pub(crate) mod http;
 pub(crate) mod info;
 pub(crate) mod inject;
 pub(crate) mod inventory;
+pub(crate) mod oast;
 pub(crate) mod overrides;
 pub(crate) mod ports;
 pub(crate) mod scans;
@@ -37,7 +38,7 @@ pub(crate) const TOOLS_WORKBENCH_JSON: &str = include_str!("../tools_workbench.j
 pub(crate) const TOOLS_CLOUD_JSON: &str = include_str!("../tools_cloud.json");
 
 /// Every tool, in the order they are listed.
-pub(crate) const NAMES: [&str; 17] = [
+pub(crate) const NAMES: [&str; 19] = [
     "status",
     "get_scope",
     "check_scope",
@@ -49,6 +50,8 @@ pub(crate) const NAMES: [&str; 17] = [
     "scan_templates",
     "verify_finding",
     "send_http_request",
+    "oast_new",
+    "oast_hits",
     "list_scans",
     "get_scan",
     "list_findings",
@@ -92,7 +95,7 @@ pub(crate) fn known(name: &str, b: &Backends) -> bool {
 
 /// The tools whose results carry text from a scanned system.
 #[cfg(test)]
-pub(crate) const TARGET_DATA_TOOLS: [&str; 12] = [
+pub(crate) const TARGET_DATA_TOOLS: [&str; 13] = [
     "fingerprint",
     "find_subdomains",
     "scan_ports",
@@ -101,6 +104,7 @@ pub(crate) const TARGET_DATA_TOOLS: [&str; 12] = [
     "scan_templates",
     "verify_finding",
     "send_http_request",
+    "oast_hits",
     "get_scan",
     "list_findings",
     "get_finding",
@@ -143,6 +147,8 @@ pub(crate) async fn dispatch(
         "scan_templates" => templates::run(mcp, args, peer, ct, note).await,
         "verify_finding" => verify::run(mcp, args, peer, ct, note).await,
         "send_http_request" => http::run(mcp, args, peer, ct, note).await,
+        "oast_new" => oast::oast_new(mcp, args).await,
+        "oast_hits" => oast::oast_hits(mcp, args).await,
         "list_scans" => scans::list_scans(mcp, args).await,
         "get_scan" => scans::get_scan(mcp, args).await,
         "list_findings" => scans::list_findings(mcp, args).await,

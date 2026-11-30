@@ -345,6 +345,9 @@ pub(crate) struct Settings {
     pub policy_dir: PathBuf,
     pub call_burst: u32,
     pub calls_per_minute: u32,
+    /// The OAST server the oast tools register with, as plessor is told of it. None
+    /// leaves them refusing.
+    pub oast: Option<crate::oast::Endpoint>,
 }
 
 /// A scan's live state, as the pump publishes it.
@@ -425,6 +428,8 @@ pub(crate) struct Mcp {
     told: Mutex<Told>,
     /// The masked site map last read, which a call that pages on with its cursor reuses.
     pub site_map: Mutex<Option<crate::tools::workbench::MaskedMap>>,
+    /// The callback addresses handed out for tests done by hand, kept across restarts.
+    pub oast: crate::oast::Hand,
 }
 
 impl Mcp {
@@ -446,7 +451,9 @@ impl Mcp {
             },
             settings.version.clone(),
         );
+        let oast = crate::oast::Hand::open(&dir, settings.oast.clone());
         Mcp {
+            oast,
             workbench,
             settings,
             dir,

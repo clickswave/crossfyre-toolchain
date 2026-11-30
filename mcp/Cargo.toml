@@ -22,6 +22,9 @@ transport = { path = "../transport" }
 # pacing module beside the binaries when one is installed.
 adaptive = { path = "../adaptive" }
 cfx_pacing = { path = "../pacing" }
+# The OAST client plessor's scans use, for callback addresses handed out to tests done
+# by hand: register, poll and open what was sealed to this server's key.
+plessor = { path = "../plessor", default-features = false, features = ["oast-client"] }
 # The Cloud API's shapes, shared with the platform.
 cfx_cloud_wire = { path = "../cloud_wire" }
 # This machine's privacy policy, read from the CLI's policy.toml on every Cloud call.
@@ -54,3 +57,5 @@ libc = "0.2"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "net", "io-util", "time", "sync"] }
+# A real OAST server in the test's own process, for the oast tools to register with.
+oast = { path = "../oast" }

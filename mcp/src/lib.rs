@@ -23,6 +23,7 @@ mod guard;
 mod jobs;
 mod kept;
 mod limits;
+mod oast;
 mod peer;
 mod redact;
 mod scope_file;
@@ -183,6 +184,7 @@ fn build(opts: Options, resolver: Arc<dyn guard::Resolver>) -> Result<core::Mcp,
         policy_dir: opts.policy_dir,
         call_burst: 10,
         calls_per_minute: 60,
+        oast: oast::Endpoint::from_env(),
     };
     Ok(core::Mcp::new(settings, dir, scope, audit, resolver))
 }
@@ -230,6 +232,17 @@ pub async fn serve(opts: Options) -> Result<(), StartError> {
     // may do.
     cloud::start(&mut mcp, &default_dir, &cloud_opts).await;
     let mcp = Arc::new(mcp);
+    // Callback addresses handed out before are made again now, and every half hour after,
+    // until the time each was asked for has passed.
+    if mcp.oast.endpoint.is_some() {
+        let held = Arc::clone(&mcp);
+        tokio::spawn(async move {
+            loop {
+                held.oast.keep_alive().await;
+                tokio::time::sleep(oast::KEEP_ALIVE).await;
+            }
+        });
+    }
     let mut start = json!({
         "entries": mcp.scope.entries.len(),
         "allow_writes": mcp.scope.allow_writes,

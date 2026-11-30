@@ -58,8 +58,8 @@ mod leads;
 mod ledger;
 #[cfg(feature = "daemon")]
 pub mod libs;
-#[cfg(feature = "daemon")]
-mod oast;
+#[cfg(feature = "oast-client")]
+pub mod oast;
 #[cfg(feature = "daemon")]
 mod plessor_db;
 #[cfg(feature = "daemon")]
