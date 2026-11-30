@@ -112,7 +112,10 @@ struct Request<'a> {
     body: Option<&'a str>,
     timeout: Duration,
     max_body: usize,
-    user_agent: &'a str,
+    /// The browser the engines present to this host, so a hand check is answered as
+    /// the scan was. A `User-Agent` or other header the caller set goes on the request
+    /// and wins over the identity's.
+    identity: &'a adaptive::identity::Identity,
 }
 
 /// What went wrong, from the kind of error only. The error's own text carries the
@@ -141,7 +144,9 @@ async fn send_once(cleared: &Clearance, r: Request<'_>) -> Result<Sent, String> 
             redirect: transport::Redirect::None,
             accept_invalid_certs: true,
             cookie_store: false,
-            user_agent: Some(r.user_agent.to_string()),
+            user_agent: Some(r.identity.user_agent.clone()),
+            browser_headers: transport::headers_from_pairs(&r.identity.headers),
+            emulate: true,
             resolve,
             ..Default::default()
         },
@@ -334,7 +339,10 @@ pub(crate) async fn run(
     });
     let mut clearance = mcp.confirm(pending, peer, write, note, ct).await?;
 
-    let user_agent = format!("crossfyre/{}", mcp.settings.version);
+    // As the engines resolve it, from the pacing module MCP loaded at start when there is
+    // one, for the host the request goes to.
+    let identity =
+        adaptive::identity::resolve(&adaptive::identity::Mode::Evasive, Some(&dest.host));
     let started = Instant::now();
     let mut current = dest.clone();
     let mut method = method;
@@ -360,7 +368,7 @@ pub(crate) async fn run(
             body: body.as_deref(),
             timeout: Duration::from_secs(timeout),
             max_body,
-            user_agent: &user_agent,
+            identity: &identity,
         };
         let outcome = tokio::select! {
             r = send_once(&clearance, request) => r,

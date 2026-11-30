@@ -880,9 +880,11 @@ dependencies = [
 name = "cfx_mcp"
 version = "0.0.1"
 dependencies = [
+ "adaptive",
  "cfx_bridge",
  "cfx_cloud_wire",
  "cfx_cve",
+ "cfx_pacing",
  "cfx_policy",
  "cfx_scope",
  "cfx_untrusted",

@@ -424,3 +424,44 @@ async fn a_redirect_on_the_same_host_that_asks_for_a_write_is_asked_about() {
     let q = peer.questions.lock().unwrap()[1].clone();
     assert!(q.contains("A redirect asks"), "{q}");
 }
+
+/// A hand request presents the browser the engines present, so a check is answered as
+/// the scan was, and a User-Agent the caller sets is the one sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hand_request_presents_the_engines_identity_unless_told_otherwise() {
+    let target = listener(Reply::ok("x")).await;
+    let t = scope(&[format!("127.0.0.1:{}", target.port)], "").build();
+    let peer = FakePeer::new(Elicit::None);
+    let url = format!("http://127.0.0.1:{}/", target.port);
+    let engines =
+        adaptive::identity::resolve(&adaptive::identity::Mode::Evasive, Some("127.0.0.1"));
+
+    ok(&t
+        .call(
+            &peer,
+            "send_http_request",
+            json!({"method": "GET", "url": url}),
+        )
+        .await);
+    let sent = target.last_request().to_ascii_lowercase();
+    let ua = format!("user-agent: {}", engines.user_agent.to_ascii_lowercase());
+    assert!(sent.contains(&ua), "{sent}");
+    assert!(!sent.contains("crossfyre/"), "{sent}");
+    for (name, _) in &engines.headers {
+        assert!(
+            sent.contains(&format!("{}:", name.to_ascii_lowercase())),
+            "{name}: {sent}"
+        );
+    }
+
+    ok(&t
+        .call(
+            &peer,
+            "send_http_request",
+            json!({"method": "GET", "url": url, "headers": {"User-Agent": "hand-check/1"}}),
+        )
+        .await);
+    let sent = target.last_request().to_ascii_lowercase();
+    assert!(sent.contains("user-agent: hand-check/1"), "{sent}");
+    assert_eq!(sent.matches("user-agent:").count(), 1, "{sent}");
+}

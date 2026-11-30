@@ -18,6 +18,10 @@ cfx_bridge = { path = "../bridge" }
 # Target inference, the internal-address classification and the HTTP client, so a
 # destination means here exactly what it means to the engines.
 transport = { path = "../transport" }
+# The identity a hand request presents, resolved as the engines resolve theirs, from the
+# pacing module beside the binaries when one is installed.
+adaptive = { path = "../adaptive" }
+cfx_pacing = { path = "../pacing" }
 # The Cloud API's shapes, shared with the platform.
 cfx_cloud_wire = { path = "../cloud_wire" }
 # This machine's privacy policy, read from the CLI's policy.toml on every Cloud call.

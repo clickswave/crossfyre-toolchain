@@ -216,6 +216,9 @@ async fn terminated() {
 /// Serve MCP on stdin and stdout until the client goes away or the process is
 /// interrupted. Diagnostics go to stderr; stdout carries the protocol and nothing else.
 pub async fn serve(opts: Options) -> Result<(), StartError> {
+    // The pacing module beside the binaries, as every engine loads it, so a hand request
+    // presents the identity the engines present.
+    let pacing = cfx_pacing::load();
     let cloud_opts = cloud::StartOptions {
         cloud_file: opts.cloud_file.clone(),
         no_cloud: opts.no_cloud,
@@ -232,6 +235,7 @@ pub async fn serve(opts: Options) -> Result<(), StartError> {
         "allow_writes": mcp.scope.allow_writes,
         "allow_private": mcp.scope.allow_private,
         "redaction": mcp.settings.redact,
+        "pacing": pacing.label(),
     });
     if let Some((c, _)) = cloud::status(&mcp) {
         start["cloud"] = json!({
