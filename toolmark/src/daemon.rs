@@ -246,29 +246,9 @@ async fn handle_connection(
     Ok(())
 }
 
-/// The `rate_cap` a request names: none when it names none, and an error, with nothing
-/// sent, when it names one that cannot be kept.
+/// The `rate_cap` a request names, as every engine reads one.
 fn rate_cap(params: &Value) -> Result<Option<transport::limit::Cap>, String> {
-    let Some(cap) = params.get("rate_cap").filter(|c| !c.is_null()) else {
-        return Ok(None);
-    };
-    let field = |name: &str| {
-        cap.get(name)
-            .and_then(Value::as_u64)
-            .ok_or_else(|| format!("rate_cap needs {name} as a whole number"))
-    };
-    let hosts: Vec<String> = cap
-        .get("hosts")
-        .and_then(Value::as_array)
-        .ok_or("rate_cap needs hosts, a list of scope entries")?
-        .iter()
-        .map(|h| {
-            h.as_str()
-                .map(str::to_string)
-                .ok_or("rate_cap hosts are strings")
-        })
-        .collect::<Result<_, _>>()?;
-    transport::limit::Cap::new(field("per_second")?, field("parallel")?, &hosts).map(Some)
+    transport::limit::Cap::from_request(params.get("rate_cap"))
 }
 
 async fn handle_fingerprint(
@@ -612,7 +592,12 @@ mod tests {
     }
 
     /// A page on `ip` that names itself as nginx, and when each request to it arrived.
-    async fn timed_page(ip: &str) -> (u16, Arc<std::sync::Mutex<Vec<std::time::Instant>>>) {
+    async fn timed_page(
+        ip: &str,
+    ) -> (
+        u16,
+        Arc<std::sync::Mutex<Vec<(std::time::Instant, String)>>>,
+    ) {
         let listener = TcpListener::bind((ip, 0)).await.expect("bind");
         let port = listener.local_addr().expect("addr").port();
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -626,7 +611,8 @@ mod tests {
                         if n == 0 {
                             return;
                         }
-                        kept.lock().unwrap().push(std::time::Instant::now());
+                        let said = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                        kept.lock().unwrap().push((std::time::Instant::now(), said));
                         let body = b"<html><head><title>x</title></head><body>ok</body></html>";
                         let head = format!(
                             "HTTP/1.1 200 OK\r\nServer: nginx/1.24.0\r\n\
@@ -657,7 +643,8 @@ mod tests {
                 "operation": "fingerprint",
                 "target": format!("http://127.0.0.17:{tport}/"),
                 "evasive": false,
-                "rate_cap": {"per_second": 4, "parallel": 1, "hosts": ["127.0.0.17"]},
+                "rate_cap": {"per_second": 4, "parallel": 1, "hosts": ["127.0.0.17"],
+                             "headers": {"X-Research": "r-1"}},
             }),
         )
         .await;
@@ -670,7 +657,12 @@ mod tests {
             "{caps}"
         );
         assert_eq!(events.last().unwrap()["type"], "done", "{events:?}");
-        let mut at = seen.lock().unwrap().clone();
+        let kept = seen.lock().unwrap().clone();
+        assert!(
+            kept.iter().all(|(_, s)| s.contains("x-research: r-1")),
+            "{kept:?}"
+        );
+        let mut at: Vec<std::time::Instant> = kept.iter().map(|(t, _)| *t).collect();
         assert!(at.len() >= 2, "only {} requests", at.len());
         at.sort();
         let closest = at.windows(2).map(|w| w[1] - w[0]).min().unwrap();

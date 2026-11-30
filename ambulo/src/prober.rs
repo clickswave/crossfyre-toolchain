@@ -249,8 +249,8 @@ impl Prober {
         }
 
         // Send the request, within the scan's rate cap when it has one.
-        let _cap = transport::limit::admit_url(url).await;
-        let response = request_builder.send().await;
+        let cap = transport::limit::admit_url(url).await;
+        let response = transport::limit::carry(request_builder, &cap).send().await;
 
         let valid_response = match response {
             Ok(resp) => resp,

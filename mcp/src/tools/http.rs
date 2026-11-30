@@ -276,6 +276,13 @@ pub(crate) async fn run(
             headers.push((name, value.to_string()));
         }
     }
+    // The headers the scope file says every request carries, where a program asks for
+    // them, unless the call sets the same one.
+    for (k, v) in &mcp.scope.request_headers {
+        if !headers.iter().any(|(n, _)| n.eq_ignore_ascii_case(k)) {
+            headers.push((k.to_ascii_lowercase(), v.clone()));
+        }
+    }
 
     // A framework can be asked to act on another method than the request line's. A GET
     // that asks for DELETE that way is a write here too.

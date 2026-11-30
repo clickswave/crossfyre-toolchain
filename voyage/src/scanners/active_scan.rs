@@ -185,10 +185,12 @@ mod tests {
         let at = std::sync::Arc::clone(&seen);
         tokio::spawn(async move {
             while let Ok((mut s, _)) = l.accept().await {
-                at.lock().unwrap().push(std::time::Instant::now());
+                let at = std::sync::Arc::clone(&at);
                 tokio::spawn(async move {
                     let mut buf = [0u8; 4096];
-                    let _ = s.read(&mut buf).await;
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let said = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                    at.lock().unwrap().push((std::time::Instant::now(), said));
                     let _ = s
                         .write_all(
                             b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
@@ -197,7 +199,9 @@ mod tests {
                 });
             }
         });
-        let cap = transport::limit::Cap::new(5, 1, &["127.0.0.16".to_string()]).unwrap();
+        let cap = transport::limit::Cap::new(5, 1, &["127.0.0.16".to_string()])
+            .and_then(|c| c.with_headers(vec![("X-Research".into(), "r-1".into())]))
+            .unwrap();
         let _held = transport::limit::hold(cap);
         let config = std::sync::Arc::new(config(port, None, true));
         let mut probes = tokio::task::JoinSet::new();
@@ -208,7 +212,12 @@ mod tests {
         while let Some(found) = probes.join_next().await {
             assert!(found.unwrap());
         }
-        let mut at = seen.lock().unwrap().clone();
+        let kept = seen.lock().unwrap().clone();
+        assert!(
+            kept.iter().all(|(_, s)| s.contains("x-research: r-1")),
+            "{kept:?}"
+        );
+        let mut at: Vec<std::time::Instant> = kept.iter().map(|(t, _)| *t).collect();
         assert_eq!(at.len(), 6);
         at.sort();
         let closest = at.windows(2).map(|w| w[1] - w[0]).min().unwrap();

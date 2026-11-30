@@ -53,14 +53,6 @@ struct DaemonResponse {
     message: Option<String>,
 }
 
-/// A `rate_cap`, as it is asked for.
-#[derive(Debug, Deserialize, Serialize, Clone)]
-struct RateCap {
-    per_second: u64,
-    parallel: u64,
-    hosts: Vec<String>,
-}
-
 #[derive(Debug, Deserialize, Serialize, Clone)]
 struct EnumParams {
     domain: String,
@@ -130,11 +122,11 @@ struct EnumParams {
     /// Follow a probe's redirects. Absent = true, as an enum always has.
     #[serde(default = "default_true")]
     follow_redirects: bool,
-    /// Hard limits on the HTTP and HTTPS probes of names found, per host,
-    /// `{"per_second": n, "parallel": n, "hosts": [entry]}`, for the hosts the entries
-    /// admit. DNS lookups go to the resolvers and are not held.
+    /// Hard limits on the HTTP and HTTPS probes of names found, per host, and the
+    /// headers each carries, as [`transport::limit::Cap::from_request`] reads them, for
+    /// the hosts the entries admit. DNS lookups go to the resolvers and are not held.
     #[serde(default)]
-    rate_cap: Option<RateCap>,
+    rate_cap: Option<Value>,
     /// Set by the daemon from the egress wrapper. See `DaemonRequest::egress`.
     #[serde(skip)]
     egress: transport::Egress,
@@ -802,11 +794,7 @@ async fn prepare_enum(
     // Before anything is sent, so an entry misread never reaches the sources or a probe.
     let scope = probe_scope(&params.scope)?;
     // Before anything is queued or sent, so a cap that cannot be kept stops the enum.
-    let rate_cap = params
-        .rate_cap
-        .as_ref()
-        .map(|c| transport::limit::Cap::new(c.per_second, c.parallel, &c.hosts))
-        .transpose()?;
+    let rate_cap = transport::limit::Cap::from_request(params.rate_cap.as_ref())?;
     let words = match following {
         Some(mut chunks) => {
             if !params.wordlist.is_empty() || params.disable_active {
@@ -1393,8 +1381,9 @@ async fn handle_stream_takeover(
                     // is the difference between finding it and missing it.
                     for scheme in ["https", "http"] {
                         let url = format!("{scheme}://{h}/");
-                        let _cap = transport::limit::admit_url(&url).await;
-                        let Ok(resp) = client.get(url).send().await else {
+                        let cap = transport::limit::admit_url(&url).await;
+                        let fetch = transport::limit::carry(client.get(url), &cap);
+                        let Ok(resp) = fetch.send().await else {
                             continue;
                         };
                         let Ok(body) = resp.text().await else {

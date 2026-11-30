@@ -578,30 +578,9 @@ where
     }
 }
 
-/// The `rate_cap` a request names, `{"per_second": n, "parallel": n, "hosts": [entry]}`,
-/// the hosts written as scope entries are: none when it names none, and an error, with
-/// nothing sent, when it names one that cannot be kept.
+/// The `rate_cap` a request names, as every engine reads one.
 fn rate_cap(params: &Value) -> Result<Option<transport::limit::Cap>, String> {
-    let Some(cap) = params.get("rate_cap").filter(|c| !c.is_null()) else {
-        return Ok(None);
-    };
-    let field = |name: &str| {
-        cap.get(name)
-            .and_then(Value::as_u64)
-            .ok_or_else(|| format!("rate_cap needs {name} as a whole number"))
-    };
-    let hosts: Vec<String> = cap
-        .get("hosts")
-        .and_then(Value::as_array)
-        .ok_or("rate_cap needs hosts, a list of scope entries")?
-        .iter()
-        .map(|h| {
-            h.as_str()
-                .map(str::to_string)
-                .ok_or("rate_cap hosts are strings")
-        })
-        .collect::<Result<_, _>>()?;
-    transport::limit::Cap::new(field("per_second")?, field("parallel")?, &hosts).map(Some)
+    transport::limit::Cap::from_request(params.get("rate_cap"))
 }
 
 /// An `ack` says the operation can be cancelled, and which scan it is when the scan is
@@ -787,12 +766,12 @@ mod tests {
     }
 
     /// A target on its own loopback address that answers every request after 50 ms and
-    /// keeps when each one arrived and how many were open at once at most.
+    /// keeps when each one arrived, what it said, and how many were open at once at most.
     async fn timed_target(
         ip: &str,
     ) -> (
         u16,
-        Arc<std::sync::Mutex<Vec<std::time::Instant>>>,
+        Arc<std::sync::Mutex<Vec<(std::time::Instant, String)>>>,
         Arc<AtomicUsize>,
     ) {
         let listener = TcpListener::bind((ip, 0)).await.expect("bind");
@@ -810,7 +789,11 @@ mod tests {
                         if n == 0 {
                             return;
                         }
-                        starts.lock().unwrap().push(std::time::Instant::now());
+                        let said = String::from_utf8_lossy(&buf[..n]).into_owned();
+                        starts
+                            .lock()
+                            .unwrap()
+                            .push((std::time::Instant::now(), said));
                         let now = open.fetch_add(1, Ordering::SeqCst) + 1;
                         most.fetch_max(now, Ordering::SeqCst);
                         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -864,10 +847,19 @@ mod tests {
         // Each half on a loopback address of its own, so the cap on one never reaches
         // the other, or any other test's target.
         let (port, starts, most) = timed_target("127.0.0.7").await;
-        let cap = serde_json::json!({"per_second": 10, "parallel": 2, "hosts": ["127.0.0.7"]});
+        let cap = serde_json::json!({"per_second": 10, "parallel": 2, "hosts": ["127.0.0.7"],
+                                     "headers": {"X-Research": "r-1"}});
         let events = run_to_done(dport, &timed_inject("127.0.0.7", port, Some(cap))).await;
         assert_eq!(events.last().unwrap()["type"], "done", "{events:?}");
-        let starts = starts.lock().unwrap().clone();
+        let seen = starts.lock().unwrap().clone();
+        // Every request the scan sent carried the program's header.
+        for (_, said) in &seen {
+            assert!(
+                said.to_ascii_lowercase().contains("x-research: r-1"),
+                "{said}"
+            );
+        }
+        let starts: Vec<std::time::Instant> = seen.iter().map(|(t, _)| *t).collect();
         assert!(
             starts.len() >= 10,
             "too few requests to say anything: {}",
@@ -889,6 +881,14 @@ mod tests {
 
         let (port, starts, most) = timed_target("127.0.0.8").await;
         let events = run_to_done(dport, &timed_inject("127.0.0.8", port, None)).await;
+        assert!(
+            starts
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|(_, said)| !said.to_ascii_lowercase().contains("x-research")),
+            "a header went to a host no cap holds"
+        );
         assert_eq!(events.last().unwrap()["type"], "done", "{events:?}");
         assert!(starts.lock().unwrap().len() >= 10);
         assert!(

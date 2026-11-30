@@ -201,6 +201,7 @@ pub(crate) fn get_scope(mcp: &Mcp, args: &Value) -> Result<Done, Refusal> {
         "max_scan_starts_per_hour": s.max_scan_starts_per_hour,
         "requests_per_second_per_host": s.requests_per_second_per_host,
         "max_parallel_per_host": s.max_parallel_per_host,
+        "request_headers": s.request_headers.iter().map(|(k, v)| json!([k, v])).collect::<Vec<_>>(),
         "loaded_at": s.loaded_at,
     });
     if s.state != ScopeState::Loaded {

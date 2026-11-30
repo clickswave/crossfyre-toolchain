@@ -183,7 +183,8 @@ async fn scan<O: crate::observe::Observer>(
 
     // Fetch the landing page.
     let first = transport::limit::admit_url(&url).await;
-    let (status, headers, body, cookies, tls) = match client.get(&url).send().await {
+    let landing = transport::limit::carry(client.get(&url), &first);
+    let (status, headers, body, cookies, tls) = match landing.send().await {
         Ok(r) => {
             let status = r.status().as_u16();
             // The certificate its server presented, or none when it came over plain HTTP.
@@ -269,8 +270,9 @@ async fn scan<O: crate::observe::Observer>(
             let Some(target) = target else {
                 return signatures::Answered::none();
             };
-            let _cap = transport::limit::admit_url(target.as_str()).await;
-            let Ok(r) = client.get(target.as_str()).send().await else {
+            let cap = transport::limit::admit_url(target.as_str()).await;
+            let request = transport::limit::carry(client.get(target.as_str()), &cap);
+            let Ok(r) = request.send().await else {
                 return signatures::Answered::none();
             };
             let status = r.status().as_u16();
@@ -585,8 +587,8 @@ fn normalize_target(t: &str) -> Option<(String, String, u16, String)> {
 
 async fn fetch_favicon(client: &Client, scheme: &str, host: &str, port: u16) -> Value {
     let url = format!("{scheme}://{host}:{port}/favicon.ico");
-    let _cap = transport::limit::admit_url(&url).await;
-    match client.get(&url).send().await {
+    let cap = transport::limit::admit_url(&url).await;
+    match transport::limit::carry(client.get(&url), &cap).send().await {
         Ok(r) if r.status().is_success() => {
             let b = read_bytes_capped(r, MAX_BODY_BYTES).await;
             if !b.is_empty() {

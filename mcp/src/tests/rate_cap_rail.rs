@@ -75,7 +75,8 @@ async fn every_scan_carries_the_scope_files_cap() {
         assert_eq!(ops.len(), 1, "{tool}: {text}");
         assert_eq!(
             ops[0]["rate_cap"],
-            json!({"per_second": 5, "parallel": 3, "hosts": ["app.test", "example.test"]}),
+            json!({"per_second": 5, "parallel": 3, "hosts": ["app.test", "example.test"],
+                   "headers": {}}),
             "{tool}: {}",
             ops[0]
         );
@@ -113,4 +114,71 @@ async fn get_scope_says_what_scans_are_held_to() {
         .call(&FakePeer::new(Elicit::None), "get_scope", json!({}))
         .await;
     assert_eq!(ok(&r)["max_parallel_per_host"], 4, "{}", r.text);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_research_header_goes_with_every_scan_only_when_the_file_names_one() {
+    let settings = "[request_headers]\n\"X-HackerOne-Research\" = \"researcher-1\"\n";
+    for (tool, ops, text, _) in every_scan(settings, StubOpts::default()).await {
+        assert_eq!(ops.len(), 1, "{tool}: {text}");
+        assert_eq!(
+            ops[0]["rate_cap"]["headers"],
+            json!({"X-HackerOne-Research": "researcher-1"}),
+            "{tool}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hand_request_carries_the_research_header_and_the_call_can_set_its_own() {
+    let target = listener(Reply::ok("x")).await;
+    let t = scope(
+        &[format!("127.0.0.1:{}", target.port)],
+        "[request_headers]\n\"X-HackerOne-Research\" = \"researcher-1\"\n",
+    )
+    .build();
+    let peer = FakePeer::new(Elicit::None);
+    let url = format!("http://127.0.0.1:{}/", target.port);
+    ok(&t
+        .call(
+            &peer,
+            "send_http_request",
+            json!({"method": "GET", "url": url}),
+        )
+        .await);
+    let sent = target.last_request().to_ascii_lowercase();
+    assert!(
+        sent.contains("x-hackerone-research: researcher-1"),
+        "{sent}"
+    );
+
+    ok(&t
+        .call(
+            &peer,
+            "send_http_request",
+            json!({"method": "GET", "url": url, "headers": {"X-HackerOne-Research": "other"}}),
+        )
+        .await);
+    let sent = target.last_request().to_ascii_lowercase();
+    assert!(sent.contains("x-hackerone-research: other"), "{sent}");
+    assert_eq!(sent.matches("x-hackerone-research:").count(), 1, "{sent}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_header_is_added_when_the_file_names_none() {
+    let target = listener(Reply::ok("x")).await;
+    let t = scope(&[format!("127.0.0.1:{}", target.port)], "").build();
+    let url = format!("http://127.0.0.1:{}/", target.port);
+    ok(&t
+        .call(
+            &FakePeer::new(Elicit::None),
+            "send_http_request",
+            json!({"method": "GET", "url": url}),
+        )
+        .await);
+    let sent = target.last_request().to_ascii_lowercase();
+    assert!(
+        !sent.contains("research") && !sent.contains("x-bug-bounty"),
+        "{sent}"
+    );
 }

@@ -245,8 +245,8 @@ async fn send_raw(
     if let Some((b, ctype)) = body {
         rb = rb.header("content-type", *ctype).body(b.clone());
     }
-    let _cap = transport::limit::admit_url(url).await;
-    let r = rb.send().await.ok()?;
+    let cap = transport::limit::admit_url(url).await;
+    let r = transport::limit::carry(rb, &cap).send().await.ok()?;
     crate::probe::meter::REQUESTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let status = r.status().as_u16();
     let retry_after = r.headers().get("retry-after").is_some();
@@ -346,8 +346,11 @@ pub async fn probe(recipe: &Recipe, ep: &InjEndpoint) -> Outcome {
         let c = c.clone();
         let u = ep.url.clone();
         warm.spawn(async move {
-            let _cap = transport::limit::admit_url(&u).await;
-            let ok = c.get(&u).send().await.is_ok();
+            let cap = transport::limit::admit_url(&u).await;
+            let ok = transport::limit::carry(c.get(&u), &cap)
+                .send()
+                .await
+                .is_ok();
             // Metered like everything else. A check whose cost is invisible is
             // how a scan quietly grows an hour longer.
             crate::probe::meter::REQUESTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

@@ -13,6 +13,10 @@
 //! same host running beside a capped one would break the rule as surely as the first.
 //! Where two caps admit a host, the stricter of the two holds. Hosts no cap admits are
 //! not slowed at all.
+//!
+//! A cap can also carry the headers a program asks every request to carry, such as a
+//! research header naming the researcher. They go on every request a send site admits
+//! to a host the cap holds, and on no other.
 
 use cfx_scope::Scope;
 use std::collections::HashMap;
@@ -31,6 +35,8 @@ pub struct Cap {
     pub parallel: u32,
     /// The hosts it holds, written as scope entries are.
     hosts: Scope,
+    /// Headers every request to those hosts carries.
+    headers: Vec<(String, String)>,
 }
 
 impl Cap {
@@ -55,12 +61,96 @@ impl Cap {
             per_second,
             parallel,
             hosts: scope,
+            headers: Vec::new(),
         })
+    }
+
+    /// The cap with headers every request to its hosts carries. A name or value that
+    /// cannot be sent, or a header that is the transport's own or a credential, is
+    /// refused.
+    pub fn with_headers(mut self, headers: Vec<(String, String)>) -> Result<Cap, String> {
+        check_headers(&headers).map_err(|e| format!("rate_cap headers: {e}"))?;
+        self.headers = headers;
+        Ok(self)
+    }
+
+    /// The `rate_cap` a request names, as every engine reads it:
+    /// `{"per_second": n, "parallel": n, "hosts": [entry], "headers": {"name": "value"}}`,
+    /// the hosts written as scope entries are and the headers optional. `None` when the
+    /// request names none, and an error, for the engine to answer with before anything is
+    /// sent, when it names one that cannot be kept.
+    pub fn from_request(cap: Option<&serde_json::Value>) -> Result<Option<Cap>, String> {
+        let Some(cap) = cap.filter(|c| !c.is_null()) else {
+            return Ok(None);
+        };
+        let field = |name: &str| {
+            cap.get(name)
+                .and_then(serde_json::Value::as_u64)
+                .ok_or_else(|| format!("rate_cap needs {name} as a whole number"))
+        };
+        let hosts: Vec<String> = cap
+            .get("hosts")
+            .and_then(serde_json::Value::as_array)
+            .ok_or("rate_cap needs hosts, a list of scope entries")?
+            .iter()
+            .map(|h| {
+                h.as_str()
+                    .map(str::to_string)
+                    .ok_or("rate_cap hosts are strings")
+            })
+            .collect::<Result<_, _>>()?;
+        let headers: Vec<(String, String)> = match cap.get("headers") {
+            None | Some(serde_json::Value::Null) => Vec::new(),
+            Some(serde_json::Value::Object(m)) => m
+                .iter()
+                .map(|(k, v)| {
+                    v.as_str()
+                        .map(|v| (k.clone(), v.to_string()))
+                        .ok_or_else(|| format!("rate_cap headers: the value of {k} is not text"))
+                })
+                .collect::<Result<_, _>>()?,
+            Some(_) => return Err("rate_cap headers are an object of names to values".into()),
+        };
+        Cap::new(field("per_second")?, field("parallel")?, &hosts)?
+            .with_headers(headers)
+            .map(Some)
     }
 
     fn spacing(per_second: u32) -> Duration {
         Duration::from_nanos(1_000_000_000 / u64::from(per_second.max(1)))
     }
+}
+
+/// Whether `headers` can be given to a scan to carry on every request: at most 16, each
+/// name an HTTP header name and each value one line that can be sent, and none of the
+/// transport's own headers, a credential or the User-Agent, which belong elsewhere.
+pub fn check_headers(headers: &[(String, String)]) -> Result<(), String> {
+    const NOT_A_RESEARCH_HEADER: [&str; 10] = [
+        "host",
+        "content-length",
+        "transfer-encoding",
+        "connection",
+        "upgrade",
+        "te",
+        "cookie",
+        "authorization",
+        "proxy-authorization",
+        "user-agent",
+    ];
+    if headers.len() > 16 {
+        return Err("at most 16".into());
+    }
+    for (k, v) in headers {
+        let name = crate::HeaderName::from_bytes(k.as_bytes())
+            .map_err(|_| format!("{k:?} is not a header name"))?;
+        if NOT_A_RESEARCH_HEADER.contains(&name.as_str()) {
+            return Err(format!("{k} is not one a scan may be given"));
+        }
+        if crate::HeaderValue::from_str(v).is_err() || v.contains(['\r', '\n']) {
+            return Err(format!("the value of {k} cannot be sent"));
+        }
+    }
+    Ok(())
 }
 
 struct Gate {
@@ -123,13 +213,32 @@ fn normal(host: &str) -> String {
     host.trim_end_matches('.').to_ascii_lowercase()
 }
 
-/// The stricter of the caps that hold `host`, as (per second, parallel).
-fn strictest(l: &Limits, host: &str, port: Option<u16>) -> Option<(u32, u32)> {
-    l.active
-        .iter()
-        .filter(|(_, c)| c.hosts.admits(host, port))
-        .map(|(_, c)| (c.per_second, c.parallel))
-        .reduce(|a, b| (a.0.min(b.0), a.1.min(b.1)))
+/// What the caps that hold `host` ask of it: the stricter rate and parallel limit, and
+/// every header any of them carries, the first cap's value where two name one header.
+fn strictest(l: &Limits, host: &str, port: Option<u16>) -> Option<HostRules> {
+    let mut held: Option<HostRules> = None;
+    for (_, c) in l.active.iter().filter(|(_, c)| c.hosts.admits(host, port)) {
+        let h = held.get_or_insert_with(|| HostRules {
+            per_second: c.per_second,
+            parallel: c.parallel,
+            headers: Vec::new(),
+        });
+        h.per_second = h.per_second.min(c.per_second);
+        h.parallel = h.parallel.min(c.parallel);
+        for (k, v) in &c.headers {
+            if !h.headers.iter().any(|(n, _)| n.eq_ignore_ascii_case(k)) {
+                h.headers.push((k.clone(), v.clone()));
+            }
+        }
+    }
+    held
+}
+
+/// What one host is held to while caps hold it.
+struct HostRules {
+    per_second: u32,
+    parallel: u32,
+    headers: Vec<(String, String)>,
 }
 
 /// Whether a cap holds `url`'s host, so a check that only means something with many
@@ -142,7 +251,24 @@ pub fn capped_url(url: &str) -> bool {
 }
 
 /// A request in flight to a capped host. Dropping it frees its place.
-pub struct Permit(Arc<Gate>);
+pub struct Permit(Arc<Gate>, Vec<(String, String)>);
+
+impl Permit {
+    /// The headers the request has to carry, as the caps holding its host name them.
+    pub fn headers(&self) -> &[(String, String)] {
+        &self.1
+    }
+}
+
+/// `rb` with the headers `permit` says its request carries. Unchanged without one.
+pub fn carry(mut rb: crate::RequestBuilder, permit: &Option<Permit>) -> crate::RequestBuilder {
+    if let Some(p) = permit {
+        for (k, v) in p.headers() {
+            rb = rb.header(k.as_str(), v.as_str());
+        }
+    }
+    rb
+}
 
 impl Drop for Permit {
     fn drop(&mut self) {
@@ -165,7 +291,14 @@ pub async fn admit_url(url: &str) -> Option<Permit> {
 pub async fn admit(host: &str, port: Option<u16>) -> Option<Permit> {
     let key = normal(host);
     loop {
-        let ((per_second, parallel), gate) = with_limits(|l| {
+        let (
+            HostRules {
+                per_second,
+                parallel,
+                headers,
+            },
+            gate,
+        ) = with_limits(|l| {
             let cap = strictest(l, &key, port)?;
             let gate = Arc::clone(l.hosts.entry(key.clone()).or_insert_with(|| {
                 Arc::new(Gate {
@@ -195,7 +328,7 @@ pub async fn admit(host: &str, port: Option<u16>) -> Option<Permit> {
                 drop(freed);
                 // The place is taken before the wait, so a send cancelled while it
                 // waits gives it back.
-                let permit = Permit(gate);
+                let permit = Permit(gate, headers);
                 tokio::time::sleep_until(start).await;
                 return Some(permit);
             }
@@ -312,6 +445,68 @@ mod tests {
         drop(held);
         assert!(!capped_url("https://app.lim6.test/"));
         assert!(admit("app.lim6.test", None).await.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_held_header_goes_to_the_hosts_its_cap_holds_and_two_caps_add_up() {
+        let h = |k: &str, v: &str| (k.to_string(), v.to_string());
+        let _a = hold(
+            cap(100, 4, &["*.lim7.test"])
+                .with_headers(vec![h("X-Research", "r-1")])
+                .unwrap(),
+        );
+        let _b = hold(
+            cap(100, 4, &["a.lim7.test"])
+                .with_headers(vec![h("x-research", "other"), h("X-Program", "p-1")])
+                .unwrap(),
+        );
+        let a = admit("a.lim7.test", None).await.unwrap();
+        assert_eq!(a.headers(), [h("X-Research", "r-1"), h("X-Program", "p-1")]);
+        let b = admit("b.lim7.test", None).await.unwrap();
+        assert_eq!(b.headers(), [h("X-Research", "r-1")]);
+        assert!(
+            admit("lim7.test", None).await.is_none(),
+            "the base is not held"
+        );
+    }
+
+    #[test]
+    fn a_header_a_scan_cannot_be_given_is_refused() {
+        let h = |k: &str, v: &str| vec![(k.to_string(), v.to_string())];
+        for bad in [
+            h("Authorization", "Bearer x"),
+            h("Cookie", "a=b"),
+            h("Host", "x"),
+            h("User-Agent", "x"),
+            h("Bad Name", "x"),
+            h("X-Research", "a\r\nX-Evil: 1"),
+        ] {
+            assert!(check_headers(&bad).is_err(), "{bad:?}");
+        }
+        assert!(check_headers(&h("X-HackerOne-Research", "me")).is_ok());
+    }
+
+    #[test]
+    fn a_request_names_its_cap_as_every_engine_reads_it() {
+        let read = |v: serde_json::Value| Cap::from_request(Some(&v));
+        assert!(Cap::from_request(None).unwrap().is_none());
+        assert!(read(serde_json::Value::Null).unwrap().is_none());
+        let c = read(serde_json::json!({
+            "per_second": 5, "parallel": 2, "hosts": ["a.test"], "headers": {"X-R": "1"}
+        }))
+        .unwrap()
+        .unwrap();
+        assert_eq!((c.per_second, c.parallel), (5, 2));
+        assert_eq!(c.headers, [("X-R".to_string(), "1".to_string())]);
+        for bad in [
+            serde_json::json!({"per_second": 5, "parallel": 2}),
+            serde_json::json!({"per_second": 5, "hosts": ["a.test"]}),
+            serde_json::json!({"per_second": 5, "parallel": 2, "hosts": ["a.test"], "headers": ["x"]}),
+            serde_json::json!({"per_second": 5, "parallel": 2, "hosts": ["a.test"], "headers": {"X": 1}}),
+            serde_json::json!("fast"),
+        ] {
+            assert!(read(bad.clone()).is_err(), "{bad}");
+        }
     }
 
     #[test]

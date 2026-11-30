@@ -8,8 +8,10 @@ pub async fn execute(
     let mut negatives = vec![];
     for port in ports {
         let url = format!("http://{domain}:{port}");
-        let _cap = transport::limit::admit_url(&url).await;
-        let request = reqwest_client.get(url).send().await;
+        let cap = transport::limit::admit_url(&url).await;
+        let request = transport::limit::carry(reqwest_client.get(url), &cap)
+            .send()
+            .await;
         match request {
             Ok(_) => return Ok(()),
             Err(e) => match e.is_timeout() {

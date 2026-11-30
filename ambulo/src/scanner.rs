@@ -860,7 +860,7 @@ mod rate_cap_tests {
 
     /// A target that answers 404 after 50 ms, and keeps when each request arrived and
     /// how many were open at once at most.
-    async fn timed_target(ip: &str) -> (u16, Arc<Mutex<Vec<Instant>>>, Arc<AtomicUsize>) {
+    async fn timed_target(ip: &str) -> (u16, Arc<Mutex<Vec<(Instant, String)>>>, Arc<AtomicUsize>) {
         let listener = TcpListener::bind((ip, 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let starts = Arc::new(Mutex::new(Vec::new()));
@@ -876,7 +876,8 @@ mod rate_cap_tests {
                         if n == 0 {
                             return;
                         }
-                        starts.lock().unwrap().push(Instant::now());
+                        let said = String::from_utf8_lossy(&buf[..n]).into_owned();
+                        starts.lock().unwrap().push((Instant::now(), said));
                         let now = open.fetch_add(1, Ordering::SeqCst) + 1;
                         most.fetch_max(now, Ordering::SeqCst);
                         sleep(Duration::from_millis(50)).await;
@@ -892,7 +893,10 @@ mod rate_cap_tests {
         (port, starts, most)
     }
 
-    async fn scan(ip: &str, cap: Option<transport::limit::Cap>) -> (Vec<Instant>, usize) {
+    async fn scan(
+        ip: &str,
+        cap: Option<transport::limit::Cap>,
+    ) -> (Vec<Instant>, usize, Vec<String>) {
         let (port, starts, most) = timed_target(ip).await;
         let base = format!("http://{ip}:{port}");
         let mut config = crate::libs::cli_args::defaults_for_tests();
@@ -907,16 +911,28 @@ mod rate_cap_tests {
             n: 12,
         };
         Scanner::new(config, store).run_headless().await.unwrap();
-        let starts = starts.lock().unwrap().clone();
-        (starts, most.load(Ordering::SeqCst))
+        let seen = starts.lock().unwrap().clone();
+        let at = seen.iter().map(|(t, _)| *t).collect();
+        let said = seen
+            .into_iter()
+            .map(|(_, s)| s.to_ascii_lowercase())
+            .collect();
+        (at, most.load(Ordering::SeqCst), said)
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_capped_scan_keeps_to_its_cap_and_an_uncapped_one_does_not() {
         // Each half on a loopback address of its own, so the cap on one never reaches
         // the other.
-        let cap = transport::limit::Cap::new(10, 2, &["127.0.0.11".to_string()]).unwrap();
-        let (mut starts, most) = scan("127.0.0.11", Some(cap)).await;
+        let cap = transport::limit::Cap::new(10, 2, &["127.0.0.11".to_string()])
+            .and_then(|c| c.with_headers(vec![("X-Research".into(), "r-1".into())]))
+            .unwrap();
+        let (mut starts, most, said) = scan("127.0.0.11", Some(cap)).await;
+        // Every request, calibration included, carried the program's header.
+        assert!(
+            said.iter().all(|s| s.contains("x-research: r-1")),
+            "{said:?}"
+        );
         // Twelve paths and three calibration requests, every one of them held.
         assert_eq!(starts.len(), 15);
         assert!(most <= 2, "{most} open at once");
@@ -927,7 +943,8 @@ mod rate_cap_tests {
             "two requests {closest:?} apart"
         );
 
-        let (starts, most) = scan("127.0.0.12", None).await;
+        let (starts, most, said) = scan("127.0.0.12", None).await;
+        assert!(said.iter().all(|s| !s.contains("x-research")), "{said:?}");
         assert_eq!(starts.len(), 15);
         assert!(
             most > 2,

@@ -59,14 +59,6 @@ struct DaemonResponse {
     message: Option<String>,
 }
 
-/// A scan's `rate_cap`, as it is asked for.
-#[derive(Debug, Deserialize, Serialize, Clone)]
-struct RateCap {
-    per_second: u64,
-    parallel: u64,
-    hosts: Vec<String>,
-}
-
 /// Scan-specific parameters.
 #[derive(Debug, Deserialize, Serialize, Clone)]
 struct ScanParams {
@@ -105,11 +97,12 @@ struct ScanParams {
     /// Adaptive resilience: retry policy follows the live health signal.
     #[serde(default)]
     adaptive_resilience: bool,
-    /// Hard limits per host, `{"per_second": n, "parallel": n, "hosts": [entry]}`, which
-    /// hold every request of the scan to the hosts the entries admit, calibration and
-    /// retries included, whatever `tasks`, `delay` and the adaptive settings say.
+    /// Hard limits per host, and the headers every request carries, as
+    /// [`transport::limit::Cap::from_request`] reads them. They hold every request of the
+    /// scan to the hosts the entries admit, calibration and retries included, whatever
+    /// `tasks`, `delay` and the adaptive settings say.
     #[serde(default)]
-    rate_cap: Option<RateCap>,
+    rate_cap: Option<Value>,
     /// Controller posture: stealth | balanced | throughput.
     #[serde(default = "default_posture")]
     posture: String,
@@ -974,11 +967,7 @@ async fn prepare_scan(
 
     let mut config = build_args(params, endpoint, http_method);
     // Before anything is queued or sent, so a cap that cannot be kept stops the scan.
-    config.rate_cap = params
-        .rate_cap
-        .as_ref()
-        .map(|c| transport::limit::Cap::new(c.per_second, c.parallel, &c.hosts))
-        .transpose()?;
+    config.rate_cap = transport::limit::Cap::from_request(params.rate_cap.as_ref())?;
     let words = match begin {
         Begin::TakenUp(running) => return scan_on(params, db, config, running, None).await,
         Begin::Asked(words) => words,
