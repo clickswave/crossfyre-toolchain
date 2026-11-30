@@ -245,6 +245,7 @@ async fn send_raw(
     if let Some((b, ctype)) = body {
         rb = rb.header("content-type", *ctype).body(b.clone());
     }
+    let _cap = transport::limit::admit_url(url).await;
     let r = rb.send().await.ok()?;
     crate::probe::meter::REQUESTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let status = r.status().as_u16();
@@ -295,6 +296,15 @@ pub async fn probe(recipe: &Recipe, ep: &InjEndpoint) -> Outcome {
     if !eligible(ep) {
         return Outcome::quiet();
     }
+    // Under a rate cap the burst arrives one request at a time, which asks nothing
+    // about concurrency, and a clean answer would read as "no race here".
+    if transport::limit::capped_url(&ep.url) {
+        return Outcome::note(format!(
+            "race check on {}: not run, because the scan's rate cap would send its burst one \
+             request at a time",
+            ep.url
+        ));
+    }
     let body = baseline_body(ep);
 
     // One client per connection. Cloning a client shares its pool, so eight
@@ -336,6 +346,7 @@ pub async fn probe(recipe: &Recipe, ep: &InjEndpoint) -> Outcome {
         let c = c.clone();
         let u = ep.url.clone();
         warm.spawn(async move {
+            let _cap = transport::limit::admit_url(&u).await;
             let ok = c.get(&u).send().await.is_ok();
             // Metered like everything else. A check whose cost is invisible is
             // how a scan quietly grows an hour longer.

@@ -72,6 +72,7 @@ const MAX_RESPONSE_BYTES: u64 = 8 * 1024 * 1024;
 pub async fn send(req: RawReq<'_>) -> Option<RawResp> {
     let (https, host, port, target) = split(req.url)?;
     let request = build_request(&req, &host, port, https, &target);
+    let _cap = transport::limit::admit(&host, Some(port)).await;
     // A template probe, so Verify::Any: plessor scans hosts whose certificates are
     // expired, self-signed or for another name, and refusing to look at them would
     // remove most internal applications from what it can test. Not through a proxy the
@@ -466,6 +467,7 @@ pub async fn send_until_via(
     until: ReadUntil,
     verify: Verify,
 ) -> (Result<Vec<u8>, SendFail>, Duration) {
+    let _cap = transport::limit::admit(host, Some(port)).await;
     let start = std::time::Instant::now();
     let out = match tokio::time::timeout(timeout, async {
         let stream = dial(route, host, port, connect, timeout).await?;

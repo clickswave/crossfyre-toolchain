@@ -25,7 +25,8 @@ allow_writes = false                  # test_writes, and non-GET/HEAD/OPTIONS me
 allow_private = false                 # names that resolve to private, loopback or link-local addresses
 max_concurrent_scans = 3              # 1..=10
 max_scan_starts_per_hour = 20         # 1..=200
-requests_per_second_per_host = 2      # 1..=20, for send_http_request and fingerprint
+requests_per_second_per_host = 2      # 1..=20, every tool's requests to one host, scans included
+max_parallel_per_host = 2             # 1..=20, requests open at once to one host, in every scan
 "#;
 
 #[derive(Debug, Deserialize)]
@@ -43,6 +44,8 @@ struct ScopeFile {
     max_scan_starts_per_hour: u32,
     #[serde(default = "d_rate")]
     requests_per_second_per_host: u32,
+    #[serde(default = "d_parallel")]
+    max_parallel_per_host: u32,
 }
 fn d_concurrent() -> u32 {
     3
@@ -51,6 +54,9 @@ fn d_starts() -> u32 {
     20
 }
 fn d_rate() -> u32 {
+    2
+}
+fn d_parallel() -> u32 {
     2
 }
 
@@ -90,6 +96,7 @@ pub(crate) struct LoadedScope {
     pub max_concurrent_scans: u32,
     pub max_scan_starts_per_hour: u32,
     pub requests_per_second_per_host: u32,
+    pub max_parallel_per_host: u32,
     pub loaded_at: String,
 }
 
@@ -111,6 +118,17 @@ impl LoadedScope {
     /// The hash the file on disk has now, or `None` if it is gone.
     pub(crate) fn current_sha256(&self) -> Option<String> {
         std::fs::read(&self.path).ok().map(|b| sha256_hex(&b))
+    }
+
+    /// What every engine scan and check is held to, per host: the file's rate and
+    /// parallel limits, for the hosts its entries admit. Sent with each operation, and
+    /// asked of the engine as an option it honours, so no engine runs one unheld.
+    pub(crate) fn rate_cap(&self) -> serde_json::Value {
+        serde_json::json!({
+            "per_second": self.requests_per_second_per_host,
+            "parallel": self.max_parallel_per_host,
+            "hosts": self.entries,
+        })
     }
 
     pub(crate) fn short_sha(&self) -> String {
@@ -187,6 +205,7 @@ pub(crate) fn load(path: &Path) -> Result<LoadedScope, String> {
         max_concurrent_scans: d_concurrent(),
         max_scan_starts_per_hour: d_starts(),
         requests_per_second_per_host: d_rate(),
+        max_parallel_per_host: d_parallel(),
         loaded_at: loaded_at.clone(),
     };
     let raw = match std::fs::read(path) {
@@ -227,6 +246,12 @@ pub(crate) fn load(path: &Path) -> Result<LoadedScope, String> {
     out.requests_per_second_per_host = check(bounded(
         "requests_per_second_per_host",
         file.requests_per_second_per_host,
+        1,
+        20,
+    ))?;
+    out.max_parallel_per_host = check(bounded(
+        "max_parallel_per_host",
+        file.max_parallel_per_host,
         1,
         20,
     ))?;
@@ -339,6 +364,8 @@ mod unit {
             "max_scan_starts_per_hour = 201",
             "requests_per_second_per_host = 0",
             "requests_per_second_per_host = 21",
+            "max_parallel_per_host = 0",
+            "max_parallel_per_host = 21",
         ] {
             let p = write(&d, &format!("entries = [\"a.test\"]\n{bad}\n"));
             assert!(load(&p).is_err(), "{bad} was accepted");

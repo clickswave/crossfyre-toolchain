@@ -182,6 +182,7 @@ async fn scan<O: crate::observe::Observer>(
     let _ = tx.send(json!({"type":"ack","target": url}));
 
     // Fetch the landing page.
+    let first = transport::limit::admit_url(&url).await;
     let (status, headers, body, cookies, tls) = match client.get(&url).send().await {
         Ok(r) => {
             let status = r.status().as_u16();
@@ -208,6 +209,8 @@ async fn scan<O: crate::observe::Observer>(
             return;
         }
     };
+    // The landing request is over: its place under a rate cap goes to the next one.
+    drop(first);
 
     observer
         .observed(crate::observe::Observation {
@@ -266,6 +269,7 @@ async fn scan<O: crate::observe::Observer>(
             let Some(target) = target else {
                 return signatures::Answered::none();
             };
+            let _cap = transport::limit::admit_url(target.as_str()).await;
             let Ok(r) = client.get(target.as_str()).send().await else {
                 return signatures::Answered::none();
             };
@@ -581,6 +585,7 @@ fn normalize_target(t: &str) -> Option<(String, String, u16, String)> {
 
 async fn fetch_favicon(client: &Client, scheme: &str, host: &str, port: u16) -> Value {
     let url = format!("{scheme}://{host}:{port}/favicon.ico");
+    let _cap = transport::limit::admit_url(&url).await;
     match client.get(&url).send().await {
         Ok(r) if r.status().is_success() => {
             let b = read_bytes_capped(r, MAX_BODY_BYTES).await;

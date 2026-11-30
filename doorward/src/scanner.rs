@@ -220,6 +220,73 @@ pub struct ScanParams {
     /// left with no other address is not scanned, and the scan says so.
     #[serde(default)]
     pub block_internal: bool,
+    /// Hard limits, `{"per_second": n, "parallel": n, "hosts": [entry]}`: at most
+    /// `per_second` connections started a second and `parallel` probes at once, retries
+    /// included, whatever `tasks`, `delay` and `adaptive` say. A port scan has one host
+    /// at a time to hold, so the whole scan is held to them.
+    #[serde(default)]
+    pub rate_cap: Option<RateCap>,
+}
+
+/// A scan's `rate_cap`, checked as it is read.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(try_from = "AskedCap")]
+pub struct RateCap {
+    pub per_second: u32,
+    pub parallel: u32,
+}
+
+#[derive(Deserialize)]
+struct AskedCap {
+    per_second: u64,
+    parallel: u64,
+    hosts: Vec<String>,
+}
+
+impl TryFrom<AskedCap> for RateCap {
+    type Error = String;
+    fn try_from(c: AskedCap) -> Result<Self, String> {
+        let ok = |v: u64| (1..=1000).contains(&v);
+        if !ok(c.per_second) || !ok(c.parallel) {
+            return Err(format!(
+                "rate_cap needs per_second and parallel between 1 and 1000, got {} and {}",
+                c.per_second, c.parallel
+            ));
+        }
+        if c.hosts.iter().all(|h| h.trim().is_empty()) {
+            return Err("rate_cap names no hosts to hold".into());
+        }
+        Ok(RateCap {
+            per_second: c.per_second as u32,
+            parallel: c.parallel as u32,
+        })
+    }
+}
+
+/// Spaces the connections of a capped scan: each one starts no sooner than
+/// `1 / per_second` after the one before, across every slot.
+pub(crate) struct Spacer {
+    next: tokio::sync::Mutex<tokio::time::Instant>,
+    gap: Duration,
+}
+
+impl Spacer {
+    fn new(per_second: u32) -> Self {
+        Spacer {
+            next: tokio::sync::Mutex::new(tokio::time::Instant::now()),
+            gap: Duration::from_nanos(1_000_000_000 / u64::from(per_second.max(1))),
+        }
+    }
+
+    async fn wait(&self) {
+        let start = {
+            let mut next = self.next.lock().await;
+            let start = (*next).max(tokio::time::Instant::now());
+            *next = start + self.gap;
+            start
+        };
+        tokio::time::sleep_until(start).await;
+    }
 }
 
 fn default_tasks() -> u32 {
@@ -391,7 +458,9 @@ const ADAPTIVE_MIN: usize = 16;
 pub async fn run_connect_scan(params: &ScanParams, tx: mpsc::UnboundedSender<StreamEvent>) {
     let hosts = dialled(params, resolve_targets(&params.targets), &tx).await;
     let total = hosts.len().saturating_mul(params.ports.len());
-    if params.adaptive && total >= ADAPTIVE_MIN {
+    // A capped scan runs the fixed pass: the governor's job is to find how fast a path
+    // will go, and a cap already says how fast it may.
+    if params.adaptive && total >= ADAPTIVE_MIN && params.rate_cap.is_none() {
         run_adaptive_scan(params, hosts, tx).await;
     } else {
         run_fixed_scan(params, hosts, tx).await;
@@ -412,8 +481,14 @@ async fn run_fixed_scan(
     tx: mpsc::UnboundedSender<StreamEvent>,
 ) {
     let timeout_dur = Duration::from_millis(params.timeout);
-    let semaphore =
-        std::sync::Arc::new(tokio::sync::Semaphore::new((params.tasks.max(1)) as usize));
+    let slots = match params.rate_cap {
+        Some(cap) => params.tasks.clamp(1, cap.parallel),
+        None => params.tasks.max(1),
+    };
+    let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(slots as usize));
+    let spacer = params
+        .rate_cap
+        .map(|cap| std::sync::Arc::new(Spacer::new(cap.per_second)));
 
     let (result_tx, mut result_rx) = mpsc::unbounded_channel::<StreamEvent>();
     let delay = params.delay;
@@ -424,12 +499,22 @@ async fn run_fixed_scan(
             let (host, addrs) = (host.clone(), addrs.clone());
             let rtx = result_tx.clone();
             let detect_service = params.service_detection;
+            let spacer = spacer.clone();
             tokio::spawn(async move {
                 let _permit = sem.acquire().await.unwrap();
                 if delay > 0 {
                     tokio::time::sleep(Duration::from_millis(delay)).await;
                 }
-                let rep = probe_port(&host, &addrs, port, timeout_dur, 3, detect_service).await;
+                let rep = probe_port(
+                    &host,
+                    &addrs,
+                    port,
+                    timeout_dur,
+                    3,
+                    detect_service,
+                    spacer.as_deref(),
+                )
+                .await;
                 let _ = rtx.send(rep.event);
             });
             total_spawned += 1;
@@ -526,8 +611,16 @@ async fn run_adaptive_scan(
             tokio::spawn(async move {
                 let _permit = gov.slot().await;
                 let (timeout_dur, retries) = gov.probe_params();
-                let rep =
-                    probe_port(&host, &addrs, port, timeout_dur, retries, detect_service).await;
+                let rep = probe_port(
+                    &host,
+                    &addrs,
+                    port,
+                    timeout_dur,
+                    retries,
+                    detect_service,
+                    None,
+                )
+                .await;
                 gov.record(&rep.sample);
                 let _ = rtx.send(rep.event);
             });
@@ -576,6 +669,7 @@ async fn probe_port(
     timeout_dur: Duration,
     max_attempts: u32,
     detect_service: bool,
+    spacer: Option<&Spacer>,
 ) -> ProbeReport {
     use crate::governor::{Outcome, Sample};
     let addrs: Vec<SocketAddr> = ips.iter().map(|ip| SocketAddr::new(*ip, port)).collect();
@@ -606,6 +700,9 @@ async fn probe_port(
         saw_refused = false;
         attempts_used = attempt + 1;
         for addr in &addrs {
+            if let Some(spacer) = spacer {
+                spacer.wait().await;
+            }
             match timeout(timeout_dur, TcpStream::connect(addr)).await {
                 Ok(Ok(stream)) => {
                     let latency = start.elapsed().as_millis() as u64;
@@ -744,6 +841,95 @@ async fn grab_banner(stream: &TcpStream, timeout_dur: Duration) -> Option<String
 mod tests {
     use super::*;
 
+    /// Twenty listening ports on `ip`, and when each connection to any of them arrived.
+    async fn listening(ip: &str) -> (Vec<u16>, std::sync::Arc<std::sync::Mutex<Vec<Instant>>>) {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut ports = Vec::new();
+        for _ in 0..20 {
+            let l = tokio::net::TcpListener::bind((ip, 0)).await.unwrap();
+            ports.push(l.local_addr().unwrap().port());
+            let seen = std::sync::Arc::clone(&seen);
+            tokio::spawn(async move {
+                while let Ok((sock, _)) = l.accept().await {
+                    seen.lock().unwrap().push(Instant::now());
+                    drop(sock);
+                }
+            });
+        }
+        (ports, seen)
+    }
+
+    fn scan_of(ip: &str, ports: Vec<u16>, rate_cap: Option<&str>) -> ScanParams {
+        let mut asked = serde_json::json!({
+            "targets": [ip], "ports": ports, "tasks": 100, "timeout": 1000,
+        });
+        if let Some(cap) = rate_cap {
+            asked["rate_cap"] = serde_json::from_str(cap).unwrap();
+        }
+        serde_json::from_value(asked).unwrap()
+    }
+
+    async fn run(params: ScanParams) {
+        let (tx, mut rx) = mpsc::unbounded_channel::<StreamEvent>();
+        tokio::spawn(async move { run_connect_scan(&params, tx).await });
+        let done = tokio::time::timeout(Duration::from_secs(20), async {
+            while let Some(ev) = rx.recv().await {
+                if ev.kind == "done" {
+                    return;
+                }
+            }
+        });
+        done.await.expect("the scan ended");
+    }
+
+    /// A capped scan starts its connections no closer than the cap allows, even with
+    /// a hundred tasks and the governor asked for (twenty ports is past where it
+    /// starts); the same scan uncapped does not, which is what gives the first half
+    /// its meaning.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_capped_port_scan_keeps_to_its_cap() {
+        let (ports, seen) = listening("127.0.0.13").await;
+        let cap = r#"{"per_second": 10, "parallel": 2, "hosts": ["127.0.0.13"]}"#;
+        run(scan_of("127.0.0.13", ports, Some(cap))).await;
+        let mut at = seen.lock().unwrap().clone();
+        assert_eq!(at.len(), 20);
+        at.sort();
+        let closest = at.windows(2).map(|w| w[1] - w[0]).min().unwrap();
+        assert!(
+            closest >= Duration::from_millis(80),
+            "two connections {closest:?} apart"
+        );
+
+        let (ports, seen) = listening("127.0.0.14").await;
+        run(scan_of("127.0.0.14", ports, None)).await;
+        let mut at = seen.lock().unwrap().clone();
+        assert_eq!(at.len(), 20);
+        at.sort();
+        let closest = at.windows(2).map(|w| w[1] - w[0]).min().unwrap();
+        assert!(
+            closest < Duration::from_millis(80),
+            "uncapped, {closest:?} apart at the closest"
+        );
+    }
+
+    #[test]
+    fn a_rate_cap_that_cannot_be_kept_is_refused_as_it_is_read() {
+        for cap in [
+            r#"{"per_second": 0, "parallel": 2, "hosts": ["h"]}"#,
+            r#"{"per_second": 5, "parallel": 0, "hosts": ["h"]}"#,
+            r#"{"per_second": 5, "parallel": 2, "hosts": []}"#,
+            r#"{"per_second": 5, "parallel": 2}"#,
+        ] {
+            let asked = serde_json::json!({
+                "targets": ["h"], "ports": [80], "rate_cap": serde_json::from_str::<serde_json::Value>(cap).unwrap(),
+            });
+            assert!(
+                serde_json::from_value::<ScanParams>(asked).is_err(),
+                "{cap}"
+            );
+        }
+    }
+
     /// End-to-end liveness of the adaptive path: probes spawn, the governor loop
     /// ticks and emits telemetry, and the scan shuts down cleanly with a `done`.
     /// Scans a block of almost-certainly-closed localhost ports (RST => fast
@@ -765,6 +951,7 @@ mod tests {
             fresh_start: false,
             resolve: Vec::new(),
             block_internal: false,
+            rate_cap: None,
         };
 
         let (tx, mut rx) = mpsc::unbounded_channel::<StreamEvent>();

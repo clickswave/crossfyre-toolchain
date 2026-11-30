@@ -135,7 +135,7 @@ async fn handle_connection(
                 &mut writer,
                 &serde_json::json!({
                     "type": "capabilities",
-                    "scan": ["resolve", "block_internal"],
+                    "scan": ["resolve", "block_internal", "rate_cap"],
                     // Which pacing this daemon runs: `module <version>`, or `baseline (<why>)`.
                     "pacing": cfx_pacing::load().label(),
                     "pid": std::process::id(),
@@ -423,6 +423,7 @@ async fn dispatch(req: DaemonRequest, db: Arc<DoorwardDb>) -> serde_json::Value 
                 fresh_start: false,
                 resolve: Vec::new(),
                 block_internal: false,
+                rate_cap: None,
             };
 
             let (tx, mut rx) = mpsc::unbounded_channel::<StreamEvent>();
@@ -858,7 +859,7 @@ mod http_request_tests {
         assert_eq!(v["pid"], std::process::id(), "{v}");
         assert_eq!(
             v["scan"],
-            serde_json::json!(["resolve", "block_internal"]),
+            serde_json::json!(["resolve", "block_internal", "rate_cap"]),
             "{v}"
         );
         // A node that read an egress version here would send doorward ops through a

@@ -14,7 +14,10 @@ reqwest = { version = "0.12.22", default-features = false, features = ["rustls-t
 
 # The connect-time destination guard resolves names on tokio's blocking pool, and
 # `dial` bounds a connection with a timer.
-tokio = { version = "1", features = ["net", "time"] }
+tokio = { version = "1", features = ["net", "time", "sync"] }
+
+# `limit` holds a scan's rate cap to the hosts its scope entries admit.
+cfx_scope = { path = "../scope" }
 
 # `dial` opens a raw connection through a proxy with this.
 cfx_tunnel = { path = "../tunnel" }
@@ -34,7 +37,7 @@ serde_json = "1"
 wreq = { version = "5", optional = true, features = ["cookies", "gzip", "brotli", "deflate", "zstd", "json", "socks"] }
 
 [dev-dependencies]
-tokio = { version = "1", features = ["net", "rt", "macros", "io-util", "time"] }
+tokio = { version = "1", features = ["net", "rt", "macros", "io-util", "time", "test-util"] }
 serde_json = "1"
 # tests/emulation_wire.rs: a local TLS origin that records the ClientHello and
 # the HTTP/2 preface, and the hashes JA4 is made of. All four are already in the

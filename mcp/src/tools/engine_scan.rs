@@ -219,8 +219,8 @@ pub(crate) async fn start_scan(
     // the handshake for the host would be sent the session.
     let options: &[&str] = match &plan.run {
         Run::Engine(r) => r.options,
-        _ if has_auth => &["follow_redirects", "resolve", "verify_certs"],
-        _ => &["follow_redirects", "resolve"],
+        _ if has_auth => &["follow_redirects", "resolve", "verify_certs", "rate_cap"],
+        _ => &["follow_redirects", "resolve", "rate_cap"],
     };
     let pacing = mcp
         .require(&mut conn, name, port, operation, options)
@@ -255,6 +255,7 @@ pub(crate) async fn start_scan(
             auth,
             scope,
         } => {
+            op["rate_cap"] = mcp.scope.rate_cap();
             op["endpoints"] = json!(endpoints);
             op["classes"] = json!(classes);
             op["scope"] = json!(scope);
@@ -270,6 +271,7 @@ pub(crate) async fn start_scan(
             for (k, v) in fields {
                 op[k] = v;
             }
+            op["rate_cap"] = mcp.scope.rate_cap();
             leads_to = to;
         }
         Run::Engine(run) => {
@@ -282,6 +284,7 @@ pub(crate) async fn start_scan(
                     "block_internal" => json!(block_internal),
                     "follow_redirects" => json!(false),
                     "scope" => json!(mcp.scope.entries),
+                    "rate_cap" => mcp.scope.rate_cap(),
                     _ => continue,
                 };
             }

@@ -58,7 +58,7 @@ pub(crate) async fn run(
             "toolmark",
             port,
             "fingerprint",
-            &["resolve", "block_internal"],
+            &["resolve", "block_internal", "rate_cap"],
         )
         .await?;
     let clearance = mcp.confirm(pending, peer, None, note, ct).await?;
@@ -80,6 +80,7 @@ pub(crate) async fn run(
         "resolve": clearance.pins(),
         "block_internal": clearance.block_internal(mcp.scope.allow_private),
         "timeout_ms": timeout * 1000,
+        "rate_cap": mcp.scope.rate_cap(),
         "mcp": {"tool": "fingerprint", "process": mcp.session, "pid": std::process::id(),
                 "scope_sha256": mcp.scope.sha256},
     });

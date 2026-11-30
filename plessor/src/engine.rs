@@ -1010,6 +1010,7 @@ pub async fn read_body_capped(mut resp: transport::Response) -> String {
 }
 
 pub(crate) async fn fetch_base(client: &Client, base: &str) -> Option<BaseResp> {
+    let _cap = transport::limit::admit_url(base).await;
     match client.get(base).send().await {
         Ok(r) => {
             let status = r.status().as_u16();

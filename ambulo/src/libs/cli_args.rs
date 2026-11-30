@@ -278,6 +278,12 @@ pub struct ScanArgs {
     /// for the same caller.
     #[arg(skip)]
     pub block_internal: bool,
+
+    /// Hard limits on what the scan sends to each host they name, held for the whole
+    /// scan whatever the settings above say. Not a flag: the daemon sets it from a
+    /// request that names a `rate_cap`.
+    #[arg(skip)]
+    pub rate_cap: Option<transport::limit::Cap>,
 }
 
 // Re-export FuzzArgs as Args so the rest of the codebase is unchanged.

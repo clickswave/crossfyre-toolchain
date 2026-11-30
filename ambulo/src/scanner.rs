@@ -104,6 +104,8 @@ impl<S: Store> Scanner<S> {
     /// Blocks until all work is exhausted, then returns the final results.
     pub async fn run_headless(&self) -> Result<ScanResults, String> {
         let mut join_set = tokio::task::JoinSet::new();
+        // Held until the scan ends, calibration included.
+        let _cap = self.config.rate_cap.clone().map(transport::limit::hold);
 
         let arc_config = Arc::new(self.config.clone());
         let arc_throttle = Arc::new(AtomicU64::new(0));
@@ -152,6 +154,8 @@ impl<S: Store> Scanner<S> {
         tx: mpsc::UnboundedSender<StreamEvent>,
     ) -> Result<ScanResults, String> {
         let mut join_set = tokio::task::JoinSet::new();
+        // Held until the scan ends, calibration included.
+        let _cap = self.config.rate_cap.clone().map(transport::limit::hold);
 
         let arc_config = Arc::new(self.config.clone());
         let arc_throttle = Arc::new(AtomicU64::new(0));
@@ -803,5 +807,131 @@ async fn adaptive_task_handle<S: Store>(
         };
 
         record_outcome(&*store, &event_tx, &tested, &work, final_probe, attempt).await;
+    }
+}
+
+#[cfg(test)]
+mod rate_cap_tests {
+    //! A scan with a rate cap keeps to it at the target, whatever its tasks and delay say.
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    /// Hands out `n` paths and keeps nothing.
+    struct Paths {
+        base: String,
+        next: Mutex<i64>,
+        n: i64,
+    }
+
+    impl Store for Paths {
+        async fn claim(&self) -> Result<Option<Work>, String> {
+            let mut next = self.next.lock().unwrap();
+            if *next >= self.n {
+                return Ok(None);
+            }
+            *next += 1;
+            Ok(Some(Work {
+                url: format!("{}/p{}", self.base, *next),
+                entry_id: *next,
+                method: "get".into(),
+            }))
+        }
+        async fn record(&self, _: i64, _: Outcome<'_>) -> Result<(), String> {
+            Ok(())
+        }
+        async fn release(&self, _: i64) -> Result<(), String> {
+            Ok(())
+        }
+        async fn results(&self) -> Result<ScanResults, String> {
+            Ok(ScanResults {
+                found: Vec::new(),
+                totals: ScanResultTotals {
+                    found: 0,
+                    not_found: 0,
+                    error: 0,
+                    entries: 0,
+                },
+            })
+        }
+        async fn log(&self, _: &str, _: &str) {}
+    }
+
+    /// A target that answers 404 after 50 ms, and keeps when each request arrived and
+    /// how many were open at once at most.
+    async fn timed_target(ip: &str) -> (u16, Arc<Mutex<Vec<Instant>>>, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind((ip, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let starts = Arc::new(Mutex::new(Vec::new()));
+        let most = Arc::new(AtomicUsize::new(0));
+        let open = Arc::new(AtomicUsize::new(0));
+        let (s, m) = (Arc::clone(&starts), Arc::clone(&most));
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let (starts, most, open) = (Arc::clone(&s), Arc::clone(&m), Arc::clone(&open));
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    while let Ok(n) = sock.read(&mut buf).await {
+                        if n == 0 {
+                            return;
+                        }
+                        starts.lock().unwrap().push(Instant::now());
+                        let now = open.fetch_add(1, Ordering::SeqCst) + 1;
+                        most.fetch_max(now, Ordering::SeqCst);
+                        sleep(Duration::from_millis(50)).await;
+                        open.fetch_sub(1, Ordering::SeqCst);
+                        let reply = b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
+                        if sock.write_all(reply).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        (port, starts, most)
+    }
+
+    async fn scan(ip: &str, cap: Option<transport::limit::Cap>) -> (Vec<Instant>, usize) {
+        let (port, starts, most) = timed_target(ip).await;
+        let base = format!("http://{ip}:{port}");
+        let mut config = crate::libs::cli_args::defaults_for_tests();
+        config.url = vec![format!("{base}/::FUZZ::")];
+        config.tasks = 8;
+        config.interval = 0;
+        config.evasive = false;
+        config.rate_cap = cap;
+        let store = Paths {
+            base,
+            next: Mutex::new(0),
+            n: 12,
+        };
+        Scanner::new(config, store).run_headless().await.unwrap();
+        let starts = starts.lock().unwrap().clone();
+        (starts, most.load(Ordering::SeqCst))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_capped_scan_keeps_to_its_cap_and_an_uncapped_one_does_not() {
+        // Each half on a loopback address of its own, so the cap on one never reaches
+        // the other.
+        let cap = transport::limit::Cap::new(10, 2, &["127.0.0.11".to_string()]).unwrap();
+        let (mut starts, most) = scan("127.0.0.11", Some(cap)).await;
+        // Twelve paths and three calibration requests, every one of them held.
+        assert_eq!(starts.len(), 15);
+        assert!(most <= 2, "{most} open at once");
+        starts.sort();
+        let closest = starts.windows(2).map(|w| w[1] - w[0]).min().unwrap();
+        assert!(
+            closest >= Duration::from_millis(80),
+            "two requests {closest:?} apart"
+        );
+
+        let (starts, most) = scan("127.0.0.12", None).await;
+        assert_eq!(starts.len(), 15);
+        assert!(
+            most > 2,
+            "uncapped, the scan overlaps more than two: {most}"
+        );
     }
 }

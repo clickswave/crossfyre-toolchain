@@ -694,6 +694,7 @@ pub async fn send_with(
         if let Some((b, ctype)) = body {
             rb = rb.header("content-type", ctype).body(b.to_string());
         }
+        let _cap = transport::limit::admit_url(url).await;
         let r = rb.send().await;
         let retryable = r
             .as_ref()

@@ -28,7 +28,8 @@ allow_writes = false                  # test_writes, and non-GET/HEAD/OPTIONS me
 allow_private = false                 # names that resolve to private, loopback or link-local addresses
 max_concurrent_scans = 3              # 1..=10
 max_scan_starts_per_hour = 20         # 1..=200
-requests_per_second_per_host = 2      # 1..=20, for send_http_request and fingerprint
+requests_per_second_per_host = 2      # 1..=20, every tool's requests to one host, scans included
+max_parallel_per_host = 2             # 1..=20, requests open at once to one host, in every scan
 ```
 
 | Key | Meaning |
@@ -37,7 +38,7 @@ requests_per_second_per_host = 2      # 1..=20, for send_http_request and finger
 | `allow_writes` | Lets `test_injection`, `scan_templates`, `verify_finding` and `workbench_test_injection` use `test_writes`, and `send_http_request` and `workbench_replay` send methods other than GET, HEAD and OPTIONS. Each still needs a confirmation. |
 | `allow_private` | Lets a name in `entries` reach a private, loopback or link-local address. An address you list yourself is always allowed. |
 | `max_concurrent_scans`, `max_scan_starts_per_hour` | Caps on `find_subdomains`, `scan_ports`, `discover_content`, `test_injection`, `scan_templates` and `workbench_test_injection`, counted together. |
-| `requests_per_second_per_host` | Pace for `send_http_request`, `workbench_replay`, `fingerprint` and `verify_finding`. |
+| `requests_per_second_per_host`, `max_parallel_per_host` | What each host in `entries` is sent, at most. Every engine scan and check (`scan_ports`, `discover_content`, `find_subdomains`, `test_injection`, `scan_templates`, `fingerprint`, `verify_finding`) is held to both on every request it sends, retries and follow-ups included, and an engine that cannot say it honours them is not used. `send_http_request` and `workbench_replay` keep to the rate on their own, so a hand request sent while a scan of the same host runs adds to the scan's rate: when a program counts every tool together, set the rate below its limit. |
 
 The server refuses to start if an entry does not parse, a key is unknown, a number is out of range, or, on Linux and macOS, the file or its directory belongs to another user or can be written by its group or by everyone. A missing file, or one with no entries, starts the server with every traffic tool refusing until you write it. Changes take effect when the server restarts; `status` says when the file on disk no longer matches what was loaded.
 

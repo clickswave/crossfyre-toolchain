@@ -53,6 +53,14 @@ struct DaemonResponse {
     message: Option<String>,
 }
 
+/// A `rate_cap`, as it is asked for.
+#[derive(Debug, Deserialize, Serialize, Clone)]
+struct RateCap {
+    per_second: u64,
+    parallel: u64,
+    hosts: Vec<String>,
+}
+
 #[derive(Debug, Deserialize, Serialize, Clone)]
 struct EnumParams {
     domain: String,
@@ -122,6 +130,11 @@ struct EnumParams {
     /// Follow a probe's redirects. Absent = true, as an enum always has.
     #[serde(default = "default_true")]
     follow_redirects: bool,
+    /// Hard limits on the HTTP and HTTPS probes of names found, per host,
+    /// `{"per_second": n, "parallel": n, "hosts": [entry]}`, for the hosts the entries
+    /// admit. DNS lookups go to the resolvers and are not held.
+    #[serde(default)]
+    rate_cap: Option<RateCap>,
     /// Set by the daemon from the egress wrapper. See `DaemonRequest::egress`.
     #[serde(skip)]
     egress: transport::Egress,
@@ -273,7 +286,7 @@ async fn handle_connection(
                 &mut writer,
                 &serde_json::json!({
                     "type": "capabilities",
-                    "enum": ["scope", "follow_redirects", "block_internal"],
+                    "enum": ["scope", "follow_redirects", "block_internal", "rate_cap"],
                     // The version of the egress wrapper this daemon reads.
                     "egress": transport::WIRE_VERSION,
                     // Which pacing this daemon runs: `module <version>`, or `baseline (<why>)`.
@@ -788,6 +801,12 @@ async fn prepare_enum(
 > {
     // Before anything is sent, so an entry misread never reaches the sources or a probe.
     let scope = probe_scope(&params.scope)?;
+    // Before anything is queued or sent, so a cap that cannot be kept stops the enum.
+    let rate_cap = params
+        .rate_cap
+        .as_ref()
+        .map(|c| transport::limit::Cap::new(c.per_second, c.parallel, &c.hosts))
+        .transpose()?;
     let words = match following {
         Some(mut chunks) => {
             if !params.wordlist.is_empty() || params.disable_active {
@@ -908,6 +927,7 @@ async fn prepare_enum(
             evasive: params.evasive,
             identify: params.identify.clone(),
             egress: params.egress.clone(),
+            rate_cap,
         };
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>((config, total))
     }
@@ -1372,7 +1392,9 @@ async fn handle_stream_takeover(
                     // exactly the kind that has been abandoned, so falling back
                     // is the difference between finding it and missing it.
                     for scheme in ["https", "http"] {
-                        let Ok(resp) = client.get(format!("{scheme}://{h}/")).send().await else {
+                        let url = format!("{scheme}://{h}/");
+                        let _cap = transport::limit::admit_url(&url).await;
+                        let Ok(resp) = client.get(url).send().await else {
                             continue;
                         };
                         let Ok(body) = resp.text().await else {
@@ -1870,6 +1892,7 @@ mod egress_tests {
             scope: None,
             follow_redirects: true,
             egress: proxied(&proxy),
+            rate_cap: None,
         };
         let client = crate::scanner::probe_client(&config, "voyage-test").unwrap();
         let got = crate::scanners::techniques::http_probing::execute(
@@ -1975,7 +1998,7 @@ mod egress_tests {
         assert_eq!(events[0]["pacing"], cfx_pacing::load().label().as_str());
         assert_eq!(
             events[0]["enum"],
-            serde_json::json!(["scope", "follow_redirects", "block_internal"]),
+            serde_json::json!(["scope", "follow_redirects", "block_internal", "rate_cap"]),
             "{events:?}"
         );
         assert_eq!(events[0]["egress"], 1, "{events:?}");

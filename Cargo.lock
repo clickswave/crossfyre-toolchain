@@ -5811,6 +5811,7 @@ name = "transport"
 version = "0.1.0"
 dependencies = [
  "brotli 8.0.4",
+ "cfx_scope",
  "cfx_tunnel",
  "rcgen",
  "reqwest 0.12.28",

@@ -20,6 +20,7 @@ mod http_rail;
 mod injection_rail;
 mod kept_paging;
 mod limits_rail;
+mod rate_cap_rail;
 mod redirect_rail;
 mod scope_rail;
 pub(crate) mod support;
