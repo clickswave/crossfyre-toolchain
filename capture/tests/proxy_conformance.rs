@@ -684,47 +684,252 @@ async fn an_edited_request_cannot_keep_its_header_casing_yet_and_this_pins_that(
     );
 }
 
+/// The 101 a WebSocket origin answers a handshake with, carrying the headers a client
+/// checks before it trusts the socket.
+const WEBSOCKET_101: &[u8] = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\nSec-WebSocket-Protocol: chat\r\n\r\n";
+
+/// Answer one handshake on `s` with `reply`, then send back every byte that follows, the
+/// way a WebSocket server answers frames. Bytes rather than frames, because the proxy
+/// relays bytes and has no business parsing what they are.
+async fn answer_upgrade_then_echo<S>(mut s: S, reply: Vec<u8>, log: Arc<OriginLog>)
+where
+    S: AsyncReadExt + AsyncWriteExt + Unpin,
+{
+    let got = read_until_quiet(&mut s, ORIGIN_IDLE).await;
+    log.received.lock().unwrap().push(got);
+    if s.write_all(&reply).await.is_err() || s.flush().await.is_err() {
+        return;
+    }
+    let mut buf = vec![0u8; 16 * 1024];
+    loop {
+        match s.read(&mut buf).await {
+            Ok(0) | Err(_) => return,
+            Ok(n) => {
+                if s.write_all(&buf[..n]).await.is_err() || s.flush().await.is_err() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// A plaintext origin that switches protocols and then echoes.
+fn upgrading_origin(reply: Vec<u8>) -> (u16, Arc<OriginLog>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let listener = TcpListener::from_std(listener).unwrap();
+    let log = Arc::new(OriginLog::default());
+    let log2 = log.clone();
+    tokio::spawn(async move {
+        while let Ok((s, _)) = listener.accept().await {
+            log2.connections.fetch_add(1, Ordering::Relaxed);
+            tokio::spawn(answer_upgrade_then_echo(s, reply.clone(), log2.clone()));
+        }
+    });
+    (port, log)
+}
+
+/// Send a WebSocket handshake for `host` on `s` and read the response head, and only the
+/// head: the connection is kept for whatever the head says comes next. Returns the status
+/// and the head's headers, names lowercased.
+///
+/// Written by hand rather than through a client library, because what is under test is
+/// that the same socket keeps working after the 101, and a client library that owns the
+/// socket would have to be asked to give it back.
+async fn websocket_handshake<S>(s: &mut S, host: &str) -> (u16, Vec<(String, String)>)
+where
+    S: AsyncReadExt + AsyncWriteExt + Unpin,
+{
+    let req = format!(
+        "GET /socket HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\n\
+         Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Protocol: chat\r\n\r\n"
+    );
+    s.write_all(req.as_bytes()).await.unwrap();
+    s.flush().await.unwrap();
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    // One byte at a time so nothing past the head is consumed. A head is short, and a
+    // read that swallowed the first relayed byte would fail the echo for the wrong reason.
+    while !head.ends_with(b"\r\n\r\n") {
+        match within("the handshake reply", s.read(&mut byte)).await {
+            Ok(1) => head.push(byte[0]),
+            _ => panic!(
+                "the connection ended inside the handshake reply, after:\n{}",
+                String::from_utf8_lossy(&head)
+            ),
+        }
+    }
+    let text = String::from_utf8_lossy(&head).to_string();
+    let mut lines = text.split("\r\n");
+    let status = lines
+        .next()
+        .and_then(|l| l.split(' ').nth(1))
+        .and_then(|c| c.parse().ok())
+        .unwrap_or_else(|| panic!("no status line in:\n{text}"));
+    let headers = lines
+        .filter_map(|l| l.split_once(':'))
+        .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
+        .collect();
+    (status, headers)
+}
+
+/// Write `payload` on an upgraded connection and read until as many bytes come back.
+async fn echo_through<S>(s: &mut S, payload: &[u8]) -> Vec<u8>
+where
+    S: AsyncReadExt + AsyncWriteExt + Unpin,
+{
+    s.write_all(payload).await.unwrap();
+    s.flush().await.unwrap();
+    let mut back = vec![0u8; payload.len()];
+    within("the echo", s.read_exact(&mut back))
+        .await
+        .expect("the relayed bytes came back");
+    back
+}
+
+/// Keeps every exchange handed to it, so a test can read what the store would have.
+#[derive(Default)]
+struct KeptExchanges(Mutex<Vec<cfx_capture::RawExchange>>);
+
+impl cfx_capture::ExchangeSink for KeptExchanges {
+    fn record(&self, ex: cfx_capture::RawExchange) {
+        self.0.lock().unwrap().push(ex);
+    }
+    fn flush<'a>(&'a self) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async {})
+    }
+}
+
+/// What every relayed handshake is checked for, whichever leg carried it.
+async fn assert_relayed<S>(s: &mut S, f: &mut Front, kept: &KeptExchanges, host: &str)
+where
+    S: AsyncReadExt + AsyncWriteExt + Unpin,
+{
+    let (status, headers) = websocket_handshake(s, host).await;
+    let got = |name: &str| {
+        headers
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    };
+    assert_eq!(
+        status, 101,
+        "the client got the origin's acceptance: {headers:?}"
+    );
+    // These are the headers a WebSocket client checks before it believes the handshake.
+    // The ordinary reply path drops `upgrade` and `connection` as hop-by-hop, and a 101
+    // without them is one a browser rejects.
+    assert_eq!(got("upgrade"), Some("websocket"), "got: {headers:?}");
+    assert!(
+        got("connection").is_some_and(|v| v.eq_ignore_ascii_case("upgrade")),
+        "got: {headers:?}"
+    );
+    assert_eq!(
+        got("sec-websocket-accept"),
+        Some("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="),
+        "got: {headers:?}"
+    );
+    assert_eq!(
+        got("sec-websocket-protocol"),
+        Some("chat"),
+        "got: {headers:?}"
+    );
+
+    // The point of the 101: bytes after it reach the origin and the origin's reach the
+    // client, on the same socket. Twice, so a relay that carries one burst and stops
+    // does not pass.
+    for payload in [
+        &b"first bytes after the handshake"[..],
+        b"and a second burst",
+    ] {
+        assert_eq!(echo_through(s, payload).await, payload);
+    }
+
+    let ev = within("the event", f.events.recv())
+        .await
+        .expect("an event");
+    assert_eq!(
+        ev.status,
+        Some(101),
+        "the history shows the handshake that happened"
+    );
+    let recorded = ev
+        .resp_headers
+        .expect("full capture keeps the origin's headers");
+    assert!(
+        recorded
+            .iter()
+            .any(|[k, v]| k.eq_ignore_ascii_case("sec-websocket-accept") && !v.is_empty()),
+        "got: {recorded:?}"
+    );
+    let stored = kept.0.lock().unwrap();
+    assert_eq!(stored.len(), 1, "one handshake, one stored exchange");
+    assert_eq!(stored[0].status, 101);
+    assert!(
+        stored[0].resp_body.is_empty(),
+        "frames are not recorded, so the stored body is empty rather than invented"
+    );
+}
+
 #[tokio::test]
-async fn an_upgrade_is_refused_rather_than_recorded_as_a_working_tunnel() {
-    // A WebSocket handshake goes out as an ordinary GET with `Upgrade: websocket`, and
-    // every request header is forwarded verbatim, so the origin answers 101 and means it.
-    //
-    // This connection is not built to carry what comes next. Hyper is serving without
-    // upgrades, so passing the 101 back told the client the tunnel was open when nothing
-    // would ever be relayed through it: the socket opens, the first frame goes nowhere,
-    // and the application hangs. Meanwhile the history showed a 101 that reads like a
-    // successful handshake, so the one place an operator would look to find out says the
-    // opposite of what happened.
-    //
-    // Refusing is worse product and better behaviour. A WebSocket that fails immediately
-    // sends somebody to read this message; one that hangs sends them to debug the target.
-    let reply = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n".to_vec();
-    let (origin_port, _log) = origin(reply);
+async fn a_websocket_upgrade_is_relayed_both_ways() {
+    // A WebSocket handshake goes out as an ordinary GET with `Upgrade: websocket`, every
+    // request header is forwarded verbatim, and an origin that speaks WebSockets answers
+    // 101 and means it. Until the connection after it was relayed, this proxy refused the
+    // 101 with a 501 of its own, because passing it back opened a socket in the
+    // application that never carried anything.
+    let (origin_port, log) = upgrading_origin(WEBSOCKET_101.to_vec());
+    let kept = Arc::new(KeptExchanges::default());
+    let cfg = CaptureCfg {
+        full: true,
+        sink: Some(kept.clone()),
+        ..CaptureCfg::default()
+    };
+    let mut f = front(origin_port, cfg, 1).await;
+
+    let mut tcp = TcpStream::connect(("127.0.0.1", f.port)).await.unwrap();
+    assert_relayed(&mut tcp, &mut f, &kept, &format!("127.0.0.1:{origin_port}")).await;
+
+    let seen = String::from_utf8_lossy(&log.first()).to_string();
+    assert!(
+        seen.to_ascii_lowercase().contains("upgrade: websocket"),
+        "the origin was asked for the upgrade: {seen}"
+    );
+    assert_eq!(log.connections(), 1);
+
+    // The flow lasts as long as the relayed connection, not just its handshake: a front
+    // end that counts open flows would otherwise show a live WebSocket as closed.
+    tokio::time::sleep(ORIGIN_IDLE).await;
+    assert!(
+        !f.outcome.is_finished(),
+        "the flow reported itself finished while its upgraded connection was still open"
+    );
+    drop(tcp);
+    let outcomes = within("the flow", f.outcome).await.unwrap();
+    let o = outcomes[0].as_ref().expect("the flow completed");
+    assert_eq!(o.requests, 1);
+}
+
+#[tokio::test]
+async fn a_101_to_a_request_that_asked_for_no_upgrade_is_still_refused() {
+    // An origin that switches protocols on a request that did not ask it to leaves the
+    // client with nothing to join the origin's socket to: hyper only hands over a client
+    // connection that asked for an upgrade. Passing the 101 back would open a socket that
+    // never carries anything, so this one is still refused, and recorded as refused.
+    let (origin_port, _log) = origin(WEBSOCKET_101.to_vec());
     let cfg = CaptureCfg {
         full: true,
         ..CaptureCfg::default()
     };
     let mut f = front(origin_port, cfg, 1).await;
 
-    let req = Request::builder()
-        .method("GET")
-        .uri("/socket")
-        .header("host", format!("127.0.0.1:{origin_port}"))
-        .header("upgrade", "websocket")
-        .header("connection", "Upgrade")
-        .header("sec-websocket-version", "13")
-        .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
-        .body(Full::new(Bytes::new()))
-        .unwrap();
-    let (status, headers, body) = plain_request_full(f.port, req).await;
-
-    assert_ne!(
-        status, 101,
-        "a 101 here claims a tunnel this connection cannot carry"
-    );
+    let (status, headers, body) =
+        plain_request_full(f.port, get("/socket", &format!("127.0.0.1:{origin_port}"))).await;
     assert_eq!(
         status, 501,
-        "and the refusal has to be ours, not something that looks like the origin's"
+        "the refusal has to be ours, not something that looks like the origin's"
     );
     let text = String::from_utf8_lossy(&body);
     assert!(
@@ -742,7 +947,6 @@ async fn an_upgrade_is_refused_rather_than_recorded_as_a_working_tunnel() {
         "and be labelled as the proxy's own answer, got: {headers:?}"
     );
 
-    // The record agrees with what happened rather than with what the origin said.
     let ev = f.events.recv().await.expect("an event");
     assert_eq!(
         ev.status,
@@ -1323,9 +1527,9 @@ async fn with_the_project_setting_on_a_private_ca_origin_is_captured() {
     assert_eq!(ev.resp_body.as_deref(), Some("internal-app"));
 }
 
-/// A TLS origin presenting its own self-signed leaf, the way an internal service does.
-/// Returns its port and a counter of handshakes it completed.
-async fn self_signed_origin(reply: Vec<u8>) -> (u16, Arc<AtomicUsize>) {
+/// A TLS acceptor presenting a self-signed leaf for `origin.test`, the way an internal
+/// service does.
+fn self_signed_acceptor() -> tokio_rustls::TlsAcceptor {
     cfx_capture::install_default_crypto_provider();
     let leaf_key = rcgen::KeyPair::generate().expect("key");
     let mut params =
@@ -1340,8 +1544,13 @@ async fn self_signed_origin(reply: Vec<u8>) -> (u16, Arc<AtomicUsize>) {
         .with_no_client_auth()
         .with_single_cert(certs, key)
         .expect("server config");
-    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg));
+    tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg))
+}
 
+/// A TLS origin presenting its own self-signed leaf, the way an internal service does.
+/// Returns its port and a counter of handshakes it completed.
+async fn self_signed_origin(reply: Vec<u8>) -> (u16, Arc<AtomicUsize>) {
+    let acceptor = self_signed_acceptor();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let reached = Arc::new(AtomicUsize::new(0));
@@ -1365,10 +1574,8 @@ async fn self_signed_origin(reply: Vec<u8>) -> (u16, Arc<AtomicUsize>) {
     (port, reached)
 }
 
-/// One request over a real TLS client leg that trusts the session CA, returning
-/// (status, body). The client half is always ours, so it succeeds either way; what the
-/// tests differ on is whether the FORWARD leg does.
-async fn tls_request_through(f: &mut Front, path: &str) -> (u16, bytes::Bytes) {
+/// A TLS client leg to `f` that trusts its session CA, connected and handshaken.
+async fn tls_client(f: &Front) -> tokio_rustls::client::TlsStream<TcpStream> {
     let mut roots = rustls::RootCertStore::empty();
     for c in rustls_pemfile::certs(&mut f.ca.pem.as_bytes()) {
         roots.add(c.unwrap()).unwrap();
@@ -1380,10 +1587,16 @@ async fn tls_request_through(f: &mut Front, path: &str) -> (u16, bytes::Bytes) {
     let connector = tokio_rustls::TlsConnector::from(Arc::new(ccfg));
     let tcp = TcpStream::connect(("127.0.0.1", f.port)).await.unwrap();
     let name = rustls::pki_types::ServerName::try_from("origin.test").unwrap();
-    let tls = within("the client handshake", connector.connect(name, tcp))
+    within("the client handshake", connector.connect(name, tcp))
         .await
-        .expect("the client leg is ours and always succeeds");
+        .expect("the client leg is ours and always succeeds")
+}
 
+/// One request over a real TLS client leg that trusts the session CA, returning
+/// (status, body). The client half is always ours, so it succeeds either way; what the
+/// tests differ on is whether the FORWARD leg does.
+async fn tls_request_through(f: &mut Front, path: &str) -> (u16, bytes::Bytes) {
+    let tls = tls_client(f).await;
     let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
         .await
         .unwrap();
@@ -1398,6 +1611,55 @@ async fn tls_request_through(f: &mut Front, path: &str) -> (u16, bytes::Bytes) {
     // Hyper keeps the connection alive, so the flow serves until the client hangs up.
     drop(sender);
     (status, body)
+}
+
+#[tokio::test]
+async fn a_websocket_upgrade_is_relayed_over_tls_on_both_legs() {
+    // The same relay with TLS on both legs, which is where every real WebSocket an
+    // operator meets lives: the client's leg is ours, terminated with the session CA, and
+    // the origin's is a private CA reached with the project setting on. The upgraded
+    // connection is the TLS stream on each side, so the frames are decrypted and
+    // re-encrypted on the way through, as the requests before them were.
+    let acceptor = self_signed_acceptor();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin_port = listener.local_addr().unwrap().port();
+    let log = Arc::new(OriginLog::default());
+    let log2 = log.clone();
+    tokio::spawn(async move {
+        while let Ok((sock, _)) = listener.accept().await {
+            let acceptor = acceptor.clone();
+            let log = log2.clone();
+            tokio::spawn(async move {
+                if let Ok(tls) = acceptor.accept(sock).await {
+                    log.connections.fetch_add(1, Ordering::Relaxed);
+                    answer_upgrade_then_echo(tls, WEBSOCKET_101.to_vec(), log).await;
+                }
+            });
+        }
+    });
+
+    let kept = Arc::new(KeptExchanges::default());
+    let cfg = CaptureCfg {
+        full: true,
+        trust_any_upstream_cert: true,
+        sink: Some(kept.clone()),
+        ..Default::default()
+    };
+    let mut f = front(origin_port, cfg, 1).await;
+
+    let mut tls = tls_client(&f).await;
+    assert_relayed(&mut tls, &mut f, &kept, "origin.test").await;
+    assert_eq!(
+        log.connections(),
+        1,
+        "the origin completed one TLS handshake"
+    );
+
+    drop(tls);
+    let outcomes = within("the flow", f.outcome).await.unwrap();
+    let o = outcomes[0].as_ref().expect("the flow completed");
+    assert!(o.tls);
+    assert_eq!(o.requests, 1);
 }
 
 // ---------------------------------------------------------------------------
