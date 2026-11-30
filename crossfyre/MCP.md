@@ -24,6 +24,7 @@ The server reads one file when it starts and never writes it. By default it is `
 ```toml
 # Written by a person. crossfyre mcp reads this file when it starts and never writes it.
 entries = ["app.example.com", "api.example.com:8443", "*.staging.example.com", "10.20.0.0/24"]
+exclude = ["admin.staging.example.com", "*.corp.staging.example.com"]   # wins over entries
 allow_writes = false                  # test_writes, and non-GET/HEAD/OPTIONS methods in send_http_request
 allow_private = false                 # names that resolve to private, loopback or link-local addresses
 max_concurrent_scans = 3              # 1..=10
@@ -35,6 +36,7 @@ max_parallel_per_host = 2             # 1..=20, requests open at once to one hos
 | Key | Meaning |
 | --- | --- |
 | `entries` | The destinations traffic may go to, in the same syntax as the [`scope`](../scope/) crate: a host, `host:port`, `*.domain` (subdomains only, not the domain itself), an address, or a range such as `10.0.0.0/24`. A wildcard covers every name under its base, so `*.co.uk` means every site under `.co.uk`. One whose base ends in a number, such as `*.0.0.1`, is refused, since it could only ever match addresses. |
+| `exclude` | Destinations kept out whatever entry would admit them, in the same syntax: the out-of-scope list a program writes under its wildcard. An excluded name is refused before anything is sent, `check_scope` names the exclusion that refused it, and every engine is handed the exclusions with the entries, so a fence an engine keeps itself, such as the names voyage probes or the hosts plessor follows up to, keeps them out too. A range is admitted only when nothing in it is excluded, and work under a domain every name of which is excluded is refused. |
 | `allow_writes` | Lets `test_injection`, `scan_templates`, `verify_finding` and `workbench_test_injection` use `test_writes`, and `send_http_request` and `workbench_replay` send methods other than GET, HEAD and OPTIONS. Each still needs a confirmation. |
 | `allow_private` | Lets a name in `entries` reach a private, loopback or link-local address. An address you list yourself is always allowed. |
 | `max_concurrent_scans`, `max_scan_starts_per_hour` | Caps on `find_subdomains`, `scan_ports`, `discover_content`, `test_injection`, `scan_templates` and `workbench_test_injection`, counted together. |

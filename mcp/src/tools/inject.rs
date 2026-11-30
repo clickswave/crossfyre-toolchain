@@ -267,7 +267,7 @@ pub(crate) async fn run(
             endpoints: eps.iter().map(|e| e.op.clone()).collect(),
             classes,
             auth: None,
-            scope: mcp.scope.entries.clone(),
+            scope: mcp.scope.fence(),
         },
         shown_endpoints: eps.iter().map(|e| e.dest.url.clone()).collect(),
         test_writes: a.test_writes,

@@ -851,24 +851,27 @@ impl Mcp {
         // answer names all of them and the model is not walked through one at a time.
         let detail = format!("crossfyre mcp {}", req.tool);
         let mut refused = Vec::new();
+        let mut list = Vec::new();
         for d in &dests {
             if !self.guard.admit(&d.host, d.port, req.point, Some(&detail)) {
+                let host = untrusted::clean(&d.host, 200);
+                // An exclusion is named, so the answer says which line keeps it out.
+                list.push(match self.scope.scope.excluding(&d.host, Some(d.port)) {
+                    Some(ex) => format!("{host}:{} (excluded by {ex})", d.port),
+                    None => format!("{host}:{}", d.port),
+                });
                 refused.push(RefusedDest {
-                    host: untrusted::clean(&d.host, 200),
+                    host,
                     port: d.port,
                     at: "tool_boundary",
                 });
             }
         }
         if !refused.is_empty() {
-            let list: Vec<String> = refused
-                .iter()
-                .map(|r| format!("{}:{}", r.host, r.port))
-                .collect();
             return Err(Refusal::new(
                 Reason::OutOfScope,
                 format!(
-                    "Out of scope: {}. Nothing was sent. The scope file {} does not list {}. \
+                    "Out of scope: {}. Nothing was sent. The scope file {} does not admit {}. \
                      Only the person authorised to test a destination can add it, and the \
                      server reads the file only when it starts.",
                     list.join(", "),

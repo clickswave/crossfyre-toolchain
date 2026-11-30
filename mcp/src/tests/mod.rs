@@ -13,6 +13,7 @@ mod cloud_read_rail;
 mod confirm_rail;
 mod engine_rail;
 mod engines_rail;
+mod exclude_rail;
 mod fake_cloud;
 #[cfg(unix)]
 pub(crate) mod fake_wb;

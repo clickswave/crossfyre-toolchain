@@ -283,7 +283,7 @@ pub(crate) async fn start_scan(
                     "resolve" => clearance.pins(),
                     "block_internal" => json!(block_internal),
                     "follow_redirects" => json!(false),
-                    "scope" => json!(mcp.scope.entries),
+                    "scope" => json!(mcp.scope.fence()),
                     "rate_cap" => mcp.scope.rate_cap(),
                     _ => continue,
                 };

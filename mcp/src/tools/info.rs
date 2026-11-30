@@ -33,6 +33,7 @@ fn scope_summary(mcp: &Mcp) -> Value {
         "path": s.path.display().to_string(),
         "sha256": s.sha256,
         "entries": s.entries,
+        "exclude": s.exclude,
         "allow_writes": s.allow_writes,
         "allow_private": s.allow_private,
         "changed_on_disk": changed,
@@ -193,6 +194,7 @@ pub(crate) fn get_scope(mcp: &Mcp, args: &Value) -> Result<Done, Refusal> {
         "path": s.path.display().to_string(),
         "sha256": s.sha256,
         "entries": s.entries,
+        "exclude": s.exclude,
         "allow_writes": s.allow_writes,
         "allow_private": s.allow_private,
         "max_concurrent_scans": s.max_concurrent_scans,
@@ -326,6 +328,8 @@ pub(crate) fn check_scope(mcp: &Mcp, args: &Value) -> Result<Done, Refusal> {
                     s.admits(&first.to_string(), None) && s.admits(&last.to_string(), None)
                 })
                 .map(|(e, _)| e.clone());
+            let excluded = mcp.scope.scope.excluding_range(ip, bits);
+            let rule = rule.filter(|_| excluded.is_none());
             ("cidr", format!("{first}/{bits}"), None, rule, Vec::new())
         } else if t.contains("://") {
             match guard::parse_target(t) {
@@ -380,6 +384,13 @@ pub(crate) fn check_scope(mcp: &Mcp, args: &Value) -> Result<Done, Refusal> {
                 }
             }
         };
+        // Which exclusion keeps it out, when one does, so the answer names the line.
+        let excluded_by = match kind {
+            "cidr" => {
+                parse_cidr(t).and_then(|(ip, bits)| mcp.scope.scope.excluding_range(ip, bits))
+            }
+            _ => mcp.scope.scope.excluding(&host, port),
+        };
         results.push(json!({
             "input": input,
             "kind": kind,
@@ -388,6 +399,7 @@ pub(crate) fn check_scope(mcp: &Mcp, args: &Value) -> Result<Done, Refusal> {
             "admitted": rule.is_some(),
             "rule": rule,
             "port_rules": port_rules,
+            "excluded_by": excluded_by,
         }));
     }
     let admitted = results
