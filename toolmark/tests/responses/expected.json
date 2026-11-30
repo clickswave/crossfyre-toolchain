@@ -140,7 +140,7 @@
       "cpe_names": [
         "a:apache:http_server"
       ],
-      "distro": null,
+      "distro": "Ubuntu",
       "evidence": [
         "not-found page: 404"
       ],
@@ -2116,7 +2116,7 @@
       "cpe_names": [
         "a:apache:http_server"
       ],
-      "distro": null,
+      "distro": "Ubuntu",
       "evidence": [
         "header server: Apache/2.4.7 (Ubuntu)"
       ],
@@ -2185,7 +2185,7 @@
       "cpe_names": [
         "a:apache:http_server"
       ],
-      "distro": null,
+      "distro": "Debian",
       "evidence": [
         "header server: Apache/2.4.68 (Debian)"
       ],
@@ -2326,7 +2326,7 @@
       "cpe_names": [
         "a:apache:http_server"
       ],
-      "distro": null,
+      "distro": "Debian",
       "evidence": [
         "header server: Apache/2.4.67 (Debian)"
       ],
@@ -3240,6 +3240,42 @@
       ],
       "name": "Cloudflare",
       "version": null,
+      "version_range": null
+    }
+  ],
+  "nginx-ubuntu-behind-balancer.http": [
+    {
+      "candidates": [],
+      "category": "Web Server",
+      "confidence": 40,
+      "cpe": "cpe:2.3:a:f5:nginx:1.18.0:*:*:*:*:*:*:*",
+      "cpe_names": [
+        "a:f5:nginx"
+      ],
+      "distro": "Ubuntu",
+      "evidence": [
+        "not-found page: 404"
+      ],
+      "name": "Nginx",
+      "version": "1.18.0",
+      "version_range": null
+    }
+  ],
+  "nginx-ubuntu.http": [
+    {
+      "candidates": [],
+      "category": "Web Server",
+      "confidence": 50,
+      "cpe": "cpe:2.3:a:f5:nginx:1.18.0:*:*:*:*:*:*:*",
+      "cpe_names": [
+        "a:f5:nginx"
+      ],
+      "distro": "Ubuntu",
+      "evidence": [
+        "header server: nginx/1.18.0 (Ubuntu)"
+      ],
+      "name": "Nginx",
+      "version": "1.18.0",
       "version_range": null
     }
   ],

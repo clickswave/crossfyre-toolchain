@@ -1,0 +1,11 @@
+# Synthetic: nginx as Ubuntu packages it, which names Ubuntu after the version in Server.
+HTTP/1.1 200 OK
+server: nginx/1.18.0 (Ubuntu)
+date: Fri, 20 Nov 2026 06:00:00 GMT
+content-type: text/html
+
+<!DOCTYPE html>
+<html>
+<head><title>Welcome to nginx!</title></head>
+<body><h1>Welcome to nginx!</h1></body>
+</html>
