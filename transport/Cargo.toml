@@ -42,7 +42,7 @@ serde_json = "1"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rcgen = "0.14"
 sha2 = "0.10"
-brotli = "8"
+brotli = "9"
 
 [features]
 # Off by default: the open toolchain builds a plain reqwest client. First-party
