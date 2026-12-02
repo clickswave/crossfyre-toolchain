@@ -47,7 +47,7 @@ jobs:
     name: open-core boundary
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: The authorization drop-in must not be in the tag
         run: |
@@ -105,7 +105,7 @@ jobs:
       LINUX_PYTHON: "3.13.18"
       LINUX_PYTHON_RELEASE: "20261026"
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # BoringSSL, which ambulo, voyage, toolmark and plessor build their scan clients
       # on, needs cmake, and clang for bindgen. The image has neither.
@@ -293,7 +293,7 @@ jobs:
       WINDOWS_PYTHON: "3.13.12"
       WINDOWS_PYTHON_SHA256: "76f238f606250c87c6beac75dccd35ee99070a13490555936abb6cb64ecce3d0"
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # cfx-script is built for Python's stable ABI on these systems and loads any
       # CPython from 3.10. PYO3_PYTHON names the interpreter it is built with, so pyo3
