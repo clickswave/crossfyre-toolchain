@@ -771,7 +771,7 @@ name = "cfx_capture"
 version = "0.0.1"
 dependencies = [
  "base64 0.22.1",
- "brotli 8.0.4",
+ "brotli 9.1.1",
  "bytes",
  "cfx_scope",
  "flate2",
@@ -5810,7 +5810,7 @@ dependencies = [
 name = "transport"
 version = "0.1.0"
 dependencies = [
- "brotli 8.0.4",
+ "brotli 9.1.1",
  "cfx_tunnel",
  "rcgen",
  "reqwest 0.12.28",
