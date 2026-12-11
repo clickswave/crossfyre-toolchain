@@ -1392,177 +1392,188 @@ async fn handle_stream_takeover(
     };
     let running = db.start_takeover(&target, &req.params).await;
     let mut keeper = cfx_db::found::Keeper::new(db.pool(), running.as_ref().map(|r| r.id.as_str()));
-    let mut ack = serde_json::json!({"type": "ack", "operation_id": operation_id});
-    if let Some(r) = &running {
-        ack["scan"] = serde_json::json!(r.id);
-    }
-    write_json(&mut writer, &ack).await?;
+    // A client that goes away part way ends the check at the next line it is sent,
+    // which is kept as stopped rather than left running.
+    let ran = async {
+        let mut ack = serde_json::json!({"type": "ack", "operation_id": operation_id});
+        if let Some(r) = &running {
+            ack["scan"] = serde_json::json!(r.id);
+        }
+        write_json(&mut writer, &ack).await?;
 
-    // Resolve the host list. An explicit list wins; otherwise enumerate the
-    // domain passively, which is what makes "check my whole domain" one call.
-    let mut hosts: Vec<String> = if !params.hosts.is_empty() {
-        params.hosts.clone()
-    } else {
-        let domain = params.domain.trim().to_lowercase();
-        let mut found: Vec<String> =
-            match crate::scanners::passive_scan::execute(&domain, &ua, &[], &req.egress).await {
+        // Resolve the host list. An explicit list wins; otherwise enumerate the
+        // domain passively, which is what makes "check my whole domain" one call.
+        let mut hosts: Vec<String> = if !params.hosts.is_empty() {
+            params.hosts.clone()
+        } else {
+            let domain = params.domain.trim().to_lowercase();
+            let passive =
+                crate::scanners::passive_scan::execute(&domain, &ua, &[], &req.egress).await;
+            let mut found: Vec<String> = match passive {
                 Ok(map) => map.into_keys().collect(),
                 Err(e) => {
                     eprintln!("[takeover] passive enum failed for {domain}: {e}");
                     vec![]
                 }
             };
-        // The apex is checked too: a dangling CNAME on the apex is rarer but
-        // strictly worse than one on a subdomain.
-        found.push(domain);
-        found
-    };
+            // The apex is checked too: a dangling CNAME on the apex is rarer but
+            // strictly worse than one on a subdomain.
+            found.push(domain);
+            found
+        };
 
-    hosts.sort();
-    hosts.dedup();
-    let truncated = hosts.len().saturating_sub(params.max_hosts);
-    hosts.truncate(params.max_hosts);
+        hosts.sort();
+        hosts.dedup();
+        let truncated = hosts.len().saturating_sub(params.max_hosts);
+        hosts.truncate(params.max_hosts);
 
-    let total = hosts.len();
-    relay(
-        &mut writer,
-        &mut keeper,
-        serde_json::json!({
-            "type": "progress",
-            "operation_id": operation_id,
-            "processed": 0,
-            "total": total,
-            // Reported, never silent: a run that checked 250 of 900 names must
-            // not read as "your domain is clean".
-            "truncated": truncated,
-        }),
-    )
-    .await?;
+        let total = hosts.len();
+        relay(
+            &mut writer,
+            &mut keeper,
+            serde_json::json!({
+                "type": "progress",
+                "operation_id": operation_id,
+                "processed": 0,
+                "total": total,
+                // Reported, never silent: a run that checked 250 of 900 names must
+                // not read as "your domain is clean".
+                "truncated": truncated,
+            }),
+        )
+        .await?;
 
-    let mut processed = 0usize;
-    let mut found_count = 0usize;
+        let mut processed = 0usize;
+        let mut found_count = 0usize;
 
-    // Bounded concurrency: `tasks` in flight at a time. DNS dominates the wall
-    // clock here and it parallelises well, which is what keeps a 250-host run
-    // inside an interactive request.
-    for chunk in hosts.chunks(params.tasks.clamp(1, 64)) {
-        let mut set = tokio::task::JoinSet::new();
-        for host in chunk {
-            let host = host.clone();
-            let resolver = Arc::clone(&resolver);
-            let probe = Arc::clone(&probe);
-            let client = client.clone();
-            let scope = Arc::clone(&scope);
-            set.spawn(async move {
-                crate::takeover::check(&resolver, &probe, &host, |h| async move {
-                    // https first, then http: a host whose TLS is broken is
-                    // exactly the kind that has been abandoned, so falling back
-                    // is the difference between finding it and missing it.
-                    for (scheme, port) in [("https", 443), ("http", 80)] {
-                        if let Some(s) = &*scope
-                            && !s.admits(&h, Some(port))
-                        {
-                            continue;
+        // Bounded concurrency: `tasks` in flight at a time. DNS dominates the wall
+        // clock here and it parallelises well, which is what keeps a 250-host run
+        // inside an interactive request.
+        for chunk in hosts.chunks(params.tasks.clamp(1, 64)) {
+            let mut set = tokio::task::JoinSet::new();
+            for host in chunk {
+                let host = host.clone();
+                let resolver = Arc::clone(&resolver);
+                let probe = Arc::clone(&probe);
+                let client = client.clone();
+                let scope = Arc::clone(&scope);
+                set.spawn(async move {
+                    crate::takeover::check(&resolver, &probe, &host, |h| async move {
+                        // https first, then http: a host whose TLS is broken is
+                        // exactly the kind that has been abandoned, so falling back
+                        // is the difference between finding it and missing it.
+                        for (scheme, port) in [("https", 443), ("http", 80)] {
+                            if let Some(s) = &*scope
+                                && !s.admits(&h, Some(port))
+                            {
+                                continue;
+                            }
+                            let url = format!("{scheme}://{h}/");
+                            let cap = transport::limit::admit_url(&url).await;
+                            let fetch = transport::limit::carry(client.get(url), &cap);
+                            let Ok(resp) = fetch.send().await else {
+                                continue;
+                            };
+                            let Ok(body) = resp.text().await else {
+                                continue;
+                            };
+                            let mut body = body;
+                            body.truncate(
+                                body.char_indices()
+                                    .map(|(i, _)| i)
+                                    .take_while(|i| *i < MAX_BODY_BYTES)
+                                    .last()
+                                    .map_or(0, |i| i + 1),
+                            );
+                            return Some(body);
                         }
-                        let url = format!("{scheme}://{h}/");
-                        let cap = transport::limit::admit_url(&url).await;
-                        let fetch = transport::limit::carry(client.get(url), &cap);
-                        let Ok(resp) = fetch.send().await else {
-                            continue;
-                        };
-                        let Ok(body) = resp.text().await else {
-                            continue;
-                        };
-                        let mut body = body;
-                        body.truncate(
-                            body.char_indices()
-                                .map(|(i, _)| i)
-                                .take_while(|i| *i < MAX_BODY_BYTES)
-                                .last()
-                                .map_or(0, |i| i + 1),
-                        );
-                        return Some(body);
-                    }
-                    None
-                })
-                .await
-            });
-        }
+                        None
+                    })
+                    .await
+                });
+            }
 
-        while let Some(joined) = set.join_next().await {
-            processed += 1;
-            let Ok(report) = joined else { continue };
+            while let Some(joined) = set.join_next().await {
+                processed += 1;
+                let Ok(report) = joined else { continue };
 
-            if report.is_finding() {
-                found_count += 1;
+                if report.is_finding() {
+                    found_count += 1;
+                    relay(
+                        &mut writer,
+                        &mut keeper,
+                        serde_json::json!({
+                            "type": "finding",
+                            "operation_id": operation_id,
+                            "data": {
+                                "target": report.host,
+                                "type": "takeover",
+                                "source": "voyage",
+                                "severity": report.severity(),
+                                "name": report.title(),
+                                "matched_at": report.host,
+                                "description": report.detail,
+                                "evidence": report.evidence(),
+                                "confidence": report.confidence(),
+                                "verdict": report.verdict.as_str(),
+                                "service": report.service,
+                                "claimability": report.status.map(|s| s.as_str()),
+                                "cname_chain": report.chain,
+                                "delegation": report.delegation.as_ref().map(|d| serde_json::json!({
+                                    "zone": d.zone,
+                                    "parent": d.parent,
+                                    "referred_by": d.referred_by,
+                                    "name_servers": d.servers.iter().map(|s| serde_json::json!({
+                                        "name": s.name,
+                                        "address": s.addr.map(|a| a.to_string()),
+                                        "answer": s.said.text(),
+                                    })).collect::<Vec<_>>(),
+                                })),
+                            }
+                        }),
+                    )
+                    .await?;
+                }
+
                 relay(
                     &mut writer,
                     &mut keeper,
                     serde_json::json!({
-                        "type": "finding",
+                        "type": "progress",
                         "operation_id": operation_id,
-                        "data": {
-                            "target": report.host,
-                            "type": "takeover",
-                            "source": "voyage",
-                            "severity": report.severity(),
-                            "name": report.title(),
-                            "matched_at": report.host,
-                            "description": report.detail,
-                            "evidence": report.evidence(),
-                            "confidence": report.confidence(),
-                            "verdict": report.verdict.as_str(),
-                            "service": report.service,
-                            "claimability": report.status.map(|s| s.as_str()),
-                            "cname_chain": report.chain,
-                            "delegation": report.delegation.as_ref().map(|d| serde_json::json!({
-                                "zone": d.zone,
-                                "parent": d.parent,
-                                "referred_by": d.referred_by,
-                                "name_servers": d.servers.iter().map(|s| serde_json::json!({
-                                    "name": s.name,
-                                    "address": s.addr.map(|a| a.to_string()),
-                                    "answer": s.said.text(),
-                                })).collect::<Vec<_>>(),
-                            })),
-                        }
+                        "processed": processed,
+                        "total": total,
                     }),
                 )
                 .await?;
             }
-
-            relay(
-                &mut writer,
-                &mut keeper,
-                serde_json::json!({
-                    "type": "progress",
-                    "operation_id": operation_id,
-                    "processed": processed,
-                    "total": total,
-                }),
-            )
-            .await?;
         }
-    }
 
-    relay(
-        &mut writer,
-        &mut keeper,
-        serde_json::json!({
-            "type": "done",
-            "operation_id": operation_id,
-            "found": found_count,
-            "processed": processed,
-            "total": total,
-            "truncated": truncated,
-        }),
-    )
-    .await?;
+        relay(
+            &mut writer,
+            &mut keeper,
+            serde_json::json!({
+                "type": "done",
+                "operation_id": operation_id,
+                "found": found_count,
+                "processed": processed,
+                "total": total,
+                "truncated": truncated,
+            }),
+        )
+        .await?;
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+    }
+    .await;
     if let Some(r) = running {
-        let _ = cfx_db::scans::finish(r, cfx_db::scans::Status::Completed).await;
+        let status = if ran.is_ok() {
+            cfx_db::scans::Status::Completed
+        } else {
+            cfx_db::scans::Status::Stopped
+        };
+        let _ = cfx_db::scans::finish(r, status).await;
     }
-
-    Ok(())
+    ran
 }
 
 #[cfg(test)]
@@ -1721,6 +1732,63 @@ mod kept_tests {
         assert_eq!(scan["scan"]["status"], "completed", "{scan}");
         assert_eq!(scan["scan"]["target"], "api.sea.corp.test", "{scan}");
         assert_eq!(scan["scan"]["progress"]["processed"], 1, "{scan}");
+        scratch.done().await;
+    }
+
+    /// A takeover check whose client goes away part way, as crossfyre mcp's does when its
+    /// scan is cancelled, is kept as stopped, and not left running until the daemon next
+    /// starts.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs PostgreSQL's programs"]
+    async fn a_takeover_check_left_part_way_is_kept_as_stopped() {
+        use crate::delegation::lab::{Delegated, Lab};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        // Name servers that never answer hold the first name for a second, by which time
+        // the client has gone.
+        let lab = Lab::start(&["ns1.dns.example"], Delegated::Silent, true).await;
+        let scratch = cfx_db::testing::Scratch::new(&crate::libs::voyage_db::ENGINE).await;
+        let db = Arc::new(VoyageDb::new(scratch.pool.clone()));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(handle_connection(
+                    stream,
+                    dguard::Gate::default(),
+                    Arc::clone(&db),
+                ));
+            }
+        });
+        let stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let (r, mut w) = stream.into_split();
+        let op = serde_json::json!({
+            "operation": "takeover", "response": "stream", "tasks": 1, "timeout_ms": 1500,
+            "hosts": ["a.sea.corp.test", "b.sea.corp.test", "c.sea.corp.test"],
+            "dns_server": lab.dns_server(),
+        });
+        w.write_all(format!("{op}\n").as_bytes()).await.unwrap();
+        let mut lines = BufReader::new(r).lines();
+        let ack: serde_json::Value =
+            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        let id = ack["scan"].as_str().expect("the scan is kept").to_string();
+        drop((lines, w));
+
+        let mut status = String::new();
+        for _ in 0..100 {
+            let scan = answer(
+                port,
+                serde_json::json!({"operation": "scan_info", "id": id}),
+            )
+            .await;
+            status = scan["scan"]["status"].as_str().unwrap_or_default().into();
+            if status != "running" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert_eq!(status, "stopped");
         scratch.done().await;
     }
 }
