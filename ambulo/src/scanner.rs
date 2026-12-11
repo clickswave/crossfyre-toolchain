@@ -937,11 +937,7 @@ mod rate_cap_tests {
         assert_eq!(starts.len(), 15);
         assert!(most <= 2, "{most} open at once");
         starts.sort();
-        let closest = starts.windows(2).map(|w| w[1] - w[0]).min().unwrap();
-        assert!(
-            closest >= Duration::from_millis(80),
-            "two requests {closest:?} apart"
-        );
+        spaced(&starts, Duration::from_millis(100));
 
         let (starts, most, said) = scan("127.0.0.12", None).await;
         assert!(said.iter().all(|s| !s.contains("x-research")), "{said:?}");
@@ -950,5 +946,25 @@ mod rate_cap_tests {
             most > 2,
             "uncapped, the scan overlaps more than two: {most}"
         );
+    }
+
+    /// Arrival times, sorted, of requests a cap let go `every` apart. The cap spaces
+    /// them where they leave, and one can then spend longer on its connection than
+    /// the next, so two may arrive a little closer than `every`. What has to hold is
+    /// the rate across the run, which that jitter moves by at most half a step at its
+    /// ends, and that no two arrive anywhere near together.
+    fn spaced<T: Copy + Ord + std::ops::Sub<Output = std::time::Duration>>(
+        at: &[T],
+        every: std::time::Duration,
+    ) {
+        let span = *at.last().unwrap() - at[0];
+        let least = every * (at.len() as u32 - 1) - every / 2;
+        assert!(
+            span >= least,
+            "{} requests in {span:?}, under {least:?}",
+            at.len()
+        );
+        let closest = at.windows(2).map(|w| w[1] - w[0]).min().unwrap();
+        assert!(closest >= every * 2 / 5, "two requests {closest:?} apart");
     }
 }
