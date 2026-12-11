@@ -49,7 +49,7 @@ jobs:
     name: open-core boundary
     runs-on: ubuntu-26.04
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: The authorization drop-in must not be committed
         run: |
@@ -91,7 +91,7 @@ jobs:
     # that image's Python 3.12. Moving to the next image should be a commit.
     runs-on: ubuntu-26.04
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # cfx-script links libpython on Linux. Without PYO3_PYTHON, pyo3 runs the first
       # python3 on PATH and only rebuilds when PATH itself changes, not when the image
@@ -193,7 +193,7 @@ jobs:
     env:
       MACOSX_DEPLOYMENT_TARGET: "11.0"
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         id: python
@@ -306,7 +306,7 @@ jobs:
     # negative result gets no scrutiny, so each case asserts what must NOT be
     # reported as well as what must.
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Rust
         run: |
@@ -375,7 +375,7 @@ jobs:
     # resolves module paths without evaluating cfg, so it hard-errored on the
     # private path a public checkout lacks.
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install Rust with rustfmt
         run: |
           rustup toolchain install 1.88.0 --profile minimal --component rustfmt --no-self-update
@@ -391,7 +391,7 @@ jobs:
     # carries a comment saying why, so a future warning means new code, not
     # inherited debt.
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Rust with lint components
         run: |
@@ -493,7 +493,7 @@ jobs:
     # feature that only arm64 shows would otherwise first appear in an arm64 release
     # build.
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Rust and the BoringSSL build tools
         run: |
@@ -557,7 +557,7 @@ jobs:
     # how a contributor's checkout builds too. The unit tests run on the JVM and
     # never load the native library, so the two steps are independent.
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # Gradle fails on a newer JDK with nothing but its version as the message.
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
@@ -630,7 +630,7 @@ jobs:
     # right place to decide whether to upgrade, ignore, or drop a dependency.
     continue-on-error: ${{ github.event_name != 'schedule' }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install cargo-audit
         run: cargo install cargo-audit --locked
       # The ignore of RUSTSEC-2026-0459 below holds only while no build compiles
