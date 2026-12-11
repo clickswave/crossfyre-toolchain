@@ -833,7 +833,16 @@ mod tests {
             })
             .collect();
         at.sort();
-        spaced(&at, Duration::from_millis(250));
+        // The rate across the run. Not the gap between any two: one request can spend
+        // longer on its connection than the next and arrive closer to it than a step.
+        let every = Duration::from_millis(250);
+        let span = *at.last().unwrap() - at[0];
+        let least = every * (at.len() as u32 - 1) - every / 2;
+        assert!(
+            span >= least,
+            "{} requests in {span:?}, under {least:?}",
+            at.len()
+        );
     }
 
     /// A port on 127.0.0.1 that answers no new connection, refused or taken, as a gateway
