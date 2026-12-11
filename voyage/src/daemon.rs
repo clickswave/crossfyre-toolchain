@@ -279,6 +279,7 @@ async fn handle_connection(
                 &serde_json::json!({
                     "type": "capabilities",
                     "enum": ["scope", "follow_redirects", "block_internal", "rate_cap"],
+                    "takeover": ["scope", "follow_redirects", "block_internal", "rate_cap"],
                     // The version of the egress wrapper this daemon reads.
                     "egress": transport::WIRE_VERSION,
                     // Which pacing this daemon runs: `module <version>`, or `baseline (<why>)`.
@@ -1032,9 +1033,23 @@ struct TakeoverParams {
     /// Set by the public free tools. A takeover check follows a CNAME chain
     /// chosen by whoever typed the domain, so without this an anonymous caller
     /// can aim the confirmation fetch at our own network by pointing a record
-    /// inward.
+    /// inward, or a delegation's name servers at it.
     #[serde(default)]
     block_internal: bool,
+    /// Scope entries, in cfx_scope's syntax, that a confirmation fetch has to be
+    /// admitted by, host and port. Empty fetches from every host checked. The name
+    /// servers a delegation names are asked whatever it says: they are DNS servers
+    /// the domain's own records name, asked about its names, as a resolver asks them.
+    #[serde(default)]
+    scope: Vec<String>,
+    /// Follow a confirmation fetch's redirects, at most three. Absent = true, as a
+    /// takeover check always has; off whatever this says with `block_internal`.
+    #[serde(default = "default_true")]
+    follow_redirects: bool,
+    /// Hard limits on the confirmation fetches, per host, and the headers each
+    /// carries, as [`transport::limit::Cap::from_request`] reads them.
+    #[serde(default)]
+    rate_cap: Option<Value>,
 }
 
 fn default_max_hosts() -> usize {
@@ -1228,7 +1243,7 @@ fn takeover_client(
             // destination the caller chose and we did not check. The confirmation
             // fetch only needs the provider's own not-configured page, which is
             // served directly, so nothing legitimate is lost.
-            redirect: if params.block_internal {
+            redirect: if params.block_internal || !params.follow_redirects {
                 transport::Redirect::None
             } else {
                 transport::Redirect::Limited(3)
@@ -1263,6 +1278,29 @@ async fn handle_stream_takeover(
             return Ok(());
         }
     };
+
+    // Before anything is sent, so an entry misread or a cap that cannot be kept never
+    // lets a fetch out unfenced.
+    let fenced = probe_scope(&params.scope).and_then(|scope| {
+        transport::limit::Cap::from_request(params.rate_cap.as_ref()).map(|cap| (scope, cap))
+    });
+    let (scope, rate_cap) = match fenced {
+        Ok(v) => v,
+        Err(message) => {
+            write_json(
+                &mut writer,
+                &serde_json::json!({
+                    "type": "error",
+                    "operation_id": operation_id,
+                    "message": message,
+                }),
+            )
+            .await?;
+            return Ok(());
+        }
+    };
+    let scope = Arc::new(scope);
+    let _held = rate_cap.map(transport::limit::hold);
 
     let ua = if params.user_agent.trim().is_empty() {
         "Mozilla/5.0 (compatible; crossfyre)".to_string()
@@ -1362,6 +1400,15 @@ async fn handle_stream_takeover(
         }
     };
 
+    // A delegation's name servers are asked on the port the resolver is (53 but in a
+    // lab), as a zone transfer asks them, with a third of the fetch's timeout a query.
+    let probe = Arc::new(crate::delegation::Probe::new(
+        crate::libs::dns::server_addr(&params.dns_server).map_or(53, |a| a.port()),
+        std::time::Duration::from_millis((params.timeout_ms / 3).clamp(500, 3000)),
+        req.egress.clone(),
+        params.block_internal,
+    ));
+
     let mut processed = 0usize;
     let mut found_count = 0usize;
 
@@ -1373,13 +1420,20 @@ async fn handle_stream_takeover(
         for host in chunk {
             let host = host.clone();
             let resolver = Arc::clone(&resolver);
+            let probe = Arc::clone(&probe);
             let client = client.clone();
+            let scope = Arc::clone(&scope);
             set.spawn(async move {
-                crate::takeover::check(&resolver, &host, |h| async move {
+                crate::takeover::check(&resolver, &probe, &host, |h| async move {
                     // https first, then http: a host whose TLS is broken is
                     // exactly the kind that has been abandoned, so falling back
                     // is the difference between finding it and missing it.
-                    for scheme in ["https", "http"] {
+                    for (scheme, port) in [("https", 443), ("http", 80)] {
+                        if let Some(s) = &*scope
+                            && !s.admits(&h, Some(port))
+                        {
+                            continue;
+                        }
                         let url = format!("{scheme}://{h}/");
                         let cap = transport::limit::admit_url(&url).await;
                         let fetch = transport::limit::carry(client.get(url), &cap);
@@ -1421,17 +1475,25 @@ async fn handle_stream_takeover(
                             "type": "takeover",
                             "source": "voyage",
                             "severity": report.severity(),
-                            "name": match report.service {
-                                Some(s) => format!("Dangling CNAME to {s}"),
-                                None => "Dangling CNAME".to_string(),
-                            },
+                            "name": report.title(),
                             "matched_at": report.host,
                             "description": report.detail,
-                            "confidence": "confirmed",
+                            "evidence": report.evidence(),
+                            "confidence": report.confidence(),
                             "verdict": report.verdict.as_str(),
                             "service": report.service,
                             "claimability": report.status.map(|s| s.as_str()),
                             "cname_chain": report.chain,
+                            "delegation": report.delegation.as_ref().map(|d| serde_json::json!({
+                                "zone": d.zone,
+                                "parent": d.parent,
+                                "referred_by": d.referred_by,
+                                "name_servers": d.servers.iter().map(|s| serde_json::json!({
+                                    "name": s.name,
+                                    "address": s.addr.map(|a| a.to_string()),
+                                    "answer": s.said.text(),
+                                })).collect::<Vec<_>>(),
+                            })),
                         }
                     }),
                 )
@@ -1931,6 +1993,169 @@ mod egress_tests {
         assert_all_through(&fx, &proxy);
     }
 
+    /// A lame delegation is reported with what each name server said, and the name
+    /// servers are asked through the op's egress, as a zone transfer is.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_takeover_asks_a_delegations_name_servers_through_the_egress() {
+        use crate::delegation::lab::{Delegated, Lab};
+        let lab = Lab::start(
+            &["ns-1.awsdns-01.org", "ns-2.awsdns-02.net"],
+            Delegated::Answer(hickory_resolver::proto::op::ResponseCode::Refused),
+            true,
+        )
+        .await;
+        let proxy = Recorder::start(to_loopback).await;
+        let dport = daemon().await;
+        let op = serde_json::json!({
+            "operation": "takeover",
+            "response": "stream",
+            "hosts": ["api.sea.corp.test"],
+            "dns_server": lab.dns_server(),
+            "timeout_ms": 3000,
+        });
+        let events = exchange(dport, &wrapped(op, &proxy)).await;
+        let found: Vec<&Value> = events.iter().filter(|e| e["type"] == "finding").collect();
+        assert_eq!(found.len(), 1, "{events:?}");
+        let data = &found[0]["data"];
+        assert_eq!(data["verdict"], "lame_delegation", "{data}");
+        assert_eq!(data["severity"], "high", "{data}");
+        assert_eq!(data["confidence"], "firm", "{data}");
+        assert_eq!(data["claimability"], "vulnerable", "{data}");
+        assert_eq!(
+            data["name"], "Dangling NS delegation to AWS Route 53",
+            "{data}"
+        );
+        assert_eq!(data["delegation"]["zone"], "sea.corp.test", "{data}");
+        assert_eq!(
+            data["delegation"]["name_servers"][1]["answer"], "REFUSED",
+            "{data}"
+        );
+        assert!(
+            data["evidence"]
+                .as_str()
+                .is_some_and(|e| e.contains("SERVFAIL for api.sea.corp.test")),
+            "{data}"
+        );
+        // The referral and both servers: three queries, every one through the proxy.
+        assert_eq!(lab.asked().len(), 3, "{:?}", lab.asked());
+        let via = proxy.seen().iter().filter(|t| t.port == lab.port).count();
+        assert_eq!(via, 3, "{:?}", proxy.seen());
+    }
+
+    /// An HTTP server that answers every GET with `body` and keeps each request's
+    /// head, headers and all. Anything else, such as a TLS handshake, is hung up on.
+    async fn heads(body: &'static str) -> (u16, Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::AsyncReadExt;
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let kept = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let k = Arc::clone(&kept);
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                let k = Arc::clone(&k);
+                tokio::spawn(async move {
+                    let mut got = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match s.read(&mut buf).await {
+                            Ok(n) if n > 0 => got.extend_from_slice(&buf[..n]),
+                            _ => return,
+                        }
+                        if !got.starts_with(&b"GET "[..got.len().min(4)]) {
+                            return;
+                        }
+                    }
+                    k.lock()
+                        .unwrap()
+                        .push(String::from_utf8_lossy(&got).into_owned());
+                    let reply = format!(
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+        (port, kept)
+    }
+
+    /// The confirmation fetch goes only to a host and port the op's scope admits, and
+    /// carries the headers its rate cap names, as every other send under a cap does.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_takeover_fetch_keeps_to_the_scope_and_carries_the_caps_headers() {
+        use crate::delegation::lab::Lab;
+        let lab = Lab::with_cname("shop.corp.test", "gone.herokuapp.com").await;
+        let (port, kept) = heads("No such app").await;
+        let proxy = Recorder::start(move |_| Some(([127, 0, 0, 1], port).into())).await;
+        let dport = daemon().await;
+        let op = |scope: &[&str]| {
+            serde_json::json!({
+                "operation": "takeover",
+                "response": "stream",
+                "hosts": ["shop.corp.test"],
+                "dns_server": lab.dns_server(),
+                "timeout_ms": 3000,
+                "scope": scope,
+                "follow_redirects": false,
+                "rate_cap": {"per_second": 50, "parallel": 2, "hosts": ["*.corp.test"],
+                             "headers": {"X-Research": "voyage-lab"}},
+            })
+        };
+
+        let events = exchange(dport, &wrapped(op(&["other.test"]), &proxy)).await;
+        assert!(events.iter().any(|e| e["type"] == "done"), "{events:?}");
+        assert!(!events.iter().any(|e| e["type"] == "finding"), "{events:?}");
+        assert_eq!(proxy.joined(), 0, "a host outside the scope was fetched");
+
+        let events = exchange(dport, &wrapped(op(&["*.corp.test"]), &proxy)).await;
+        let found: Vec<&Value> = events.iter().filter(|e| e["type"] == "finding").collect();
+        assert_eq!(found.len(), 1, "{events:?}");
+        assert_eq!(found[0]["data"]["verdict"], "unclaimed_service");
+        assert_eq!(found[0]["data"]["confidence"], "confirmed");
+        let heads = kept.lock().unwrap().clone();
+        assert_eq!(heads.len(), 1, "{heads:?}");
+        assert!(
+            heads[0]
+                .to_ascii_lowercase()
+                .contains("x-research: voyage-lab"),
+            "{}",
+            heads[0]
+        );
+    }
+
+    /// A scope entry that does not parse, or a cap that cannot be kept, is answered
+    /// with an error before anything is sent.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_takeover_it_cannot_fence_sends_nothing() {
+        use crate::delegation::lab::{Delegated, Lab};
+        let lab = Lab::start(
+            &["ns-1.awsdns-01.org"],
+            Delegated::Answer(hickory_resolver::proto::op::ResponseCode::Refused),
+            true,
+        )
+        .await;
+        let dport = daemon().await;
+        for (key, value) in [
+            ("scope", serde_json::json!(["*.0.0.1"])),
+            (
+                "rate_cap",
+                serde_json::json!({"per_second": 0, "parallel": 1, "hosts": ["*.corp.test"]}),
+            ),
+        ] {
+            let mut op = serde_json::json!({
+                "operation": "takeover",
+                "response": "stream",
+                "hosts": ["api.sea.corp.test"],
+                "dns_server": lab.dns_server(),
+            });
+            op[key] = value;
+            let events = exchange(dport, &op).await;
+            assert_eq!(events.len(), 1, "{key}: {events:?}");
+            assert_eq!(events[0]["type"], "error", "{key}: {events:?}");
+        }
+        assert!(lab.asked().is_empty(), "{:?}", lab.asked());
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_proxied_origin_op_is_refused_with_a_note() {
         let proxy = Recorder::start(to_loopback).await;
@@ -1985,11 +2210,13 @@ mod egress_tests {
         assert_eq!(events[0]["type"], "capabilities", "{events:?}");
         // Which pacing runs, as the engine said it when it started.
         assert_eq!(events[0]["pacing"], cfx_pacing::load().label().as_str());
-        assert_eq!(
-            events[0]["enum"],
-            serde_json::json!(["scope", "follow_redirects", "block_internal", "rate_cap"]),
-            "{events:?}"
-        );
+        for op in ["enum", "takeover"] {
+            assert_eq!(
+                events[0][op],
+                serde_json::json!(["scope", "follow_redirects", "block_internal", "rate_cap"]),
+                "{events:?}"
+            );
+        }
         assert_eq!(events[0]["egress"], 1, "{events:?}");
         assert_eq!(events[0]["pid"], std::process::id(), "{events:?}");
     }

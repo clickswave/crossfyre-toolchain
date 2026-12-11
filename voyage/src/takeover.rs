@@ -1,10 +1,10 @@
-//! Dangling-CNAME / subdomain-takeover detection.
+//! Dangling-CNAME, dangling-delegation / subdomain-takeover detection.
 //!
 //! A takeover happens when a host still points at a third-party service that no
 //! longer serves it: `blog.example.com` CNAMEs to a Heroku app that was deleted,
 //! so anyone who registers that app name now serves content on `example.com`.
 //!
-//! Two independent signals, in descending order of confidence:
+//! Three independent signals:
 //!
 //!   1. **The CNAME target does not resolve at all** (NXDOMAIN). This is proof on
 //!      its own, no HTTP needed and no service fingerprint needed: the record
@@ -18,6 +18,15 @@
 //!      matching on the body alone produces false positives on any site that
 //!      happens to quote the string.
 //!
+//!   3. **The name is delegated to name servers that will not answer for it.** The
+//!      resolver answers SERVFAIL for a host with no CNAME, and asked directly, every
+//!      name server its parent zone delegates it to answers REFUSED or SERVFAIL: the
+//!      zone was deleted at its DNS host and the NS records were left behind (see
+//!      `delegation` for how they are asked). On AWS Route 53 that is claimable, since
+//!      any account can create a hosted zone for any name, and one given any of those
+//!      name servers answers for the whole zone. Anywhere else it is graded as
+//!      possible and left to be checked by hand, never as a confirmed takeover.
+//!
 //! `Status` records what a match actually means today, which is the part that
 //! rots. Many providers added domain verification precisely to kill this class,
 //! so a matching fingerprint on one of those is a misconfiguration to clean up
@@ -30,6 +39,7 @@
 
 use std::collections::HashSet;
 
+use crate::delegation::{Delegation, Probe};
 use hickory_resolver::TokioResolver;
 use hickory_resolver::proto::rr::{RData, RecordType};
 
@@ -45,6 +55,9 @@ pub enum Status {
     /// Known-not-claimable. Kept so a match is reported as tidy-up rather than
     /// silently dropped, and so nobody re-adds it as vulnerable later.
     NotVulnerable,
+    /// Nobody here has checked whether a stranger can claim it at this provider, so a
+    /// match is a lead to check by hand, never a confirmed takeover.
+    Unverified,
 }
 
 impl Status {
@@ -53,6 +66,7 @@ impl Status {
             Status::Vulnerable => "vulnerable",
             Status::EdgeCase => "edge_case",
             Status::NotVulnerable => "not_vulnerable",
+            Status::Unverified => "unverified",
         }
     }
 }
@@ -593,6 +607,100 @@ pub const FINGERPRINTS: &[Fingerprint] = &[
     },
 ];
 
+/// A DNS host, told apart by the names of the name servers a zone is delegated to.
+pub struct DnsHost {
+    /// Provider name, as shown to a human.
+    pub service: &'static str,
+    /// Domains its name servers are named under.
+    pub suffixes: &'static [&'static str],
+    /// The start of a label its name servers' names carry, for a host whose name
+    /// servers are spread over numbered domains, as Route 53's `awsdns-NN` are.
+    pub label_prefixes: &'static [&'static str],
+    /// Whether a stranger can create a deleted zone again on its name servers.
+    pub status: Status,
+}
+
+/// The DNS hosts a lame delegation is graded by. Route 53 is the one checked: any
+/// account creates a hosted zone for any name and is given four name servers from a
+/// shared pool, so creating zones until one gets a server the delegation names is a
+/// takeover. The rest are named so a person knows where to look, and stay
+/// `Unverified` until someone has checked that host by hand.
+pub const DNS_HOSTS: &[DnsHost] = &[
+    DnsHost {
+        service: "AWS Route 53",
+        suffixes: &[],
+        label_prefixes: &["awsdns-"],
+        status: Status::Vulnerable,
+    },
+    DnsHost {
+        service: "Azure DNS",
+        suffixes: &[
+            "azure-dns.com",
+            "azure-dns.net",
+            "azure-dns.org",
+            "azure-dns.info",
+        ],
+        label_prefixes: &[],
+        status: Status::Unverified,
+    },
+    DnsHost {
+        service: "Google Cloud DNS",
+        suffixes: &["googledomains.com"],
+        label_prefixes: &[],
+        status: Status::Unverified,
+    },
+    DnsHost {
+        service: "Cloudflare",
+        suffixes: &["ns.cloudflare.com"],
+        label_prefixes: &[],
+        status: Status::Unverified,
+    },
+    DnsHost {
+        service: "DigitalOcean",
+        suffixes: &["digitalocean.com"],
+        label_prefixes: &[],
+        status: Status::Unverified,
+    },
+    DnsHost {
+        service: "NS1",
+        suffixes: &["nsone.net"],
+        label_prefixes: &[],
+        status: Status::Unverified,
+    },
+    DnsHost {
+        service: "Linode",
+        suffixes: &["linode.com"],
+        label_prefixes: &[],
+        status: Status::Unverified,
+    },
+    DnsHost {
+        service: "GoDaddy",
+        suffixes: &["domaincontrol.com"],
+        label_prefixes: &[],
+        status: Status::Unverified,
+    },
+];
+
+/// The DNS host a name server named `ns` belongs to.
+fn dns_host_for(ns: &str) -> Option<&'static DnsHost> {
+    let n = ns.trim_end_matches('.').to_lowercase();
+    DNS_HOSTS.iter().find(|h| {
+        h.suffixes
+            .iter()
+            .any(|s| n == *s || n.ends_with(&format!(".{s}")))
+            || n.split('.')
+                .any(|label| h.label_prefixes.iter().any(|p| label.starts_with(p)))
+    })
+}
+
+/// The DNS host every one of `names` belongs to, when they all belong to one.
+fn dns_host_of_all<'a>(mut names: impl Iterator<Item = &'a str>) -> Option<&'static DnsHost> {
+    let first = dns_host_for(names.next()?)?;
+    names
+        .all(|n| dns_host_for(n).is_some_and(|h| std::ptr::eq(h, first)))
+        .then_some(first)
+}
+
 /// What the check concluded for one host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {
@@ -600,6 +708,8 @@ pub enum Verdict {
     DanglingNxdomain,
     /// A known provider is serving its unclaimed-host page.
     UnclaimedService,
+    /// The name is delegated to name servers that all refuse it.
+    LameDelegation,
     /// Points at a known provider and the provider is serving it normally.
     Claimed,
     /// No CNAME, or a CNAME that resolves and matches nothing interesting.
@@ -611,6 +721,7 @@ impl Verdict {
         match self {
             Verdict::DanglingNxdomain => "dangling_nxdomain",
             Verdict::UnclaimedService => "unclaimed_service",
+            Verdict::LameDelegation => "lame_delegation",
             Verdict::Claimed => "claimed",
             Verdict::Clean => "clean",
         }
@@ -629,6 +740,8 @@ pub struct Report {
     pub status: Option<Status>,
     /// Human-readable reason, safe to show a stranger.
     pub detail: String,
+    /// The delegation asked about, when the resolver answered SERVFAIL for the host.
+    pub delegation: Option<Delegation>,
 }
 
 impl Report {
@@ -636,21 +749,69 @@ impl Report {
     ///
     /// An NXDOMAIN dangling record is high whether or not we know the provider,
     /// because the record itself is the defect. A fingerprint match is graded by
-    /// what the provider actually allows today.
+    /// what the provider actually allows today, and so is a lame delegation, which
+    /// is high only where anyone can create the zone again.
     pub fn severity(&self) -> &'static str {
         match (self.verdict, self.status) {
             (Verdict::DanglingNxdomain, _) => "high",
             (Verdict::UnclaimedService, Some(Status::Vulnerable)) => "high",
             (Verdict::UnclaimedService, Some(Status::EdgeCase)) => "medium",
             (Verdict::UnclaimedService, _) => "low",
+            (Verdict::LameDelegation, Some(Status::Vulnerable)) => "high",
+            (Verdict::LameDelegation, _) => "medium",
             _ => "info",
         }
+    }
+
+    /// How sure the finding is. A dangling CNAME is seen whole. A lame delegation is
+    /// seen too, but claiming one at Route 53 still takes being given one of its name
+    /// servers, so it is firm rather than confirmed, and anywhere else it is a lead.
+    pub fn confidence(&self) -> &'static str {
+        match (self.verdict, self.status) {
+            (Verdict::LameDelegation, Some(Status::Vulnerable)) => "firm",
+            (Verdict::LameDelegation, _) => "tentative",
+            _ => "confirmed",
+        }
+    }
+
+    /// The finding's name.
+    pub fn title(&self) -> String {
+        let what = match self.verdict {
+            Verdict::LameDelegation => "Dangling NS delegation",
+            _ => "Dangling CNAME",
+        };
+        match self.service {
+            Some(s) => format!("{what} to {s}"),
+            None => what.to_string(),
+        }
+    }
+
+    /// What was asked and answered, a line each, for a lame delegation.
+    pub fn evidence(&self) -> Option<String> {
+        let d = self.delegation.as_ref()?;
+        let mut lines = vec![
+            format!("resolver: SERVFAIL for {}", self.host),
+            format!(
+                "{} delegates {} to the name servers below (referral from {})",
+                d.parent, d.zone, d.referred_by
+            ),
+        ];
+        for s in &d.servers {
+            let at = s.addr.map(|a| format!(" ({a})")).unwrap_or_default();
+            lines.push(format!(
+                "{}{at}, asked for {} SOA: {}",
+                s.name,
+                d.zone,
+                s.said.text()
+            ));
+        }
+        Some(lines.join("\n"))
     }
 
     pub fn is_finding(&self) -> bool {
         matches!(
             self.verdict,
-            Verdict::DanglingNxdomain | Verdict::UnclaimedService
+            Verdict::DanglingNxdomain | Verdict::UnclaimedService | Verdict::LameDelegation
         )
     }
 }
@@ -671,15 +832,21 @@ fn fingerprint_for(target: &str) -> Option<&'static Fingerprint> {
 /// unbounded walk on a stranger's zone is a self-inflicted hang.
 const MAX_HOPS: usize = 8;
 
-async fn cname_chain(resolver: &TokioResolver, host: &str) -> Vec<String> {
+/// The chain, and whether the resolver answered SERVFAIL for `host` itself, which is
+/// how a name under a lame delegation looks from outside it.
+async fn cname_chain(resolver: &TokioResolver, host: &str) -> (Vec<String>, bool) {
     let mut chain = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     let mut current = host.to_string();
+    let mut servfail = false;
 
     for _ in 0..MAX_HOPS {
         let lookup = match resolver.lookup(current.clone(), RecordType::CNAME).await {
             Ok(l) => l,
-            Err(_) => break,
+            Err(e) => {
+                servfail = chain.is_empty() && crate::delegation::is_servfail(&e);
+                break;
+            }
         };
         let Some(next) = lookup.answers().iter().find_map(|r| match &r.data {
             RData::CNAME(c) => Some(c.0.to_utf8()),
@@ -694,7 +861,7 @@ async fn cname_chain(resolver: &TokioResolver, host: &str) -> Vec<String> {
         chain.push(next.clone());
         current = next;
     }
-    chain
+    (chain, servfail)
 }
 
 /// Does `name` resolve to an address at all?
@@ -717,16 +884,22 @@ async fn is_nxdomain(resolver: &TokioResolver, name: &str) -> bool {
 ///
 /// `fetch` is the HTTP body fetcher, injected so the caller owns the client
 /// (and therefore the egress identity and timeouts). It should return the body
-/// of `https://host/` (falling back to http) or None on any failure.
-pub async fn check<F, Fut>(resolver: &TokioResolver, host: &str, fetch: F) -> Report
+/// of `https://host/` (falling back to http) or None on any failure. `probe`
+/// asks the name servers of a host the resolver answers SERVFAIL for.
+pub async fn check<F, Fut>(resolver: &TokioResolver, probe: &Probe, host: &str, fetch: F) -> Report
 where
     F: FnOnce(String) -> Fut,
     Fut: std::future::Future<Output = Option<String>>,
 {
     let host = host.trim().trim_end_matches('.').to_lowercase();
-    let chain = cname_chain(resolver, &host).await;
+    let (chain, servfail) = cname_chain(resolver, &host).await;
 
     let Some(final_target) = chain.last().cloned() else {
+        // Signal 3: only a host the resolver cannot answer for is worth asking its
+        // name servers about, so every other host costs no query beyond the walk.
+        if servfail {
+            return delegated(resolver, probe, host).await;
+        }
         return Report {
             host,
             chain,
@@ -734,6 +907,7 @@ where
             service: None,
             status: None,
             detail: "No CNAME record. Nothing to dangle.".to_string(),
+            delegation: None,
         };
     };
 
@@ -761,6 +935,7 @@ where
             service: fp.map(|f| f.service),
             status: fp.map(|f| f.status),
             detail,
+            delegation: None,
         };
     }
 
@@ -775,6 +950,7 @@ where
             service: None,
             status: None,
             detail: format!("Points at {final_target}, which resolves. No known takeover pattern."),
+            delegation: None,
         };
     };
 
@@ -806,7 +982,14 @@ where
                      than dangerous.",
                     f.service, f.service
                 ),
+                Status::Unverified => format!(
+                    "{} is serving its \"not configured\" page for {host} (matched: {hit}). \
+                     Whether {} lets a stranger claim the host has not been checked; check it by \
+                     hand.",
+                    f.service, f.service
+                ),
             },
+            delegation: None,
         };
     }
 
@@ -817,6 +1000,96 @@ where
         service: Some(f.service),
         status: Some(f.status),
         detail: format!("Points at {} and is being served normally.", f.service),
+        delegation: None,
+    }
+}
+
+/// Signal 3 for `host`, which the resolver answered SERVFAIL for: whether the name
+/// servers it is delegated to all refuse it, graded by who runs them.
+async fn delegated(resolver: &TokioResolver, probe: &Probe, host: String) -> Report {
+    let clean = |detail: String, delegation: Option<Delegation>| Report {
+        host: host.clone(),
+        chain: Vec::new(),
+        verdict: Verdict::Clean,
+        service: None,
+        status: None,
+        detail,
+        delegation,
+    };
+    let d = match crate::delegation::find(resolver, probe, &host).await {
+        Ok(d) => d,
+        Err(why) => {
+            return clean(
+                format!(
+                    "The resolver answered SERVFAIL for {host}, and its delegation could not \
+                     be checked: {why}."
+                ),
+                None,
+            );
+        }
+    };
+    if !d.lame() {
+        let why = match d.servers.last() {
+            Some(s) => format!("{} answered {} for {}", s.name, s.said.text(), d.zone),
+            None => format!("{} names no name server to ask", d.zone),
+        };
+        return clean(
+            format!(
+                "The resolver answered SERVFAIL for {host}, but {why}, so the delegation is \
+                 not shown to be left behind."
+            ),
+            Some(d),
+        );
+    }
+
+    let dns_host = dns_host_of_all(d.servers.iter().map(|s| s.name.as_str()));
+    let status = dns_host.map_or(Status::Unverified, |h| h.status);
+    let n = d.servers.len();
+    let said = {
+        let mut codes: Vec<String> = d.servers.iter().map(|s| s.said.text()).collect();
+        codes.sort();
+        codes.dedup();
+        codes.join(" or ")
+    };
+    let (zone, parent) = (&d.zone, &d.parent);
+    let at = match dns_host {
+        Some(h) => format!("{n} {} name servers", h.service),
+        None => {
+            let names: Vec<&str> = d.servers.iter().map(|s| s.name.as_str()).collect();
+            format!("{n} name servers ({})", names.join(", "))
+        }
+    };
+    let seen = format!(
+        "{parent} delegates {zone} to {at}, and asked directly, every one answered {said} \
+         for it, while the resolver answered SERVFAIL for {host}."
+    );
+    let detail = match (status, dns_host) {
+        (Status::Vulnerable, Some(h)) => format!(
+            "{seen} The zone was deleted at {} and the delegation left behind. Anyone can \
+             create a hosted zone for {zone} in their own account, and one given any of these \
+             name servers answers for {zone} and every name under it, {host} included.",
+            h.service
+        ),
+        (_, Some(h)) => format!(
+            "{seen} The zone is not served there any more. Whether {} lets a stranger create \
+             {zone} again on these name servers has not been checked; check it by hand before \
+             calling it a takeover.",
+            h.service
+        ),
+        (_, None) => format!(
+            "{seen} The zone is not served there any more. Whether whoever runs these name \
+             servers lets a stranger create {zone} on them has not been checked; check it by \
+             hand before calling it a takeover."
+        ),
+    };
+    Report {
+        host,
+        chain: Vec::new(),
+        verdict: Verdict::LameDelegation,
+        service: dns_host.map(|h| h.service),
+        status: Some(status),
+        detail,
+        delegation: Some(d),
     }
 }
 
@@ -877,6 +1150,7 @@ mod tests {
             service: Some("Heroku"),
             status: Some(Status::Vulnerable),
             detail: String::new(),
+            delegation: None,
         };
         assert_eq!(base.severity(), "high");
 
@@ -902,5 +1176,171 @@ mod tests {
         };
         assert_eq!(clean.severity(), "info");
         assert!(!clean.is_finding());
+
+        // A lame delegation is high only where anyone can create the zone again, and
+        // never confirmed: claiming it still takes being given one of its servers.
+        let lame = Report {
+            verdict: Verdict::LameDelegation,
+            service: Some("AWS Route 53"),
+            ..base.clone()
+        };
+        assert_eq!(
+            (lame.severity(), lame.confidence(), lame.is_finding()),
+            ("high", "firm", true)
+        );
+        let lead = Report {
+            status: Some(Status::Unverified),
+            ..lame.clone()
+        };
+        assert_eq!(
+            (lead.severity(), lead.confidence()),
+            ("medium", "tentative")
+        );
+        assert_eq!(base.confidence(), "confirmed");
+    }
+
+    #[test]
+    fn name_server_match_is_boundary_aware() {
+        assert_eq!(
+            dns_host_for("ns-1536.awsdns-00.co.uk").map(|h| h.service),
+            Some("AWS Route 53")
+        );
+        assert_eq!(
+            dns_host_for("NS1-01.Azure-DNS.com.").map(|h| h.service),
+            Some("Azure DNS")
+        );
+        assert!(dns_host_for("dns1.evilnsone.net").is_none());
+        assert!(dns_host_for("ns1.notawsdns.com").is_none());
+        // Every one of them, or none: a delegation split across hosts is graded by
+        // nobody's rules.
+        assert_eq!(
+            dns_host_of_all(["ns-1.awsdns-01.org", "ns-2.awsdns-02.net"].into_iter())
+                .map(|h| h.service),
+            Some("AWS Route 53")
+        );
+        assert!(dns_host_of_all(["ns-1.awsdns-01.org", "ns1.dns.test"].into_iter()).is_none());
+    }
+
+    #[test]
+    fn every_dns_host_is_usable() {
+        for h in DNS_HOSTS {
+            assert!(
+                !h.suffixes.is_empty() || !h.label_prefixes.is_empty(),
+                "{}: nothing to match a name server by",
+                h.service
+            );
+            for s in h.suffixes {
+                assert!(
+                    !s.starts_with('.') && !s.ends_with('.'),
+                    "{}: {s}",
+                    h.service
+                );
+            }
+        }
+    }
+
+    mod delegated {
+        use super::*;
+        use crate::delegation::lab::{DELEGATED, Delegated, Lab};
+        use hickory_resolver::proto::op::ResponseCode;
+
+        const HOST: &str = "api.sea.corp.test";
+
+        async fn no_fetch(_host: String) -> Option<String> {
+            None
+        }
+
+        async fn checked(lab: &Lab) -> Report {
+            check(&lab.resolver(), &lab.probe(), HOST, no_fetch).await
+        }
+
+        #[tokio::test]
+        async fn a_name_delegated_to_route53_servers_that_refuse_it_is_claimable() {
+            let lab = Lab::start(
+                &[
+                    "ns-1.awsdns-01.org",
+                    "ns-2.awsdns-02.net",
+                    "ns-3.awsdns-03.com",
+                    "ns-4.awsdns-04.co.uk",
+                ],
+                Delegated::Answer(ResponseCode::Refused),
+                true,
+            )
+            .await;
+            let r = checked(&lab).await;
+            assert_eq!(r.verdict, Verdict::LameDelegation, "{}", r.detail);
+            assert_eq!(r.service, Some("AWS Route 53"));
+            assert_eq!(r.status, Some(Status::Vulnerable));
+            assert_eq!((r.severity(), r.confidence()), ("high", "firm"));
+            assert_eq!(r.title(), "Dangling NS delegation to AWS Route 53");
+            assert!(
+                r.detail.contains("hosted zone for sea.corp.test"),
+                "{}",
+                r.detail
+            );
+            let d = r.delegation.as_ref().unwrap();
+            assert_eq!(d.zone, DELEGATED);
+            assert_eq!(d.servers.len(), 4);
+            let evidence = r.evidence().unwrap();
+            assert!(
+                evidence.contains("resolver: SERVFAIL for api.sea.corp.test"),
+                "{evidence}"
+            );
+            assert!(
+                evidence.contains(
+                    "ns-4.awsdns-04.co.uk (127.0.0.1), asked for sea.corp.test SOA: REFUSED"
+                ),
+                "{evidence}"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_lame_delegation_anywhere_else_is_a_lead_to_check_by_hand() {
+            for (ns, service) in [
+                (
+                    ["ns1-01.azure-dns.com", "ns2-01.azure-dns.net"],
+                    Some("Azure DNS"),
+                ),
+                (["ns1.dns.test", "ns2.dns.test"], None),
+            ] {
+                let lab = Lab::start(&ns, Delegated::Answer(ResponseCode::ServFail), true).await;
+                let r = checked(&lab).await;
+                assert_eq!(r.verdict, Verdict::LameDelegation, "{}", r.detail);
+                assert_eq!(r.service, service);
+                assert_eq!(r.status, Some(Status::Unverified));
+                assert_eq!((r.severity(), r.confidence()), ("medium", "tentative"));
+                assert!(r.detail.contains("check it by hand"), "{}", r.detail);
+                assert!(r.detail.contains("SERVFAIL"), "{}", r.detail);
+            }
+        }
+
+        #[tokio::test]
+        async fn a_servfail_whose_name_servers_answer_is_not_a_finding() {
+            let lab = Lab::start(&["ns-1.awsdns-01.org"], Delegated::Serve, true).await;
+            let r = checked(&lab).await;
+            assert_eq!(r.verdict, Verdict::Clean, "{}", r.detail);
+            assert!(!r.is_finding());
+            assert!(r.detail.contains("NOERROR"), "{}", r.detail);
+
+            let lab = Lab::start(&["ns-1.awsdns-01.org"], Delegated::Silent, true).await;
+            let r = checked(&lab).await;
+            assert_eq!(r.verdict, Verdict::Clean, "{}", r.detail);
+            assert!(r.detail.contains("no answer"), "{}", r.detail);
+        }
+
+        /// The name servers are asked only about a name the resolver fails on.
+        #[tokio::test]
+        async fn a_name_the_resolver_answers_is_not_asked_of_its_name_servers() {
+            let lab = Lab::start(
+                &["ns-1.awsdns-01.org"],
+                Delegated::Answer(ResponseCode::Refused),
+                false,
+            )
+            .await;
+            let r = checked(&lab).await;
+            assert_eq!(r.verdict, Verdict::Clean, "{}", r.detail);
+            assert!(r.delegation.is_none());
+            assert!(lab.asked().is_empty(), "{:?}", lab.asked());
+        }
     }
 }
