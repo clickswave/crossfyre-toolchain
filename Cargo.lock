@@ -5727,6 +5727,7 @@ dependencies = [
  "cfx_finding",
  "cfx_pacing",
  "cfx_pack",
+ "cfx_scope",
  "cfx_tui",
  "cfx_tunnel",
  "clap",

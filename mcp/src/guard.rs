@@ -9,6 +9,7 @@
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
+use transport::guard::is_metadata;
 
 pub(crate) type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -122,23 +123,6 @@ impl Resolver for SystemResolver {
     }
 }
 
-/// Cloud instance metadata. Refused even with `allow_private`, because reaching one
-/// through a name is how a scan of a web app turns into credentials for the account
-/// it runs in. Listing the address explicitly still works.
-pub(crate) fn is_metadata(ip: &IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            *v4 == Ipv4Addr::new(169, 254, 169, 254) || *v4 == Ipv4Addr::new(100, 100, 100, 200)
-        }
-        IpAddr::V6(v6) => {
-            *v6 == Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x254)
-                || v6
-                    .to_ipv4_mapped()
-                    .is_some_and(|m| is_metadata(&IpAddr::V4(m)))
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum AddrRefusal {
     Private,
@@ -231,18 +215,5 @@ mod unit {
         assert!(parse_target("file:///etc/passwd").is_err());
         assert!(parse_target("http://[fe80::1%25eth0]/").is_err());
         assert!(parse_target(&format!("http://a.test/{}", "a".repeat(2100))).is_err());
-    }
-
-    #[test]
-    fn metadata_addresses() {
-        for a in [
-            "169.254.169.254",
-            "100.100.100.200",
-            "fd00:ec2::254",
-            "::ffff:169.254.169.254",
-        ] {
-            assert!(is_metadata(&a.parse().unwrap()), "{a}");
-        }
-        assert!(!is_metadata(&"169.254.1.1".parse().unwrap()));
     }
 }

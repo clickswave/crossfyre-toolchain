@@ -235,7 +235,7 @@ async fn handle_connection(
                     &mut writer,
                     &serde_json::json!({
                         "type": "capabilities",
-                        "fingerprint": ["resolve", "block_internal", "rate_cap", "targets"],
+                        "fingerprint": ["resolve", "block_internal", "rate_cap", "targets", "scope"],
                         // The version of the egress wrapper this daemon reads.
                         "egress": transport::WIRE_VERSION,
                         // Which pacing this daemon runs: `module <version>`, or `baseline (<why>)`.
@@ -1119,7 +1119,7 @@ mod tests {
         assert_eq!(caps["type"], "capabilities", "{caps}");
         // Which pacing runs, as the engine said it when it started.
         assert_eq!(caps["pacing"], cfx_pacing::load().label().as_str());
-        for want in ["resolve", "block_internal"] {
+        for want in ["resolve", "block_internal", "scope"] {
             assert!(
                 caps["fingerprint"]
                     .as_array()

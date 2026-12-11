@@ -26,6 +26,8 @@ serde_json = "1.0.142"
 adaptive = { path = "../adaptive" }
 cfx_pacing = { path = "../pacing" }
 transport = { path = "../transport" }
+# The scope file's entries, which a landing redirect has to stay inside under crossfyre mcp.
+cfx_scope = { path = "../scope" }
 # The browser the rendered tier builds a landing page in.
 cfx_browser = { path = "../browser" }
 regex = "1"
