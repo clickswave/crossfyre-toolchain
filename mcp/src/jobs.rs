@@ -123,11 +123,12 @@ pub(crate) struct JobMeta {
 }
 
 /// The tools whose scans count toward `max_scan_starts_per_hour`.
-pub(crate) const SCAN_TOOLS: [&str; 6] = [
+pub(crate) const SCAN_TOOLS: [&str; 7] = [
     "test_injection",
     "workbench_test_injection",
     "scan_templates",
     "find_subdomains",
+    "check_takeover",
     "scan_ports",
     "discover_content",
 ];

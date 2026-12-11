@@ -16,6 +16,7 @@ pub(crate) mod overrides;
 pub(crate) mod ports;
 pub(crate) mod scans;
 pub(crate) mod subdomains;
+pub(crate) mod takeover;
 pub(crate) mod templates;
 pub(crate) mod verify;
 pub(crate) mod workbench;
@@ -38,12 +39,13 @@ pub(crate) const TOOLS_WORKBENCH_JSON: &str = include_str!("../tools_workbench.j
 pub(crate) const TOOLS_CLOUD_JSON: &str = include_str!("../tools_cloud.json");
 
 /// Every tool, in the order they are listed.
-pub(crate) const NAMES: [&str; 19] = [
+pub(crate) const NAMES: [&str; 20] = [
     "status",
     "get_scope",
     "check_scope",
     "fingerprint",
     "find_subdomains",
+    "check_takeover",
     "scan_ports",
     "discover_content",
     "test_injection",
@@ -95,9 +97,10 @@ pub(crate) fn known(name: &str, b: &Backends) -> bool {
 
 /// The tools whose results carry text from a scanned system.
 #[cfg(test)]
-pub(crate) const TARGET_DATA_TOOLS: [&str; 13] = [
+pub(crate) const TARGET_DATA_TOOLS: [&str; 14] = [
     "fingerprint",
     "find_subdomains",
+    "check_takeover",
     "scan_ports",
     "discover_content",
     "test_injection",
@@ -141,6 +144,7 @@ pub(crate) async fn dispatch(
         "check_scope" => info::check_scope(mcp, args),
         "fingerprint" => fingerprint::run(mcp, args, peer, ct, note).await,
         "find_subdomains" => subdomains::run(mcp, args, peer, ct, note).await,
+        "check_takeover" => takeover::run(mcp, args, peer, ct, note).await,
         "scan_ports" => ports::run(mcp, args, peer, ct, note).await,
         "discover_content" => content::run(mcp, args, peer, ct, note).await,
         "test_injection" => inject::run(mcp, args, peer, ct, note).await,

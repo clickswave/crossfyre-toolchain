@@ -11,7 +11,7 @@ use crate::tools::{
 use serde_json::Value;
 
 /// sha256 of `tools.json` with CRLF read as LF, so a Windows checkout agrees.
-const PINNED: &str = "5b6d70bd00ec263e006ad18977a05438225ff07b4d94056422ec540143846c6c";
+const PINNED: &str = "c91a19efa504338a7d2a5f6047f9929c3c98476659082ec6a02b179565e3de90";
 
 /// The same for `tools_workbench.json`.
 const PINNED_WORKBENCH: &str = "ee94f06fe0ae72f9c549b53782503e9b7cad21865b2406cf1d484ce2c29ba073";
@@ -71,7 +71,12 @@ fn every_tool_is_described_completely() {
     assert_eq!(hints("fingerprint"), (false, false, false, true));
     assert_eq!(hints("test_injection"), (false, true, false, true));
     assert_eq!(hints("scan_templates"), (false, true, false, true));
-    for n in ["find_subdomains", "scan_ports", "discover_content"] {
+    for n in [
+        "find_subdomains",
+        "check_takeover",
+        "scan_ports",
+        "discover_content",
+    ] {
         assert_eq!(hints(n), (false, false, false, true), "{n}");
     }
     assert_eq!(hints("verify_finding"), (false, true, false, true));
@@ -197,7 +202,7 @@ fn a_workbench_and_a_cloud_key_list_their_tools_side_by_side() {
         cloud: Some(Listing::Launch),
     });
     let names: Vec<&str> = both.iter().map(|t| t.name.as_ref()).collect();
-    assert_eq!(names.len(), 36, "{names:?}");
+    assert_eq!(names.len(), 37, "{names:?}");
     let mut unique = names.clone();
     unique.sort_unstable();
     unique.dedup();

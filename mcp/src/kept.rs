@@ -67,14 +67,20 @@ pub(crate) fn in_scope(mcp: &Mcp, target: &str) -> bool {
 fn row_in_scope(mcp: &Mcp, engine: &str, row: &Value) -> bool {
     let target = row["target"].as_str().unwrap_or_default();
     match (engine, row["settings"]["ports"].as_array()) {
+        // An enumeration's domain, or the names a takeover check was given.
         ("voyage", _) => {
-            let domain = target.trim().trim_end_matches('.');
-            !domain.is_empty()
-                && mcp
-                    .scope
-                    .per_entry
-                    .iter()
-                    .any(|(_, s)| s.admits_zone(domain, false))
+            let names: Vec<&str> = target
+                .split([',', ' '])
+                .map(|t| t.trim().trim_end_matches('.'))
+                .filter(|t| !t.is_empty())
+                .collect();
+            !names.is_empty()
+                && names.iter().all(|name| {
+                    mcp.scope
+                        .per_entry
+                        .iter()
+                        .any(|(_, s)| s.admits_zone(name, false))
+                })
         }
         ("doorward", Some(ports)) if !ports.is_empty() => {
             let hosts: Vec<&str> = target

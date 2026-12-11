@@ -12,7 +12,7 @@ fn names() -> FakeResolver {
     FakeResolver::default().with("app.test", &["93.184.216.34"])
 }
 
-/// One scan of each kind, each on its own stub engine. Returns what each was sent.
+/// One scan of each kind, on its engine's stub. Returns what each was sent.
 async fn every_scan(
     settings: &str,
     stub: StubOpts,
@@ -51,19 +51,25 @@ async fn every_scan(
             &voyage,
         ),
         (
+            "check_takeover",
+            json!({"hosts": ["example.test"], "wait_seconds": 5}),
+            &voyage,
+        ),
+        (
             "test_injection",
             json!({"url": "http://app.test/a?q=1", "wait_seconds": 5}),
             &plessor,
         ),
         ("fingerprint", json!({"url": "http://app.test/"}), &toolmark),
     ] {
+        let before = engine.ops().len();
         let r = t.call(&peer, tool, args).await;
         let why = if r.is_error {
             reason(&r).to_string()
         } else {
             String::new()
         };
-        out.push((tool, engine.ops(), r.text.clone(), why));
+        out.push((tool, engine.ops()[before..].to_vec(), r.text.clone(), why));
     }
     out
 }

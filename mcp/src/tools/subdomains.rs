@@ -37,7 +37,7 @@ struct Args {
 }
 
 /// The domain, lowercased and checked: a name of labels, not an address or a URL.
-fn domain(given: &str) -> Result<String, Refusal> {
+pub(super) fn domain(given: &str) -> Result<String, Refusal> {
     let d = given.trim().trim_end_matches('.').to_ascii_lowercase();
     let label = |l: &str| {
         !l.is_empty() && l.len() <= 63 && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
