@@ -253,6 +253,10 @@ impl OastClient {
             .priv_key
             .oaep_decrypt_with_rng::<Sha256, _>(&mut getrandom::SysRng, &k)
             .ok()?;
+        // from_slice panics on a wrong length, and the server decides these lengths.
+        if aes_key.len() != 32 || n.len() != 12 {
+            return None;
+        }
         let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&aes_key));
         cipher.decrypt(Nonce::from_slice(&n), c.as_ref()).ok()
     }
@@ -372,6 +376,23 @@ mod tests {
             "abcdefghij0123456789q8w4e7r1t5y2u.oast.example"
         );
         assert_eq!(interaction["at_unix"], 1_765_500_000);
+    }
+
+    /// A server that seals a data key or a nonce of the wrong length gets its interaction
+    /// dropped, not the scan or the MCP server that polled it.
+    #[test]
+    fn a_seal_of_the_wrong_shape_is_dropped() {
+        let oc = OastClient::with_key(vec!["oast.example".into()], "https://oast.example", KEY_09)
+            .expect("the kept key loads");
+        let short_nonce = json!({ "k": K_09, "n": b64(&[0u8; 8]), "c": C_09 }).to_string();
+        assert!(oc.decrypt(&short_nonce).is_none());
+
+        let public = oc.priv_key.to_public_key();
+        let short_key = public
+            .oaep_encrypt_with_rng::<Sha256, _>(&mut getrandom::SysRng, &[7u8; 16])
+            .unwrap();
+        let sealed = json!({ "k": b64(&short_key), "n": N_09, "c": C_09 }).to_string();
+        assert!(oc.decrypt(&sealed).is_none());
     }
 
     /// The secret that authorises a poll travels in the request body, never in the URL,
