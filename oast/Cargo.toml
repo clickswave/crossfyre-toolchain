@@ -28,7 +28,9 @@ serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.148"
 tracing = "0.1.41"
 tracing-subscriber = "0.3"
-rsa = "0.9"
+rsa = "0.10"
+# The system RNG in the form rsa 0.10 takes, for the OAEP seed.
+getrandom = { version = "0.4", features = ["sys_rng"] }
 aes-gcm = "0.10"
 sha2 = "0.10"
 rand = "0.8"

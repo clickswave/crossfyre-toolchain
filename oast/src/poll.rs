@@ -106,7 +106,7 @@ mod tests {
     async fn api_with_one_interaction(corr: &str, secret: &str) -> u16 {
         use base64::Engine as _;
         use rsa::pkcs1::EncodeRsaPublicKey;
-        let key = rsa::RsaPrivateKey::new(&mut rand::rngs::OsRng, 2048).expect("a key");
+        let key = rsa::PrivateKey::new(&mut getrandom::SysRng, 2048).expect("a key");
         let der = key.to_public_key().to_pkcs1_der().expect("der");
         let pubkey = base64::engine::general_purpose::STANDARD.encode(der.as_bytes());
         let store = Arc::new(Store::new(600));

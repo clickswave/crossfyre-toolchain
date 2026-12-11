@@ -646,30 +646,32 @@ jobs:
             echo "::error::libsqlite3-sys is now compiled; upgrade it and drop the ignore of RUSTSEC-2026-0459"
             exit 1
           fi
+      # The same for the ignore of RUSTSEC-2023-0071 and rsa 0.9, tests included.
+      # Once rsa 0.9 leaves the lock file, cargo tree finds no such package and
+      # this step fails: drop it then, with the ignore.
+      - name: rsa 0.9 stays out of every build
+        run: |
+          set -eu
+          tree=$(cargo tree --locked --workspace --all-features --target all \
+            -e normal,build,dev -i rsa@0.9)
+          if [ -n "$tree" ]; then
+            echo "$tree"
+            echo "::error::rsa 0.9 is now compiled; move what builds it to 0.10 rather than keep ignoring RUSTSEC-2023-0071"
+            exit 1
+          fi
       # Ignored by ID, with the reasoning recorded so it can be re-checked
-      # rather than inherited on faith. Re-examine each whenever rsa,
+      # rather than inherited on faith. Re-examine each whenever
       # rustls-pemfile, sqlx or ed25519-dalek move.
       #
-      #   RUSTSEC-2023-0071  rsa: Marvin timing sidechannel in RSA decryption.
-      #     Open since 2023. rsa 0.10.0 carries the fix; moving to it changes
-      #     the API plessor's OAST client is written against, and is owed.
-      #
-      #     We DO perform the affected operation: plessor/src/oast.rs decrypts the
-      #     sealed OAST envelope with its own private key (RSA-OAEP), which is
-      #     exactly what Marvin times. An earlier version of this comment claimed
-      #     we only verify certificates; that was wrong.
-      #
-      #     It is still ignored, on narrower grounds: recovering the key needs
-      #     many chosen ciphertexts AND a precise timing signal from the
-      #     decryption. plessor decrypts locally after polling and returns nothing
-      #     timing-bearing to the target, and the keypair is generated per scan
-      #     (RsaPrivateKey::new at oast.rs:86), so even a successful recovery
-      #     yields a key that is already discarded. crossfyre mcp's oast_new
-      #     keeps one key for up to a week, so that ground is gone for it; what
-      #     still holds is that a target writes only the plaintext of an
-      #     interaction, the OAST server seals it, and the ciphertext reaches the
-      #     decryption only over TLS from that server, so no target can choose a
-      #     ciphertext or time a decryption.
+      #   RUSTSEC-2023-0071  rsa 0.9: Marvin timing sidechannel in RSA
+      #     decryption, fixed in 0.10.0. plessor's OAST client, the one place
+      #     here that decrypts with the rsa crate, and the oast server are on
+      #     0.10. 0.9.10 stays in Cargo.lock for sqlx-mysql 0.8.6, which sqlx 0.8
+      #     names in weak features the way it names sqlx-sqlite (see
+      #     RUSTSEC-2026-0459 below), and which nothing builds: no crate here
+      #     turns on sqlx's mysql feature. The rsa 0.9 step above fails if that
+      #     changes. sqlx-mysql 0.9 takes rsa 0.10, so this goes with the move
+      #     to sqlx 0.9.
       #
       #   RUSTSEC-2026-0620  curve25519-dalek 4.1.3: wrong results from the
       #     AVX-512 scalar multiplication backend. That backend is compiled only
@@ -687,11 +689,11 @@ jobs:
       #     and Cargo writes an optional dependency named that way into the lock
       #     file even when nothing enables it. ambulo, voyage and doorward turn on
       #     sqlx's postgres feature and not sqlite, so libsqlite3-sys is never
-      #     compiled; the step above fails if that changes. No sqlx release can
-      #     take the fix (0.8.6 asks for ^0.30.1, 0.9.0 for below 0.38), and
-      #     cargo update cannot remove it. Drop this once an sqlx release allows
-      #     0.39 and we move to it, and upgrade rather than ignore if anything
-      #     starts building SQLite.
+      #     compiled; the libsqlite3-sys step above fails if that changes. No
+      #     sqlx release can take the fix (0.8.6 asks for ^0.30.1, 0.9.0 for
+      #     below 0.38), and cargo update cannot remove it. Drop this once an
+      #     sqlx release allows 0.39 and we move to it, and upgrade rather than
+      #     ignore if anything starts building SQLite.
       #
       # Everything else must stay visible and get fixed.
       - name: Audit
