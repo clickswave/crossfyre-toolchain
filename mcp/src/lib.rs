@@ -26,6 +26,7 @@ mod limits;
 mod oast;
 mod peer;
 mod redact;
+mod saved;
 mod scope_file;
 mod server;
 mod tools;
@@ -116,7 +117,7 @@ impl std::fmt::Display for StartError {
 
 impl std::error::Error for StartError {}
 
-fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+pub(crate) fn create_private_dir(dir: &Path) -> std::io::Result<()> {
     let mut b = std::fs::DirBuilder::new();
     b.recursive(true);
     #[cfg(unix)]

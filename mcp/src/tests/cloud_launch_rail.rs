@@ -264,8 +264,9 @@ async fn a_read_key_lists_no_launch_and_sends_none() {
         .into_iter()
         .map(|t| t.name.to_string())
         .collect();
-    assert_eq!(listed.len(), 29);
-    assert_eq!(listed[23..], crate::cloud::LAUNCH_NAMES);
+    let before = crate::tools::NAMES.len() + crate::cloud::READ_NAMES.len();
+    assert_eq!(listed.len(), before + crate::cloud::LAUNCH_NAMES.len());
+    assert_eq!(listed[before..], crate::cloud::LAUNCH_NAMES);
 }
 
 #[tokio::test]

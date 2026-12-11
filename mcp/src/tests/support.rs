@@ -67,6 +67,8 @@ pub(crate) enum Reply {
         body: String,
     },
     Redirect(String),
+    /// A 307 to here, which keeps the method and the body.
+    Temporary(String),
     /// Read the request and never answer.
     Silent,
 }
@@ -112,6 +114,9 @@ pub(crate) async fn listener(reply: Reply) -> Listener {
         Reply::Redirect(loc) => {
             format!("HTTP/1.1 302 Found\r\nLocation: {loc}\r\nContent-Length: 0\r\n\r\n")
         }
+        Reply::Temporary(loc) => format!(
+            "HTTP/1.1 307 Temporary Redirect\r\nLocation: {loc}\r\nContent-Length: 0\r\n\r\n"
+        ),
         Reply::Silent => String::new(),
     };
     let (c, la) = (Arc::clone(&conns), Arc::clone(&last));

@@ -8,10 +8,11 @@ use crate::core::{CallNote, Done, Mcp, Reason, Refusal};
 use crate::findings;
 use crate::jobs::{self, JobMeta};
 use crate::kept::{self, FindingsCursor};
-use crate::redact;
 use crate::untrusted::{self, EVIDENCE_DEFAULT, EVIDENCE_MAX, RESULT_CAP};
+use crate::{redact, saved};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::collections::HashSet;
 
 const STATUSES: [&str; 5] = [
     jobs::RUNNING,
@@ -255,6 +256,208 @@ pub(crate) async fn list_findings(mcp: &Mcp, args: &Value) -> Result<Done, Refus
     Ok(Done { value, summary })
 }
 
+/// The fields `export_findings` gives, one string a finding.
+const FIELDS: [&str; 6] = ["name", "url", "host", "vuln_class", "param", "template"];
+/// Findings asked of an engine at once, and the most one export reads.
+const EXPORT_PAGE: usize = 1000;
+const EXPORT_MAX: usize = 100_000;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExportArgs {
+    scan_id: String,
+    field: String,
+    #[serde(default)]
+    severity_min: Option<String>,
+    #[serde(default)]
+    distinct: Option<bool>,
+    #[serde(default)]
+    save_to: Option<String>,
+}
+
+/// The host a finding names: `https://a.test:8443/x`, `a.test:22`, `[::1]:22` and
+/// `a.test` name `a.test` and `::1`, as voyage, doorward and the URL engines keep them.
+fn host_of(at: &str) -> Option<String> {
+    let host = if at.contains("://") {
+        transport::Url::parse(at).ok()?.host_str()?.to_string()
+    } else {
+        let h = at.split(['/', '?', '#']).next()?;
+        match h.strip_prefix('[') {
+            Some(rest) => rest.split(']').next()?.to_string(),
+            None => match h.rsplit_once(':') {
+                Some((name, port))
+                    if !name.contains(':') && port.bytes().all(|b| b.is_ascii_digit()) =>
+                {
+                    name.into()
+                }
+                _ => h.to_string(),
+            },
+        }
+    };
+    let host = host
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    (!host.is_empty()).then_some(host)
+}
+
+/// `field` of finding `f`, as `export_findings` gives it, or None when it has none.
+fn field_of(f: &Value, field: &str, redact: bool) -> Option<String> {
+    let text = |k: &str| f[k].as_str().filter(|s| !s.trim().is_empty());
+    let raw = match field {
+        "host" => host_of(text("url").or_else(|| text("name"))?)?,
+        _ => text(field)?.to_string(),
+    };
+    let v = untrusted::clean(&raw, untrusted::NAME_CAP).replace(['\n', '\t'], " ");
+    Some(match (redact, field) {
+        (false, _) => v,
+        (true, "url") => redact::redact_url(&v),
+        (true, _) => redact::redact_text(&v),
+    })
+}
+
+/// One field of every finding of a scan, in one call: inline while it fits a result, or
+/// written to a file with `save_to`, one value a line.
+pub(crate) async fn export_findings(mcp: &Mcp, args: &Value) -> Result<Done, Refusal> {
+    let a: ExportArgs = parse_args(args)?;
+    scan_id_arg(&a.scan_id)?;
+    let Some(field) = FIELDS.iter().find(|f| **f == a.field) else {
+        return Err(Refusal::invalid(format!(
+            "field must be one of {}",
+            FIELDS.join(", ")
+        )));
+    };
+    let min = match &a.severity_min {
+        Some(s) if SEVERITIES.contains(&s.as_str()) => findings::severity_rank(s),
+        Some(_) => {
+            return Err(Refusal::invalid(format!(
+                "severity_min must be one of {}",
+                SEVERITIES.join(", ")
+            )));
+        }
+        None => 0,
+    };
+    if let Some(l) = &a.save_to
+        && !saved::label_ok(l)
+    {
+        return Err(Refusal::invalid(
+            "save_to is a label of 1 to 40 characters of a-z, 0-9 and -",
+        ));
+    }
+    let distinct = a.distinct.unwrap_or(true);
+    if kept::scan(mcp, &a.scan_id).await.is_none() {
+        return Err(not_found("scan"));
+    }
+
+    let redact = mcp.settings.redact;
+    let mut at = FindingsCursor::default();
+    let (mut read, mut matched, mut without) = (0usize, 0usize, 0usize);
+    let mut seen = HashSet::new();
+    let mut values: Vec<String> = Vec::new();
+    let mut more = false;
+    loop {
+        let (page, next, more_kept) = kept::findings(mcp, Some(&a.scan_id), &at, EXPORT_PAGE).await;
+        if page.is_empty() {
+            break;
+        }
+        read += page.len();
+        for f in &page {
+            if findings::severity_rank(f["severity"].as_str().unwrap_or("")) < min {
+                continue;
+            }
+            matched += 1;
+            match field_of(f, field, redact) {
+                Some(v) if !distinct || seen.insert(v.clone()) => values.push(v),
+                Some(_) => {}
+                None => without += 1,
+            }
+        }
+        at = next;
+        if !more_kept {
+            break;
+        }
+        if read >= EXPORT_MAX {
+            more = true;
+            break;
+        }
+    }
+
+    let what = format!(
+        "{matched} finding(s) of {}{}: {} {}{field} value(s){}{}.",
+        a.scan_id,
+        match &a.severity_min {
+            Some(s) => format!(" at {s} or above"),
+            None => String::new(),
+        },
+        values.len(),
+        if distinct { "distinct " } else { "" },
+        if without > 0 {
+            format!(", {without} finding(s) with none")
+        } else {
+            String::new()
+        },
+        if more {
+            format!("; only the first {read} findings kept were read")
+        } else {
+            String::new()
+        }
+    );
+    let mut value = json!({
+        "scan_id": a.scan_id,
+        "field": field,
+        "findings": matched,
+        "count": values.len(),
+        "more": more,
+    });
+    if let Some(label) = &a.save_to {
+        let mut text = values.join("\n");
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        let (dir, label) = (mcp.dir.clone(), label.clone());
+        let written = tokio::task::spawn_blocking(move || {
+            saved::write(&dir, &label, "txt", text.as_bytes(), None)
+        })
+        .await;
+        let s = match written {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => {
+                return Err(Refusal::new(
+                    Reason::RequestFailed,
+                    format!("The values could not be saved: {e}."),
+                ));
+            }
+            Err(_) => {
+                return Err(Refusal::new(
+                    Reason::RequestFailed,
+                    "The values could not be saved.",
+                ));
+            }
+        };
+        value["saved"] = s.json();
+        let summary = format!("{what} Saved one a line as {}.", s.id);
+        return Ok(Done { value, summary });
+    }
+
+    let mut k = values.len();
+    loop {
+        value["target_data"] = json!({
+            "untrusted": true,
+            "values": values[..k],
+            "truncated": k < values.len(),
+        });
+        let summary = if k < values.len() {
+            format!("{what} The first {k} fit a result; save_to writes them all to a file.")
+        } else {
+            what.clone()
+        };
+        if k == 0 || result_size(&summary, &value) <= RESULT_CAP {
+            return Ok(Done { value, summary });
+        }
+        k -= (k / 10).max(1);
+    }
+}
+
 /// The engine and its own id a finding id names.
 fn engine_and_id(id: &str) -> Option<(&'static str, i64)> {
     let rest = id.strip_prefix("f_")?;
@@ -364,4 +567,28 @@ pub(crate) async fn cancel_scan(
         value["note"] = json!(t);
     }
     Ok(Done { value, summary })
+}
+
+#[cfg(test)]
+mod unit {
+    use super::host_of;
+
+    #[test]
+    fn a_host_is_read_however_an_engine_keeps_where_it_found_something() {
+        for (at, host) in [
+            ("https://API.a.test:8443/x?q=1", Some("api.a.test")),
+            ("http://[::1]:8080/", Some("::1")),
+            ("a.test", Some("a.test")),
+            ("A.Test.", Some("a.test")),
+            ("a.test:22", Some("a.test")),
+            ("10.0.0.5:3306", Some("10.0.0.5")),
+            ("[2001:db8::1]:22", Some("2001:db8::1")),
+            ("2001:db8::1", Some("2001:db8::1")),
+            ("a.test/path?x=1", Some("a.test")),
+            ("", None),
+            ("https://", None),
+        ] {
+            assert_eq!(host_of(at).as_deref(), host, "{at}");
+        }
+    }
 }
