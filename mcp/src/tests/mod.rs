@@ -17,6 +17,7 @@ mod exclude_rail;
 mod fake_cloud;
 #[cfg(unix)]
 pub(crate) mod fake_wb;
+mod fingerprint_rail;
 mod http_rail;
 mod injection_rail;
 mod kept_paging;

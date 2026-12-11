@@ -468,6 +468,15 @@ struct ScanIdArgs {
     scan_id: String,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GetScanArgs {
+    scan_id: String,
+    /// Through a local fingerprint's rows only.
+    #[serde(default)]
+    cursor: Option<String>,
+}
+
 fn bad_scan_id() -> Refusal {
     Refusal::invalid(
         "scan_id is s_, an engine's name, _ and the engine's id for the scan, or cs_ or ap_ followed by 32",
@@ -481,9 +490,14 @@ async fn get_scan(
     peer: &dyn ClientPeer,
     note: &mut CallNote,
 ) -> Result<Done, Refusal> {
-    let a: ScanIdArgs = parse_args(args)?;
+    let a: GetScanArgs = parse_args(args)?;
     if jobs::valid_scan_id(&a.scan_id) {
         return local(scans::get_scan(mcp, args).await);
+    }
+    if a.cursor.is_some() {
+        return Err(Refusal::invalid(
+            "cursor reads on through the rows of a local fingerprint (s_), and this scan is not one",
+        ));
     }
     match wire::decode(&a.scan_id) {
         Some((IdKind::Scan, uuid)) => {

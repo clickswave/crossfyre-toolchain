@@ -16,7 +16,7 @@ pub(crate) const ENGINES: [&str; 5] = ["plessor", "toolmark", "voyage", "doorwar
 
 /// What `engine`'s daemon answers `op` with, or None when it is not running or does not
 /// answer it.
-async fn ask(mcp: &Mcp, engine: &str, op: Value) -> Option<Value> {
+pub(crate) async fn ask(mcp: &Mcp, engine: &str, op: Value) -> Option<Value> {
     let port = mcp
         .settings
         .engines

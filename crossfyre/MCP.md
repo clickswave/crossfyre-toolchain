@@ -90,7 +90,7 @@ If the daemons require `CFX_DAEMON_TOKEN`, put it in the server's `env` in your 
 | `find_subdomains` | voyage on one domain: its passive sources, and with words, names tried under it. The domain has to be listed, or covered by a `*.` entry; words need the `*.` entry. Returns a scan handle. | Yes |
 | `scan_ports` | doorward's connect scan of one host, on up to 1024 ports the scope file admits for it, with services and banners. Returns a scan handle. | Yes |
 | `discover_content` | ambulo on one origin: up to 5000 words in place of `::FUZZ::` in the URL's path or query, each requested with GET. Returns a scan handle. | Yes |
-| `fingerprint` | toolmark on one URL: technologies, CVE leads by version, title and server. | Yes |
+| `fingerprint` | toolmark on one URL: technologies, CVE leads by version, title and server. Or on a list of up to 500, one target at a time, each sent a TCP connection first and skipped when it takes none within two seconds: returns a scan handle and a row for each target done, with its status, technologies, title, server and WAF, or why it was skipped. A name that does not resolve, or resolves only to an address the scope file does not allow, is left out of the list and named. | Yes |
 | `test_injection` | plessor's injection pass on one URL or up to 100 endpoints on one origin. Returns a scan handle. | Yes |
 | `scan_templates` | plessor's template checks on one target, chosen by what toolmark saw there in the last week, with that inventory's CVE leads answered. Returns a scan handle. | Yes |
 | `verify_finding` | One plessor template finding checked again by its proof: reproduced, changed, not reproduced or unreachable, with the evidence. | Yes |
@@ -99,7 +99,7 @@ If the daemons require `CFX_DAEMON_TOKEN`, put it in the server's `env` in your 
 | `oast_new` | A callback address on the OAST server for a payload sent by hand, under a label, kept alive for up to a week. | To the OAST server only |
 | `oast_hits` | What reached those addresses: time, protocol, source, name, and for HTTP the method, path, user agent, referer and request. | To the OAST server only |
 | `list_scans` | Scans, newest first. | No |
-| `get_scan` | One scan's status, progress, counts and notes. | No |
+| `get_scan` | One scan's status, progress, counts and notes, and for a fingerprint a row for each target done, read on with `next_cursor`. | No |
 | `list_findings` | Findings, oldest first, with a cursor that also follows a running scan. | No |
 | `export_findings` | One field (name, URL, host, class, parameter or template) of every finding of a scan in one call, returned or written to a file one a line. | No |
 | `get_finding` | One finding with up to 32 KB of evidence. | No |

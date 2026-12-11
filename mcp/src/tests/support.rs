@@ -175,6 +175,8 @@ pub(crate) struct StubOpts {
     pub no_scan_pins: bool,
     /// Play an engine from before scans could be held to a rate cap.
     pub no_rate_cap: bool,
+    /// Play a toolmark from before it took a list of targets.
+    pub no_targets: bool,
     /// What a `verify` is answered with. Absent means a reproduced finding.
     pub verify: Option<Value>,
     /// A pause before each of `events`, so a client sees them arrive one at a time.
@@ -387,11 +389,11 @@ pub(crate) async fn stub_engine(opts: StubOpts) -> Stub {
                     } else if opts.no_verify_certs {
                         json!({"type": "capabilities", "cancel": true,
                                "inject": ["follow_redirects", "resolve", "rate_cap"],
-                               "fingerprint": ["resolve", "block_internal", "rate_cap"]})
+                               "fingerprint": ["resolve", "block_internal", "rate_cap", "targets"]})
                     } else {
                         json!({"type": "capabilities", "cancel": true,
                                "inject": ["follow_redirects", "resolve", "verify_certs", "rate_cap"],
-                               "fingerprint": ["resolve", "block_internal", "rate_cap"]})
+                               "fingerprint": ["resolve", "block_internal", "rate_cap", "targets"]})
                     };
                     if !opts.old {
                         answer["pacing"] = json!("module stub 1");
@@ -410,6 +412,11 @@ pub(crate) async fn stub_engine(opts: StubOpts) -> Stub {
                         for list in lists.values_mut().filter_map(Value::as_array_mut) {
                             list.retain(|o| o != "rate_cap");
                         }
+                    }
+                    if opts.no_targets
+                        && let Some(list) = answer["fingerprint"].as_array_mut()
+                    {
+                        list.retain(|o| o != "targets");
                     }
                     let mut a = answer.to_string();
                     a.push('\n');
