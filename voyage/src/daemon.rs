@@ -337,7 +337,7 @@ async fn handle_connection(
         // taken up again streams as it did.
         if req.response == "stream" {
             match req.operation.as_str() {
-                "takeover" => handle_stream_takeover(req, writer).await?,
+                "takeover" => handle_stream_takeover(req, writer, Arc::clone(&db)).await?,
                 // Zone transfer: when a nameserver answers it, the zone lists
                 // every name it holds and the brute-force phase is redundant.
                 "axfr" => handle_stream_axfr(req, writer).await?,
@@ -1257,9 +1257,20 @@ fn takeover_client(
     )
 }
 
+/// Send `event` to the client and keep it with the scan, when the scan is kept.
+async fn relay(
+    writer: &mut OwnedWriteHalf,
+    keeper: &mut cfx_db::found::Keeper,
+    event: Value,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    keeper.event(&event).await;
+    write_json(writer, &event).await
+}
+
 async fn handle_stream_takeover(
     req: DaemonRequest,
     mut writer: OwnedWriteHalf,
+    db: Arc<VoyageDb>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let operation_id = Uuid::new_v4().to_string();
 
@@ -1324,25 +1335,7 @@ async fn handle_stream_takeover(
         }
     };
 
-    // Resolve the host list. An explicit list wins; otherwise enumerate the
-    // domain passively, which is what makes "check my whole domain" one call.
-    let mut hosts: Vec<String> = if !params.hosts.is_empty() {
-        params.hosts.clone()
-    } else if !params.domain.trim().is_empty() {
-        let domain = params.domain.trim().to_lowercase();
-        let mut found: Vec<String> =
-            match crate::scanners::passive_scan::execute(&domain, &ua, &[], &req.egress).await {
-                Ok(map) => map.into_keys().collect(),
-                Err(e) => {
-                    eprintln!("[takeover] passive enum failed for {domain}: {e}");
-                    vec![]
-                }
-            };
-        // The apex is checked too: a dangling CNAME on the apex is rarer but
-        // strictly worse than one on a subdomain.
-        found.push(domain);
-        found
-    } else {
+    if params.hosts.is_empty() && params.domain.trim().is_empty() {
         write_json(
             &mut writer,
             &serde_json::json!({
@@ -1353,27 +1346,7 @@ async fn handle_stream_takeover(
         )
         .await?;
         return Ok(());
-    };
-
-    hosts.sort();
-    hosts.dedup();
-    let truncated = hosts.len().saturating_sub(params.max_hosts);
-    hosts.truncate(params.max_hosts);
-
-    let total = hosts.len();
-    write_json(
-        &mut writer,
-        &serde_json::json!({
-            "type": "progress",
-            "operation_id": operation_id,
-            "processed": 0,
-            "total": total,
-            // Reported, never silent: a run that checked 250 of 900 names must
-            // not read as "your domain is clean".
-            "truncated": truncated,
-        }),
-    )
-    .await?;
+    }
 
     // `map_err` to a String before any await: create_resolver's error is a bare
     // `Box<dyn Error>`, which is not Send, and holding one across the write below
@@ -1408,6 +1381,63 @@ async fn handle_stream_takeover(
         req.egress.clone(),
         params.block_internal,
     ));
+
+    // Kept as every engine keeps a scan, so what it finds is read back by the id the
+    // ack gives, as crossfyre mcp reads it. It runs whether or not it could be kept:
+    // the node's and the public tools' checks need no database.
+    let target = if params.hosts.is_empty() {
+        params.domain.trim().to_lowercase()
+    } else {
+        params.hosts.join(", ")
+    };
+    let running = db.start_takeover(&target, &req.params).await;
+    let mut keeper = cfx_db::found::Keeper::new(db.pool(), running.as_ref().map(|r| r.id.as_str()));
+    let mut ack = serde_json::json!({"type": "ack", "operation_id": operation_id});
+    if let Some(r) = &running {
+        ack["scan"] = serde_json::json!(r.id);
+    }
+    write_json(&mut writer, &ack).await?;
+
+    // Resolve the host list. An explicit list wins; otherwise enumerate the
+    // domain passively, which is what makes "check my whole domain" one call.
+    let mut hosts: Vec<String> = if !params.hosts.is_empty() {
+        params.hosts.clone()
+    } else {
+        let domain = params.domain.trim().to_lowercase();
+        let mut found: Vec<String> =
+            match crate::scanners::passive_scan::execute(&domain, &ua, &[], &req.egress).await {
+                Ok(map) => map.into_keys().collect(),
+                Err(e) => {
+                    eprintln!("[takeover] passive enum failed for {domain}: {e}");
+                    vec![]
+                }
+            };
+        // The apex is checked too: a dangling CNAME on the apex is rarer but
+        // strictly worse than one on a subdomain.
+        found.push(domain);
+        found
+    };
+
+    hosts.sort();
+    hosts.dedup();
+    let truncated = hosts.len().saturating_sub(params.max_hosts);
+    hosts.truncate(params.max_hosts);
+
+    let total = hosts.len();
+    relay(
+        &mut writer,
+        &mut keeper,
+        serde_json::json!({
+            "type": "progress",
+            "operation_id": operation_id,
+            "processed": 0,
+            "total": total,
+            // Reported, never silent: a run that checked 250 of 900 names must
+            // not read as "your domain is clean".
+            "truncated": truncated,
+        }),
+    )
+    .await?;
 
     let mut processed = 0usize;
     let mut found_count = 0usize;
@@ -1465,9 +1495,10 @@ async fn handle_stream_takeover(
 
             if report.is_finding() {
                 found_count += 1;
-                write_json(
+                relay(
                     &mut writer,
-                    &serde_json::json!({
+                    &mut keeper,
+                    serde_json::json!({
                         "type": "finding",
                         "operation_id": operation_id,
                         "data": {
@@ -1500,9 +1531,10 @@ async fn handle_stream_takeover(
                 .await?;
             }
 
-            write_json(
+            relay(
                 &mut writer,
-                &serde_json::json!({
+                &mut keeper,
+                serde_json::json!({
                     "type": "progress",
                     "operation_id": operation_id,
                     "processed": processed,
@@ -1513,9 +1545,10 @@ async fn handle_stream_takeover(
         }
     }
 
-    write_json(
+    relay(
         &mut writer,
-        &serde_json::json!({
+        &mut keeper,
+        serde_json::json!({
             "type": "done",
             "operation_id": operation_id,
             "found": found_count,
@@ -1525,6 +1558,9 @@ async fn handle_stream_takeover(
         }),
     )
     .await?;
+    if let Some(r) = running {
+        let _ = cfx_db::scans::finish(r, cfx_db::scans::Status::Completed).await;
+    }
 
     Ok(())
 }
@@ -1620,6 +1656,71 @@ mod kept_tests {
         .await;
         assert_eq!(scan["scan"]["findings"], 1, "{scan}");
         assert_eq!(scan["scan"]["status"], "completed", "{scan}");
+        scratch.done().await;
+    }
+
+    /// A takeover check is kept as a scan, and what it found is read back by the id its
+    /// ack gave, as crossfyre mcp reads it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs PostgreSQL's programs"]
+    async fn a_takeover_check_is_kept_and_read_back() {
+        use crate::delegation::lab::{Delegated, Lab};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let lab = Lab::start(
+            &["ns-1.awsdns-01.org", "ns-2.awsdns-02.net"],
+            Delegated::Answer(hickory_resolver::proto::op::ResponseCode::Refused),
+            true,
+        )
+        .await;
+        let scratch = cfx_db::testing::Scratch::new(&crate::libs::voyage_db::ENGINE).await;
+        let db = Arc::new(VoyageDb::new(scratch.pool.clone()));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(handle_connection(
+                    stream,
+                    dguard::Gate::default(),
+                    Arc::clone(&db),
+                ));
+            }
+        });
+        let stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let (r, mut w) = stream.into_split();
+        let op = serde_json::json!({
+            "operation": "takeover", "response": "stream",
+            "hosts": ["api.sea.corp.test"], "dns_server": lab.dns_server(),
+        });
+        w.write_all(format!("{op}\n").as_bytes()).await.unwrap();
+        let mut lines = BufReader::new(r).lines();
+        let ack: serde_json::Value =
+            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(ack["type"], "ack", "{ack}");
+        let id = ack["scan"].as_str().expect("the scan is kept").to_string();
+        while let Ok(Some(l)) = lines.next_line().await {
+            if l.contains("\"done\"") {
+                break;
+            }
+        }
+        let found = answer(
+            port,
+            serde_json::json!({"operation": "findings", "scan": id}),
+        )
+        .await;
+        let rows = found["findings"].as_array().expect("rows");
+        assert_eq!(rows.len(), 1, "{found}");
+        assert_eq!(rows[0]["data"]["verdict"], "lame_delegation", "{found}");
+        assert_eq!(rows[0]["data"]["severity"], "high", "{found}");
+        let scan = answer(
+            port,
+            serde_json::json!({"operation": "scan_info", "id": id}),
+        )
+        .await;
+        assert_eq!(scan["scan"]["status"], "completed", "{scan}");
+        assert_eq!(scan["scan"]["target"], "api.sea.corp.test", "{scan}");
+        assert_eq!(scan["scan"]["progress"]["processed"], 1, "{scan}");
         scratch.done().await;
     }
 }
@@ -2014,6 +2115,9 @@ mod egress_tests {
             "timeout_ms": 3000,
         });
         let events = exchange(dport, &wrapped(op, &proxy)).await;
+        // Acknowledged first, with no scan id where there is no database to keep it in.
+        assert_eq!(events[0]["type"], "ack", "{events:?}");
+        assert!(events[0].get("scan").is_none(), "{events:?}");
         let found: Vec<&Value> = events.iter().filter(|e| e["type"] == "finding").collect();
         assert_eq!(found.len(), 1, "{events:?}");
         let data = &found[0]["data"];
