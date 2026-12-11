@@ -22,7 +22,7 @@ use std::sync::Arc;
 pub(crate) const EXAMPLE: &str = r#"# Written by a person. crossfyre mcp reads this file when it starts and never writes it.
 entries = ["app.example.com", "api.example.com:8443", "*.staging.example.com", "10.20.0.0/24"]
 exclude = ["admin.staging.example.com", "*.corp.staging.example.com"]   # wins over entries
-allow_writes = false                  # test_writes, and non-GET/HEAD/OPTIONS methods in send_http_request
+allow_writes = false                  # test_writes, and send_http_request writes (GET/HEAD/OPTIONS and GraphQL query POSTs are reads)
 allow_private = false                 # names that resolve to private, loopback or link-local addresses
 max_concurrent_scans = 3              # 1..=10
 max_scan_starts_per_hour = 20         # 1..=200
