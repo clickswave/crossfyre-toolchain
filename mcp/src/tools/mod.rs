@@ -40,7 +40,7 @@ pub(crate) const TOOLS_WORKBENCH_JSON: &str = include_str!("../tools_workbench.j
 pub(crate) const TOOLS_CLOUD_JSON: &str = include_str!("../tools_cloud.json");
 
 /// Every tool, in the order they are listed.
-pub(crate) const NAMES: [&str; 20] = [
+pub(crate) const NAMES: [&str; 21] = [
     "status",
     "get_scope",
     "check_scope",
@@ -58,6 +58,7 @@ pub(crate) const NAMES: [&str; 20] = [
     "list_scans",
     "get_scan",
     "list_findings",
+    "export_findings",
     "get_finding",
     "get_inventory",
     "cancel_scan",
@@ -98,7 +99,7 @@ pub(crate) fn known(name: &str, b: &Backends) -> bool {
 
 /// The tools whose results carry text from a scanned system.
 #[cfg(test)]
-pub(crate) const TARGET_DATA_TOOLS: [&str; 14] = [
+pub(crate) const TARGET_DATA_TOOLS: [&str; 15] = [
     "fingerprint",
     "find_subdomains",
     "scan_ports",
@@ -111,6 +112,7 @@ pub(crate) const TARGET_DATA_TOOLS: [&str; 14] = [
     "oast_hits",
     "get_scan",
     "list_findings",
+    "export_findings",
     "get_finding",
     "get_inventory",
 ];
@@ -157,6 +159,7 @@ pub(crate) async fn dispatch(
         "list_scans" => scans::list_scans(mcp, args).await,
         "get_scan" => scans::get_scan(mcp, args).await,
         "list_findings" => scans::list_findings(mcp, args).await,
+        "export_findings" => scans::export_findings(mcp, args).await,
         "get_finding" => scans::get_finding(mcp, args).await,
         "get_inventory" => inventory::get_inventory(mcp, args).await,
         "cancel_scan" => scans::cancel_scan(mcp, args, note).await,
