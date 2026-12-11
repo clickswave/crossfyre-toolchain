@@ -5,7 +5,8 @@ use cfx_db::scans::Status;
 use serde::Deserialize;
 use serde_json::Value;
 use tokio::io::{AsyncWriteExt, BufReader};
-use tokio::net::{TcpListener, TcpStream, tcp::OwnedWriteHalf};
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 
 /// Top-level request over the TCP connection (newline-delimited JSON).
@@ -101,7 +102,12 @@ async fn handle_connection(
             "fingerprint" => {
                 eprintln!("[toolmark] fingerprint: {}", cfx_pacing::load().say());
                 let known = knowledge.now();
-                handle_fingerprint(req.params, req.egress, &mut writer, &db, known).await?;
+                let to = Client {
+                    writer: &mut writer,
+                    lines: &mut lines,
+                    gate: &gate,
+                };
+                handle_fingerprint(req.params, req.egress, to, &db, known).await?;
                 return Ok(());
             }
             // Non-HTTP service identification: what is really listening on a
@@ -109,7 +115,12 @@ async fn handle_connection(
             "services" => {
                 eprintln!("[toolmark] services: {}", cfx_pacing::load().say());
                 let known = knowledge.now();
-                handle_services(req.params, req.egress, &mut writer, &db, known).await?;
+                let to = Client {
+                    writer: &mut writer,
+                    lines: &mut lines,
+                    gate: &gate,
+                };
+                handle_services(req.params, req.egress, to, &db, known).await?;
                 return Ok(());
             }
             // The scans this daemon keeps, the latest first, one as it was kept, and what
@@ -181,7 +192,12 @@ async fn handle_connection(
             // The signatures and CVE data it has now, over the pages and products it
             // kept, and nothing sent.
             "rematch" => {
-                handle_rematch(&mut writer, &db, knowledge.now()).await?;
+                let to = Client {
+                    writer: &mut writer,
+                    lines: &mut lines,
+                    gate: &gate,
+                };
+                handle_rematch(to, &db, knowledge.now()).await?;
                 return Ok(());
             }
             "resume" => {
@@ -219,7 +235,7 @@ async fn handle_connection(
                     &mut writer,
                     &serde_json::json!({
                         "type": "capabilities",
-                        "fingerprint": ["resolve", "block_internal", "rate_cap"],
+                        "fingerprint": ["resolve", "block_internal", "rate_cap", "targets", "scope"],
                         // The version of the egress wrapper this daemon reads.
                         "egress": transport::WIRE_VERSION,
                         // Which pacing this daemon runs: `module <version>`, or `baseline (<why>)`.
@@ -251,10 +267,18 @@ fn rate_cap(params: &Value) -> Result<Option<transport::limit::Cap>, String> {
     transport::limit::Cap::from_request(params.get("rate_cap"))
 }
 
+/// The client an operation answers: where its events go, and the lines it sends after
+/// the request, one of which can cancel it.
+struct Client<'a> {
+    writer: &'a mut OwnedWriteHalf,
+    lines: &'a mut dguard::Lines<BufReader<OwnedReadHalf>>,
+    gate: &'a dguard::Gate,
+}
+
 async fn handle_fingerprint(
     params: Value,
     egress: transport::Egress,
-    writer: &mut OwnedWriteHalf,
+    to: Client<'_>,
     db: &ToolmarkDb,
     known: std::sync::Arc<Known>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -262,7 +286,7 @@ async fn handle_fingerprint(
         Ok(p) => FpParams { egress, ..p },
         Err(e) => {
             write_line(
-                writer,
+                to.writer,
                 &serde_json::json!({
                     "type": "error",
                     "message": format!("Invalid fingerprint params: {}", e),
@@ -279,27 +303,33 @@ async fn handle_fingerprint(
         Ok(cap) => cap.map(transport::limit::hold),
         Err(message) => {
             write_line(
-                writer,
+                to.writer,
                 &serde_json::json!({"type": "error", "message": message}),
             )
             .await?;
             return Ok(());
         }
     };
-    let scan = db.start("fingerprint", &fp.target, &params).await;
+    // A list is kept as a scan of every target it names, as `services` keeps its own.
+    let target = if fp.targets.is_empty() {
+        fp.target.clone()
+    } else {
+        fp.targets.join(", ")
+    };
+    let scan = db.start("fingerprint", &target, &params).await;
     let observer = std::sync::Arc::new(db.observer(scan.as_ref(), &params));
     let (tx, rx) = mpsc::unbounded_channel::<Value>();
     let op = dguard::spawn_busy(async move {
         let _held = held;
         fingerprint::run(fp, tx, observer, known).await;
     });
-    forward(op, rx, writer, db, scan).await
+    forward(op, rx, to, db, scan).await
 }
 
 /// Run the signatures toolmark has now over the pages it kept, and keep what is new as
 /// a fingerprint's findings are kept.
 async fn handle_rematch(
-    writer: &mut OwnedWriteHalf,
+    to: Client<'_>,
     db: &ToolmarkDb,
     known: std::sync::Arc<Known>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -311,20 +341,36 @@ async fn handle_rematch(
     let op = dguard::spawn_busy(async move {
         crate::rematch::run(&kept, &known, tx).await;
     });
-    forward(op, rx, writer, db, scan).await
+    forward(op, rx, to, db, scan).await
+}
+
+/// Whether `line` asks for the operation running to stop, from a client the gate allows.
+fn is_cancel(line: &str, gate: &dguard::Gate) -> bool {
+    let Ok(v) = serde_json::from_str::<Value>(line.trim()) else {
+        return false;
+    };
+    v.get("operation").and_then(|o| o.as_str()) == Some("cancel")
+        && gate.allows(v.get("token").and_then(|t| t.as_str()))
 }
 
 /// Write the events of scan `op` as they come, and keep what they found. The scan is
-/// kept to its end, after a caller that went away too.
+/// kept to its end, after a caller that went away too. A `{"operation":"cancel"}` line
+/// from the client stops it, kept as stopped, and is answered with
+/// `{"type":"done","cancelled":true}`; the `ack` says `"cancellable": true` so a client
+/// can tell. The end of the client's input does not stop it, since a client that pipes
+/// a request in closes its side once the request is written.
 async fn forward(
     op: tokio::task::JoinHandle<()>,
     mut rx: mpsc::UnboundedReceiver<Value>,
-    writer: &mut OwnedWriteHalf,
+    to: Client<'_>,
     db: &ToolmarkDb,
     scan: Option<cfx_db::scans::Running>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let (out, mut written) = mpsc::unbounded_channel::<Value>();
     let keeping = db.clone();
+    let stop = op.abort_handle();
+    let stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let asked = std::sync::Arc::clone(&stopped);
     dguard::spawn_busy(async move {
         let id = scan.as_ref().map(|s| s.id.clone());
         // What the scan found, said and how far it got, as every engine keeps it, beside
@@ -334,22 +380,55 @@ async fn forward(
             keeping.event(id.as_deref(), &ev).await;
             keeper.event(&ev).await;
             // The ack names the scan it is kept as, for a client to read it back by.
-            if ev["type"] == "ack"
-                && let Some(id) = &id
-            {
-                ev["scan"] = Value::String(id.clone());
+            if ev["type"] == "ack" {
+                ev["cancellable"] = Value::Bool(true);
+                if let Some(id) = &id {
+                    ev["scan"] = Value::String(id.clone());
+                }
             }
             let _ = out.send(ev);
         }
         let ended = match op.await {
             Ok(()) => Status::Completed,
+            Err(_) if asked.load(std::sync::atomic::Ordering::SeqCst) => Status::Stopped,
             Err(_) => Status::Failed,
         };
         let _ = keeper.flush().await;
         keeping.finish(scan, ended).await;
     });
-    while let Some(ev) = written.recv().await {
-        write_line(writer, &ev).await?;
+    let Client {
+        writer,
+        lines,
+        gate,
+    } = to;
+    let mut reading = true;
+    let mut ended = false;
+    loop {
+        tokio::select! {
+            ev = written.recv() => match ev {
+                Some(ev) => {
+                    ended |= ev["type"] == "done";
+                    write_line(writer, &ev).await?;
+                }
+                None => break,
+            },
+            line = lines.next_line(), if reading => match line {
+                Ok(Some(l)) => {
+                    if is_cancel(&l, gate) {
+                        stopped.store(true, std::sync::atomic::Ordering::SeqCst);
+                        stop.abort();
+                    }
+                }
+                Ok(None) | Err(_) => reading = false,
+            },
+        }
+    }
+    if stopped.load(std::sync::atomic::Ordering::SeqCst) && !ended {
+        write_line(
+            writer,
+            &serde_json::json!({"type": "done", "cancelled": true}),
+        )
+        .await?;
     }
     Ok(())
 }
@@ -357,7 +436,7 @@ async fn forward(
 async fn handle_services(
     params: Value,
     egress: transport::Egress,
-    writer: &mut OwnedWriteHalf,
+    to: Client<'_>,
     db: &ToolmarkDb,
     known: std::sync::Arc<Known>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -365,7 +444,7 @@ async fn handle_services(
         Ok(p) => crate::services::SvcParams { egress, ..p },
         Err(e) => {
             write_line(
-                writer,
+                to.writer,
                 &serde_json::json!({
                     "type": "error",
                     "message": format!("Invalid services params: {}", e),
@@ -381,7 +460,7 @@ async fn handle_services(
     let op = dguard::spawn_busy(async move {
         crate::services::run(sp, tx, known).await;
     });
-    forward(op, rx, writer, db, scan).await
+    forward(op, rx, to, db, scan).await
 }
 
 /// Send `v` to the client, made safe to leave the engine (see
@@ -668,6 +747,222 @@ mod tests {
         spaced(&at, Duration::from_millis(250));
     }
 
+    /// The service records of `events`, by the target each describes.
+    fn services(events: &[Value]) -> Vec<&Value> {
+        events
+            .iter()
+            .filter(|e| e["type"] == "finding" && e["data"]["type"] == "service")
+            .map(|e| &e["data"])
+            .collect()
+    }
+
+    /// A list is fingerprinted one target at a time: every request to one is sent before
+    /// the next is sent anything, and the requests of the whole run keep to the rate cap.
+    /// Each target ends in a service record of its own. The cap names each page's port,
+    /// so no other test's requests to 127.0.0.1 are held to it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_list_is_fingerprinted_one_target_at_a_time_within_its_cap() {
+        let mut pages = Vec::new();
+        for _ in 0..3 {
+            pages.push(timed_page("127.0.0.1").await);
+        }
+        let urls: Vec<String> = pages
+            .iter()
+            .map(|(p, _)| format!("http://127.0.0.1:{p}/"))
+            .collect();
+        let held: Vec<String> = pages
+            .iter()
+            .map(|(p, _)| format!("127.0.0.1:{p}"))
+            .collect();
+        let dport = daemon().await;
+        let (caps, events) = ask_then_run(
+            dport,
+            serde_json::json!({
+                "operation": "fingerprint",
+                "targets": urls,
+                "evasive": false,
+                "rate_cap": {"per_second": 4, "parallel": 1, "hosts": held},
+            }),
+        )
+        .await;
+        assert!(
+            caps["fingerprint"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|o| o == "targets"),
+            "{caps}"
+        );
+        assert_eq!(events.last().unwrap()["type"], "done", "{events:?}");
+        let ack = events.iter().find(|e| e["type"] == "ack").expect("an ack");
+        assert_eq!(ack["total"], 3, "{ack}");
+        let described: Vec<&str> = services(&events)
+            .iter()
+            .map(|s| s["target"].as_str().unwrap())
+            .collect();
+        assert_eq!(described, urls, "{events:?}");
+        let last = events
+            .iter()
+            .rev()
+            .find(|e| e["type"] == "progress")
+            .expect("progress");
+        assert_eq!(
+            (last["processed"].as_u64(), last["total"].as_u64()),
+            (Some(3), Some(3))
+        );
+
+        let spans: Vec<(std::time::Instant, std::time::Instant)> = pages
+            .iter()
+            .map(|(_, seen)| {
+                let at: Vec<std::time::Instant> =
+                    seen.lock().unwrap().iter().map(|(t, _)| *t).collect();
+                (*at.iter().min().unwrap(), *at.iter().max().unwrap())
+            })
+            .collect();
+        for w in spans.windows(2) {
+            assert!(w[0].1 < w[1].0, "two targets were sent requests at once");
+        }
+        let mut at: Vec<std::time::Instant> = pages
+            .iter()
+            .flat_map(|(_, seen)| {
+                seen.lock()
+                    .unwrap()
+                    .iter()
+                    .map(|(t, _)| *t)
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        at.sort();
+        // The rate across the run. Not the gap between any two: one request can spend
+        // longer on its connection than the next and arrive closer to it than a step.
+        let every = Duration::from_millis(250);
+        let span = *at.last().unwrap() - at[0];
+        let least = every * (at.len() as u32 - 1) - every / 2;
+        assert!(
+            span >= least,
+            "{} requests in {span:?}, under {least:?}",
+            at.len()
+        );
+    }
+
+    /// A port on 127.0.0.1 that answers no new connection, refused or taken, as a gateway
+    /// that drops connections from outside does, with what keeps it so. On Linux a listener
+    /// that never takes a connection, its queue full, drops the next one's SYN; macOS drops
+    /// it at a socket that is bound and not listening.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    async fn dropping_port() -> (u16, Vec<Box<dyn std::any::Any + Send>>) {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let port = socket.local_addr().unwrap().port();
+        if cfg!(target_os = "macos") {
+            return (port, vec![Box::new(socket)]);
+        }
+        let listener = socket.listen(1).unwrap();
+        let mut held: Vec<Box<dyn std::any::Any + Send>> = vec![Box::new(listener)];
+        for _ in 0..64 {
+            let connect = TcpStream::connect(("127.0.0.1", port));
+            match tokio::time::timeout(Duration::from_millis(300), connect).await {
+                Ok(Ok(s)) => held.push(Box::new(s)),
+                Ok(Err(e)) => panic!("the full listener refused a connection: {e}"),
+                Err(_) => return (port, held),
+            }
+        }
+        panic!("the listener's queue never filled");
+    }
+
+    /// A target that drops connections is skipped once a connection to it has not been
+    /// made within the connect check's two seconds, not after the request's own timeout,
+    /// and the list goes on to the next.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_target_that_drops_connections_is_skipped_at_the_connect_check() {
+        let (dropping, _held) = dropping_port().await;
+        let (live, _) = timed_page("127.0.0.1").await;
+        let dport = daemon().await;
+        let (gone, up) = (
+            format!("http://127.0.0.1:{dropping}/"),
+            format!("http://127.0.0.1:{live}/"),
+        );
+        let started = std::time::Instant::now();
+        let (_, events) = ask_then_run(
+            dport,
+            serde_json::json!({
+                "operation": "fingerprint",
+                "targets": [gone, up],
+                "evasive": false,
+                "timeout_ms": 8000,
+            }),
+        )
+        .await;
+        let took = started.elapsed();
+        let skipped = events
+            .iter()
+            .find(|e| e["data"]["type"] == "unreachable")
+            .unwrap_or_else(|| panic!("nothing was skipped: {events:?}"));
+        assert_eq!(skipped["data"]["target"], gone, "{skipped}");
+        assert_eq!(skipped["data"]["reason"], "timed_out", "{skipped}");
+        let described: Vec<&str> = services(&events)
+            .iter()
+            .map(|s| s["target"].as_str().unwrap())
+            .collect();
+        assert_eq!(described, [up.as_str()], "{events:?}");
+        assert!(
+            took < Duration::from_secs(6),
+            "the list took {took:?}, as long as a request's own timeout"
+        );
+    }
+
+    /// A `cancel` line stops a list where it is: the daemon answers it with a cancelled
+    /// `done`, and the targets after the one it was on are never sent anything.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_list_stops_when_it_is_cancelled() {
+        // Takes each connection and reads it, and never answers.
+        let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sport = silent.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((mut s, _)) = silent.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = tokio::time::timeout(Duration::from_millis(200), s.read(&mut buf)).await;
+                held.push(s);
+            }
+        });
+        let (next, seen) = timed_page("127.0.0.1").await;
+        let dport = daemon().await;
+        let stream = TcpStream::connect(("127.0.0.1", dport)).await.unwrap();
+        let (r, mut w) = stream.into_split();
+        let mut lines = BufReader::new(r).lines();
+        let op = serde_json::json!({
+            "operation": "fingerprint",
+            "targets": [format!("http://127.0.0.1:{sport}/"), format!("http://127.0.0.1:{next}/")],
+            "evasive": false,
+            "timeout_ms": 8000,
+        });
+        w.write_all(format!("{op}\n").as_bytes()).await.unwrap();
+        let ack = next_event(&mut lines).await.expect("an ack");
+        assert_eq!(ack["type"], "ack", "{ack}");
+        assert_eq!(ack["cancellable"], true, "{ack}");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        w.write_all(b"{\"operation\":\"cancel\"}\n").await.unwrap();
+        let ended = tokio::time::timeout(Duration::from_secs(4), async {
+            loop {
+                match next_event(&mut lines).await {
+                    Some(ev) if ev["type"] == "done" => return ev,
+                    Some(_) => continue,
+                    None => panic!("the connection ended without a done"),
+                }
+            }
+        })
+        .await
+        .expect("no done within 4 s of the cancel");
+        assert_eq!(ended["cancelled"], true, "{ended}");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "the next target was sent requests"
+        );
+    }
+
     /// A cap that cannot be kept stops the fingerprint before anything is sent.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_fingerprint_with_a_cap_that_cannot_be_kept_sends_nothing() {
@@ -824,7 +1119,7 @@ mod tests {
         assert_eq!(caps["type"], "capabilities", "{caps}");
         // Which pacing runs, as the engine said it when it started.
         assert_eq!(caps["pacing"], cfx_pacing::load().label().as_str());
-        for want in ["resolve", "block_internal"] {
+        for want in ["resolve", "block_internal", "scope"] {
             assert!(
                 caps["fingerprint"]
                     .as_array()

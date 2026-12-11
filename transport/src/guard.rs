@@ -45,7 +45,7 @@
 //! filter; see [`crate::egress`] for which combinations are refused.
 
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 /// The one refusal message. Generic on purpose: the precise reason is a useful
 /// oracle for mapping an internal network, which is the thing being prevented.
@@ -73,6 +73,23 @@ pub fn is_internal_literal(host: &str) -> bool {
 pub fn is_internal_host(host: &str) -> bool {
     let host = host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase();
     is_internal_literal(&host) || host == "localhost" || host.ends_with(".localhost")
+}
+
+/// Cloud instance metadata. Refused even where private addresses are allowed, because
+/// reaching one through a name is how a scan of a web app turns into credentials for the
+/// account it runs in. A scope file that lists the address itself still reaches it.
+pub fn is_metadata(ip: &IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            *v4 == Ipv4Addr::new(169, 254, 169, 254) || *v4 == Ipv4Addr::new(100, 100, 100, 200)
+        }
+        IpAddr::V6(v6) => {
+            *v6 == Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x254)
+                || v6
+                    .to_ipv4_mapped()
+                    .is_some_and(|m| is_metadata(&IpAddr::V4(m)))
+        }
+    }
 }
 
 /// Resolve `host` and keep only the addresses that are safe to dial.
@@ -147,6 +164,19 @@ mod tests {
             assert!(!e.contains("127.0.0.1"), "error leaked the address: {e}");
             assert!(!e.contains("::1"), "error leaked the address: {e}");
         }
+    }
+
+    #[test]
+    fn metadata_addresses() {
+        for a in [
+            "169.254.169.254",
+            "100.100.100.200",
+            "fd00:ec2::254",
+            "::ffff:169.254.169.254",
+        ] {
+            assert!(is_metadata(&a.parse().unwrap()), "{a}");
+        }
+        assert!(!is_metadata(&"169.254.1.1".parse().unwrap()));
     }
 }
 

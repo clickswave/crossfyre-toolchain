@@ -125,12 +125,32 @@ struct ScanIdArgs {
     scan_id: String,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GetScanArgs {
+    scan_id: String,
+    #[serde(default)]
+    cursor: Option<String>,
+}
+
 pub(crate) async fn get_scan(mcp: &Mcp, args: &Value) -> Result<Done, Refusal> {
-    let a: ScanIdArgs = parse_args(args)?;
+    let a: GetScanArgs = parse_args(args)?;
     scan_id_arg(&a.scan_id)?;
+    let after = match &a.cursor {
+        Some(c) => Some(
+            super::fingerprint::parse_cursor(c)
+                .ok_or_else(|| Refusal::invalid("cursor is not one this server returned"))?,
+        ),
+        None => None,
+    };
     let m = kept::scan(mcp, &a.scan_id)
         .await
         .ok_or_else(|| not_found("scan"))?;
+    if after.is_some() && !super::fingerprint::has_rows(&m) {
+        return Err(Refusal::invalid(
+            "cursor reads on through the rows of a fingerprint, and this scan is not one",
+        ));
+    }
     let mut value = scan_view(&m, mcp.settings.redact);
     // Back off with each poll of the same scan: 5, 10, 20, then 30 s.
     let polls = mcp
@@ -164,6 +184,21 @@ pub(crate) async fn get_scan(mcp: &Mcp, args: &Value) -> Result<Done, Refusal> {
         "Scan {} ({}) is {}: {} of {} done, {} findings.",
         m.id, m.tool, m.status, m.progress.done, m.progress.total, m.counts.findings
     );
+    // A fingerprint's targets, one row each, read on from the cursor.
+    if super::fingerprint::has_rows(&m) {
+        let said = |rows: usize, more: bool| {
+            format!(
+                "{summary} {rows} target row(s) under hosts{}.",
+                if more {
+                    "; pass next_cursor for more"
+                } else {
+                    "; pass next_cursor later for the targets done since"
+                }
+            )
+        };
+        let summary = super::fingerprint::with_rows(mcp, &mut value, &m.id, after, said).await;
+        return Ok(Done { value, summary });
+    }
     Ok(Done { value, summary })
 }
 

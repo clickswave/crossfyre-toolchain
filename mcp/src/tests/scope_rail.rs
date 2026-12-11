@@ -56,7 +56,12 @@ async fn fingerprint_sends_nothing_out_of_scope() {
         .await;
     ok(&r);
     assert_eq!(toolmark.ops().len(), 1);
-    assert_eq!(toolmark.ops()[0]["follow_redirects"], false);
+    // Redirects are toolmark's to follow only inside the scope it is sent.
+    assert_eq!(toolmark.ops()[0]["follow_redirects"], true);
+    assert_eq!(
+        toolmark.ops()[0]["scope"],
+        json!([format!("127.0.0.1:{}", inside.port)])
+    );
     assert!(inside.conns() >= 1, "the positive control sent nothing");
     assert_eq!(outside.conns(), 0);
 }

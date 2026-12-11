@@ -288,6 +288,16 @@ pub(crate) struct Pending {
     cleared: Vec<Cleared>,
 }
 
+impl Pending {
+    /// The destinations that passed, in the order they were asked for.
+    pub(crate) fn cleared(&self) -> &[Cleared] {
+        &self.cleared
+    }
+}
+
+/// How many names a list has looked up at once.
+const LOOKUPS_AT_ONCE: usize = 16;
+
 /// Permission to send to these destinations. Only this module can make one.
 pub(crate) struct Clearance {
     pub cleared: Vec<Cleared>,
@@ -844,6 +854,26 @@ impl Mcp {
     /// Scope, address, intent, limits and audit health, in that order. Nothing is sent
     /// to a target or an engine before this returns `Ok`.
     pub(crate) async fn precheck(&self, req: TrafficRequest<'_>) -> Result<Pending, Refusal> {
+        self.check(req, false).await.map(|(pending, _)| pending)
+    }
+
+    /// [`Mcp::precheck`] for a list of hosts, where a name that does not resolve, or
+    /// resolves only to addresses that may not be dialled, is left out with its refusal
+    /// instead of refusing the rest. A wildcard program's names include some that no
+    /// longer resolve. Every one is still checked against the scope first, and one out of
+    /// it refuses the whole list. The names are looked up several at once.
+    pub(crate) async fn precheck_list(
+        &self,
+        req: TrafficRequest<'_>,
+    ) -> Result<(Pending, Vec<(Dest, Refusal)>), Refusal> {
+        self.check(req, true).await
+    }
+
+    async fn check(
+        &self,
+        req: TrafficRequest<'_>,
+        leave_out: bool,
+    ) -> Result<(Pending, Vec<(Dest, Refusal)>), Refusal> {
         if !self.scope.has_entries() {
             return Err(self.no_scope());
         }
@@ -890,17 +920,39 @@ impl Mcp {
         }
 
         let mut cleared = Vec::new();
-        for d in dests {
-            match guard::resolve_checked(
-                &*self.resolver,
-                &d,
-                &self.scope.scope,
-                self.scope.allow_private,
-            )
-            .await
+        let mut left_out = Vec::new();
+        if leave_out {
+            for (d, found) in dests.iter().cloned().zip(self.look_up(&dests).await) {
+                match found {
+                    Ok(addrs) => cleared.push(Cleared { dest: d, addrs }),
+                    Err(e) => {
+                        let r = self.address_refusal(&d, e, "address");
+                        left_out.push((d, r));
+                    }
+                }
+            }
+            if cleared.is_empty()
+                && let Some((_, first)) = left_out.first()
             {
-                Ok(addrs) => cleared.push(Cleared { dest: d, addrs }),
-                Err(e) => return Err(self.address_refusal(&d, e, "address")),
+                let refused = left_out
+                    .iter()
+                    .flat_map(|(_, r)| r.refused.clone())
+                    .collect();
+                return Err(first.clone().with_refused(refused));
+            }
+        } else {
+            for d in dests {
+                match guard::resolve_checked(
+                    &*self.resolver,
+                    &d,
+                    &self.scope.scope,
+                    self.scope.allow_private,
+                )
+                .await
+                {
+                    Ok(addrs) => cleared.push(Cleared { dest: d, addrs }),
+                    Err(e) => return Err(self.address_refusal(&d, e, "address")),
+                }
             }
         }
 
@@ -924,7 +976,38 @@ impl Mcp {
         if !self.audit.healthy() {
             return Err(audit_down());
         }
-        Ok(Pending { cleared })
+        Ok((Pending { cleared }, left_out))
+    }
+
+    /// The addresses each of `dests` may be dialled at, in their order, looked up
+    /// [`LOOKUPS_AT_ONCE`] at a time.
+    async fn look_up(&self, dests: &[Dest]) -> Vec<Result<Vec<SocketAddr>, AddrRefusal>> {
+        let scope = Arc::new(self.scope.scope.clone());
+        let allow_private = self.scope.allow_private;
+        let mut found: Vec<Option<Result<Vec<SocketAddr>, AddrRefusal>>> = vec![None; dests.len()];
+        let mut asking = tokio::task::JoinSet::new();
+        let mut next = dests.iter().cloned().enumerate();
+        loop {
+            while asking.len() < LOOKUPS_AT_ONCE {
+                let Some((i, d)) = next.next() else { break };
+                let (resolver, scope) = (Arc::clone(&self.resolver), Arc::clone(&scope));
+                asking.spawn(async move {
+                    let r = guard::resolve_checked(&*resolver, &d, &scope, allow_private).await;
+                    (i, r)
+                });
+            }
+            match asking.join_next().await {
+                Some(Ok((i, r))) => found[i] = Some(r),
+                Some(Err(_)) => {}
+                None => break,
+            }
+        }
+        found
+            .into_iter()
+            .map(|r| {
+                r.unwrap_or_else(|| Err(AddrRefusal::Unresolvable("the lookup failed".into())))
+            })
+            .collect()
     }
 
     /// The person's confirmation, after every other check has passed so nobody is
