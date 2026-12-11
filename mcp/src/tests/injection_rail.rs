@@ -213,3 +213,58 @@ async fn a_page_of_the_largest_findings_fits_and_pages_on() {
     }
     assert_eq!(seen.len(), 50, "every finding was reached by paging");
 }
+
+/// A version that matches many CVEs gives the count, with the leads most likely to
+/// matter first, instead of every one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_long_list_of_leads_comes_back_as_a_count_and_the_likeliest() {
+    let target = listener(Reply::ok("x")).await;
+    let mut events = toolmark_events("t", "Apache/2.4.58 (Ubuntu)");
+    events.retain(|e| e["data"]["type"] != "vulnerability");
+    for i in 0..30u32 {
+        events.push(json!({"type": "finding", "data": {
+            "type": "vulnerability", "source": "toolmark-cve", "severity": "MEDIUM",
+            "name": format!("apache 2.4.58: CVE-2024-{i:05}"), "cve": format!("CVE-2024-{i:05}"),
+            "cvss": 5.0, "product": "http_server", "version": "2.4.58",
+            "confidence": "version-inferred",
+            // One known exploited, the rest ranked by EPSS, every one on Ubuntu's build.
+            "kev": i == 3, "epss": f64::from(i) / 100.0, "possible": false, "backport": true,
+            "cve_data": "nvd", "reference": "", "description": ""}}));
+    }
+    let toolmark = stub_engine(StubOpts {
+        events,
+        ..Default::default()
+    })
+    .await;
+    let t = scope(&[format!("127.0.0.1:{}", target.port)], "")
+        .toolmark(toolmark.port)
+        .build();
+    let r = t
+        .call(
+            &FakePeer::new(Elicit::None),
+            "fingerprint",
+            json!({"url": format!("http://127.0.0.1:{}/", target.port)}),
+        )
+        .await;
+    let v = ok(&r);
+    assert_eq!(v["cve_leads_total"], 30);
+    assert_eq!(v["cve_leads_backport"], 30);
+    let shown: Vec<&str> = v["cve_leads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|l| l["cve"].as_str())
+        .collect();
+    assert_eq!(shown.len(), 10);
+    assert_eq!(shown[0], "CVE-2024-00003", "known exploited first");
+    assert_eq!(
+        shown[1..4],
+        ["CVE-2024-00029", "CVE-2024-00028", "CVE-2024-00027"]
+    );
+    assert!(r.text.contains("30 CVE leads"), "{}", r.text);
+    assert!(
+        r.text.contains("30 of them on a distribution's build"),
+        "{}",
+        r.text
+    );
+}

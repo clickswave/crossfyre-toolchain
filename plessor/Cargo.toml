@@ -1,6 +1,6 @@
 [package]
 name = "plessor"
-version = "0.0.39"
+version = "0.0.41"
 edition = "2024"
 license.workspace = true
 publish.workspace = true
@@ -81,9 +81,12 @@ default = ["daemon"]
 # line, with what only they use. The binary needs it. A crate that links this library for
 # its sender and nothing else, as the Workbench does, turns the default features off and
 # gets none of them, and no database.
-daemon = ["dep:dguard", "dep:cfx_finding", "dep:cfx_pack", "dep:cfx_cve", "dep:cfx_tui", "dep:clap", "dep:clap_complete", "dep:clap_mangen",
+daemon = ["oast-client", "dep:dguard", "dep:cfx_finding", "dep:cfx_pack", "dep:cfx_cve", "dep:cfx_tui", "dep:clap", "dep:clap_complete", "dep:clap_mangen",
           "dep:serde", "dep:serde_json", "dep:serde_yaml", "dep:rsa", "dep:aes-gcm", "dep:sha2", "dep:rand",
           "dep:base64", "dep:regex", "dep:cfx_db", "dep:sqlx"]
+# The OAST client alone: register a correlation, hand out callback hosts, and poll and
+# open what was sealed to its key. crossfyre mcp links it for its oast tools.
+oast-client = ["dep:rsa", "dep:aes-gcm", "dep:sha2", "dep:rand", "dep:base64", "dep:serde_json"]
 # The outward scan client and the raw sender's TLS on wreq and BoringSSL, for a real
 # browser's TLS and HTTP/2 fingerprint. Every published build turns it on; it needs
 # cmake and clang. Off by default, so a workspace build links no BoringSSL beside the

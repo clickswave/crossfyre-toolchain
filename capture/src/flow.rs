@@ -18,6 +18,7 @@ use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, HOST, SERVER};
 use hyper::service::service_fn;
+use hyper::upgrade::OnUpgrade;
 use hyper::{Request, Response};
 use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -348,13 +349,24 @@ where
         cfg,
         served,
     } = ctx;
+    // The relay a protocol upgrade on this connection started, if one did. After a 101
+    // the connection carries no further requests, so there is at most one.
+    let relay: RelaySlot = Arc::default();
+    let relay_in_svc = relay.clone();
     let svc = service_fn(move |req: Request<Incoming>| {
         let egress = egress.clone();
         let tx = tx.clone();
         let host = host.clone();
         let cfg = cfg.clone();
+        let relay = relay_in_svc.clone();
         served.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        async move { handle_request(req, scheme, host, target_port, egress, tx, cfg).await }
+        async move {
+            let mut resp = handle_request(req, scheme, host, target_port, egress, tx, cfg).await?;
+            if let Some(RelayTask(task)) = resp.extensions_mut().remove::<RelayTask>() {
+                *relay.lock().unwrap() = task.lock().unwrap().take();
+            }
+            Ok::<_, std::convert::Infallible>(resp)
+        }
     });
     hyper::server::conn::http1::Builder::new()
         // A proxy that normalises header names cannot be used to find the bugs that live
@@ -366,9 +378,32 @@ where
         // reads.
         .preserve_header_case(true)
         .serve_connection(TokioIo::new(io), svc)
+        // Without this hyper keeps the connection after a 101 to itself and closes it, so
+        // the socket a WebSocket handshake opened could never be handed to the relay.
+        .with_upgrades()
         .await?;
+    // A flow lasts as long as its client's connection, and after an upgrade that is the
+    // relay rather than the HTTP that came before it. Returning at the handshake would
+    // report a WebSocket that is still open as a flow that has closed.
+    let task = relay.lock().unwrap().take();
+    if let Some(task) = task {
+        let _ = task.await;
+    }
     Ok(())
 }
+
+/// Where a connection keeps the relay its upgrade started, so it can wait for it.
+type RelaySlot = Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>;
+
+/// The relay an upgrade started, carried out of `forward` on its 101.
+///
+/// A response extension rather than another argument through `handle_request`, because
+/// only the connection that served the request cares, and the plaintext proxy path has a
+/// connection of its own: there, hyper drops the extension with the response and the
+/// relay runs detached for as long as its sockets do. Shared because an extension has to
+/// be `Clone` and a task handle is not.
+#[derive(Clone)]
+struct RelayTask(RelaySlot);
 
 /// An `AsyncRead`/`AsyncWrite` that replays a captured prefix (the peeked bytes) before delegating to
 /// the inner stream, so peeking the first byte does not consume it.
@@ -584,7 +619,7 @@ async fn handle_request(
 }
 
 async fn forward(
-    req: Request<Incoming>,
+    mut req: Request<Incoming>,
     scheme: &'static str,
     target_host: &str,
     target_port: u16,
@@ -610,6 +645,16 @@ async fn forward(
         .and_then(|v| v.to_str().ok())
         .unwrap_or(target_host)
         .to_string();
+
+    // The client's half of a protocol upgrade, taken before the request is consumed.
+    // hyper attaches it to a request that asked for one, and it resolves to the client's
+    // connection once our 101 has been written. Removed rather than read, so the clone
+    // of these extensions that goes upstream below does not carry it to the other leg.
+    let client_upgrade = if asks_for_upgrade(&headers) {
+        req.extensions_mut().remove::<OnUpgrade>()
+    } else {
+        None
+    };
 
     // Buffer the request body so we can read its field names AND replay it upstream,
     // up to a limit: the app sending it is whatever the operator opened.
@@ -720,7 +765,13 @@ async fn forward(
     let tcp = egress.connect(target_host, target_port).await?;
     log::debug!("dialed {target_host}:{target_port}");
     let started = std::time::Instant::now();
-    let (status, tech, resp_headers, upstream_body) = if scheme == "https" {
+    let Upstream {
+        status,
+        tech,
+        headers: resp_headers,
+        body: upstream_body,
+        upgrade: origin_upgrade,
+    } = if scheme == "https" {
         let server_name = rustls::pki_types::ServerName::try_from(sni_host.to_string())?;
         // The project's own certificate when it has one, which is the only way to reach a
         // target that asks for mutual TLS. Both of its connectors were built when it was
@@ -777,39 +828,47 @@ async fn forward(
         .unwrap_or_else(|| host_hdr.clone());
     let sent_full_url = format!("{scheme}://{sent_host}{sent_path}");
 
-    // An upgrade the connection cannot carry.
+    // A protocol upgrade, which in practice is a WebSocket.
     //
-    // A WebSocket handshake is an ordinary GET with `Upgrade: websocket`, and every
-    // request header is forwarded verbatim, so an origin that speaks WebSockets answers
-    // 101 and means it. This connection is served without hyper's upgrade support, so
-    // nothing would ever be relayed: passing the 101 back opens a socket in the
-    // application whose first frame goes nowhere, and it hangs.
+    // The handshake is an ordinary GET with `Upgrade: websocket`, and every request header
+    // is forwarded verbatim, so an origin that speaks WebSockets answers 101 and means it.
+    // What follows is no longer HTTP. hyper hands over the connection on each side once
+    // the 101 has crossed it, and the two are joined byte for byte.
     //
-    // The record was the worse half. An exchange stored with status 101 reads like a
-    // successful handshake, so the one place an operator would look to find out why their
-    // socket is dead said the opposite of what happened.
+    // Both halves or neither. The client's exists only when its request asked for the
+    // upgrade, the origin's whenever it answered 101, and an origin that switches on a
+    // request that did not ask leaves nothing to join it to. Passing that 101 back opens a
+    // socket in the application whose first frame goes nowhere, and a record saying 101
+    // reads as a working handshake, so that case is refused with a 501 of our own and
+    // recorded as one. A WebSocket that fails at once sends somebody to read the message;
+    // one that hangs sends them to debug the target.
     //
-    // Refusing is worse product and better behaviour. A WebSocket that fails at once
-    // sends somebody to read this message; one that hangs sends them to debug the target.
-    // When upgrades are carried for real this branch goes away, and the exchange it
-    // records is the row that will say when that happened.
+    // The handshake is recorded when it happens, with the origin's headers. The frames
+    // after it are carried and not recorded; that is future work.
     if status == 101 {
-        let body = format!(
-            "crossfyre did not carry this upgrade.\n\nThe target accepted a protocol \
-             upgrade ({}), and this capture session does not relay the connection that \
-             follows one yet. Passing the acceptance back would open a socket that never \
-             carries anything, which fails later and somewhere else.\n\nThe request and \
-             the target's response headers are recorded. The frames after them are not.\n",
-            resp_headers
-                .iter()
-                .find(|[k, _]| k.eq_ignore_ascii_case("upgrade"))
-                .map(|[_, v]| v.as_str())
-                .unwrap_or("unnamed protocol"),
-        );
+        let protocol = resp_headers
+            .iter()
+            .find(|[k, _]| k.eq_ignore_ascii_case("upgrade"))
+            .map(|[_, v]| v.clone())
+            .unwrap_or_else(|| "unnamed protocol".into());
+        let relay = client_upgrade.zip(origin_upgrade);
+        let refusal = relay.is_none().then(|| {
+            format!(
+                "crossfyre did not carry this upgrade.\n\nThe target accepted a protocol \
+                 upgrade ({protocol}) on a request that did not ask for one in a form this \
+                 proxy can hand over: an HTTP/1.1 request with an Upgrade header and \
+                 `Connection: upgrade`. With no client connection to join it to, passing \
+                 the acceptance back would open a socket that never carries anything, \
+                 which fails later and somewhere else.\n\nThe request and the target's \
+                 response headers are recorded.\n"
+            )
+        });
+        let recorded = if relay.is_some() { 101 } else { 501 };
+        let resp_body = refusal.clone().map(String::into_bytes).unwrap_or_default();
         let mut ev = TraceEvent {
             method: sent_method.clone(),
             url: redact_url(&sent_full_url),
-            status: Some(501),
+            status: Some(recorded),
             tech,
             authed,
             content_type,
@@ -829,10 +888,10 @@ async fn forward(
                     .map(|(k, v)| [k.clone(), v.clone()])
                     .collect(),
                 req_body: sent_body.clone(),
-                // The target's own headers, kept, because what it offered is evidence
-                // even though the tunnel was refused.
+                // The target's own headers, kept either way, because what it offered is
+                // evidence even when the connection after it was refused.
                 resp_headers: resp_headers.clone(),
-                resp_body: body.clone().into_bytes(),
+                resp_body: resp_body.clone(),
                 duration_ms: Some(duration_ms),
             });
         }
@@ -843,24 +902,56 @@ async fn forward(
                 url: sent_full_url,
                 host: sent_host,
                 req_headers: sent_headers,
-                status: 501,
+                status: recorded,
                 duration_ms,
                 resp_headers: resp_headers
                     .iter()
                     .map(|[k, v]| (k.clone(), v.clone()))
                     .collect(),
                 req_body: sent_body,
-                resp_body: body.clone().into_bytes(),
+                resp_body,
                 resp_len: None,
             };
             sink.record(raw);
         }
         let _ = tx.send(ev);
-        return Ok(Response::builder()
-            .status(501)
-            .header(CONTENT_TYPE, "text/plain")
-            .header("x-crossfyre-proxy-error", "upgrade not carried")
-            .body(fixed_body(body))?);
+
+        let Some((client_upgrade, origin_upgrade)) = relay else {
+            return Ok(Response::builder()
+                .status(501)
+                .header(CONTENT_TYPE, "text/plain")
+                .header("x-crossfyre-proxy-error", "upgrade not carried")
+                .body(fixed_body(refusal.unwrap_or_default()))?);
+        };
+
+        // The origin's 101 as it was sent, hop-by-hop headers included where they are the
+        // handshake. `Upgrade` and `Connection` are what a 101 is made of, and a client
+        // checks them along with `Sec-WebSocket-Accept` before it believes the socket is
+        // open. They describe the connection being switched, which here is the client's
+        // own, so they are true of it.
+        let mut reply = Response::builder().status(101);
+        if let Some(out) = reply.headers_mut() {
+            for [k, v] in &resp_headers {
+                let handshake =
+                    k.eq_ignore_ascii_case("upgrade") || k.eq_ignore_ascii_case("connection");
+                if is_hop_header(k) && !handshake {
+                    continue;
+                }
+                if let (Ok(name), Ok(val)) = (
+                    hyper::header::HeaderName::from_bytes(k.as_bytes()),
+                    hyper::header::HeaderValue::from_str(v),
+                ) {
+                    out.append(name, val);
+                }
+            }
+        }
+        let peer = format!("{target_host}:{target_port}");
+        let task = tokio::spawn(relay_upgraded(client_upgrade, origin_upgrade, peer));
+        let mut reply = reply.body(fixed_body(Bytes::new()))?;
+        reply
+            .extensions_mut()
+            .insert(RelayTask(Arc::new(std::sync::Mutex::new(Some(task)))));
+        return Ok(reply);
     }
 
     // What goes back to the client.
@@ -932,6 +1023,42 @@ async fn forward(
         )
         .boxed_unsync(),
     )?)
+}
+
+/// Whether a request asks to switch protocols: an `Upgrade` header, with `upgrade` among
+/// the `Connection` tokens. Both, because `Upgrade` only means something when `Connection`
+/// names it, and a request that sends one without the other is not asking.
+fn asks_for_upgrade(headers: &hyper::HeaderMap) -> bool {
+    headers.contains_key(hyper::header::UPGRADE)
+        && headers
+            .get_all(hyper::header::CONNECTION)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|v| v.split(','))
+            .any(|t| t.trim().eq_ignore_ascii_case("upgrade"))
+}
+
+/// Join an upgraded client connection to the upgraded origin one, until either end closes.
+///
+/// Each side resolves once its 101 has crossed it: the origin's as soon as it was read,
+/// the client's once ours has been written. Whatever either peer sent straight after the
+/// handshake is already inside its connection, so the first frame is not lost by arriving
+/// early.
+async fn relay_upgraded(client: OnUpgrade, origin: OnUpgrade, peer: String) {
+    let (client, origin) = match tokio::try_join!(client, origin) {
+        Ok(both) => both,
+        Err(e) => {
+            log::debug!("upgrade to {peer} was not completed: {e}");
+            return;
+        }
+    };
+    let (mut client, mut origin) = (TokioIo::new(client), TokioIo::new(origin));
+    match tokio::io::copy_bidirectional(&mut client, &mut origin).await {
+        Ok((up, down)) => {
+            log::debug!("upgraded connection to {peer} ended: {up} bytes sent, {down} received")
+        }
+        Err(e) => log::debug!("upgraded connection to {peer} ended: {e}"),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1246,12 +1373,21 @@ fn sni_name(host: &str) -> &str {
     }
 }
 
-/// HTTP/1 client handshake over an already-connected (optionally TLS) stream: send `req`, return
-/// (status, Server banner, response headers as [name,value] pairs, response body bytes).
-async fn send_upstream<S>(
-    stream: S,
-    req: Request<Full<Bytes>>,
-) -> Result<(i64, Option<String>, Vec<[String; 2]>, Incoming), BoxErr>
+/// What the origin answered, as far as the response head.
+struct Upstream {
+    status: i64,
+    /// The `Server` banner.
+    tech: Option<String>,
+    /// Response headers as [name, value] pairs, in the order received.
+    headers: Vec<[String; 2]>,
+    body: Incoming,
+    /// The origin's connection after a 101, once hyper has finished with it.
+    upgrade: Option<OnUpgrade>,
+}
+
+/// HTTP/1 client handshake over an already-connected (optionally TLS) stream: send `req`
+/// and return the response head and body.
+async fn send_upstream<S>(stream: S, req: Request<Full<Bytes>>) -> Result<Upstream, BoxErr>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -1260,21 +1396,34 @@ where
         .handshake(TokioIo::new(stream))
         .await?;
     tokio::spawn(async move {
-        let _ = conn.await;
+        // With upgrades, so a 101 hands the connection over rather than closing it. For
+        // every other response this behaves exactly as the plain connection did.
+        let _ = conn.with_upgrades().await;
     });
-    let resp = sender.send_request(req).await?;
+    let mut resp = sender.send_request(req).await?;
     let status = resp.status().as_u16() as i64;
     let tech = resp
         .headers()
         .get(SERVER)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
-    let resp_headers: Vec<[String; 2]> = resp
+    let headers: Vec<[String; 2]> = resp
         .headers()
         .iter()
         .map(|(k, v)| [k.to_string(), v.to_str().unwrap_or("").to_string()])
         .collect();
-    Ok((status, tech, resp_headers, resp.into_body()))
+    let upgrade = if status == 101 {
+        resp.extensions_mut().remove::<OnUpgrade>()
+    } else {
+        None
+    };
+    Ok(Upstream {
+        status,
+        tech,
+        headers,
+        body: resp.into_body(),
+        upgrade,
+    })
 }
 
 #[cfg(test)]

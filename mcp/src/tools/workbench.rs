@@ -1583,6 +1583,7 @@ async fn get_scope(
         "mcp_scope": {
             "sha256": mcp.scope.sha256,
             "entries": mcp.scope.entries,
+            "exclude": mcp.scope.exclude,
         },
         "rule": rule(s.restricted, s.entries.len()),
         "checks": checks,

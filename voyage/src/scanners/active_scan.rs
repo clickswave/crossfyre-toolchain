@@ -171,7 +171,60 @@ mod tests {
                 .map(|s| cfx_scope::parse(&s.iter().map(|e| e.to_string()).collect::<Vec<_>>()).0),
             follow_redirects,
             egress: transport::Egress::Direct,
+            rate_cap: None,
         }
+    }
+
+    /// Probes of a host a rate cap holds start no closer than the cap allows, however
+    /// many workers probe it at once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn probes_of_a_capped_host_keep_to_the_cap() {
+        let l = tokio::net::TcpListener::bind("127.0.0.16:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let at = std::sync::Arc::clone(&seen);
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                let at = std::sync::Arc::clone(&at);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let said = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                    at.lock().unwrap().push((std::time::Instant::now(), said));
+                    let _ = s
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        )
+                        .await;
+                });
+            }
+        });
+        let cap = transport::limit::Cap::new(5, 1, &["127.0.0.16".to_string()])
+            .and_then(|c| c.with_headers(vec![("X-Research".into(), "r-1".into())]))
+            .unwrap();
+        let _held = transport::limit::hold(cap);
+        let config = std::sync::Arc::new(config(port, None, true));
+        let mut probes = tokio::task::JoinSet::new();
+        for _ in 0..6 {
+            let config = std::sync::Arc::clone(&config);
+            probes.spawn(async move { probed(&config, "127.0.0.16").await.found });
+        }
+        while let Some(found) = probes.join_next().await {
+            assert!(found.unwrap());
+        }
+        let kept = seen.lock().unwrap().clone();
+        assert!(
+            kept.iter().all(|(_, s)| s.contains("x-research: r-1")),
+            "{kept:?}"
+        );
+        let mut at: Vec<std::time::Instant> = kept.iter().map(|(t, _)| *t).collect();
+        assert_eq!(at.len(), 6);
+        at.sort();
+        let closest = at.windows(2).map(|w| w[1] - w[0]).min().unwrap();
+        assert!(
+            closest >= std::time::Duration::from_millis(160),
+            "{closest:?} apart"
+        );
     }
 
     async fn probed(config: &EnumConfig, name: &str) -> ActiveScanResult {

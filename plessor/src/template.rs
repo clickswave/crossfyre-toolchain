@@ -643,7 +643,8 @@ async fn fetch(client: &Client, method: &str, v: &ReqVariant) -> Option<Resp> {
         if let Some(b) = &v.body {
             rb = rb.body(b.clone());
         }
-        match rb.send().await {
+        let cap = transport::limit::admit_url(&v.url).await;
+        match transport::limit::carry(rb, &cap).send().await {
             Ok(r) => {
                 let status = r.status().as_u16();
                 if (status == 429 || status == 503) && attempt < 5 {

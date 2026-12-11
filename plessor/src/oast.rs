@@ -12,7 +12,7 @@
 use aes_gcm::aead::Aead;
 use aes_gcm::{Aes256Gcm, Key, KeyInit, Nonce};
 use base64::Engine as _;
-use rsa::pkcs1::EncodeRsaPublicKey;
+use rsa::pkcs1::{DecodeRsaPrivateKey, EncodeRsaPrivateKey, EncodeRsaPublicKey};
 use rsa::{Oaep, RsaPrivateKey, RsaPublicKey};
 use serde_json::{Value, json};
 use sha2::Sha256;
@@ -55,6 +55,32 @@ pub struct OastReg {
     secret: String,
 }
 
+impl OastReg {
+    /// A fresh correlation id and secret, not yet registered.
+    pub fn fresh() -> OastReg {
+        OastReg {
+            corr_id: rand_alnum(CORR_LEN),
+            secret: rand_alnum(32),
+        }
+    }
+
+    /// A correlation kept from before, to register again or poll.
+    pub fn from_parts(corr_id: &str, secret: &str) -> OastReg {
+        OastReg {
+            corr_id: corr_id.to_string(),
+            secret: secret.to_string(),
+        }
+    }
+
+    pub fn corr_id(&self) -> &str {
+        &self.corr_id
+    }
+
+    pub fn secret(&self) -> &str {
+        &self.secret
+    }
+}
+
 impl OastClient {
     /// Build a client (generating a fresh keypair) if OAST is configured.
     pub fn from_env() -> Option<OastClient> {
@@ -84,8 +110,32 @@ impl OastClient {
         }
         let mut rng = rand::thread_rng();
         let priv_key = RsaPrivateKey::new(&mut rng, 2048).ok()?;
-        let pub_key = RsaPublicKey::from(&priv_key);
-        let der = pub_key.to_pkcs1_der().ok()?;
+        Self::with_priv_key(domains, api_base, priv_key)
+    }
+
+    /// A client holding a key kept from before, as [`OastClient::key_b64`] gave it, so
+    /// correlations registered before a restart can still be polled and kept alive.
+    pub fn with_key(domains: Vec<String>, api_url: &str, key_b64: &str) -> Option<OastClient> {
+        let der = b64d(key_b64)?;
+        let priv_key = RsaPrivateKey::from_pkcs1_der(&der).ok()?;
+        let domains: Vec<String> = domains
+            .iter()
+            .map(|d| d.trim().trim_matches('.').to_ascii_lowercase())
+            .filter(|d| !d.is_empty())
+            .collect();
+        let api_base = api_url.trim().trim_end_matches('/');
+        if domains.is_empty() || api_base.is_empty() {
+            return None;
+        }
+        Self::with_priv_key(domains, api_base, priv_key)
+    }
+
+    fn with_priv_key(
+        domains: Vec<String>,
+        api_base: &str,
+        priv_key: RsaPrivateKey,
+    ) -> Option<OastClient> {
+        let der = RsaPublicKey::from(&priv_key).to_pkcs1_der().ok()?;
         Some(OastClient {
             domains,
             api_base: api_base.to_string(),
@@ -94,23 +144,36 @@ impl OastClient {
         })
     }
 
+    /// The private key, PKCS#1 DER in base64, for whoever keeps the client across
+    /// restarts. It opens every interaction sealed to this client: keep it as a secret.
+    pub fn key_b64(&self) -> Option<String> {
+        let der = self.priv_key.to_pkcs1_der().ok()?;
+        Some(b64(der.as_bytes()))
+    }
+
     /// Register a fresh correlation for one template. None if registration fails.
     pub async fn register(&self, http: &Client) -> Option<OastReg> {
-        let corr_id = rand_alnum(crate::oast::CORR_LEN);
-        let secret = rand_alnum(32);
-        let resp = http
+        let reg = OastReg::fresh();
+        self.register_as(http, &reg).await.then_some(reg)
+    }
+
+    /// Register `reg` with this client's key, or register it again to keep it alive: the
+    /// server keeps a registration for an hour, and refreshes one whose secret matches.
+    pub async fn register_as(&self, http: &Client, reg: &OastReg) -> bool {
+        let Ok(resp) = http
             .post(format!("{}/register", self.api_base))
-            .json(&json!({ "corr_id": corr_id, "pubkey": self.pubkey_b64, "secret": secret }))
+            .json(
+                &json!({ "corr_id": reg.corr_id, "pubkey": self.pubkey_b64, "secret": reg.secret }),
+            )
             .timeout(Duration::from_secs(10))
             .send()
             .await
-            .ok()?;
-        let body: Value = resp.json().await.ok()?;
-        if body["ok"].as_bool().unwrap_or(false) {
-            Some(OastReg { corr_id, secret })
-        } else {
-            None
-        }
+        else {
+            return false;
+        };
+        resp.json::<Value>()
+            .await
+            .is_ok_and(|body| body["ok"].as_bool().unwrap_or(false))
     }
 
     /// The callback host for a correlation, plus the marker that identifies THIS
@@ -139,31 +202,44 @@ impl OastClient {
     /// count, which is what makes a callback proof: nobody else can produce one
     /// sealed to this scan's key.
     pub async fn poll_hosts(&self, http: &Client, reg: &OastReg) -> Vec<String> {
-        let mut out = Vec::new();
-        let Ok(resp) = http
+        self.poll(http, reg)
+            .await
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|v| v["full_host"].as_str())
+            .map(str::to_ascii_lowercase)
+            .collect()
+    }
+
+    /// Poll once and return every interaction that opened with this client's key, as the
+    /// server sealed it: `protocol`, `full_host`, `remote_addr`, `at_unix`, `detail` and
+    /// `raw`. The server hands each interaction over once. `None` when the poll itself
+    /// failed, which is not the same as nothing having called back.
+    pub async fn poll(&self, http: &Client, reg: &OastReg) -> Option<Vec<Value>> {
+        let resp = http
             .post(format!("{}/poll", self.api_base))
             .json(&json!({ "corr_id": reg.corr_id, "secret": reg.secret }))
             .timeout(Duration::from_secs(10))
             .send()
             .await
-        else {
-            return out;
-        };
-        let Ok(body) = resp.json::<Value>().await else {
-            return out;
-        };
-        if let Some(items) = body["interactions"].as_array() {
-            for it in items {
-                if let Some(enc) = it["enc"].as_str()
-                    && let Some(plain) = self.decrypt(enc)
-                    && let Ok(v) = serde_json::from_slice::<Value>(&plain)
-                    && let Some(h) = v["full_host"].as_str()
-                {
-                    out.push(h.to_ascii_lowercase());
-                }
-            }
+            .ok()?;
+        let body = resp.json::<Value>().await.ok()?;
+        if !body["ok"].as_bool().unwrap_or(false) {
+            return None;
         }
-        out
+        Some(
+            body["interactions"]
+                .as_array()
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|it| it["enc"].as_str())
+                        .filter_map(|enc| self.decrypt(enc))
+                        .filter_map(|plain| serde_json::from_slice::<Value>(&plain).ok())
+                        .collect()
+                })
+                .unwrap_or_default(),
+        )
     }
 
     /// Decrypt a sealed interaction blob {k,n,c} with our private key.

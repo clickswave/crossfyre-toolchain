@@ -219,7 +219,7 @@ async fn handle_connection(
                     &mut writer,
                     &serde_json::json!({
                         "type": "capabilities",
-                        "fingerprint": ["resolve", "block_internal"],
+                        "fingerprint": ["resolve", "block_internal", "rate_cap"],
                         // The version of the egress wrapper this daemon reads.
                         "egress": transport::WIRE_VERSION,
                         // Which pacing this daemon runs: `module <version>`, or `baseline (<why>)`.
@@ -246,6 +246,11 @@ async fn handle_connection(
     Ok(())
 }
 
+/// The `rate_cap` a request names, as every engine reads one.
+fn rate_cap(params: &Value) -> Result<Option<transport::limit::Cap>, String> {
+    transport::limit::Cap::from_request(params.get("rate_cap"))
+}
+
 async fn handle_fingerprint(
     params: Value,
     egress: transport::Egress,
@@ -268,10 +273,24 @@ async fn handle_fingerprint(
         }
     };
 
+    // Hard limits per host, `{"per_second": n, "parallel": n, "hosts": [entry]}`, held
+    // over every request the fingerprint sends, follow-up paths and favicon included.
+    let held = match rate_cap(&params) {
+        Ok(cap) => cap.map(transport::limit::hold),
+        Err(message) => {
+            write_line(
+                writer,
+                &serde_json::json!({"type": "error", "message": message}),
+            )
+            .await?;
+            return Ok(());
+        }
+    };
     let scan = db.start("fingerprint", &fp.target, &params).await;
     let observer = std::sync::Arc::new(db.observer(scan.as_ref(), &params));
     let (tx, rx) = mpsc::unbounded_channel::<Value>();
     let op = dguard::spawn_busy(async move {
+        let _held = held;
         fingerprint::run(fp, tx, observer, known).await;
     });
     forward(op, rx, writer, db, scan).await
@@ -570,6 +589,102 @@ mod tests {
             }
         });
         (port, seen)
+    }
+
+    /// A page on `ip` that names itself as nginx, and when each request to it arrived.
+    async fn timed_page(
+        ip: &str,
+    ) -> (
+        u16,
+        Arc<std::sync::Mutex<Vec<(std::time::Instant, String)>>>,
+    ) {
+        let listener = TcpListener::bind((ip, 0)).await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let kept = Arc::clone(&seen);
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let kept = Arc::clone(&kept);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 16384];
+                    while let Ok(n) = sock.read(&mut buf).await {
+                        if n == 0 {
+                            return;
+                        }
+                        let said = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                        kept.lock().unwrap().push((std::time::Instant::now(), said));
+                        let body = b"<html><head><title>x</title></head><body>ok</body></html>";
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nServer: nginx/1.24.0\r\n\
+                             Content-Type: text/html\r\nContent-Length: {}\r\n\r\n",
+                            body.len()
+                        );
+                        if sock.write_all(head.as_bytes()).await.is_err()
+                            || sock.write_all(body).await.is_err()
+                        {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        (port, seen)
+    }
+
+    /// Every request a fingerprint sends, the landing page, the paths it asks after and
+    /// the favicon, keeps to a rate cap, and one place at a time is enough for it to end.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_fingerprint_keeps_to_its_rate_cap() {
+        let (tport, seen) = timed_page("127.0.0.17").await;
+        let dport = daemon().await;
+        let (caps, events) = ask_then_run(
+            dport,
+            serde_json::json!({
+                "operation": "fingerprint",
+                "target": format!("http://127.0.0.17:{tport}/"),
+                "evasive": false,
+                "rate_cap": {"per_second": 4, "parallel": 1, "hosts": ["127.0.0.17"],
+                             "headers": {"X-Research": "r-1"}},
+            }),
+        )
+        .await;
+        assert!(
+            caps["fingerprint"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|o| o == "rate_cap"),
+            "{caps}"
+        );
+        assert_eq!(events.last().unwrap()["type"], "done", "{events:?}");
+        let kept = seen.lock().unwrap().clone();
+        assert!(
+            kept.iter().all(|(_, s)| s.contains("x-research: r-1")),
+            "{kept:?}"
+        );
+        let mut at: Vec<std::time::Instant> = kept.iter().map(|(t, _)| *t).collect();
+        assert!(at.len() >= 2, "only {} requests", at.len());
+        at.sort();
+        let closest = at.windows(2).map(|w| w[1] - w[0]).min().unwrap();
+        assert!(closest >= Duration::from_millis(200), "{closest:?} apart");
+    }
+
+    /// A cap that cannot be kept stops the fingerprint before anything is sent.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_fingerprint_with_a_cap_that_cannot_be_kept_sends_nothing() {
+        let (tport, seen) = timed_page("127.0.0.18").await;
+        let dport = daemon().await;
+        let (_, events) = ask_then_run(
+            dport,
+            serde_json::json!({
+                "operation": "fingerprint",
+                "target": format!("http://127.0.0.18:{tport}/"),
+                "rate_cap": {"per_second": 4, "parallel": 1},
+            }),
+        )
+        .await;
+        assert_eq!(events[0]["type"], "error", "{events:?}");
+        assert!(seen.lock().unwrap().is_empty());
     }
 
     /// A fingerprint of a target with a secret in its query, sent with a credential

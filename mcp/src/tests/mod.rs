@@ -13,6 +13,7 @@ mod cloud_read_rail;
 mod confirm_rail;
 mod engine_rail;
 mod engines_rail;
+mod exclude_rail;
 mod fake_cloud;
 #[cfg(unix)]
 pub(crate) mod fake_wb;
@@ -20,6 +21,8 @@ mod http_rail;
 mod injection_rail;
 mod kept_paging;
 mod limits_rail;
+mod oast_rail;
+mod rate_cap_rail;
 mod redirect_rail;
 mod scope_rail;
 pub(crate) mod support;

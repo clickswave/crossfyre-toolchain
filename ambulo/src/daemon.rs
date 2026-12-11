@@ -97,6 +97,12 @@ struct ScanParams {
     /// Adaptive resilience: retry policy follows the live health signal.
     #[serde(default)]
     adaptive_resilience: bool,
+    /// Hard limits per host, and the headers every request carries, as
+    /// [`transport::limit::Cap::from_request`] reads them. They hold every request of the
+    /// scan to the hosts the entries admit, calibration and retries included, whatever
+    /// `tasks`, `delay` and the adaptive settings say.
+    #[serde(default)]
+    rate_cap: Option<Value>,
     /// Controller posture: stealth | balanced | throughput.
     #[serde(default = "default_posture")]
     posture: String,
@@ -401,7 +407,7 @@ async fn handle_connection(
                 &mut writer,
                 &serde_json::json!({
                     "type": "capabilities",
-                    "scan": ["resolve", "block_internal", "follow_redirects"],
+                    "scan": ["resolve", "block_internal", "follow_redirects", "rate_cap"],
                     // The version of the egress wrapper this daemon reads.
                     "egress": transport::WIRE_VERSION,
                     // Which pacing this daemon runs: `module <version>`, or `baseline (<why>)`.
@@ -959,7 +965,9 @@ async fn prepare_scan(
         }
     }
 
-    let config = build_args(params, endpoint, http_method);
+    let mut config = build_args(params, endpoint, http_method);
+    // Before anything is queued or sent, so a cap that cannot be kept stops the scan.
+    config.rate_cap = transport::limit::Cap::from_request(params.rate_cap.as_ref())?;
     let words = match begin {
         Begin::TakenUp(running) => return scan_on(params, db, config, running, None).await,
         Begin::Asked(words) => words,
@@ -1139,6 +1147,7 @@ fn build_args(params: &ScanParams, endpoint: String, http_method: HttpMethod) ->
         egress: params.egress.clone(),
         resolve: params.resolve.clone(),
         block_internal: params.block_internal,
+        rate_cap: None,
     }
 }
 
@@ -1709,7 +1718,7 @@ mod egress_tests {
         assert_eq!(events[0]["pid"], std::process::id(), "{events:?}");
         assert_eq!(
             events[0]["scan"],
-            serde_json::json!(["resolve", "block_internal", "follow_redirects"]),
+            serde_json::json!(["resolve", "block_internal", "follow_redirects", "rate_cap"]),
             "{events:?}"
         );
     }

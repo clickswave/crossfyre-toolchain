@@ -11,7 +11,7 @@ use crate::tools::{
 use serde_json::Value;
 
 /// sha256 of `tools.json` with CRLF read as LF, so a Windows checkout agrees.
-const PINNED: &str = "bf1ca8bb762384cfd8409e9dbabc38e5d42ed54e91a5faa58f437e7ebd8b6e1f";
+const PINNED: &str = "5b6d70bd00ec263e006ad18977a05438225ff07b4d94056422ec540143846c6c";
 
 /// The same for `tools_workbench.json`.
 const PINNED_WORKBENCH: &str = "ee94f06fe0ae72f9c549b53782503e9b7cad21865b2406cf1d484ce2c29ba073";
@@ -146,7 +146,7 @@ fn the_protocol_layer_reads_them() {
         workbench: None,
         ..Default::default()
     });
-    assert_eq!(off.len(), 17);
+    assert_eq!(off.len(), NAMES.len());
     assert!(
         off.iter()
             .all(|t| t.output_schema.is_some() && t.annotations.is_some())
@@ -157,13 +157,13 @@ fn the_protocol_layer_reads_them() {
             ..Default::default()
         })
         .len(),
-        17
+        NAMES.len()
     );
     let every = all(&Backends {
         workbench: Some(WORKBENCH_NAMES.to_vec()),
         ..Default::default()
     });
-    assert_eq!(every.len(), 24);
+    assert_eq!(every.len(), NAMES.len() + WORKBENCH_NAMES.len());
     assert!(
         every
             .iter()
@@ -174,7 +174,7 @@ fn the_protocol_layer_reads_them() {
         ..Default::default()
     });
     assert_eq!(some.last().unwrap().name, "workbench_get_scope");
-    assert_eq!(some.len(), 18);
+    assert_eq!(some.len(), NAMES.len() + 1);
 }
 
 #[test]
@@ -197,7 +197,7 @@ fn a_workbench_and_a_cloud_key_list_their_tools_side_by_side() {
         cloud: Some(Listing::Launch),
     });
     let names: Vec<&str> = both.iter().map(|t| t.name.as_ref()).collect();
-    assert_eq!(names.len(), 34, "{names:?}");
+    assert_eq!(names.len(), 36, "{names:?}");
     let mut unique = names.clone();
     unique.sort_unstable();
     unique.dedup();

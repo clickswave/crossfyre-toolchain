@@ -248,11 +248,14 @@ jobs:
             -- -D warnings
 
       # The redirect tests in ambulo and cfx_core listen on 127.0.0.2 as a second
-      # host. Linux and Windows answer on all of 127.0.0.0/8, and macOS only on
-      # the addresses lo0 has. Both test steps below run them, so this comes first.
-      - name: Give lo0 a second address
+      # host, and the rate cap tests in every engine give each test a loopback
+      # address of its own (127.0.0.7 to 127.0.0.18), since the cap is kept per
+      # host for the whole process. Linux and Windows answer on all of
+      # 127.0.0.0/8, and macOS only on the addresses lo0 has. Both test steps
+      # below run them, so this comes first.
+      - name: Give lo0 more addresses
         if: runner.os == 'macOS'
-        run: sudo ifconfig lo0 alias 127.0.0.2 up
+        run: for n in $(seq 2 20); do sudo ifconfig lo0 alias "127.0.0.$n" up; done
 
       - name: test (impersonate feature, each engine as released)
         env:
@@ -645,11 +648,11 @@ jobs:
           fi
       # Ignored by ID, with the reasoning recorded so it can be re-checked
       # rather than inherited on faith. Re-examine each whenever rsa,
-      # rustls-pemfile or sqlx move.
+      # rustls-pemfile, sqlx or ed25519-dalek move.
       #
       #   RUSTSEC-2023-0071  rsa: Marvin timing sidechannel in RSA decryption.
-      #     Open since 2023; the fix needs modular exponentiation reworked
-      #     upstream and there is no patched release to move to.
+      #     Open since 2023. rsa 0.10.0 carries the fix; moving to it changes
+      #     the API plessor's OAST client is written against, and is owed.
       #
       #     We DO perform the affected operation: plessor/src/oast.rs decrypts the
       #     sealed OAST envelope with its own private key (RSA-OAEP), which is
@@ -661,9 +664,18 @@ jobs:
       #     decryption. plessor decrypts locally after polling and returns nothing
       #     timing-bearing to the target, and the keypair is generated per scan
       #     (RsaPrivateKey::new at oast.rs:86), so even a successful recovery
-      #     yields a key that is already discarded. Revisit if that key ever
-      #     becomes long-lived or if decryption timing becomes observable to a
-      #     scan target.
+      #     yields a key that is already discarded. crossfyre mcp's oast_new
+      #     keeps one key for up to a week, so that ground is gone for it; what
+      #     still holds is that a target writes only the plaintext of an
+      #     interaction, the OAST server seals it, and the ciphertext reaches the
+      #     decryption only over TLS from that server, so no target can choose a
+      #     ciphertext or time a decryption.
+      #
+      #   RUSTSEC-2026-0620  curve25519-dalek 4.1.3: wrong results from the
+      #     AVX-512 scalar multiplication backend. That backend is compiled only
+      #     under cfg(nightly), which its build script sets for a nightly rustc,
+      #     and every build here uses the stable release rust-toolchain.toml
+      #     pins. 5.1.0 has the fix; ed25519-dalek 2 cannot take it yet.
       #
       #   RUSTSEC-2025-0134  rustls-pemfile unmaintained. A maintenance notice,
       #     not a vulnerability, on a crate reached via axum-server and
@@ -685,4 +697,4 @@ jobs:
       - name: Audit
         run: >-
           cargo audit --ignore RUSTSEC-2023-0071 --ignore RUSTSEC-2025-0134
-          --ignore RUSTSEC-2026-0459
+          --ignore RUSTSEC-2026-0459 --ignore RUSTSEC-2026-0620

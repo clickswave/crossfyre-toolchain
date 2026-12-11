@@ -24,20 +24,28 @@ The server reads one file when it starts and never writes it. By default it is `
 ```toml
 # Written by a person. crossfyre mcp reads this file when it starts and never writes it.
 entries = ["app.example.com", "api.example.com:8443", "*.staging.example.com", "10.20.0.0/24"]
+exclude = ["admin.staging.example.com", "*.corp.staging.example.com"]   # wins over entries
 allow_writes = false                  # test_writes, and non-GET/HEAD/OPTIONS methods in send_http_request
 allow_private = false                 # names that resolve to private, loopback or link-local addresses
 max_concurrent_scans = 3              # 1..=10
 max_scan_starts_per_hour = 20         # 1..=200
-requests_per_second_per_host = 2      # 1..=20, for send_http_request and fingerprint
+requests_per_second_per_host = 2      # 1..=20, every tool's requests to one host, scans included
+max_parallel_per_host = 2             # 1..=20, requests open at once to one host, in every scan
+
+# Only when a program asks for one: headers every request to these hosts carries.
+# [request_headers]
+# "X-HackerOne-Research" = "your-username"
 ```
 
 | Key | Meaning |
 | --- | --- |
 | `entries` | The destinations traffic may go to, in the same syntax as the [`scope`](../scope/) crate: a host, `host:port`, `*.domain` (subdomains only, not the domain itself), an address, or a range such as `10.0.0.0/24`. A wildcard covers every name under its base, so `*.co.uk` means every site under `.co.uk`. One whose base ends in a number, such as `*.0.0.1`, is refused, since it could only ever match addresses. |
+| `exclude` | Destinations kept out whatever entry would admit them, in the same syntax: the out-of-scope list a program writes under its wildcard. An excluded name is refused before anything is sent, `check_scope` names the exclusion that refused it, and every engine is handed the exclusions with the entries, so a fence an engine keeps itself, such as the names voyage probes or the hosts plessor follows up to, keeps them out too. A range is admitted only when nothing in it is excluded, and work under a domain every name of which is excluded is refused. |
 | `allow_writes` | Lets `test_injection`, `scan_templates`, `verify_finding` and `workbench_test_injection` use `test_writes`, and `send_http_request` and `workbench_replay` send methods other than GET, HEAD and OPTIONS. Each still needs a confirmation. |
 | `allow_private` | Lets a name in `entries` reach a private, loopback or link-local address. An address you list yourself is always allowed. |
 | `max_concurrent_scans`, `max_scan_starts_per_hour` | Caps on `find_subdomains`, `scan_ports`, `discover_content`, `test_injection`, `scan_templates` and `workbench_test_injection`, counted together. |
-| `requests_per_second_per_host` | Pace for `send_http_request`, `workbench_replay`, `fingerprint` and `verify_finding`. |
+| `request_headers` | Headers every request to the hosts in `entries` carries, from every tool and engine: hand requests, scans, follow-ups, retries and raw template requests alike. Write them only when a program asks for them, such as a research header naming you; with none written, none is sent. A header the call sets itself wins in `send_http_request`. Credentials, cookies, the User-Agent and the transport's own headers cannot be given this way. |
+| `requests_per_second_per_host`, `max_parallel_per_host` | What each host in `entries` is sent, at most. Every engine scan and check (`scan_ports`, `discover_content`, `find_subdomains`, `test_injection`, `scan_templates`, `fingerprint`, `verify_finding`) is held to both on every request it sends, retries and follow-ups included, and an engine that cannot say it honours them is not used. `send_http_request` and `workbench_replay` keep to the rate on their own, so a hand request sent while a scan of the same host runs adds to the scan's rate: when a program counts every tool together, set the rate below its limit. |
 
 The server refuses to start if an entry does not parse, a key is unknown, a number is out of range, or, on Linux and macOS, the file or its directory belongs to another user or can be written by its group or by everyone. A missing file, or one with no entries, starts the server with every traffic tool refusing until you write it. Changes take effect when the server restarts; `status` says when the file on disk no longer matches what was loaded.
 
@@ -87,6 +95,8 @@ If the daemons require `CFX_DAEMON_TOKEN`, put it in the server's `env` in your 
 | `scan_templates` | plessor's template checks on one target, chosen by what toolmark saw there in the last week, with that inventory's CVE leads answered. Returns a scan handle. | Yes |
 | `verify_finding` | One plessor template finding checked again by its proof: reproduced, changed, not reproduced or unreachable, with the evidence. | Yes |
 | `send_http_request` | One request, with redirects followed only when asked. | Yes |
+| `oast_new` | A callback address on the OAST server for a payload sent by hand, under a label, kept alive for up to a week. | To the OAST server only |
+| `oast_hits` | What reached those addresses: time, protocol, source, name, and for HTTP the method, path, user agent, referer and request. | To the OAST server only |
 | `list_scans` | Scans, newest first. | No |
 | `get_scan` | One scan's status, progress, counts and notes. | No |
 | `list_findings` | Findings, oldest first, with a cursor that also follows a running scan. | No |
@@ -257,6 +267,7 @@ With a key set up, each line, the one written for a call still open when the ser
 
 - `scan_ports`, `discover_content`, `fingerprint`, `test_injection`, `scan_templates` and `verify_finding` run the engines with redirects off (a port scan follows none) and each name pinned to the address the server checked. An endpoint that answers with a redirect is tested on the redirect response itself. plessor's challenge solver is not used for a pinned scan, since it would look the name up itself.
 - If the plessor daemon has an OAST endpoint configured (`PLESSOR_OAST_DOMAIN` and `PLESSOR_OAST_API_URL` in its environment), `test_injection` and `scan_templates` register with and poll that endpoint, and blind payloads ask the target to call it. Neither host has to be in the scope file. `verify_finding` gives plessor no OAST endpoint, so a finding confirmed by a callback is not checked again.
+- `oast_new` and `oast_hits` use the OAST server named by `PLESSOR_OAST_DOMAIN` and `PLESSOR_OAST_API_URL` in this server's own environment, the managed pool or your own `crossfyre oast serve`, and refuse without them. The server seals every callback to a key this server holds, so only it can read them. The key, each label's registration and every hit read so far are kept in `oast.json` in the server's directory, readable only by you, so an address outlives a restart: a blind payload often fires days after it was sent. The OAST server forgets a registration an hour after it was made, so each one is made again every half hour until the time asked for has passed, and then removed. The OAST server is not a target and does not have to be in the scope file.
 - `find_subdomains` asks voyage's passive sources, which are third-party services, about the domain, and looks names up through the resolvers voyage is set up with. Neither has to be in the scope file. The names under the domain voyage probes over HTTP and HTTPS are held to the file's entries by voyage itself, since none of them is known before the call.
 - doorward and voyage cannot stop a scan they have started: `cancel_scan` says `requested`, and the scan runs to its end. Each call is capped (1024 ports, 5000 words) so that end comes. ambulo stops when its connection closes.
 - A request to a name never goes through a proxy, since the proxy would look the name up again. `HTTP(S)_PROXY` is not used for it, and while `CROSSFYRE_EGRESS_PROXY` is set the request is refused rather than sent directly. The same holds for the engines `fingerprint`, `test_injection`, `scan_templates` and `verify_finding` run, when their daemons have either set. A destination the scope file lists as an address can still be reached through a proxy, from wherever that proxy runs. `status` reports `egress_proxy: true` when one is set.

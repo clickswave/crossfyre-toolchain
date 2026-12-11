@@ -7,8 +7,9 @@ pub async fn execute(
 ) -> Result<(), Vec<NegativeResult>> {
     let mut negatives = vec![];
     for port in ports {
-        let request = reqwest_client
-            .get(format!("http://{domain}:{port}"))
+        let url = format!("http://{domain}:{port}");
+        let cap = transport::limit::admit_url(&url).await;
+        let request = transport::limit::carry(reqwest_client.get(url), &cap)
             .send()
             .await;
         match request {

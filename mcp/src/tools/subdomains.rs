@@ -145,7 +145,7 @@ pub(crate) async fn run(
         run: Run::Engine(EngineRun {
             engine: "voyage",
             operation: "enum",
-            options: &["scope", "follow_redirects", "block_internal"],
+            options: &["scope", "follow_redirects", "block_internal", "rate_cap"],
             fields,
             words,
             ack_wait: PASSIVE_WAIT,

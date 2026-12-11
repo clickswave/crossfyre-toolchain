@@ -248,8 +248,9 @@ impl Prober {
             request_builder = request_builder.header(reqwest::header::USER_AGENT, user_agent)
         }
 
-        // Send the request
-        let response = request_builder.send().await;
+        // Send the request, within the scan's rate cap when it has one.
+        let cap = transport::limit::admit_url(url).await;
+        let response = transport::limit::carry(request_builder, &cap).send().await;
 
         let valid_response = match response {
             Ok(resp) => resp,

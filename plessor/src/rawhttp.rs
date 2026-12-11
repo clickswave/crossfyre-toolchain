@@ -71,7 +71,9 @@ const MAX_RESPONSE_BYTES: u64 = 8 * 1024 * 1024;
 
 pub async fn send(req: RawReq<'_>) -> Option<RawResp> {
     let (https, host, port, target) = split(req.url)?;
-    let request = build_request(&req, &host, port, https, &target);
+    let cap = transport::limit::admit(&host, Some(port)).await;
+    let held = cap.as_ref().map(|c| c.headers()).unwrap_or(&[]);
+    let request = build_request(&req, &host, port, https, &target, held);
     // A template probe, so Verify::Any: plessor scans hosts whose certificates are
     // expired, self-signed or for another name, and refusing to look at them would
     // remove most internal applications from what it can test. Not through a proxy the
@@ -155,7 +157,14 @@ fn split(url: &str) -> Option<(bool, String, u16, String)> {
     Some((https, host, port, target))
 }
 
-fn build_request(req: &RawReq, host: &str, port: u16, https: bool, target: &str) -> String {
+fn build_request(
+    req: &RawReq,
+    host: &str,
+    port: u16,
+    https: bool,
+    target: &str,
+    held: &[(String, String)],
+) -> String {
     let mut s = format!("{} {} HTTP/1.1\r\n", req.method.to_uppercase(), target);
     let host_hdr = if (https && port == 443) || (!https && port == 80) {
         host.to_string()
@@ -185,6 +194,11 @@ fn build_request(req: &RawReq, host: &str, port: u16, https: bool, target: &str)
         {
             continue;
         }
+        s.push_str(&format!("{k}: {v}\r\n"));
+    }
+    // The headers a rate cap holding this host says every request carries, unless the
+    // template sets one itself.
+    for (k, v) in held.iter().filter(|(k, _)| !have(k)) {
         s.push_str(&format!("{k}: {v}\r\n"));
     }
     if let Some(b) = &req.body {
@@ -466,6 +480,10 @@ pub async fn send_until_via(
     until: ReadUntil,
     verify: Verify,
 ) -> (Result<Vec<u8>, SendFail>, Duration) {
+    let cap = transport::limit::admit(host, Some(port)).await;
+    let held = cap.as_ref().map(|c| c.headers()).unwrap_or(&[]);
+    let data = with_held_headers(data, held);
+    let data = &data[..];
     let start = std::time::Instant::now();
     let out = match tokio::time::timeout(timeout, async {
         let stream = dial(route, host, port, connect, timeout).await?;
@@ -481,6 +499,25 @@ pub async fn send_until_via(
         Err(_) => Err(SendFail::Timeout),
     };
     (out, start.elapsed())
+}
+
+/// `data` with `held` written in after its request line, the first line ending in CRLF.
+/// Only the first request of a pipelined send carries them, and bytes after the request
+/// line are left exactly as they were, so a smuggling probe's framing is unchanged.
+fn with_held_headers<'a>(data: &'a [u8], held: &[(String, String)]) -> std::borrow::Cow<'a, [u8]> {
+    let Some(end) = data.windows(2).position(|w| w == b"\r\n") else {
+        return std::borrow::Cow::Borrowed(data);
+    };
+    if held.is_empty() {
+        return std::borrow::Cow::Borrowed(data);
+    }
+    let mut out = Vec::with_capacity(data.len() + 64 * held.len());
+    out.extend_from_slice(&data[..end + 2]);
+    for (k, v) in held {
+        out.extend_from_slice(format!("{k}: {v}\r\n").as_bytes());
+    }
+    out.extend_from_slice(&data[end + 2..]);
+    std::borrow::Cow::Owned(out)
 }
 
 /// Split a URL for the raw senders: (https, host, port, request-target).
@@ -811,6 +848,46 @@ fn dechunk(mut data: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn held_headers_go_after_the_request_line_and_leave_the_rest_exact() {
+        let held = [("X-Research".to_string(), "r-1".to_string())];
+        let smuggle = b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\nG";
+        let out = with_held_headers(smuggle, &held);
+        let mut want = b"POST / HTTP/1.1\r\nX-Research: r-1\r\n".to_vec();
+        want.extend_from_slice(&smuggle[b"POST / HTTP/1.1\r\n".len()..]);
+        assert_eq!(&out[..], &want[..]);
+        assert_eq!(&with_held_headers(smuggle, &[])[..], &smuggle[..]);
+        assert_eq!(
+            &with_held_headers(b"no line end", &held)[..],
+            b"no line end"
+        );
+    }
+
+    #[test]
+    fn a_template_request_carries_held_headers_unless_it_sets_them() {
+        let route = Route {
+            egress: transport::Egress::Direct,
+            block_internal: false,
+            resolve: Vec::new(),
+        };
+        let req = RawReq {
+            method: "GET",
+            url: "http://a.test/x",
+            headers: &[("x-research".to_string(), "mine".to_string())],
+            body: None,
+            timeout: Duration::from_secs(1),
+            route: &route,
+        };
+        let held = [
+            ("X-Research".to_string(), "r-1".to_string()),
+            ("X-Other".to_string(), "o-1".to_string()),
+        ];
+        let text = build_request(&req, "a.test", 80, false, "/x", &held);
+        assert!(text.contains("x-research: mine\r\n"), "{text}");
+        assert!(!text.contains("r-1"), "{text}");
+        assert!(text.contains("X-Other: o-1\r\n"), "{text}");
+    }
 
     #[test]
     fn split_preserves_dot_segments() {

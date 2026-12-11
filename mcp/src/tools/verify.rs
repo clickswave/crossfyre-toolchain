@@ -165,7 +165,7 @@ pub(crate) async fn run(
         "plessor",
         port,
         "verify",
-        &["follow_redirects", "resolve"],
+        &["follow_redirects", "resolve", "rate_cap"],
     )
     .await?;
     let write = writes.as_ref().map(|w| WriteAsk {
@@ -198,6 +198,7 @@ pub(crate) async fn run(
         "resolve": clearance.pins(),
         "block_internal": clearance.block_internal(mcp.scope.allow_private),
         "timeout_ms": timeout * 1000,
+        "rate_cap": mcp.scope.rate_cap(),
     });
     let (mut reader, _writer) = conn.start(&clearance, &op).await.map_err(|e| {
         Refusal::new(

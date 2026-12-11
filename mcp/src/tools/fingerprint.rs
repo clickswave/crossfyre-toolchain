@@ -12,6 +12,9 @@ use serde_json::{Map, Value, json};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
+/// How many CVE leads a fingerprint shows; the count says how many there were.
+const LEADS_SHOWN: usize = 10;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Args {
@@ -58,7 +61,7 @@ pub(crate) async fn run(
             "toolmark",
             port,
             "fingerprint",
-            &["resolve", "block_internal"],
+            &["resolve", "block_internal", "rate_cap"],
         )
         .await?;
     let clearance = mcp.confirm(pending, peer, None, note, ct).await?;
@@ -80,6 +83,7 @@ pub(crate) async fn run(
         "resolve": clearance.pins(),
         "block_internal": clearance.block_internal(mcp.scope.allow_private),
         "timeout_ms": timeout * 1000,
+        "rate_cap": mcp.scope.rate_cap(),
         "mcp": {"tool": "fingerprint", "process": mcp.session, "pid": std::process::id(),
                 "scope_sha256": mcp.scope.sha256},
     });
@@ -275,12 +279,30 @@ pub(crate) async fn run(
 
     peer.progress(3.0, Some(3.0), "done").await;
 
+    // A version string can match dozens of CVEs, most of which a distribution's build has
+    // patched, and the whole list would crowd out everything else the agent reads. The
+    // count is given, and the leads most likely to matter: known exploited first, then
+    // by EPSS, then by CVSS. get_inventory has every one.
+    let total = cve_leads.len();
+    let backport = cve_leads.iter().filter(|l| l["backport"] == true).count();
+    let rank = |l: &Value| {
+        let f = |k: &str| l[k].as_f64().unwrap_or(0.0);
+        (l["kev"] == true, f("epss"), f("cvss"))
+    };
+    cve_leads.sort_by(|a, b| {
+        rank(b)
+            .partial_cmp(&rank(a))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    cve_leads.truncate(LEADS_SHOWN);
     let mut value = json!({
         "scan_id": scan_id,
         "url": if redact { redact::redact_url(&dest.url) } else { dest.url.clone() },
         "status_code": status_code,
         "technologies": technologies,
         "cve_leads": cve_leads,
+        "cve_leads_total": total,
+        "cve_leads_backport": backport,
         "target_data": target_data,
     });
     if status_code.is_some_and(|s| (300..400).contains(&s)) {
@@ -292,7 +314,7 @@ pub(crate) async fn run(
     note.result = Some(json!({
         "status": status_code,
         "technologies": value["technologies"].as_array().map(|a| a.len()),
-        "cve_leads": value["cve_leads"].as_array().map(|a| a.len()),
+        "cve_leads": total,
     }));
     // Which pacing toolmark runs, as it said before the scan was sent.
     let paced = match &pacing {
@@ -302,9 +324,28 @@ pub(crate) async fn run(
         }
         None => String::new(),
     };
+    let leads = match (total, backport) {
+        (0, _) => "no CVE leads".to_string(),
+        (n, 0) => format!(
+            "{n} CVE leads inferred from versions{}, so verify the build",
+            if n > LEADS_SHOWN {
+                format!(", the {LEADS_SHOWN} most likely to be exploited shown")
+            } else {
+                String::new()
+            }
+        ),
+        (n, b) => format!(
+            "{n} CVE leads inferred from versions{}, {b} of them on a distribution's build that \
+             may carry the fix, so verify the build",
+            if n > LEADS_SHOWN {
+                format!(" (the {LEADS_SHOWN} most likely to be exploited shown)")
+            } else {
+                String::new()
+            }
+        ),
+    };
     let summary = format!(
-        "toolmark fingerprinted {}: HTTP {}, {} technologies, {} CVE leads (inferred from \
-         versions, so verify the build).{paced}",
+        "toolmark fingerprinted {}: HTTP {}, {} technologies, {leads}.{paced}",
         untrusted::clean(&dest.origin(), 200),
         status_code
             .map(|s| s.to_string())
@@ -313,7 +354,6 @@ pub(crate) async fn run(
             .as_array()
             .map(|a| a.len())
             .unwrap_or(0),
-        value["cve_leads"].as_array().map(|a| a.len()).unwrap_or(0),
     );
     Ok(Done { value, summary })
 }

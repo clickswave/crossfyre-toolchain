@@ -313,6 +313,14 @@ async fn handle_connection(
             // One finding checked again by its proof: one kept here, by its id, or a proof
             // handed in, as a node is handed one.
             "verify" => {
+                let _cap = match rate_cap(&params) {
+                    Ok(cap) => cap.map(transport::limit::hold),
+                    Err(message) => {
+                        let refused = serde_json::json!({"type": "error", "message": message});
+                        write_line(&mut writer, &refused).await?;
+                        continue;
+                    }
+                };
                 let reply = verify(params, egress, &db).await;
                 write_line(&mut writer, &reply).await?;
                 continue;
@@ -357,10 +365,16 @@ async fn handle_connection(
                 });
                 match role {
                     Role::Plessor => {
-                        caps["inject"] =
-                            serde_json::json!(["follow_redirects", "resolve", "verify_certs"]);
-                        caps["scan"] = serde_json::json!(["follow_redirects", "resolve"]);
-                        caps["verify"] = serde_json::json!(["follow_redirects", "resolve"]);
+                        caps["inject"] = serde_json::json!([
+                            "follow_redirects",
+                            "resolve",
+                            "verify_certs",
+                            "rate_cap"
+                        ]);
+                        caps["scan"] =
+                            serde_json::json!(["follow_redirects", "resolve", "rate_cap"]);
+                        caps["verify"] =
+                            serde_json::json!(["follow_redirects", "resolve", "rate_cap"]);
                     }
                     // What the node looks for before it sends authorization testing here.
                     Role::Authz => caps["authz"] = serde_json::json!(["scope", "block_internal"]),
@@ -478,6 +492,20 @@ where
     Fut: Future<Output = ()> + Send + 'static,
 {
     let asked = params.clone();
+    // Held until the operation ends, however it ends. A kept scan carries its cap, so a
+    // scan taken up again is held to it as well.
+    let _cap = match rate_cap(&asked) {
+        Ok(cap) => cap.map(transport::limit::hold),
+        Err(message) => {
+            db.finish(taken, Status::Stopped).await;
+            write_line(
+                writer,
+                &serde_json::json!({"type": "error", "message": message}),
+            )
+            .await?;
+            return Ok(());
+        }
+    };
     let p: P = match serde_json::from_value(params) {
         Ok(mut p) => {
             P::route(&mut p, egress);
@@ -548,6 +576,11 @@ where
             },
         }
     }
+}
+
+/// The `rate_cap` a request names, as every engine reads one.
+fn rate_cap(params: &Value) -> Result<Option<transport::limit::Cap>, String> {
+    transport::limit::Cap::from_request(params.get("rate_cap"))
 }
 
 /// An `ack` says the operation can be cancelled, and which scan it is when the scan is
@@ -730,6 +763,160 @@ mod tests {
             said[0].starts_with("Authorization testing needs plessor-authz, which comes with"),
             "{said:?}"
         );
+    }
+
+    /// A target on its own loopback address that answers every request after 50 ms and
+    /// keeps when each one arrived, what it said, and how many were open at once at most.
+    async fn timed_target(
+        ip: &str,
+    ) -> (
+        u16,
+        Arc<std::sync::Mutex<Vec<(std::time::Instant, String)>>>,
+        Arc<AtomicUsize>,
+    ) {
+        let listener = TcpListener::bind((ip, 0)).await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let starts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let most = Arc::new(AtomicUsize::new(0));
+        let open = Arc::new(AtomicUsize::new(0));
+        let (s, m) = (Arc::clone(&starts), Arc::clone(&most));
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let (starts, most, open) = (Arc::clone(&s), Arc::clone(&m), Arc::clone(&open));
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 16384];
+                    while let Ok(n) = sock.read(&mut buf).await {
+                        if n == 0 {
+                            return;
+                        }
+                        let said = String::from_utf8_lossy(&buf[..n]).into_owned();
+                        starts
+                            .lock()
+                            .unwrap()
+                            .push((std::time::Instant::now(), said));
+                        let now = open.fetch_add(1, Ordering::SeqCst) + 1;
+                        most.fetch_max(now, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        open.fetch_sub(1, Ordering::SeqCst);
+                        let body = b"<html><body>ok</body></html>";
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\r\n",
+                            body.len()
+                        );
+                        if sock.write_all(head.as_bytes()).await.is_err()
+                            || sock.write_all(body).await.is_err()
+                        {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        (port, starts, most)
+    }
+
+    fn timed_inject(ip: &str, port: u16, cap: Option<Value>) -> Value {
+        let endpoints: Vec<Value> = (0..4)
+            .map(|i| serde_json::json!({"method": "GET", "url": format!("http://{ip}:{port}/p{i}?q=1")}))
+            .collect();
+        let mut op = serde_json::json!({
+            "operation": "inject", "response": "stream",
+            "target": format!("http://{ip}:{port}"),
+            "endpoints": endpoints, "classes": ["xss"], "evasive": false,
+        });
+        if let Some(cap) = cap {
+            op["rate_cap"] = cap;
+        }
+        op
+    }
+
+    /// A scan with a rate cap keeps to it at the target, on every request it sends;
+    /// the same scan without one does not, which is what makes the first half mean
+    /// something.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_injection_scan_keeps_to_its_rate_cap_at_the_target() {
+        let dport = daemon().await;
+        let caps = run_one(dport, &serde_json::json!({"operation": "capabilities"})).await;
+        for op in ["inject", "scan", "verify"] {
+            assert!(
+                caps[op].as_array().unwrap().iter().any(|o| o == "rate_cap"),
+                "{op}: {caps}"
+            );
+        }
+
+        // Each half on a loopback address of its own, so the cap on one never reaches
+        // the other, or any other test's target.
+        let (port, starts, most) = timed_target("127.0.0.7").await;
+        let cap = serde_json::json!({"per_second": 10, "parallel": 2, "hosts": ["127.0.0.7"],
+                                     "headers": {"X-Research": "r-1"}});
+        let events = run_to_done(dport, &timed_inject("127.0.0.7", port, Some(cap))).await;
+        assert_eq!(events.last().unwrap()["type"], "done", "{events:?}");
+        let seen = starts.lock().unwrap().clone();
+        // Every request the scan sent carried the program's header.
+        for (_, said) in &seen {
+            assert!(
+                said.to_ascii_lowercase().contains("x-research: r-1"),
+                "{said}"
+            );
+        }
+        let starts: Vec<std::time::Instant> = seen.iter().map(|(t, _)| *t).collect();
+        assert!(
+            starts.len() >= 10,
+            "too few requests to say anything: {}",
+            starts.len()
+        );
+        assert!(
+            most.load(Ordering::SeqCst) <= 2,
+            "{} open at once",
+            most.load(Ordering::SeqCst)
+        );
+        let mut sorted = starts.clone();
+        sorted.sort();
+        let closest = sorted.windows(2).map(|w| w[1] - w[0]).min().unwrap();
+        // 100 ms apart at the sender; the loopback can bunch two arrivals a little.
+        assert!(
+            closest >= Duration::from_millis(80),
+            "two requests {closest:?} apart"
+        );
+
+        let (port, starts, most) = timed_target("127.0.0.8").await;
+        let events = run_to_done(dport, &timed_inject("127.0.0.8", port, None)).await;
+        assert!(
+            starts
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|(_, said)| !said.to_ascii_lowercase().contains("x-research")),
+            "a header went to a host no cap holds"
+        );
+        assert_eq!(events.last().unwrap()["type"], "done", "{events:?}");
+        assert!(starts.lock().unwrap().len() >= 10);
+        assert!(
+            most.load(Ordering::SeqCst) > 2,
+            "uncapped, the scan overlaps more than two: {}",
+            most.load(Ordering::SeqCst)
+        );
+    }
+
+    /// A cap that cannot be kept stops the scan before anything is sent.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_rate_cap_that_cannot_be_kept_sends_nothing() {
+        let dport = daemon().await;
+        let (port, starts, _) = timed_target("127.0.0.9").await;
+        for cap in [
+            serde_json::json!({"per_second": 0, "parallel": 2, "hosts": ["127.0.0.9"]}),
+            serde_json::json!({"per_second": 5, "parallel": 2}),
+            serde_json::json!({"per_second": 5, "parallel": 2, "hosts": []}),
+            serde_json::json!("fast"),
+        ] {
+            let answer = run_one(dport, &timed_inject("127.0.0.9", port, Some(cap.clone()))).await;
+            assert_eq!(answer["type"], "error", "{cap}: {answer}");
+            assert!(
+                answer["message"].as_str().unwrap().contains("rate_cap"),
+                "{answer}"
+            );
+        }
+        assert!(starts.lock().unwrap().is_empty());
     }
 
     /// One answer to `op`.

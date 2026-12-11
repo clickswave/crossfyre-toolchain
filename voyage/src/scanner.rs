@@ -48,6 +48,8 @@ pub struct EnumConfig {
     /// Where the enum's HTTP probing and passive lookups go. DNS queries are not
     /// HTTP and go to the configured or public resolvers from this machine.
     pub egress: transport::Egress,
+    /// Hard limits on the HTTP and HTTPS probes, held while the enum runs.
+    pub rate_cap: Option<transport::limit::Cap>,
 }
 
 /// Events streamed from the daemon to the enum client over TCP.
@@ -109,6 +111,8 @@ impl<S: Store> Scanner<S> {
         tx: mpsc::UnboundedSender<StreamEvent>,
     ) -> Result<(), String> {
         let arc_tx = Arc::new(tx);
+        // Held until the enum ends.
+        let _cap = self.config.rate_cap.clone().map(transport::limit::hold);
 
         // Emit passive results first (already inserted by prepare_enum)
         let passive_results = self.store.passive_results(&self.config.scan_id).await?;

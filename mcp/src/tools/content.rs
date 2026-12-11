@@ -103,7 +103,7 @@ pub(crate) async fn run(
         run: Run::Engine(EngineRun {
             engine: "ambulo",
             operation: "scan",
-            options: &["resolve", "block_internal", "follow_redirects"],
+            options: &["resolve", "block_internal", "follow_redirects", "rate_cap"],
             fields,
             words,
             ack_wait: Duration::from_secs(15),

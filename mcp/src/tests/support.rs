@@ -168,6 +168,8 @@ pub(crate) struct StubOpts {
     /// Play a plessor from 0.1.44, whose template scan and verify cannot be told to
     /// dial only the addresses given or to leave redirects alone.
     pub no_scan_pins: bool,
+    /// Play an engine from before scans could be held to a rate cap.
+    pub no_rate_cap: bool,
     /// What a `verify` is answered with. Absent means a reproduced finding.
     pub verify: Option<Value>,
     /// A pause before each of `events`, so a client sees them arrive one at a time.
@@ -379,21 +381,30 @@ pub(crate) async fn stub_engine(opts: StubOpts) -> Stub {
                         json!({"type": "error", "message": "Unknown operation: capabilities"})
                     } else if opts.no_verify_certs {
                         json!({"type": "capabilities", "cancel": true,
-                               "inject": ["follow_redirects", "resolve"],
-                               "fingerprint": ["resolve", "block_internal"]})
+                               "inject": ["follow_redirects", "resolve", "rate_cap"],
+                               "fingerprint": ["resolve", "block_internal", "rate_cap"]})
                     } else {
                         json!({"type": "capabilities", "cancel": true,
-                               "inject": ["follow_redirects", "resolve", "verify_certs"],
-                               "fingerprint": ["resolve", "block_internal"]})
+                               "inject": ["follow_redirects", "resolve", "verify_certs", "rate_cap"],
+                               "fingerprint": ["resolve", "block_internal", "rate_cap"]})
                     };
                     if !opts.old {
                         answer["pacing"] = json!("module stub 1");
                     }
                     if !opts.old && !opts.no_scan_pins {
                         // What plessor, doorward and ambulo each list under `scan`, together.
-                        answer["scan"] = json!(["follow_redirects", "resolve", "block_internal"]);
-                        answer["verify"] = json!(["follow_redirects", "resolve"]);
-                        answer["enum"] = json!(["scope", "follow_redirects", "block_internal"]);
+                        answer["scan"] =
+                            json!(["follow_redirects", "resolve", "block_internal", "rate_cap"]);
+                        answer["verify"] = json!(["follow_redirects", "resolve", "rate_cap"]);
+                        answer["enum"] =
+                            json!(["scope", "follow_redirects", "block_internal", "rate_cap"]);
+                    }
+                    if opts.no_rate_cap
+                        && let Some(lists) = answer.as_object_mut()
+                    {
+                        for list in lists.values_mut().filter_map(Value::as_array_mut) {
+                            list.retain(|o| o != "rate_cap");
+                        }
                     }
                     let mut a = answer.to_string();
                     a.push('\n');
@@ -720,6 +731,7 @@ pub(crate) struct Build {
     workbench: WorkbenchMode,
     workbench_dir: Option<PathBuf>,
     closed: Vec<ClosedPort>,
+    oast: Option<crate::oast::Endpoint>,
 }
 
 /// A scope file with these entries and any extra lines.
@@ -744,7 +756,16 @@ impl Build {
             workbench: WorkbenchMode::Auto,
             workbench_dir: None,
             closed: vec![toolmark, plessor],
+            oast: None,
         }
+    }
+    /// The OAST server the oast tools register with.
+    pub(crate) fn oast(mut self, domains: &[&str], api: &str) -> Self {
+        self.oast = Some(crate::oast::Endpoint {
+            domains: domains.iter().map(|d| d.to_string()).collect(),
+            api: api.trim_end_matches('/').to_string(),
+        });
+        self
     }
     pub(crate) fn toolmark(mut self, port: u16) -> Self {
         self.toolmark = port;
@@ -819,6 +840,7 @@ impl Build {
             policy_dir: dir.path().to_path_buf(),
             call_burst: self.burst,
             calls_per_minute: self.per_minute,
+            oast: self.oast,
         };
         let mcp = Mcp::new(
             settings,

@@ -131,7 +131,7 @@ pub(crate) async fn run(
         run: Run::Engine(EngineRun {
             engine: "doorward",
             operation: "scan",
-            options: &["resolve", "block_internal"],
+            options: &["resolve", "block_internal", "rate_cap"],
             fields,
             words: Vec::new(),
             ack_wait: Duration::from_secs(5),

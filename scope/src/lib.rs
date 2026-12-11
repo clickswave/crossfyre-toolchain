@@ -74,9 +74,17 @@ impl std::fmt::Display for Rule {
 }
 
 /// A parsed authorisation list.
+///
+/// An entry written with a leading `!` is an exclusion, in the same syntax as any other
+/// entry: `!admin.example.com`, `!*.corp.example.com`, `!10.0.0.5`, `!api.example.com:8443`.
+/// An exclusion wins over every entry, whatever the order, so `*.example.com` with
+/// `!admin.example.com` admits every subdomain but that one. This is how programs write
+/// their scope: a wildcard in, and a list of names under it out. Exclusions on their own
+/// admit nothing.
 #[derive(Debug, Default, Clone)]
 pub struct Scope {
     rules: Vec<Rule>,
+    excluded: Vec<Rule>,
 }
 
 /// Parse a list, returning what was understood and what was refused.
@@ -86,14 +94,35 @@ pub struct Scope {
 /// mean something different from what they think it means.
 pub fn parse(entries: &[String]) -> (Scope, Vec<String>) {
     let mut rules = Vec::new();
+    let mut excluded = Vec::new();
     let mut refused = Vec::new();
     for raw in entries {
-        match parse_one(raw) {
-            Some(r) => rules.push(r),
+        let (list, text) = match raw.trim().strip_prefix('!') {
+            Some(rest) => (&mut excluded, rest),
+            None => (&mut rules, raw.as_str()),
+        };
+        match parse_one(text) {
+            Some(r) => list.push(r),
             None => refused.push(raw.clone()),
         }
     }
-    (Scope { rules }, refused)
+    (Scope { rules, excluded }, refused)
+}
+
+/// Does `rule` take in `h` on `port`? `addr` is `h` read as an address, when it is one.
+fn takes_in(rule: &Rule, h: &str, addr: Option<IpAddr>, port: Option<u16>) -> bool {
+    match rule {
+        Rule::Host(name) => *name == h,
+        Rule::HostPort(name, p) => *name == h && port == Some(*p),
+        // The leading dot is what stops `*.example.com` admitting
+        // `evil-example.com`, which is the whole reason suffix rules are
+        // dangerous when written as a plain `ends_with`. An address is never a
+        // subdomain of anything, whatever its digits happen to end with.
+        Rule::Suffix(base) => {
+            addr.is_none() && h.len() > base.len() + 1 && h.ends_with(&format!(".{base}"))
+        }
+        Rule::Net(net, bits) => addr.is_some_and(|ip| in_net(&ip, net, *bits)),
+    }
 }
 
 fn parse_one(raw: &str) -> Option<Rule> {
@@ -197,12 +226,46 @@ impl Scope {
     }
 
     pub fn len(&self) -> usize {
-        self.rules.len()
+        self.rules.len() + self.excluded.len()
     }
 
-    /// Every rule as the text it parsed from.
+    /// Every rule as the text it parsed from, the exclusions last with their `!`.
     pub fn entries(&self) -> Vec<String> {
-        self.rules.iter().map(|r| r.to_string()).collect()
+        self.rules
+            .iter()
+            .map(|r| r.to_string())
+            .chain(self.excluded.iter().map(|r| format!("!{r}")))
+            .collect()
+    }
+
+    /// The exclusion that keeps `ip/bits` from being admitted whole, with its `!`, or
+    /// `None`. Whatever reaches a range reaches every address and port in it, so an
+    /// excluded address inside it, or an excluded range overlapping it, keeps it out.
+    pub fn excluding_range(&self, ip: IpAddr, bits: u8) -> Option<String> {
+        self.excluded
+            .iter()
+            .find(|r| match r {
+                Rule::Net(net, nb) => in_net(&ip, net, (*nb).min(bits)),
+                Rule::Host(name) | Rule::HostPort(name, _) => {
+                    name.parse::<IpAddr>().is_ok_and(|a| in_net(&a, &ip, bits))
+                }
+                Rule::Suffix(_) => false,
+            })
+            .map(|r| format!("!{r}"))
+    }
+
+    /// The exclusion that refuses this host and port, as it would be typed with its `!`,
+    /// or `None`. When several do, the first in list order is named.
+    pub fn excluding(&self, host: &str, port: Option<u16>) -> Option<String> {
+        let h = bare(host);
+        if h.is_empty() {
+            return None;
+        }
+        let addr = h.parse::<IpAddr>().ok();
+        self.excluded
+            .iter()
+            .find(|r| takes_in(r, &h, addr, port))
+            .map(|r| format!("!{r}"))
     }
 
     /// Is this destination one the operator listed?
@@ -225,20 +288,12 @@ impl Scope {
             return None;
         }
         let addr = h.parse::<IpAddr>().ok();
+        if self.excluded.iter().any(|r| takes_in(r, &h, addr, port)) {
+            return None;
+        }
         self.rules
             .iter()
-            .find(|r| match r {
-                Rule::Host(name) => *name == h,
-                Rule::HostPort(name, p) => *name == h && port == Some(*p),
-                // The leading dot is what stops `*.example.com` admitting
-                // `evil-example.com`, which is the whole reason suffix rules are
-                // dangerous when written as a plain `ends_with`. An address is never a
-                // subdomain of anything, whatever its digits happen to end with.
-                Rule::Suffix(base) => {
-                    addr.is_none() && h.len() > base.len() + 1 && h.ends_with(&format!(".{base}"))
-                }
-                Rule::Net(net, bits) => addr.is_some_and(|ip| in_net(&ip, net, *bits)),
-            })
+            .find(|r| takes_in(r, &h, addr, port))
             .map(|r| r.to_string())
     }
 
@@ -251,6 +306,9 @@ impl Scope {
     pub fn matching_range(&self, ip: IpAddr, bits: u8) -> Option<String> {
         let max = if ip.is_ipv4() { 32 } else { 128 };
         if bits > max {
+            return None;
+        }
+        if self.excluding_range(ip, bits).is_some() {
             return None;
         }
         self.rules
@@ -278,6 +336,15 @@ impl Scope {
     pub fn matching_zone(&self, domain: &str, active: bool) -> Option<String> {
         let d = bare(domain);
         if d.is_empty() || d.parse::<IpAddr>().is_ok() || ends_in_number(&d) {
+            return None;
+        }
+        // A zone every name of which is excluded is not one to work under. A name
+        // excluded under an admitted zone is refused where it would be contacted.
+        let all_out = self.excluded.iter().any(|r| match r {
+            Rule::Suffix(base) => d == *base || d.ends_with(&format!(".{base}")),
+            _ => false,
+        });
+        if all_out {
             return None;
         }
         self.rules
@@ -638,6 +705,90 @@ mod tests {
         parse(&entries.iter().map(|s| s.to_string()).collect::<Vec<_>>()).0
     }
 
+    // ----- Exclusions -----
+
+    #[test]
+    fn an_exclusion_wins_over_the_wildcard_it_sits_under() {
+        let s = scope(&["*.example.com", "!admin.example.com", "!*.corp.example.com"]);
+        assert!(s.admits("api.example.com", Some(443)));
+        assert!(!s.admits("admin.example.com", Some(443)));
+        assert!(!s.admits("ADMIN.example.com.", None));
+        assert!(!s.admits("git.corp.example.com", Some(443)));
+        assert!(
+            s.admits("corp.example.com", Some(443)),
+            "the base of a !*. stays in"
+        );
+        assert_eq!(
+            s.excluding("git.corp.example.com", Some(443)).as_deref(),
+            Some("!*.corp.example.com")
+        );
+        assert_eq!(s.excluding("api.example.com", Some(443)), None);
+        // Order does not matter: an exclusion written first still wins.
+        let first = scope(&["!admin.example.com", "*.example.com"]);
+        assert!(!first.admits("admin.example.com", None));
+    }
+
+    #[test]
+    fn an_excluded_port_leaves_the_other_ports_in() {
+        let s = scope(&["api.example.com", "!api.example.com:8443"]);
+        assert!(s.admits("api.example.com", Some(443)));
+        assert!(!s.admits("api.example.com", Some(8443)));
+    }
+
+    #[test]
+    fn a_range_with_an_excluded_address_in_it_is_not_admitted_whole() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let s = scope(&["10.0.0.0/24", "!10.0.0.5", "!10.0.0.128/25"]);
+        assert!(s.admits("10.0.0.6", None));
+        assert!(!s.admits("10.0.0.5", None));
+        assert!(!s.admits("10.0.0.200", None));
+        assert!(
+            !s.admits_range(ip("10.0.0.0"), 24),
+            "it holds an excluded address"
+        );
+        assert!(!s.admits_range(ip("10.0.0.0"), 29), "10.0.0.5 is inside");
+        assert!(s.admits_range(ip("10.0.0.8"), 29));
+        assert!(
+            !s.admits_range(ip("10.0.0.192"), 26),
+            "inside the excluded half"
+        );
+    }
+
+    #[test]
+    fn a_zone_wholly_excluded_is_not_one_to_work_under() {
+        let s = scope(&["*.example.com", "!*.corp.example.com", "!admin.example.com"]);
+        assert!(s.admits_zone("example.com", true));
+        assert!(!s.admits_zone("corp.example.com", true));
+        assert!(!s.admits_zone("dev.corp.example.com", false));
+        // One excluded name under a zone is refused when it is contacted, not the zone.
+        assert!(s.admits_zone("admin.example.com", false));
+    }
+
+    #[test]
+    fn exclusions_alone_admit_nothing_and_round_trip_with_their_mark() {
+        let s = scope(&["!admin.example.com"]);
+        assert!(s.is_empty());
+        assert!(!s.admits("anything.example.com", None));
+        let (p, bad) = Policy::from_entries(&["!admin.example.com".to_string()]);
+        assert!(bad.is_empty());
+        assert!(!p.admits("other.example.com", 443), "fails closed");
+
+        let written = [
+            "*.example.com",
+            "!admin.example.com",
+            "!10.0.0.0/8",
+            "![::1]:8080",
+        ];
+        let s = scope(&written);
+        assert_eq!(s.entries(), written);
+        let (_, bad) = parse(&[
+            "!".to_string(),
+            "!!a.test".to_string(),
+            "!https://a.test".to_string(),
+        ]);
+        assert_eq!(bad.len(), 3, "{bad:?}");
+    }
+
     // ----- Policy: the three states, and why two of them must not be one -----
 
     #[test]
@@ -701,6 +852,7 @@ mod tests {
         // And a suffix rule does not match an address however it was made.
         let s = Scope {
             rules: vec![Rule::Suffix("0.1".into())],
+            excluded: Vec::new(),
         };
         assert!(!s.admits("127.0.0.1", Some(80)));
         assert!(!s.admits("10.0.0.1", Some(80)));

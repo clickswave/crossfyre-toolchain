@@ -21,11 +21,17 @@ use std::sync::Arc;
 /// model's answer has something to copy.
 pub(crate) const EXAMPLE: &str = r#"# Written by a person. crossfyre mcp reads this file when it starts and never writes it.
 entries = ["app.example.com", "api.example.com:8443", "*.staging.example.com", "10.20.0.0/24"]
+exclude = ["admin.staging.example.com", "*.corp.staging.example.com"]   # wins over entries
 allow_writes = false                  # test_writes, and non-GET/HEAD/OPTIONS methods in send_http_request
 allow_private = false                 # names that resolve to private, loopback or link-local addresses
 max_concurrent_scans = 3              # 1..=10
 max_scan_starts_per_hour = 20         # 1..=200
-requests_per_second_per_host = 2      # 1..=20, for send_http_request and fingerprint
+requests_per_second_per_host = 2      # 1..=20, every tool's requests to one host, scans included
+max_parallel_per_host = 2             # 1..=20, requests open at once to one host, in every scan
+
+# Only when a program asks for one: headers every request to these hosts carries.
+# [request_headers]
+# "X-HackerOne-Research" = "your-username"
 "#;
 
 #[derive(Debug, Deserialize)]
@@ -33,6 +39,8 @@ requests_per_second_per_host = 2      # 1..=20, for send_http_request and finger
 struct ScopeFile {
     #[serde(default)]
     entries: Option<Vec<String>>,
+    #[serde(default)]
+    exclude: Option<Vec<String>>,
     #[serde(default)]
     allow_writes: bool,
     #[serde(default)]
@@ -43,6 +51,10 @@ struct ScopeFile {
     max_scan_starts_per_hour: u32,
     #[serde(default = "d_rate")]
     requests_per_second_per_host: u32,
+    #[serde(default = "d_parallel")]
+    max_parallel_per_host: u32,
+    #[serde(default)]
+    request_headers: Option<std::collections::BTreeMap<String, String>>,
 }
 fn d_concurrent() -> u32 {
     3
@@ -51,6 +63,9 @@ fn d_starts() -> u32 {
     20
 }
 fn d_rate() -> u32 {
+    2
+}
+fn d_parallel() -> u32 {
     2
 }
 
@@ -82,20 +97,38 @@ pub(crate) struct LoadedScope {
     pub sha256: Option<String>,
     /// The non-blank entries, trimmed, as the person wrote them.
     pub entries: Vec<String>,
+    /// The non-blank exclusions, trimmed, as the person wrote them, without a `!`. Each
+    /// wins over every entry.
+    pub exclude: Vec<String>,
     pub scope: Scope,
-    /// Each entry parsed on its own, so `check_scope` can say which rule matched.
+    /// Each entry parsed on its own, with every exclusion, so `check_scope` can say
+    /// which rule matched.
     pub per_entry: Vec<(String, Scope)>,
     pub allow_writes: bool,
     pub allow_private: bool,
     pub max_concurrent_scans: u32,
     pub max_scan_starts_per_hour: u32,
     pub requests_per_second_per_host: u32,
+    pub max_parallel_per_host: u32,
+    /// Headers every request to the hosts in `entries` carries, from every tool. None
+    /// unless the person wrote them, which they do when a program asks for them.
+    pub request_headers: Vec<(String, String)>,
     pub loaded_at: String,
 }
 
 impl LoadedScope {
     pub(crate) fn has_entries(&self) -> bool {
         self.state == ScopeState::Loaded
+    }
+
+    /// The entries and then the exclusions, marked `!`, as an engine is handed them, so
+    /// a fence an engine keeps itself has the same holes as this server's.
+    pub(crate) fn fence(&self) -> Vec<String> {
+        self.entries
+            .iter()
+            .cloned()
+            .chain(self.exclude.iter().map(|e| format!("!{e}")))
+            .collect()
     }
 
     /// The guard every traffic tool goes through.
@@ -111,6 +144,22 @@ impl LoadedScope {
     /// The hash the file on disk has now, or `None` if it is gone.
     pub(crate) fn current_sha256(&self) -> Option<String> {
         std::fs::read(&self.path).ok().map(|b| sha256_hex(&b))
+    }
+
+    /// What every engine scan and check is held to, per host: the file's rate and
+    /// parallel limits, for the hosts its entries admit. Sent with each operation, and
+    /// asked of the engine as an option it honours, so no engine runs one unheld.
+    pub(crate) fn rate_cap(&self) -> serde_json::Value {
+        serde_json::json!({
+            "per_second": self.requests_per_second_per_host,
+            "parallel": self.max_parallel_per_host,
+            "hosts": self.fence(),
+            "headers": self
+                .request_headers
+                .iter()
+                .map(|(k, v)| (k.clone(), serde_json::Value::from(v.as_str())))
+                .collect::<serde_json::Map<_, _>>(),
+        })
     }
 
     pub(crate) fn short_sha(&self) -> String {
@@ -180,6 +229,7 @@ pub(crate) fn load(path: &Path) -> Result<LoadedScope, String> {
         state,
         sha256: None,
         entries: Vec::new(),
+        exclude: Vec::new(),
         scope: Scope::default(),
         per_entry: Vec::new(),
         allow_writes: false,
@@ -187,6 +237,8 @@ pub(crate) fn load(path: &Path) -> Result<LoadedScope, String> {
         max_concurrent_scans: d_concurrent(),
         max_scan_starts_per_hour: d_starts(),
         requests_per_second_per_host: d_rate(),
+        max_parallel_per_host: d_parallel(),
+        request_headers: Vec::new(),
         loaded_at: loaded_at.clone(),
     };
     let raw = match std::fs::read(path) {
@@ -230,18 +282,55 @@ pub(crate) fn load(path: &Path) -> Result<LoadedScope, String> {
         1,
         20,
     ))?;
-
-    let entries: Vec<String> = file
-        .entries
+    out.max_parallel_per_host = check(bounded(
+        "max_parallel_per_host",
+        file.max_parallel_per_host,
+        1,
+        20,
+    ))?;
+    out.request_headers = file
+        .request_headers
         .unwrap_or_default()
-        .iter()
-        .map(|e| e.trim().to_string())
-        .filter(|e| !e.is_empty())
+        .into_iter()
+        .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
         .collect();
+    transport::limit::check_headers(&out.request_headers)
+        .map_err(|e| format!("the scope file {shown}: request_headers: {e}"))?;
+
+    let listed = |list: Option<Vec<String>>| -> Vec<String> {
+        list.unwrap_or_default()
+            .iter()
+            .map(|e| e.trim().to_string())
+            .filter(|e| !e.is_empty())
+            .collect()
+    };
+    let entries = listed(file.entries);
+    let exclude = listed(file.exclude);
+    // `!` belongs to the engines' form of the list. In the file, `exclude` says it, and
+    // an entry written with one would mean the opposite of where it sits.
+    let marked: Vec<String> = entries
+        .iter()
+        .chain(&exclude)
+        .filter(|e| e.starts_with('!'))
+        .map(|e| format!("{e:?}"))
+        .collect();
+    if !marked.is_empty() {
+        return Err(format!(
+            "the scope file {shown} writes {} with a `!`; list a destination to keep out \
+             under `exclude`, without one",
+            marked.join(", ")
+        ));
+    }
+    out.exclude = exclude;
     if entries.is_empty() {
         return Ok(out);
     }
-    let (scope, refused) = cfx_scope::parse(&entries);
+    let all: Vec<String> = entries
+        .iter()
+        .cloned()
+        .chain(out.exclude.iter().map(|e| format!("!{e}")))
+        .collect();
+    let (scope, refused) = cfx_scope::parse(&all);
     if !refused.is_empty() {
         let named: Vec<String> = refused.iter().map(|e| format!("{e:?}")).collect();
         return Err(format!(
@@ -251,9 +340,15 @@ pub(crate) fn load(path: &Path) -> Result<LoadedScope, String> {
             named.join(", ")
         ));
     }
+    let exclusions: Vec<String> = out.exclude.iter().map(|e| format!("!{e}")).collect();
     out.per_entry = entries
         .iter()
-        .map(|e| (e.clone(), cfx_scope::parse(std::slice::from_ref(e)).0))
+        .map(|e| {
+            let one: Vec<String> = std::iter::once(e.clone())
+                .chain(exclusions.iter().cloned())
+                .collect();
+            (e.clone(), cfx_scope::parse(&one).0)
+        })
         .collect();
     out.scope = scope;
     out.entries = entries;
@@ -331,6 +426,72 @@ mod unit {
     }
 
     #[test]
+    fn exclusions_are_read_and_win_over_the_entries() {
+        let d = TempDir::new();
+        let p = write(
+            &d,
+            "entries = [\"*.a.test\"]\nexclude = [\" admin.a.test \", \"\", \"*.corp.a.test\"]\n",
+        );
+        let s = load(&p).unwrap();
+        assert_eq!(s.exclude, ["admin.a.test", "*.corp.a.test"]);
+        assert_eq!(s.fence(), ["*.a.test", "!admin.a.test", "!*.corp.a.test"]);
+        assert!(s.scope.admits("api.a.test", Some(443)));
+        assert!(!s.scope.admits("admin.a.test", Some(443)));
+        assert!(!s.per_entry[0].1.admits("x.corp.a.test", Some(443)));
+    }
+
+    #[test]
+    fn an_exclusion_that_is_not_a_destination_or_a_bang_in_the_file_stops_the_server() {
+        let d = TempDir::new();
+        for (text, named) in [
+            (
+                "entries = [\"a.test\"]\nexclude = [\"https://b.test/\"]\n",
+                "https://b.test/",
+            ),
+            ("entries = [\"*.a.test\", \"!b.a.test\"]\n", "!b.a.test"),
+            (
+                "entries = [\"*.a.test\"]\nexclude = [\"!b.a.test\"]\n",
+                "!b.a.test",
+            ),
+        ] {
+            let e = load(&write(&d, text)).unwrap_err();
+            assert!(e.contains(named), "{text}: {e}");
+        }
+    }
+
+    #[test]
+    fn request_headers_are_read_and_a_header_that_cannot_be_one_stops_the_server() {
+        let d = TempDir::new();
+        let p = write(
+            &d,
+            "entries = [\"a.test\"]\n[request_headers]\n\"X-HackerOne-Research\" = \" me \"\n",
+        );
+        let s = load(&p).unwrap();
+        assert_eq!(
+            s.request_headers,
+            [("X-HackerOne-Research".to_string(), "me".to_string())]
+        );
+        assert!(
+            load(&write(&d, "entries = [\"a.test\"]\n"))
+                .unwrap()
+                .request_headers
+                .is_empty()
+        );
+        for bad in [
+            "\"Authorization\" = \"Bearer x\"",
+            "\"Cookie\" = \"a=b\"",
+            "\"User-Agent\" = \"x\"",
+            "\"Bad Name\" = \"x\"",
+        ] {
+            let p = write(
+                &d,
+                &format!("entries = [\"a.test\"]\n[request_headers]\n{bad}\n"),
+            );
+            assert!(load(&p).is_err(), "{bad} was accepted");
+        }
+    }
+
+    #[test]
     fn bounds_are_enforced() {
         let d = TempDir::new();
         for bad in [
@@ -339,6 +500,8 @@ mod unit {
             "max_scan_starts_per_hour = 201",
             "requests_per_second_per_host = 0",
             "requests_per_second_per_host = 21",
+            "max_parallel_per_host = 0",
+            "max_parallel_per_host = 21",
         ] {
             let p = write(&d, &format!("entries = [\"a.test\"]\n{bad}\n"));
             assert!(load(&p).is_err(), "{bad} was accepted");
