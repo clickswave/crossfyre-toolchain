@@ -465,3 +465,183 @@ async fn a_hand_request_presents_the_engines_identity_unless_told_otherwise() {
     assert!(sent.contains("user-agent: hand-check/1"), "{sent}");
     assert_eq!(sent.matches("user-agent:").count(), 1, "{sent}");
 }
+
+/// A GraphQL API that takes only POST is read with POST. With writes off, a body of
+/// queries goes out without a write question, and a mutation anywhere in it, or the same
+/// body somewhere a server could read it as something else, is a write as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_post_of_graphql_queries_is_a_read() {
+    let target = listener(Reply::ok("{\"data\":{}}")).await;
+    let t = scope(&[format!("127.0.0.1:{}", target.port)], "").build();
+    let peer = FakePeer::new(Elicit::Accept);
+    let url = format!("http://127.0.0.1:{}/graphql", target.port);
+    let json = json!({"Content-Type": "application/json"});
+    let query = json!({"query": "query GetOrgs { orgs { id name } }",
+                       "operationName": "GetOrgs"})
+    .to_string();
+    let batch = json!([{"query": "{ me { id } }"}, {"query": "query B { b }"}]).to_string();
+    for body in [&query, &batch] {
+        let r = t
+            .call(
+                &peer,
+                "send_http_request",
+                json!({"method": "POST", "url": url, "headers": json, "body": body}),
+            )
+            .await;
+        assert_eq!(ok(&r)["status"], 200, "{}", r.text);
+        assert!(
+            target.last_request().ends_with(body.as_str()),
+            "{}",
+            target.last_request()
+        );
+    }
+    assert_eq!(target.conns(), 2);
+    assert_eq!(peer.asked(), 1, "only the scope was asked about");
+
+    let mutation = json!({"query": "query A { a } mutation B { deleteAll }"}).to_string();
+    let mixed = json!([{"query": "{ a }"}, {"query": "mutation { deleteAll }"}]).to_string();
+    let cases = [
+        (
+            json!({"method": "POST", "url": url, "headers": json, "body": mutation}),
+            "it holds a mutation or a subscription",
+        ),
+        (
+            json!({"method": "POST", "url": url, "headers": json, "body": mixed}),
+            "it holds a mutation or a subscription",
+        ),
+        (
+            json!({"method": "POST", "url": url, "headers": json,
+                "body": json!({"query": "subscription { events }"}).to_string()}),
+            "it holds a mutation or a subscription",
+        ),
+        (
+            json!({"method": "POST", "url": url, "headers": json, "body": "{\"query\": \"query {\"}"}),
+            "does not parse",
+        ),
+        (
+            json!({"method": "POST", "url": url, "body": query}),
+            "Content-Type",
+        ),
+        (
+            json!({"method": "POST", "url": url,
+                "headers": {"Content-Type": "application/x-www-form-urlencoded"},
+                "body": query}),
+            "Content-Type",
+        ),
+        (
+            json!({"method": "POST", "url": format!("{url}?query=mutation%7BdeleteAll%7D"),
+                "headers": json, "body": query}),
+            "query string",
+        ),
+        (
+            json!({"method": "POST", "url": format!("http://127.0.0.1:{}/api/users", target.port),
+                "headers": json, "body": query}),
+            "/graphql",
+        ),
+        (
+            json!({"method": "POST", "url": url, "headers": json,
+                "body": json!({"query": "{ a }",
+                               "extensions": {"persistedQuery": {"sha256Hash": "ab"}}}).to_string()}),
+            "not JSON of query",
+        ),
+        (
+            json!({"method": "PUT", "url": url, "headers": json, "body": query}),
+            "",
+        ),
+    ];
+    for (args, says) in cases {
+        let r = t.call(&peer, "send_http_request", args.clone()).await;
+        assert_eq!(reason(&r), "writes_not_allowed", "{args}: {}", r.text);
+        assert!(r.text.contains(says), "{args}: {}", r.text);
+    }
+    // A read by its body that asks for a write by override is a write, said without a
+    // GraphQL hint since the body is not what is wrong.
+    let r = t
+        .call(
+            &peer,
+            "send_http_request",
+            json!({"method": "POST", "url": url, "body": query,
+                   "headers": {"Content-Type": "application/json",
+                               "X-HTTP-Method-Override": "DELETE"}}),
+        )
+        .await;
+    assert_eq!(reason(&r), "writes_not_allowed", "{}", r.text);
+    assert!(!r.text.contains("This one is not"), "{}", r.text);
+    assert_eq!(target.conns(), 2, "a write was sent");
+
+    // With writes allowed, a query still needs no yes, and a mutation does.
+    let t = scope(
+        &[format!("127.0.0.1:{}", target.port)],
+        "allow_writes = true",
+    )
+    .build();
+    let peer = FakePeer::new(Elicit::Accept);
+    ok(&t
+        .call(
+            &peer,
+            "send_http_request",
+            json!({"method": "POST", "url": url, "headers": json, "body": query}),
+        )
+        .await);
+    assert_eq!(peer.asked(), 1, "the scope only");
+    ok(&t
+        .call(
+            &peer,
+            "send_http_request",
+            json!({"method": "POST", "url": url, "headers": json, "body": mutation}),
+        )
+        .await);
+    assert_eq!(peer.asked(), 2, "the scope, then the write");
+    assert!(peer.questions.lock().unwrap()[1].contains("POST request"));
+}
+
+/// A 307 keeps the method and the body, so a GraphQL read redirected to another GraphQL
+/// endpoint is still one, and redirected anywhere else is a POST that writes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_graphql_read_stays_one_only_while_it_goes_to_a_graphql_endpoint() {
+    let end = listener(Reply::ok("{\"data\":{}}")).await;
+    let to_graphql = listener(Reply::Temporary(format!(
+        "http://127.0.0.1:{}/v2/graphql",
+        end.port
+    )))
+    .await;
+    let to_users = listener(Reply::Temporary(format!(
+        "http://127.0.0.1:{}/api/users",
+        end.port
+    )))
+    .await;
+    let t = scope(
+        &[
+            format!("127.0.0.1:{}", end.port),
+            format!("127.0.0.1:{}", to_graphql.port),
+            format!("127.0.0.1:{}", to_users.port),
+        ],
+        "",
+    )
+    .build();
+    let peer = FakePeer::new(Elicit::Accept);
+    let body = json!({"query": "{ me { id } }"}).to_string();
+    let send = |port: u16| {
+        json!({"method": "POST", "url": format!("http://127.0.0.1:{port}/graphql"),
+               "headers": {"Content-Type": "application/json"}, "body": body,
+               "follow_redirects": true})
+    };
+    let r = t
+        .call(&peer, "send_http_request", send(to_graphql.port))
+        .await;
+    assert_eq!(ok(&r)["redirect_count"], 1, "{}", r.text);
+    let sent = end.last_request();
+    assert!(sent.starts_with("POST /v2/graphql "), "{sent}");
+    assert!(sent.ends_with(&body), "{sent}");
+
+    let r = t
+        .call(&peer, "send_http_request", send(to_users.port))
+        .await;
+    assert_eq!(
+        ok(&r)["redirect_refused"]["reason"],
+        "writes_not_allowed",
+        "{}",
+        r.text
+    );
+    assert_eq!(end.conns(), 1, "the POST went on to /api/users");
+}

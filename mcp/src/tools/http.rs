@@ -6,7 +6,7 @@
 //! through the guard before anything is sent to it.
 
 use super::overrides::{self, Asked, Via};
-use super::{in_range, parse_args, result_size};
+use super::{graphql, in_range, parse_args, result_size};
 use crate::confirm::{AskKind, WriteAsk};
 use crate::core::{CallNote, Clearance, Done, Intent, Mcp, Reason, Refusal, TrafficRequest};
 use crate::guard;
@@ -85,6 +85,45 @@ pub(crate) fn overriding_write(
         .map(|(_, v)| Asked::new(Via::Query, Some(&v)));
     let from_body = body.map(overrides::in_body).unwrap_or_default();
     overrides::first_write(from_headers.chain(from_query).chain(from_body))
+}
+
+/// Whether a request only reads, as this tool counts it.
+struct Reading {
+    reads: bool,
+    /// The override that asks a read method for a write, when one does.
+    overridden: Option<Asked>,
+    /// Why a POST is not a GraphQL read, when it is a POST and is not one.
+    not_graphql: Option<&'static str>,
+}
+
+/// GET, HEAD and OPTIONS read, and so does a POST of GraphQL queries (see `graphql`),
+/// unless the request asks for a write method by override.
+fn reading(method: &str, url: &str, headers: &[(String, String)], body: Option<&str>) -> Reading {
+    let graphql = (method == "POST").then(|| graphql::reads(url, headers, body));
+    let read_method = safe(method) || graphql == Some(Ok(()));
+    let overridden = if read_method {
+        overriding_write(url, headers, body)
+    } else {
+        None
+    };
+    Reading {
+        reads: read_method && overridden.is_none(),
+        overridden,
+        not_graphql: graphql.and_then(Result::err),
+    }
+}
+
+/// A POST refused as a write says what would have made it a GraphQL read.
+fn with_graphql_hint(mut r: Refusal, not_graphql: Option<&str>) -> Refusal {
+    if let (Reason::WritesNotAllowed, Some(why)) = (r.reason, not_graphql) {
+        r.message.push_str(&format!(
+            " A POST is a read when it sends only GraphQL queries: to a path ending in \
+             /graphql, /graphql.json or /gql with no query string, as application/json, with \
+             a body of query, operationName and variables, or a list of them. This one is \
+             not: {why}."
+        ));
+    }
+    r
 }
 
 /// How a write question names the request: `DELETE request`, or `GET request that
@@ -286,12 +325,8 @@ pub(crate) async fn run(
 
     // A framework can be asked to act on another method than the request line's. A GET
     // that asks for DELETE that way is a write here too.
-    let overridden = if safe(&method) {
-        overriding_write(&dest.url, &headers, a.body.as_deref())
-    } else {
-        None
-    };
-    let intent = if safe(&method) && overridden.is_none() {
+    let first = reading(&method, &dest.url, &headers, a.body.as_deref());
+    let intent = if first.reads {
         Intent::Read
     } else {
         Intent::Write
@@ -305,7 +340,8 @@ pub(crate) async fn run(
             pace: true,
             scan_start: false,
         })
-        .await?;
+        .await
+        .map_err(|r| with_graphql_hint(r, first.not_graphql))?;
     // A Host header names a destination too. A virtual host the file does not list is
     // somebody else's site on a shared address.
     if let Some(h) = &host_header {
@@ -338,7 +374,7 @@ pub(crate) async fn run(
         message: format!(
             "send_http_request will send a {} to {}. Methods other than GET, HEAD and \
              OPTIONS can change or destroy data. Allow them to {} for the rest of this session?",
-            described(&method, overridden.as_ref()),
+            described(&method, first.overridden.as_ref()),
             untrusted::clean(&dest.origin(), 200),
             untrusted::clean(&dest.key(), 200)
         ),
@@ -437,12 +473,8 @@ pub(crate) async fn run(
         if next.origin() != current.origin() {
             headers.retain(|(k, _)| crosses_origins(k));
         }
-        let overridden = if safe(&method) {
-            overriding_write(&next.url, &headers, body.as_deref())
-        } else {
-            None
-        };
-        let hop_writes = !safe(&method) || overridden.is_some();
+        let hop = reading(&method, &next.url, &headers, body.as_deref());
+        let hop_writes = !hop.reads;
         // The Location can carry a `_method` of its own, and the file may not allow writes.
         if hop_writes && !mcp.scope.allow_writes {
             refused_hop = Some((shown_loc, "writes_not_allowed"));
@@ -455,7 +487,7 @@ pub(crate) async fn run(
             message: format!(
                 "A redirect asks to send the {} on to {}. Allow write methods to {} for the \
                  rest of this session?",
-                described(&method, overridden.as_ref()),
+                described(&method, hop.overridden.as_ref()),
                 untrusted::clean(&next.origin(), 200),
                 untrusted::clean(&next.key(), 200)
             ),

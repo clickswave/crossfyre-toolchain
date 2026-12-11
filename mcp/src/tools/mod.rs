@@ -7,6 +7,7 @@
 pub(crate) mod content;
 pub(crate) mod engine_scan;
 pub(crate) mod fingerprint;
+pub(crate) mod graphql;
 pub(crate) mod http;
 pub(crate) mod info;
 pub(crate) mod inject;
