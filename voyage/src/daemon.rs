@@ -1442,6 +1442,25 @@ async fn handle_stream_takeover(
             }),
         )
         .await?;
+        // And said in a note, which a client keeps with the scan where the count above
+        // is only a number.
+        if truncated > 0 {
+            relay(
+                &mut writer,
+                &mut keeper,
+                serde_json::json!({
+                    "type": "log",
+                    "operation_id": operation_id,
+                    "log_level": "warn",
+                    "message": format!(
+                        "checked {total} of {} names; at most {} are checked in one run",
+                        total + truncated,
+                        params.max_hosts
+                    ),
+                }),
+            )
+            .await?;
+        }
 
         let mut processed = 0usize;
         let mut found_count = 0usize;
@@ -2326,6 +2345,33 @@ mod egress_tests {
             assert_eq!(events[0]["type"], "error", "{key}: {events:?}");
         }
         assert!(lab.asked().is_empty(), "{:?}", lab.asked());
+    }
+
+    /// A check given more names than it takes says, in a note its client keeps, how many
+    /// it checked, so what it found does not read as all of them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_takeover_that_leaves_names_unchecked_says_so() {
+        use crate::delegation::lab::{Delegated, Lab};
+        let lab = Lab::start(&["ns1.dns.example"], Delegated::Serve, false).await;
+        let dport = daemon().await;
+        let op = serde_json::json!({
+            "operation": "takeover",
+            "response": "stream",
+            "max_hosts": 2,
+            "hosts": ["a.sea.corp.test", "b.sea.corp.test", "c.sea.corp.test"],
+            "dns_server": lab.dns_server(),
+        });
+        let events = exchange(dport, &op).await;
+        let notes: Vec<&str> = events
+            .iter()
+            .filter(|e| e["type"] == "log")
+            .filter_map(|e| e["message"].as_str())
+            .collect();
+        assert_eq!(
+            notes,
+            ["checked 2 of 3 names; at most 2 are checked in one run"],
+            "{events:?}"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
