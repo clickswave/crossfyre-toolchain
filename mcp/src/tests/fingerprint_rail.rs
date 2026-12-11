@@ -317,3 +317,73 @@ async fn a_list_is_read_on_with_a_cloud_key_too() {
     assert_eq!(reason(&r), "invalid_arguments", "{}", r.text);
     assert_eq!(cloud.requests().len(), before);
 }
+
+/// toolmark is sent the scope file and follows a landing page's redirects only inside
+/// it. The answer, and a list's row, say where the redirects ended and why one was not
+/// followed, and the audit line names the host it pointed at.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn redirects_are_followed_inside_the_scope_and_a_refused_one_is_named() {
+    let service = json!({"type": "finding", "data": {
+        "type": "service", "source": "toolmark", "severity": "info",
+        "target": "https://two.app.test/home", "asked": "http://one.app.test/",
+        "status_code": 302, "title": null, "server": "nginx", "tech": [],
+        "redirects": [{"status": 301, "location": "https://two.app.test/home"}],
+        "redirect_stopped": {"location": "https://login.elsewhere.test/sso",
+                             "reason": "out_of_scope"}}});
+    let toolmark = stub_engine(StubOpts {
+        events: vec![service],
+        ..Default::default()
+    })
+    .await;
+    let t = scope(&["*.app.test".into()], "")
+        .resolver(names())
+        .toolmark(toolmark.port)
+        .build();
+    let peer = FakePeer::new(Elicit::None);
+
+    let r = t
+        .call(&peer, "fingerprint", json!({"url": "http://one.app.test/"}))
+        .await;
+    let v = ok(&r).clone();
+    let op = &toolmark.ops()[0];
+    assert_eq!(op["follow_redirects"], true, "{op}");
+    assert_eq!(op["scope"], json!(["*.app.test"]), "{op}");
+    assert_eq!(v["url"], "http://one.app.test/", "{v}");
+    assert_eq!(v["redirect_count"], 1, "{v}");
+    assert_eq!(
+        v["redirect_refused"],
+        json!({"reason": "redirect_out_of_scope"}),
+        "{v}"
+    );
+    assert_eq!(v["target_data"]["final_url"], "https://two.app.test/home");
+    assert_eq!(
+        v["target_data"]["redirects"],
+        json!([{"status": 301, "location": "https://two.app.test/home"}])
+    );
+    assert_eq!(
+        v["target_data"]["refused_location"],
+        "https://login.elsewhere.test/sso"
+    );
+    let line = t.audit_lines().into_iter().last().unwrap();
+    assert_eq!(
+        line["refused"],
+        json!([{"host": "login.elsewhere.test", "port": 443, "at": "redirect_hop"}]),
+        "{line}"
+    );
+
+    let r = t
+        .call(
+            &peer,
+            "fingerprint",
+            json!({"urls": ["http://one.app.test/"], "wait_seconds": 5}),
+        )
+        .await;
+    let v = ok(&r);
+    let op = &toolmark.ops()[1];
+    assert_eq!(op["follow_redirects"], true, "{op}");
+    assert_eq!(op["scope"], json!(["*.app.test"]), "{op}");
+    let row = &v["hosts"][0];
+    assert_eq!(row["url"], "http://one.app.test/", "{v}");
+    assert_eq!(row["redirect_refused"], "redirect_out_of_scope", "{v}");
+    assert_eq!(row["target_data"]["final_url"], "https://two.app.test/home");
+}

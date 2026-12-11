@@ -145,8 +145,8 @@ fn toolmark() -> (u16, Arc<Mutex<Vec<Value>>>) {
     let port = l.local_addr().unwrap().port();
     let ops = Arc::new(Mutex::new(Vec::new()));
     let o = Arc::clone(&ops);
-    let caps =
-        json!({"type": "capabilities", "fingerprint": ["resolve", "block_internal", "rate_cap"]});
+    let caps = json!({"type": "capabilities",
+                      "fingerprint": ["resolve", "block_internal", "rate_cap", "targets", "scope"]});
     std::thread::spawn(move || {
         for s in l.incoming() {
             let Ok(s) = s else { return };
@@ -426,7 +426,12 @@ fn a_client_session_over_stdio() {
         "asked once, before traffic"
     );
     assert_eq!(ops.lock().unwrap().len(), 1);
-    assert_eq!(ops.lock().unwrap()[0]["follow_redirects"], false);
+    // toolmark follows the landing page's redirects only inside the scope it is sent.
+    assert_eq!(ops.lock().unwrap()[0]["follow_redirects"], true);
+    assert_eq!(
+        ops.lock().unwrap()[0]["scope"],
+        json!([format!("127.0.0.1:{port_in}")])
+    );
     assert!(hits_in.load(Ordering::SeqCst) >= 1);
     assert_eq!(hits_out.load(Ordering::SeqCst), 0);
 

@@ -4,7 +4,7 @@
 
 use super::engine_scan::{Counting, EngineRun, Plan, Run, start_scan};
 use super::{in_range, parse_args, result_size};
-use crate::core::{CallNote, Done, Intent, Mcp, Reason, Refusal, TrafficRequest};
+use crate::core::{CallNote, Done, Intent, Mcp, Reason, Refusal, RefusedDest, TrafficRequest};
 use crate::engine::{self, Line, event_type};
 use crate::findings;
 use crate::guard::Dest;
@@ -107,7 +107,7 @@ async fn one(
             "toolmark",
             port,
             "fingerprint",
-            &["resolve", "block_internal", "rate_cap"],
+            &["resolve", "block_internal", "rate_cap", "scope"],
         )
         .await?;
     let clearance = mcp.confirm(pending, peer, None, note, ct).await?;
@@ -117,15 +117,17 @@ async fn one(
     peer.progress(0.0, Some(3.0), "connecting to toolmark")
         .await;
 
-    // Redirects off: toolmark would otherwise follow up to five hops this server
-    // never sees, to wherever the target points them. A name is pinned to the address
-    // the guard cleared, so toolmark does not look it up again and get another one.
-    // What this server says of the scan, which toolmark keeps with it.
+    // toolmark follows the landing page's redirects only while each hop is inside the
+    // scope file, which it is sent, and checks a hop's address as this server would. A
+    // name is pinned to the address the guard cleared, so toolmark does not look it up
+    // again and get another one. What this server says of the scan, which toolmark keeps
+    // with it.
     let op = json!({
         "operation": "fingerprint",
         "response": "stream",
         "target": dest.url,
-        "follow_redirects": false,
+        "follow_redirects": true,
+        "scope": mcp.scope.fence(),
         "resolve": clearance.pins(),
         "block_internal": clearance.block_internal(mcp.scope.allow_private),
         "timeout_ms": timeout * 1000,
@@ -311,7 +313,7 @@ async fn one(
     };
     let title = text("title");
     let server = text("server");
-    let target_data = json!({
+    let mut target_data = json!({
         "untrusted": true,
         "title": title,
         "server": server,
@@ -349,18 +351,23 @@ async fn one(
         "cve_leads": cve_leads,
         "cve_leads_total": total,
         "cve_leads_backport": backport,
-        "target_data": target_data,
+        "redirect_count": 0,
     });
-    if status_code.is_some_and(|s| (300..400).contains(&s)) {
+    let redirected = Redirected::of(&svc, redact);
+    redirected.show(&mut value, &mut target_data);
+    if let Some((_, refused)) = &redirected.refused {
+        note.refused.extend(refused.iter().cloned());
         value["note"] = json!(
-            "toolmark does not follow redirects under crossfyre mcp; use send_http_request to \
-             read Location."
+            "toolmark stopped at a redirect it may not follow; target_data.refused_location \
+             says where it pointed."
         );
     }
+    value["target_data"] = target_data;
     note.result = Some(json!({
         "status": status_code,
         "technologies": value["technologies"].as_array().map(|a| a.len()),
         "cve_leads": total,
+        "redirects": redirected.count,
     }));
     // Which pacing toolmark runs, as it said before the scan was sent.
     let paced = match &pacing {
@@ -390,8 +397,13 @@ async fn one(
             }
         ),
     };
+    let hops = match (redirected.count, &redirected.refused) {
+        (_, Some((reason, _))) => format!(" stopped at a redirect ({reason}),"),
+        (0, None) => String::new(),
+        (n, None) => format!(" after {n} redirect(s),"),
+    };
     let summary = format!(
-        "toolmark fingerprinted {}: HTTP {}, {} technologies, {leads}.{paced}",
+        "toolmark fingerprinted {}:{hops} HTTP {}, {} technologies, {leads}.{paced}",
         untrusted::clean(&dest.origin(), 200),
         status_code
             .map(|s| s.to_string())
@@ -474,7 +486,7 @@ async fn list(
         .collect();
     let mut fields = Map::new();
     fields.insert("targets".into(), json!(targets));
-    fields.insert("follow_redirects".into(), json!(false));
+    fields.insert("follow_redirects".into(), json!(true));
     fields.insert("timeout_ms".into(), json!(timeout * 1000));
     let plan = Plan {
         tool: "fingerprint",
@@ -482,7 +494,7 @@ async fn list(
         run: Run::Engine(EngineRun {
             engine: "toolmark",
             operation: "fingerprint",
-            options: &["resolve", "block_internal", "rate_cap", "targets"],
+            options: &["resolve", "block_internal", "rate_cap", "targets", "scope"],
             fields,
             words: Vec::new(),
             ack_wait: Duration::from_secs(5),
@@ -682,21 +694,111 @@ fn row(d: &Value, redact: bool) -> Option<Value> {
                 }
                 names.push(name);
             }
-            Some(json!({
+            let mut row = json!({
                 "url": url,
                 "status_code": d["status_code"].as_u64(),
                 "skipped": null,
                 "technologies": names,
-                "target_data": {
-                    "untrusted": true,
-                    "title": shown(&d["title"], 200),
-                    "server": shown(&d["server"], 200),
-                    "versions": versions,
-                    "waf": untrusted::sanitize_value(&d["waf"], 200, 3),
-                    "cdn": untrusted::sanitize_value(&d["cdn"], 200, 3),
-                },
-            }))
+            });
+            let mut target_data = json!({
+                "untrusted": true,
+                "title": shown(&d["title"], 200),
+                "server": shown(&d["server"], 200),
+                "versions": versions,
+                "waf": untrusted::sanitize_value(&d["waf"], 200, 3),
+                "cdn": untrusted::sanitize_value(&d["cdn"], 200, 3),
+            });
+            // A row stays short: where the redirects ended, or why they stopped, and only
+            // when there were any.
+            let redirected = Redirected::of(d, redact);
+            if let Some(f) = &redirected.final_url {
+                target_data["final_url"] = json!(f);
+            }
+            if let Some((reason, _)) = &redirected.refused {
+                row["redirect_refused"] = json!(reason);
+            }
+            row["target_data"] = target_data;
+            Some(row)
         }
         _ => None,
+    }
+}
+
+/// What a service record says of the landing page's redirects, as send_http_request says
+/// its own: how many were followed, where each went and where they ended, and where a
+/// chain stopped, why, and the host that was refused, for the audit line.
+struct Redirected {
+    count: usize,
+    final_url: Option<String>,
+    hops: Vec<Value>,
+    refused: Option<(&'static str, Vec<RefusedDest>)>,
+    refused_location: Option<String>,
+}
+
+impl Redirected {
+    fn of(svc: &Value, redact: bool) -> Self {
+        let url = |u: &str| {
+            let u = untrusted::clean(u, 300);
+            if redact { redact::redact_url(&u) } else { u }
+        };
+        let hops: Vec<Value> = svc["redirects"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .take(5)
+            .map(|h| {
+                json!({"status": h["status"].as_u64(),
+                       "location": url(h["location"].as_str().unwrap_or_default())})
+            })
+            .collect();
+        let final_url = (!hops.is_empty())
+            .then(|| svc["target"].as_str().map(url))
+            .flatten();
+        // A chain that reached the limit just ends, as send_http_request's does.
+        let reason = match svc["redirect_stopped"]["reason"].as_str() {
+            Some("out_of_scope") => Some(Reason::RedirectOutOfScope.as_str()),
+            Some("not_http") => Some(Reason::InvalidArguments.as_str()),
+            Some("private_address") => Some(Reason::PrivateAddress.as_str()),
+            Some("metadata_address") => Some(Reason::MetadataAddress.as_str()),
+            Some("unresolvable") => Some(Reason::Unresolvable.as_str()),
+            _ => None,
+        };
+        let location = svc["redirect_stopped"]["location"]
+            .as_str()
+            .unwrap_or_default();
+        let refused = reason.map(|r| {
+            let at = guard::parse_target(location)
+                .ok()
+                .filter(|_| r != "invalid_arguments");
+            let dests = at
+                .map(|d| RefusedDest {
+                    host: untrusted::clean(&d.host, 200),
+                    port: d.port,
+                    at: "redirect_hop",
+                })
+                .into_iter()
+                .collect();
+            (r, dests)
+        });
+        Self {
+            count: hops.len(),
+            final_url,
+            hops,
+            refused_location: refused.as_ref().map(|_| url(location)),
+            refused,
+        }
+    }
+
+    /// Put it in a single fingerprint's answer.
+    fn show(&self, value: &mut Value, target_data: &mut Value) {
+        value["redirect_count"] = json!(self.count);
+        target_data["redirects"] = json!(self.hops);
+        if let Some(f) = &self.final_url {
+            target_data["final_url"] = json!(f);
+        }
+        if let (Some((reason, _)), Some(loc)) = (&self.refused, &self.refused_location) {
+            value["redirect_refused"] = json!({"reason": reason});
+            target_data["refused_location"] = json!(loc);
+        }
     }
 }
