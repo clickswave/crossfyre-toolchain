@@ -120,18 +120,11 @@ pub(crate) struct JobMeta {
     /// before it existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<Value>,
+    /// Whether this server started it as a scan, through `start_scan`, which is what
+    /// counts toward `max_scan_starts_per_hour`.
+    #[serde(skip)]
+    pub scan_start: bool,
 }
-
-/// The tools whose scans count toward `max_scan_starts_per_hour`.
-pub(crate) const SCAN_TOOLS: [&str; 7] = [
-    "test_injection",
-    "workbench_test_injection",
-    "scan_templates",
-    "find_subdomains",
-    "check_takeover",
-    "scan_ports",
-    "discover_content",
-];
 
 pub(crate) struct NewJob<'a> {
     /// The id the engine kept the scan as, here (see `kept::scan_id`).
@@ -173,6 +166,7 @@ impl JobMeta {
             cancellable: n.cancellable,
             test_writes: n.test_writes,
             source: None,
+            scan_start: true,
         }
     }
 

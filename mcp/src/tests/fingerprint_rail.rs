@@ -387,3 +387,30 @@ async fn redirects_are_followed_inside_the_scope_and_a_refused_one_is_named() {
     assert_eq!(row["redirect_refused"], "redirect_out_of_scope", "{v}");
     assert_eq!(row["target_data"]["final_url"], "https://two.app.test/home");
 }
+
+/// A list is a scan and counts toward max_scan_starts_per_hour. A one-URL fingerprint,
+/// which toolmark keeps as well, is a read and does not, so a run of them leaves the hour's
+/// starts for scans.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_list_counts_toward_the_hourly_starts_and_one_url_does_not() {
+    let toolmark = stub_engine(StubOpts {
+        events: toolmark_events("t", "s"),
+        ..Default::default()
+    })
+    .await;
+    let t = scope(&["*.app.test".into()], "max_scan_starts_per_hour = 1")
+        .resolver(names())
+        .toolmark(toolmark.port)
+        .build();
+    let peer = FakePeer::new(Elicit::None);
+    for _ in 0..3 {
+        ok(&t
+            .call(&peer, "fingerprint", json!({"url": "http://one.app.test/"}))
+            .await);
+    }
+    let list = json!({"urls": urls(), "wait_seconds": 5});
+    ok(&t.call(&peer, "fingerprint", list.clone()).await);
+    let r = t.call(&peer, "fingerprint", list).await;
+    assert_eq!(reason(&r), "scan_limit", "{}", r.text);
+    assert_eq!(toolmark.ops().len(), 4);
+}

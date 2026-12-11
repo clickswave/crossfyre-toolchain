@@ -296,8 +296,11 @@ pub(crate) async fn start_scan(
     }
     // What this server says of the scan, which the engine keeps with it and gives back to
     // whoever reads it: which tool, which server and scope file, and where it came from.
+    // `scan_start` is what counts it toward max_scan_starts_per_hour, whatever the tool: a
+    // one-URL fingerprint is kept by toolmark too, and does not count.
     op["mcp"] = json!({
         "tool": plan.tool,
+        "scan_start": true,
         "process": mcp.session,
         "pid": std::process::id(),
         "scope_sha256": mcp.scope.sha256,

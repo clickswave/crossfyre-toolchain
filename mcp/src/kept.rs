@@ -220,6 +220,7 @@ fn meta_of(mcp: &Mcp, engine: &str, row: &Value) -> JobMeta {
         cancellable: said["cancellable"].as_bool().unwrap_or(false),
         test_writes: said["test_writes"].as_bool().unwrap_or(false),
         source: said.get("source").filter(|s| !s.is_null()).cloned(),
+        scan_start: said["scan_start"].as_bool().unwrap_or(false),
         id,
     }
 }
@@ -453,14 +454,10 @@ pub(crate) fn running(mcp: &Mcp, scans: &[JobMeta]) -> usize {
         .count()
 }
 
-/// How many of `scans`, of `tools`, this scope file's servers started since `since_ms`.
-pub(crate) fn starts_since(mcp: &Mcp, scans: &[JobMeta], tools: &[&str], since_ms: i64) -> usize {
+/// How many of `scans` this scope file's servers started as scans since `since_ms`.
+pub(crate) fn starts_since(mcp: &Mcp, scans: &[JobMeta], since_ms: i64) -> usize {
     scans
         .iter()
-        .filter(|m| {
-            tools.contains(&m.tool.as_str())
-                && m.created_ms >= since_ms
-                && m.scope_sha256 == mcp.scope.sha256
-        })
+        .filter(|m| m.scan_start && m.created_ms >= since_ms && m.scope_sha256 == mcp.scope.sha256)
         .count()
 }

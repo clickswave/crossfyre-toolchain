@@ -1123,7 +1123,7 @@ impl Mcp {
                 ),
             ));
         }
-        let starts = crate::kept::starts_since(self, &scans, &jobs::SCAN_TOOLS, now - 3_600_000);
+        let starts = crate::kept::starts_since(self, &scans, now - 3_600_000);
         let max = self.scope.max_scan_starts_per_hour as usize;
         if starts >= max {
             return Err(Refusal::new(
