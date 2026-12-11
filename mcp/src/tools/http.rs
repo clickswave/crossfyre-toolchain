@@ -12,6 +12,7 @@ use crate::core::{CallNote, Clearance, Done, Intent, Mcp, Reason, Refusal, Traff
 use crate::guard;
 use crate::peer::ClientPeer;
 use crate::redact;
+use crate::saved;
 use crate::untrusted::{self, RESULT_CAP};
 use cfx_scope::Point;
 use regex::Regex;
@@ -63,6 +64,8 @@ struct Args {
     timeout_seconds: Option<u64>,
     #[serde(default)]
     max_body_bytes: Option<u64>,
+    #[serde(default)]
+    save_to: Option<String>,
 }
 
 pub(crate) fn safe(method: &str) -> bool {
@@ -262,12 +265,26 @@ pub(crate) async fn run(
     let follow = a.follow_redirects.unwrap_or(false);
     let max_redirects = in_range("max_redirects", a.max_redirects.unwrap_or(5), 1, 5)? as usize;
     let timeout = in_range("timeout_seconds", a.timeout_seconds.unwrap_or(20), 1, 60)?;
-    let max_body = in_range(
-        "max_body_bytes",
-        a.max_body_bytes.unwrap_or(8192),
-        1,
-        32_768,
-    )? as usize;
+    let max_body = match &a.save_to {
+        Some(_) if a.max_body_bytes.is_some() => {
+            return Err(Refusal::invalid(
+                "max_body_bytes is for a body that is returned; with save_to the body is \
+                 saved whole, up to 16 MiB",
+            ));
+        }
+        Some(l) if !saved::label_ok(l) => {
+            return Err(Refusal::invalid(
+                "save_to is a label of 1 to 40 characters of a-z, 0-9 and -",
+            ));
+        }
+        Some(_) => saved::FILE_MAX,
+        None => in_range(
+            "max_body_bytes",
+            a.max_body_bytes.unwrap_or(8192),
+            1,
+            32_768,
+        )? as usize,
+    };
     if a.body.as_ref().is_some_and(|b| b.len() > 64 * 1024) {
         return Err(Refusal::invalid("body is limited to 64 KiB"));
     }
@@ -403,7 +420,7 @@ pub(crate) async fn run(
             "The call was cancelled before it finished.",
         )
     };
-    let sent = loop {
+    let mut sent = loop {
         let request = Request {
             method: &method,
             url: &current.url,
@@ -507,10 +524,50 @@ pub(crate) async fn run(
         }
     };
     let total_ms = started.elapsed().as_millis() as u64;
+    let body_bytes_read = sent.body.len();
+
+    // Written whole, under a name this server makes, with the origin it came from so it
+    // is read back only under a scope file that admits that origin.
+    let saved = match &a.save_to {
+        Some(label) => {
+            let (dir, label) = (mcp.dir.clone(), label.clone());
+            let body = std::mem::take(&mut sent.body);
+            let about = json!({"origin": current.origin(), "status": sent.status,
+                               "saved_at": chrono::Utc::now().to_rfc3339()});
+            let written = tokio::task::spawn_blocking(move || {
+                saved::write(&dir, &label, saved::BODY, &body, Some(&about))
+            })
+            .await;
+            match written {
+                Ok(Ok(s)) => Some(s),
+                Ok(Err(e)) => {
+                    return Err(Refusal::new(
+                        Reason::RequestFailed,
+                        format!(
+                            "{} answered HTTP {}, but the body could not be saved: {e}.",
+                            untrusted::clean(&dest.origin(), 200),
+                            sent.status
+                        ),
+                    ));
+                }
+                Err(_) => {
+                    return Err(Refusal::new(
+                        Reason::RequestFailed,
+                        format!(
+                            "{} answered HTTP {}, but the body could not be saved.",
+                            untrusted::clean(&dest.origin(), 200),
+                            sent.status
+                        ),
+                    ));
+                }
+            }
+        }
+        None => None,
+    };
 
     let mut header_pairs = Vec::new();
     let mut header_bytes = 0usize;
-    let mut truncated = sent.truncated;
+    let mut truncated = sent.truncated && saved.is_none();
     for (k, v) in &sent.headers {
         let (v, cut) = untrusted::sanitize(v, HEADER_VALUE_MAX);
         truncated |= cut;
@@ -545,7 +602,7 @@ pub(crate) async fn run(
         "headers": header_pairs,
         "content_type": content_type,
         "body": body_text,
-        "body_bytes_read": sent.body.len(),
+        "body_bytes_read": body_bytes_read,
         "redirects": hops,
         "truncated": truncated,
     });
@@ -558,11 +615,19 @@ pub(crate) async fn run(
         value["redirect_refused"] = json!({"reason": reason});
         target_data["refused_location"] = json!(loc);
     }
+    if let Some(s) = &saved {
+        let mut v = s.json();
+        v["truncated"] = json!(sent.truncated);
+        value["saved"] = v;
+        if let Some(td) = target_data.as_object_mut() {
+            td.remove("body");
+        }
+    }
     value["target_data"] = target_data;
     // The origin asked for, not the one a redirect ended on: under a wildcard entry
     // the target picks that host name, and this line sits outside target_data.
     let summary = format!(
-        "{} {} answered HTTP {} in {} ms{}{}.",
+        "{} {} answered HTTP {} in {} ms{}{}.{}",
         method,
         untrusted::clean(&dest.origin(), 200),
         sent.status,
@@ -574,6 +639,19 @@ pub(crate) async fn run(
         match &refused_hop {
             Some((_, r)) => format!("; a redirect was not followed ({r})"),
             None => String::new(),
+        },
+        match &saved {
+            Some(s) => format!(
+                " The body, {} bytes{}, was saved as {}; extract_saved reads it.",
+                s.bytes,
+                if sent.truncated {
+                    ", cut at 16 MiB"
+                } else {
+                    ""
+                },
+                s.id
+            ),
+            None => String::new(),
         }
     );
     // Escaping can make a body longer as JSON than as text; shorten until it fits.
@@ -583,5 +661,8 @@ pub(crate) async fn run(
         value["target_data"]["truncated"] = json!(true);
     }
     note.result = Some(json!({"status": sent.status, "redirects": hops.len()}));
+    if let (Some(r), Some(s)) = (note.result.as_mut(), &saved) {
+        r["saved"] = json!({"id": s.id, "bytes": s.bytes, "sha256": s.sha256});
+    }
     Ok(Done { value, summary })
 }

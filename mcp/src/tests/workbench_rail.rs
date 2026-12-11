@@ -134,7 +134,7 @@ mod discovery {
             .iter()
             .map(|t| t.name.to_string())
             .collect();
-        assert_eq!(names.len(), 25);
+        assert_eq!(names.len(), crate::tools::NAMES.len() + 6);
         assert!(!names.contains(&"workbench_replay".to_string()));
         assert!(names.contains(&"workbench_get_exchange".to_string()));
     }
