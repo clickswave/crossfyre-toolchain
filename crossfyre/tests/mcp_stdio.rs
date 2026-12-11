@@ -145,7 +145,8 @@ fn toolmark() -> (u16, Arc<Mutex<Vec<Value>>>) {
     let port = l.local_addr().unwrap().port();
     let ops = Arc::new(Mutex::new(Vec::new()));
     let o = Arc::clone(&ops);
-    let caps = json!({"type": "capabilities", "fingerprint": ["resolve", "block_internal", "rate_cap"]});
+    let caps =
+        json!({"type": "capabilities", "fingerprint": ["resolve", "block_internal", "rate_cap"]});
     std::thread::spawn(move || {
         for s in l.incoming() {
             let Ok(s) = s else { return };
