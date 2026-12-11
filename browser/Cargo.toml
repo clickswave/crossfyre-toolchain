@@ -24,5 +24,5 @@ libc = "0.2"
 
 [target.'cfg(not(unix))'.dependencies]
 # Driving the browser over the DevTools websocket on the port it picks.
-tokio-tungstenite = { version = "0.24", default-features = false, features = ["handshake"] }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 futures-util = { version = "0.3.34", default-features = false, features = ["sink"] }
