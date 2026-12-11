@@ -97,7 +97,7 @@ jobs:
       # python3 on PATH and only rebuilds when PATH itself changes, not when the image
       # swaps the interpreter behind it. 3.13 is the minor version the Linux release
       # ships with cfx-script (LINUX_PYTHON in release.yml).
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         id: python
         with:
           python-version: "3.13"
@@ -195,7 +195,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         id: python
         with:
           python-version: "3.12"
@@ -400,7 +400,7 @@ jobs:
 
       # As in the build job: cfx-script's pyo3 is checked against a named Python, and
       # the cache follows the image and that Python.
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         id: python
         with:
           python-version: "3.13"
