@@ -338,14 +338,14 @@ mod corr_tests {
 mod register_tests {
     use super::{CORR_LEN, Store};
     use base64::Engine as _;
-    use rand::rngs::OsRng;
     use rsa::pkcs1::EncodeRsaPublicKey;
-    use rsa::{BigUint, RsaPrivateKey};
+    use rsa::{BoxedUint, PrivateKey};
 
     const CORR: &str = "abcdefghij0123456789";
 
     fn pubkey(exp: u32) -> String {
-        let key = RsaPrivateKey::new_with_exp(&mut OsRng, 1024, &BigUint::from(exp)).unwrap();
+        let key =
+            PrivateKey::new_with_exp(&mut getrandom::SysRng, 1024, BoxedUint::from(exp)).unwrap();
         let der = key.to_public_key().to_pkcs1_der().unwrap();
         base64::engine::general_purpose::STANDARD.encode(der.as_bytes())
     }

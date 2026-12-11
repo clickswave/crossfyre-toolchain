@@ -13,9 +13,9 @@ use aes_gcm::aead::Aead;
 use aes_gcm::{Aes256Gcm, Key, KeyInit, Nonce};
 use base64::Engine as _;
 use rsa::pkcs1::{DecodeRsaPrivateKey, EncodeRsaPrivateKey, EncodeRsaPublicKey};
-use rsa::{Oaep, RsaPrivateKey, RsaPublicKey};
+use rsa::sha2::Sha256;
+use rsa::{PrivateKey, PublicKey};
 use serde_json::{Value, json};
-use sha2::Sha256;
 use std::time::Duration;
 use transport::Client;
 
@@ -44,7 +44,7 @@ pub struct OastClient {
     /// WAF could blocklist. All are backed by the same OAST store + poll API.
     domains: Vec<String>,
     api_base: String,
-    priv_key: RsaPrivateKey,
+    priv_key: PrivateKey,
     pubkey_b64: String,
 }
 
@@ -108,8 +108,7 @@ impl OastClient {
         if domains.is_empty() || api_base.is_empty() {
             return None;
         }
-        let mut rng = rand::thread_rng();
-        let priv_key = RsaPrivateKey::new(&mut rng, 2048).ok()?;
+        let priv_key = PrivateKey::new(&mut getrandom::SysRng, 2048).ok()?;
         Self::with_priv_key(domains, api_base, priv_key)
     }
 
@@ -117,7 +116,7 @@ impl OastClient {
     /// correlations registered before a restart can still be polled and kept alive.
     pub fn with_key(domains: Vec<String>, api_url: &str, key_b64: &str) -> Option<OastClient> {
         let der = b64d(key_b64)?;
-        let priv_key = RsaPrivateKey::from_pkcs1_der(&der).ok()?;
+        let priv_key = PrivateKey::from_pkcs1_der(&der).ok()?;
         let domains: Vec<String> = domains
             .iter()
             .map(|d| d.trim().trim_matches('.').to_ascii_lowercase())
@@ -133,9 +132,9 @@ impl OastClient {
     fn with_priv_key(
         domains: Vec<String>,
         api_base: &str,
-        priv_key: RsaPrivateKey,
+        priv_key: PrivateKey,
     ) -> Option<OastClient> {
-        let der = RsaPublicKey::from(&priv_key).to_pkcs1_der().ok()?;
+        let der = PublicKey::from(&priv_key).to_pkcs1_der().ok()?;
         Some(OastClient {
             domains,
             api_base: api_base.to_string(),
@@ -248,7 +247,12 @@ impl OastClient {
         let k = b64d(blob["k"].as_str()?)?;
         let n = b64d(blob["n"].as_str()?)?;
         let c = b64d(blob["c"].as_str()?)?;
-        let aes_key = self.priv_key.decrypt(Oaep::new::<Sha256>(), &k).ok()?;
+        // Blinded with the system RNG, so the time the private-key operation takes does
+        // not follow the ciphertext.
+        let aes_key = self
+            .priv_key
+            .oaep_decrypt_with_rng::<Sha256, _>(&mut getrandom::SysRng, &k)
+            .ok()?;
         let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&aes_key));
         cipher.decrypt(Nonce::from_slice(&n), c.as_ref()).ok()
     }
@@ -300,12 +304,82 @@ mod tests {
         (port, seen)
     }
 
+    /// A key made for this test by a client built on rsa 0.9, in the form that client kept
+    /// it in oast.json, and its public half as that client registered it. It guards
+    /// nothing. The oast crate's tests hold the same public half.
+    const KEY_09: &str = concat!(
+        "MIIEpAIBAAKCAQEA0qvwFsyMXFlYAqnDtHSfICMSY37JagBwt9u0KFMcy9V1zrDKd3oG3VCXgVZw",
+        "HEKlWNzOrGzokpkbwxLBrpFB0eJ0mEcLFY58YH2E5YiK8XKCC+HVfSVC8WWahl6ChSju5srGF3KF",
+        "SHnBLmzBPQduqSDcbA7g2YGwdNIYTaKOE7XquVy8L2gQReV5BNY5JM8wx10mfz3sMr2xUMBl/YM8",
+        "Wn9D3sXYNR+eEKzTUM2rGoGENgA5JU0hp0eLmdElPlkF9r8pWG8pgXJEn52MpSvqDczFfL4R2aHR",
+        "zQy9rSEvh7LC9sjGUKrM+Wg2pww1mqrKB0gHaOq/HieYpDfcO6xBwQIDAQABAoIBAHYNCvh7npuR",
+        "JRQ49QWF5DUp8f/25/6SSJd+cbG3AQfnkaBEyO+yXW5e3scHHMN5RRZKhTVxwdGEIl5pgEbF9tAZ",
+        "yaQbC0cFFQUs0O+eV918gQsPfYYm/yAuAy0QgKsFiPmi3uX8slsufuX44z/DjmsPkvSqUa0QU0Tj",
+        "BeNbF6pK3d9ieacmpwV+o4A8mJxR1PTzU2+ug4qT0+N2xnpNqiTDBy4zZWx8eXTEvVbQjOeCtKC0",
+        "/8Xv536EFOYi8QQSAtWZcRLpbKSD+79OAmfhrMzLfH5xhut4IVlzikyJjN2rewYkzFbLmgxPbAuY",
+        "ZXu/Zw6KNCXaI5M/U+WZZTnVd9ECgYEA4YQ0/bFRHvhgxwgbWb9E7sSxC9839rj7YeA9H867cs4t",
+        "2yNtPht6Mu6ksqR/ot2oA4aOg4nSMLZ1QmhcESwXZ5hQR8eQfhtsf80JaqYPmqSvI+iGzLqON7Zp",
+        "CJgRdlPPy1ee4J1sxca+B8/LduL/xfLLqInXAQDk33lCLlidvK8CgYEA7yYKNUQBfCJ0UhNCYaKI",
+        "UzH9KL270lWncO7HhRSuKLnfK4vl5CHUqvMzIy+KQ0t9w7Giub3VzdifEVOk0jeLJ89qdPTfAdou",
+        "eiex+/pXh8Ywf9qp8jA7TXP84Y5iY4WHDs9DpPwolGbE5J8QcWUgTZFeNaiwIdgzT0JYVwG85I8C",
+        "gYBWPkAhsPkL9gLUutXy2YHcKh5nIuN9GDsSsDXP/ziSbCT/RCoX8VwnNDqKEvy45TnGt2OzDDb0",
+        "6CIp1k03R/xfYtF40eoBQC2bJmdugLlA87AC9H7wtnuC9OBwJ++tp9m0svqQfcPGUv4DcMUn3yHf",
+        "qr2V47j0qknc6LuVi9AvAwKBgQDD/qoZE34gDWDFr1EVEY6mmG6BiFY5QMe0z40nbVZ6vDLBzqr/",
+        "eBaCcET1zk2Db4hH7PqPPZzPUnyzR5jqTGk4nE4EQnfOXdD/fi7pczdvaCdxcXUcrxi7FpcnCHls",
+        "VQ/mPEmVGq/rR/qP4CkqthVuXPgYBAMuCbGrgJVD4YG80wKBgQDSktRPwOIxLiC4ce0tYzKBx9kq",
+        "S8QKuFl3uJOzd3Ib4oZL8b0X5nB/1pR0yFR4ziZ0tgYWiu4AX5bVFUuGF28zX6pRmhC2T+cqcEZG",
+        "N2v5xfeALvEJ+otfg4qXEfJUjqdTaTSKw+n/mpz54s5p2uHspGdX9xjsz3MNoiVb+GCHDg==",
+    );
+    const PUBKEY_09: &str = concat!(
+        "MIIBCgKCAQEA0qvwFsyMXFlYAqnDtHSfICMSY37JagBwt9u0KFMcy9V1zrDKd3oG3VCXgVZwHEKl",
+        "WNzOrGzokpkbwxLBrpFB0eJ0mEcLFY58YH2E5YiK8XKCC+HVfSVC8WWahl6ChSju5srGF3KFSHnB",
+        "LmzBPQduqSDcbA7g2YGwdNIYTaKOE7XquVy8L2gQReV5BNY5JM8wx10mfz3sMr2xUMBl/YM8Wn9D",
+        "3sXYNR+eEKzTUM2rGoGENgA5JU0hp0eLmdElPlkF9r8pWG8pgXJEn52MpSvqDczFfL4R2aHRzQy9",
+        "rSEvh7LC9sjGUKrM+Wg2pww1mqrKB0gHaOq/HieYpDfcO6xBwQIDAQAB",
+    );
+
+    /// An interaction a server built on rsa 0.9 sealed to that key. The oast crate's tests
+    /// seal it again from the same data key, nonce and OAEP seed and get the same bytes.
+    const K_09: &str = concat!(
+        "bjXSZs6DOKYGhKDY4PKPXOkFl4HTjCk3K1b9nYCTenwIEgG0RM8pkwdcaOqECkZygyiCpRoHMq7x",
+        "A96WTgLuKBF4VZNLVFEJrm78pREQR8EmRhslzYVCK2x+Lx4tzIVwqUvd/RTRAulSMKCFNsBOVUTr",
+        "TCpglNWIrn2Vxvtrpf416wC1mYXmo6zwnJBeabe70nw3PAQUF2bshxX0AaDqP630+wriWWgpmG5/",
+        "8aJOXzcpbFAiOYwOVrP9+ajNuxuZz/iYJ+TymDhe2sGAvNXA4uD0DbuVHhwFvpDtkbeTvK82ci+6",
+        "Vqlsm/RICYuBJyLqyTE+fL2S8ugOEBKmLZIjyw==",
+    );
+    const N_09: &str = "oKGio6Slpqeoqaqr";
+    const C_09: &str = concat!(
+        "nToMXyq/bdwNCaXpJR6urVKAe3bn2y4z9GFV8l2RV2CwFSOayUU7VDWsNfo6TrbPcCN/OVqnLht2",
+        "LDoqkQm3xZrT5BxEi4GYlY+PdOrs4Ji/bsbLsaTGG4oRTLiLuHytvaobhTGAuLmy+Wck2v2DQVxy",
+        "W5/pA64JH//ulIR50CmgZdEWv2C6NXZ70qlgK+b0svuPFl3Eg5O+97DHl4rBE0hAw2k=",
+    );
+
+    /// A key kept by a released client still loads, is registered and kept again as the
+    /// same bytes, so a released server and a released client read what this one sends
+    /// and writes, and it opens what a released server sealed.
+    #[test]
+    fn a_key_and_a_seal_from_rsa_0_9_open() {
+        let oc = OastClient::with_key(vec!["oast.example".into()], "https://oast.example", KEY_09)
+            .expect("the kept key loads");
+        assert_eq!(oc.pubkey_b64, PUBKEY_09);
+        assert_eq!(oc.key_b64().as_deref(), Some(KEY_09));
+
+        let sealed = json!({ "k": K_09, "n": N_09, "c": C_09 }).to_string();
+        let plain = oc.decrypt(&sealed).expect("the interaction opens");
+        let interaction: Value = serde_json::from_slice(&plain).unwrap();
+        assert_eq!(
+            interaction["full_host"],
+            "abcdefghij0123456789q8w4e7r1t5y2u.oast.example"
+        );
+        assert_eq!(interaction["at_unix"], 1_765_500_000);
+    }
+
     /// The secret that authorises a poll travels in the request body, never in the URL,
     /// which proxies and access logs keep.
     #[tokio::test]
     async fn a_poll_sends_its_secret_in_the_body() {
         let (port, seen) = api();
-        let priv_key = RsaPrivateKey::new(&mut rand::thread_rng(), 1024).unwrap();
+        let priv_key = PrivateKey::new(&mut getrandom::SysRng, 1024).unwrap();
         let oc = OastClient {
             domains: vec!["oast.example".into()],
             api_base: format!("http://127.0.0.1:{port}"),

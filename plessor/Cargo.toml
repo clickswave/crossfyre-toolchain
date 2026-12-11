@@ -57,7 +57,9 @@ webpki-roots = "0.26"
 boring2 = { version = "4.15", optional = true }
 tokio-boring2 = { version = "4.15", optional = true }
 # OAST client-side crypto: keygen, RSA-OAEP unwrap, AES-256-GCM open.
-rsa = { version = "0.9", optional = true }
+rsa = { version = "0.10", optional = true }
+# The system RNG in the form rsa 0.10 takes, for keygen.
+getrandom = { version = "0.4", features = ["sys_rng"], optional = true }
 aes-gcm = { version = "0.10", optional = true }
 sha2 = { version = "0.10", optional = true }
 rand = { version = "0.8", optional = true }
@@ -86,7 +88,7 @@ daemon = ["oast-client", "dep:dguard", "dep:cfx_finding", "dep:cfx_pack", "dep:c
           "dep:base64", "dep:regex", "dep:cfx_db", "dep:sqlx"]
 # The OAST client alone: register a correlation, hand out callback hosts, and poll and
 # open what was sealed to its key. crossfyre mcp links it for its oast tools.
-oast-client = ["dep:rsa", "dep:aes-gcm", "dep:sha2", "dep:rand", "dep:base64", "dep:serde_json"]
+oast-client = ["dep:rsa", "dep:getrandom", "dep:aes-gcm", "dep:rand", "dep:base64", "dep:serde_json"]
 # The outward scan client and the raw sender's TLS on wreq and BoringSSL, for a real
 # browser's TLS and HTTP/2 fingerprint. Every published build turns it on; it needs
 # cmake and clang. Off by default, so a workspace build links no BoringSSL beside the
