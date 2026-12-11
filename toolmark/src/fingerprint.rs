@@ -13,7 +13,17 @@ use transport::Client;
 #[derive(Debug, Deserialize)]
 pub struct FpParams {
     /// Target URL or host[:port].
+    #[serde(default)]
     pub target: String,
+    /// A list of targets in place of `target`, each a URL or host[:port], fingerprinted
+    /// in turn: one target at a time, each after a connection to it has been made.
+    #[serde(default)]
+    pub targets: Vec<String>,
+    /// How long a target of a list has to take a connection before it is skipped. A
+    /// gateway that drops connections from outside would otherwise hold each request for
+    /// the whole of `timeout_ms`.
+    #[serde(default = "d_connect_timeout")]
+    pub connect_timeout_ms: u64,
     /// Evasiveness posture (set by the node's Evasiveness switch): blend in as a
     /// browser (true, default) vs a neutral honest client (false).
     #[serde(default = "d_true")]
@@ -53,6 +63,9 @@ pub struct FpParams {
 }
 fn d_timeout() -> u64 {
     8000
+}
+fn d_connect_timeout() -> u64 {
+    2000
 }
 fn d_true() -> bool {
     true
@@ -129,14 +142,147 @@ async fn scan<O: crate::observe::Observer>(
     observer: std::sync::Arc<O>,
     known: &crate::knowledge::Known,
 ) {
-    let (scheme, host, port, url) = match normalize_target(&params.target) {
-        Some(t) => t,
-        None => {
-            let _ = tx.send(
-                json!({"type":"error","message":format!("invalid target: {}", params.target)}),
-            );
-            return;
+    if !params.targets.is_empty() {
+        return list(signatures, &params, &tx, &observer, known).await;
+    }
+    match one(
+        signatures,
+        &params,
+        &params.target,
+        &tx,
+        &observer,
+        known,
+        true,
+    )
+    .await
+    {
+        Ok(()) => {
+            let _ = tx.send(json!({"type":"done"}));
         }
+        Err(Missed::Before(message)) => {
+            let _ = tx.send(json!({"type":"error","message": message}));
+        }
+        Err(Missed::Fetch(message)) => {
+            let _ = tx.send(json!({"type":"error","message": message}));
+            let _ = tx.send(json!({"type":"done"}));
+        }
+    }
+}
+
+/// The most targets one list may hold.
+pub const MAX_TARGETS: usize = 1000;
+
+/// Fingerprint each of `params.targets` in turn, one at a time. A target is first sent a
+/// connection, held to the rate cap as a request is, and one that does not take it in
+/// `connect_timeout_ms` is skipped: a gateway that drops connections from outside would
+/// otherwise hold the landing request for the whole of `timeout_ms`, and a list of such
+/// hosts for that long each. A target skipped, or whose landing page did not answer, is
+/// said in an `unreachable` record of its own, and the list goes on.
+async fn list<O: crate::observe::Observer>(
+    signatures: &Signatures,
+    params: &FpParams,
+    tx: &mpsc::UnboundedSender<Value>,
+    observer: &std::sync::Arc<O>,
+    known: &crate::knowledge::Known,
+) {
+    if !params.target.is_empty() || params.targets.len() > MAX_TARGETS {
+        let _ = tx.send(json!({"type": "error", "message": format!(
+            "give target or targets, not both, and at most {MAX_TARGETS} targets"
+        )}));
+        return;
+    }
+    let mut targets = Vec::new();
+    for t in &params.targets {
+        match normalize_target(t) {
+            Some(n) => targets.push(n),
+            None => {
+                let _ = tx.send(json!({"type":"error","message":format!("invalid target: {t}")}));
+                return;
+            }
+        }
+    }
+    let total = targets.len();
+    let _ = tx.send(json!({"type": "ack", "targets": total, "total": total}));
+    for (done, (scheme, host, port, url)) in targets.iter().enumerate() {
+        let _ = tx.send(json!({"type": "progress", "processed": done, "total": total}));
+        let missed = match reachable(params, host, *port).await {
+            Err(why) => Some(why),
+            Ok(()) => match one(signatures, params, url, tx, observer, known, false).await {
+                Ok(()) => None,
+                Err(Missed::Before(m) | Missed::Fetch(m)) => Some(("fetch_failed", m)),
+            },
+        };
+        if let Some((reason, detail)) = missed {
+            let _ = tx.send(json!({
+                "type": "finding",
+                "data": {
+                    "target": url,
+                    "host": host, "port": port, "scheme": scheme,
+                    "type": "unreachable",
+                    "source": "toolmark",
+                    "severity": "info",
+                    "reason": reason,
+                    "detail": detail,
+                }
+            }));
+        }
+    }
+    let _ = tx.send(json!({"type": "progress", "processed": total, "total": total}));
+    let _ = tx.send(json!({"type": "done"}));
+}
+
+/// Whether `host`:`port` takes a connection within the list's connect timeout, dialled
+/// as the landing request would be: at the address a name is pinned to, through the op's
+/// egress, and, for a name looked up here, only at an address `block_internal` allows.
+/// When not, why, as a reason and the error.
+async fn reachable(params: &FpParams, host: &str, port: u16) -> Result<(), (&'static str, String)> {
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    let pin = params
+        .resolve
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(bare))
+        .map(|(_, a)| std::net::SocketAddr::new(a.ip(), port));
+    // The client the request goes out on filters only the names it looks up itself.
+    let filter =
+        params.block_internal && pin.is_none() && bare.parse::<std::net::IpAddr>().is_err();
+    let wait = std::time::Duration::from_millis(params.connect_timeout_ms.clamp(100, 30_000));
+    // A connection is sent to the host as a request is, so it waits for a place under a cap.
+    let _place = transport::limit::admit(bare, Some(port)).await;
+    match transport::dial(&params.egress, bare, port, filter, wait, pin).await {
+        Ok(_) => Ok(()),
+        Err(e) => Err((
+            match e.kind() {
+                std::io::ErrorKind::TimedOut => "timed_out",
+                std::io::ErrorKind::ConnectionRefused => "refused",
+                std::io::ErrorKind::PermissionDenied => "not_permitted",
+                _ => "failed",
+            },
+            e.to_string(),
+        )),
+    }
+}
+
+/// Why a target was not fingerprinted.
+enum Missed {
+    /// Nothing was sent: the target is not one, or no client could be built for it.
+    Before(String),
+    /// The landing page did not answer.
+    Fetch(String),
+}
+
+/// Fingerprint `target`, sending what is found on `tx` and the pages seen to `observer`,
+/// and the `ack` once its client is built when `ack` says so. The `done` is the caller's.
+async fn one<O: crate::observe::Observer>(
+    signatures: &Signatures,
+    params: &FpParams,
+    target: &str,
+    tx: &mpsc::UnboundedSender<Value>,
+    observer: &std::sync::Arc<O>,
+    known: &crate::knowledge::Known,
+    ack: bool,
+) -> Result<(), Missed> {
+    let Some((scheme, host, port, url)) = normalize_target(target) else {
+        return Err(Missed::Before(format!("invalid target: {target}")));
     };
 
     // Present a coherent browser via the transport layer: the reqwest backend
@@ -144,7 +290,7 @@ async fn scan<O: crate::observe::Observer>(
     // browser TLS/HTTP2 fingerprint (the profile owns the fingerprint headers).
     // Fast posture skips emulation. Profile choice = the pacing module's, when installed.
     let mode = adaptive::identity::Mode::from_flags(params.evasive, params.identify.clone());
-    let ident = adaptive::identity::resolve(&mode, Some(params.target.as_str()));
+    let ident = adaptive::identity::resolve(&mode, Some(target));
     let token = if let adaptive::identity::Mode::Identify(t) = &mode {
         Some(t.as_str())
     } else {
@@ -173,13 +319,12 @@ async fn scan<O: crate::observe::Observer>(
         &params.egress,
     ) {
         Ok(c) => c,
-        Err(e) => {
-            let _ = tx.send(json!({"type":"error","message":format!("client build failed: {e}")}));
-            return;
-        }
+        Err(e) => return Err(Missed::Before(format!("client build failed: {e}"))),
     };
 
-    let _ = tx.send(json!({"type":"ack","target": url}));
+    if ack {
+        let _ = tx.send(json!({"type":"ack","target": url}));
+    }
 
     // Fetch the landing page.
     let first = transport::limit::admit_url(&url).await;
@@ -204,11 +349,7 @@ async fn scan<O: crate::observe::Observer>(
                 String::from_utf8_lossy(&read_bytes_capped(r, MAX_BODY_BYTES).await).into_owned();
             (status, hdrs, body, cookies, tls)
         }
-        Err(e) => {
-            let _ = tx.send(json!({"type":"error","message":format!("fetch failed: {e}")}));
-            let _ = tx.send(json!({"type":"done"}));
-            return;
-        }
+        Err(e) => return Err(Missed::Fetch(format!("fetch failed: {e}"))),
     };
     // The landing request is over: its place under a rate cap goes to the next one.
     drop(first);
@@ -308,7 +449,7 @@ async fn scan<O: crate::observe::Observer>(
     .await;
     // At the rendered tier, the landing page as a browser builds it.
     if params.depth_tier >= signatures::RENDERED {
-        match render(&params, &url).await {
+        match render(params, &url).await {
             Ok(dom) => {
                 // Read, and kept for rematch, no longer than a fetched page's body.
                 let dom = capped(dom, MAX_BODY_BYTES);
@@ -343,7 +484,7 @@ async fn scan<O: crate::observe::Observer>(
         }
         let _ = tx.send(technology(d, &url, &host, port, &scheme));
 
-        send_leads(&tx, known, d, &url, &host, port, &scheme);
+        send_leads(tx, known, d, &url, &host, port, &scheme);
     }
 
     // Service summary finding.
@@ -386,8 +527,7 @@ async fn scan<O: crate::observe::Observer>(
             "cpes": cpes,
         }
     }));
-
-    let _ = tx.send(json!({"type":"done"}));
+    Ok(())
 }
 
 /// The finding for technology `d`, found at `url` on `host`:`port`.
