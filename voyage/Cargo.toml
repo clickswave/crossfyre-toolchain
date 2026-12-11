@@ -30,7 +30,7 @@ cfx_db = { path = "../db" }
 adaptive = { path = "../adaptive" }
 cfx_pacing = { path = "../pacing" }
 transport = { path = "../transport" }
-tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "net", "io-util", "time"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "net", "io-util", "time", "sync"] }
 clap = { version = "4", features = ["derive"] }
 clap_complete = "4.6.9"
 clap_mangen = "0.3.3"

@@ -9,6 +9,7 @@ use tokio::sync::mpsc;
 mod axfr;
 mod client_tui;
 mod daemon;
+mod delegation;
 mod libs;
 mod scanner;
 mod scanners;

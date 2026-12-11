@@ -403,6 +403,8 @@ pub(crate) async fn stub_engine(opts: StubOpts) -> Stub {
                         answer["verify"] = json!(["follow_redirects", "resolve", "rate_cap"]);
                         answer["enum"] =
                             json!(["scope", "follow_redirects", "block_internal", "rate_cap"]);
+                        answer["takeover"] =
+                            json!(["scope", "follow_redirects", "block_internal", "rate_cap"]);
                     }
                     if opts.no_rate_cap
                         && let Some(lists) = answer.as_object_mut()
@@ -468,11 +470,13 @@ pub(crate) async fn stub_engine(opts: StubOpts) -> Stub {
                     .iter()
                     .find_map(|k| op[*k].as_str().map(str::to_string))
                     .or_else(|| {
-                        op["targets"].as_array().map(|t| {
-                            t.iter()
-                                .filter_map(|h| h.as_str())
-                                .collect::<Vec<_>>()
-                                .join(", ")
+                        ["targets", "hosts"].iter().find_map(|k| {
+                            op[*k].as_array().map(|t| {
+                                t.iter()
+                                    .filter_map(|h| h.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            })
                         })
                     })
                     .unwrap_or_default();

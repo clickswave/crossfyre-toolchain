@@ -247,6 +247,7 @@ async fn an_engine_that_cannot_be_fenced_is_not_used() {
             json!({"url": "http://app.test/::FUZZ::", "words": ["x"]}),
         ),
         ("find_subdomains", json!({"domain": "example.test"})),
+        ("check_takeover", json!({"domain": "example.test"})),
     ] {
         let r = t.call(&peer, tool, args).await;
         assert_eq!(reason(&r), "engine_unavailable", "{tool}: {}", r.text);

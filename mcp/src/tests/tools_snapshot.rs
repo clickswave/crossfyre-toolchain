@@ -11,7 +11,7 @@ use crate::tools::{
 use serde_json::Value;
 
 /// sha256 of `tools.json` with CRLF read as LF, so a Windows checkout agrees.
-const PINNED: &str = "70f62517263c1e6b2dc1be1e922cc42414827aa213393a2e78116c512cad5686";
+const PINNED: &str = "e25afc6787ff13ce021f329498bf687239dbb26df89820bc175ec408a8871211";
 
 /// The same for `tools_workbench.json`.
 const PINNED_WORKBENCH: &str = "ee94f06fe0ae72f9c549b53782503e9b7cad21865b2406cf1d484ce2c29ba073";
@@ -71,7 +71,12 @@ fn every_tool_is_described_completely() {
     assert_eq!(hints("fingerprint"), (false, false, false, true));
     assert_eq!(hints("test_injection"), (false, true, false, true));
     assert_eq!(hints("scan_templates"), (false, true, false, true));
-    for n in ["find_subdomains", "scan_ports", "discover_content"] {
+    for n in [
+        "find_subdomains",
+        "check_takeover",
+        "scan_ports",
+        "discover_content",
+    ] {
         assert_eq!(hints(n), (false, false, false, true), "{n}");
     }
     assert_eq!(hints("verify_finding"), (false, true, false, true));

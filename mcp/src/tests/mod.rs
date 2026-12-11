@@ -26,6 +26,7 @@ mod rate_cap_rail;
 mod redirect_rail;
 mod scope_rail;
 pub(crate) mod support;
+mod takeover_rail;
 mod templates_rail;
 mod tools_snapshot;
 mod verify_rail;

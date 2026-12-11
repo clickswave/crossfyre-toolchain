@@ -214,10 +214,61 @@ pub(crate) fn from_toolmark(data: &Value, st: Stamp<'_>) -> Option<Value> {
     Some(Value::Object(o))
 }
 
+/// A takeover voyage found. What voyage decided is at the top: the kind, how severe, how
+/// sure, and the name. What it read from DNS and the name's pages, its description, the
+/// records it followed and what each name server answered, goes under `target_data`.
+fn from_takeover(data: &Value, st: Stamp<'_>) -> Value {
+    const SHOWN: &[&str] = &[
+        "type",
+        "source",
+        "severity",
+        "name",
+        "confidence",
+        "target",
+        "matched_at",
+        "description",
+        "evidence",
+    ];
+    let mut o = base(st, "voyage");
+    o.insert("source_detail".into(), top(data.get("source")));
+    o.insert("vuln_class".into(), json!("takeover"));
+    o.insert("name".into(), top(data.get("name")));
+    let sev = severity(data.get("severity").and_then(|s| s.as_str()).unwrap_or(""));
+    o.insert("severity".into(), json!(sev));
+    o.insert("confidence".into(), top(data.get("confidence")));
+    o.insert("url".into(), top(data.get("target")));
+    o.insert("method".into(), Value::Null);
+    o.insert("param".into(), Value::Null);
+    o.insert("location".into(), Value::Null);
+    o.insert("template".into(), Value::Null);
+    let extra: Map<String, Value> = data
+        .as_object()
+        .map(|m| {
+            m.iter()
+                .filter(|(k, _)| !SHOWN.contains(&k.as_str()))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    o.insert(
+        "target_data".into(),
+        target_data(
+            &text_of(data.get("description")),
+            &text_of(data.get("evidence")),
+            extra,
+        ),
+    );
+    Value::Object(o)
+}
+
 /// What voyage, doorward or ambulo found: a name, an open port, a path. Each is said as
 /// a finding of `info` severity unless the engine gave it one, with the rest of what the
-/// engine kept as what the target said.
+/// engine kept as what the target said. A takeover voyage found is shaped by
+/// `from_takeover`.
 pub(crate) fn from_result(engine: &str, data: &Value, st: Stamp<'_>) -> Value {
+    if engine == "voyage" && data.get("type").and_then(|t| t.as_str()) == Some("takeover") {
+        return from_takeover(data, st);
+    }
     let text = |k: &str| {
         data.get(k)
             .and_then(|v| v.as_str())
@@ -225,15 +276,6 @@ pub(crate) fn from_result(engine: &str, data: &Value, st: Stamp<'_>) -> Value {
             .to_string()
     };
     let (class, name, url, evidence) = match engine {
-        "voyage" if data.get("type").and_then(|t| t.as_str()) == Some("takeover") => {
-            let host = text("subdomain");
-            (
-                "takeover",
-                format!("{host} can be taken over"),
-                host,
-                String::new(),
-            )
-        }
         "voyage" => {
             let host = text("subdomain");
             ("subdomain", host.clone(), host, String::new())
