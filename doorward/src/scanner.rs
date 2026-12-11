@@ -859,6 +859,20 @@ mod tests {
         (ports, seen)
     }
 
+    /// The twenty accept times. The scan can report done while a listener has yet to
+    /// take its last connection off the queue, so this waits for it, briefly.
+    async fn all_twenty(seen: &std::sync::Mutex<Vec<Instant>>) -> Vec<Instant> {
+        let until = Instant::now() + Duration::from_secs(5);
+        loop {
+            let at = seen.lock().unwrap().clone();
+            if at.len() >= 20 || Instant::now() > until {
+                assert_eq!(at.len(), 20);
+                return at;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
     fn scan_of(ip: &str, ports: Vec<u16>, rate_cap: Option<&str>) -> ScanParams {
         let mut asked = serde_json::json!({
             "targets": [ip], "ports": ports, "tasks": 100, "timeout": 1000,
@@ -891,8 +905,7 @@ mod tests {
         let (ports, seen) = listening("127.0.0.13").await;
         let cap = r#"{"per_second": 10, "parallel": 2, "hosts": ["127.0.0.13"]}"#;
         run(scan_of("127.0.0.13", ports, Some(cap))).await;
-        let mut at = seen.lock().unwrap().clone();
-        assert_eq!(at.len(), 20);
+        let mut at = all_twenty(&seen).await;
         at.sort();
         let closest = at.windows(2).map(|w| w[1] - w[0]).min().unwrap();
         assert!(
@@ -902,8 +915,7 @@ mod tests {
 
         let (ports, seen) = listening("127.0.0.14").await;
         run(scan_of("127.0.0.14", ports, None)).await;
-        let mut at = seen.lock().unwrap().clone();
-        assert_eq!(at.len(), 20);
+        let mut at = all_twenty(&seen).await;
         at.sort();
         let closest = at.windows(2).map(|w| w[1] - w[0]).min().unwrap();
         assert!(
