@@ -290,7 +290,8 @@ impl FakeKept {
             },
             "findings" => {
                 let after = op["after"].as_i64().unwrap_or(0);
-                let limit = op["limit"].as_u64().unwrap_or(200) as usize;
+                // At most 500, as an engine's store answers.
+                let limit = (op["limit"].as_u64().unwrap_or(200) as usize).min(500);
                 let rows: Vec<Value> = self
                     .findings
                     .iter()
