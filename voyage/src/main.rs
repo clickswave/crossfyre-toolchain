@@ -205,6 +205,7 @@ fn enum_request(args: &ScanArgs, domain: &str, active: bool) -> serde_json::Valu
         "active_user_agent": args.active_user_agent,
         "active_random_user_agent": args.active_random_user_agent,
         "passive_user_agent": args.passive_user_agent,
+        "resolve_names": args.resolve_names,
     })
 }
 
@@ -594,6 +595,27 @@ mod piped_tests {
             ))
         );
         assert_eq!(axfr_shown(done, false), None);
+    }
+}
+
+#[cfg(test)]
+mod scan_tests {
+    use super::*;
+
+    fn request(flags: &[&str]) -> serde_json::Value {
+        let words = ["voyage", "scan", "lab.test"].iter().chain(flags);
+        let Some(Commands::Scan(args)) = Cli::try_parse_from(words).expect("parses").command else {
+            panic!("not a scan");
+        };
+        enum_request(&args, "lab.test", false)
+    }
+
+    /// A scan asks the daemon for each name's records only when `--resolve-names` is
+    /// given.
+    #[test]
+    fn a_scan_asks_for_records_only_with_resolve_names() {
+        assert_eq!(request(&[])["resolve_names"], false);
+        assert_eq!(request(&["--resolve-names"])["resolve_names"], true);
     }
 }
 

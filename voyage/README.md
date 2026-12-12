@@ -55,6 +55,8 @@ up again. The root [README](../#how-the-engines-run) has the details.
 - `-t, --tasks` concurrency, `-i, --interval` delay between requests (ms)
 - `--http-probing-port` / `--https-probing-port` where to probe for a live host
 - `--active-random-user-agent`
+- `--resolve-names` look up each name found and show its answer and its A, AAAA and
+  CNAME records; a name whose CNAMEs end in a name that does not exist is graded low
 
 `voyage scan --help` has the rest.
 
