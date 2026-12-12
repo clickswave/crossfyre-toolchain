@@ -336,3 +336,32 @@ async fn a_no_sooner_than_a_person_says_the_client_gave_it() {
     assert!(!r.text.contains("sooner than a person"), "{}", r.text);
     assert_eq!(target.conns(), 0);
 }
+
+/// `get_scope` gives the hash a person writes, and says whether an answer is in force;
+/// `status` says when one was written for another list.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn get_scope_shows_the_list_hash_and_whether_the_answer_is_in_force() {
+    let entries = ["a.example.test".to_string()];
+    let sha = list_of(&entries);
+    let peer = FakePeer::new(Elicit::None);
+    for (extra, state) in [
+        (String::new(), "none"),
+        (answered(&sha), "in_force"),
+        (answered(&list_of(&["b.example.test".into()])), "stale"),
+    ] {
+        let t = scope(&entries, &extra).build();
+        let r = t.call(&peer, "get_scope", json!({})).await;
+        let v = ok(&r);
+        assert_eq!(v["list_sha256"], sha.as_str(), "{v}");
+        assert_eq!(v["authorised"]["state"], state, "{v}");
+        let r = t.call(&peer, "status", json!({})).await;
+        let st = ok(&r);
+        assert_eq!(st["scope"]["authorised"]["state"], state, "{st}");
+        let hinted = st["hints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h.as_str().unwrap().contains(&sha));
+        assert_eq!(hinted, state == "stale", "{st}");
+    }
+}
