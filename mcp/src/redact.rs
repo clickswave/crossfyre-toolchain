@@ -721,7 +721,7 @@ pub(crate) fn note(result: &serde_json::Value, redact_on: bool) -> Option<serde_
                 if found
                     && !path.is_empty()
                     && !at.iter().any(|a| a == path)
-                    && at.len() < NOTE_AT_MAX
+                    && at.len() <= NOTE_AT_MAX
                 {
                     at.push(path.to_string());
                 }
@@ -786,7 +786,14 @@ pub(crate) fn note(result: &serde_json::Value, redact_on: bool) -> Option<serde_
         "The server runs with --no-redact, so these stay masked for another reason: findings \
          from a Workbench capture are always masked."
     };
-    Some(json!({"count": total, "kinds": kinds, "at": at, "to_see": to_see}))
+    // One place past the most is kept while walking, to say there are more.
+    let more = at.len() > NOTE_AT_MAX;
+    at.truncate(NOTE_AT_MAX);
+    let mut n = json!({"count": total, "kinds": kinds, "at": at, "to_see": to_see});
+    if more {
+        n["more_places"] = json!(true);
+    }
+    Some(n)
 }
 
 /// Arguments as they are written to the audit log: URLs, headers and body fields
@@ -1179,6 +1186,25 @@ mod unit {
         let n = note(&serde_json::json!({"target_data": r}), true).expect("a note");
         assert_eq!(n["kinds"][1]["shown_as"], RANDOM, "{n}");
         assert_eq!(n["kinds"][1]["count"], 2, "{n}");
+    }
+
+    /// A note names ten places at most, and says when there are more.
+    #[test]
+    fn a_note_says_when_it_names_only_some_places() {
+        in_call(|| {
+            (0..11).for_each(|_| made(MASK));
+            let mut r = serde_json::Map::new();
+            for i in 0..10 {
+                r.insert(format!("f{i}"), serde_json::json!(MASK));
+            }
+            let n = note(&serde_json::Value::Object(r.clone()), true).expect("a note");
+            assert_eq!(n["at"].as_array().unwrap().len(), 10, "{n}");
+            assert!(n.get("more_places").is_none(), "{n}");
+            r.insert("f10".into(), serde_json::json!(MASK));
+            let n = note(&serde_json::Value::Object(r), true).expect("a note");
+            assert_eq!(n["at"].as_array().unwrap().len(), 10, "{n}");
+            assert_eq!(n["more_places"], true, "{n}");
+        });
     }
 
     /// A credential used as a member name is masked by its format first, and the label it
