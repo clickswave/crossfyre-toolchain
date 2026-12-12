@@ -29,7 +29,7 @@ const FORMATS: [(&str, &str); 6] = [
     ("stripe-secret-key", r"sk_live_\w+"),
 ];
 
-/// Each format matching a whole value, or the mask a format was already given.
+/// Each format, anchored to match a whole value.
 static WHOLE: LazyLock<Vec<(&'static str, Regex)>> = LazyLock::new(|| {
     FORMATS
         .iter()
@@ -72,8 +72,8 @@ fn hidden_as(value: &str, shape: bool) -> String {
 
 /// A value that looks machine-made: 16 characters or more of those a key or a session id
 /// is written in, all digits or with letters and digits changing places at least four
-/// times. A label such as `onboarding_flow_v2` does not, nor does a timestamp. This is
-/// said of a value in place of anything about the value itself.
+/// times. A label such as `onboarding_flow_v2` does not, nor does a timestamp. This one
+/// fact stands in for the value: never its length, its characters or a hash of it.
 fn looks_generated(v: &str) -> bool {
     let b = v.as_bytes();
     if b.len() < 16
@@ -202,9 +202,9 @@ static PATTERNS: LazyLock<Vec<Pattern>> = LazyLock::new(|| {
         ),
         // The same with a number for a value: `"session_id": 123456`.
         p(
-            &format!(r#"(?i)"(?P<name>{member})"\s*:\s*-?[0-9][0-9.eE+-]*"#),
+            &format!(r#"(?i)"(?P<name>{member})"\s*:\s*(?P<val>-?[0-9][0-9.eE+-]*)"#),
             r#""$name":""#,
-            Some(MASK),
+            None,
             r#"""#,
         ),
         // A multipart/form-data part with one of those names: its headers are kept and
@@ -384,7 +384,7 @@ pub(crate) fn redact_url(s: &str) -> String {
 static COOKIELESS: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\((?:[A-Za-z]\([^()]*\))+\)$").expect("redaction pattern"));
 static COOKIELESS_PART: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"([A-Za-z])\([^()]*\)").expect("redaction pattern"));
+    LazyLock::new(|| Regex::new(r"([A-Za-z])\(([^()]*)\)").expect("redaction pattern"));
 
 /// A path masked a piece at a time, a piece being what lies between `/` and `;`. A
 /// `name=value` piece with a secret name loses its value (`;jsessionid=`), an ASP.NET
@@ -406,7 +406,9 @@ pub(crate) fn redact_path(path: &str) -> String {
                 out.push_str(&hidden(v));
             }
             _ if COOKIELESS.is_match(piece) => {
-                out.push_str(&COOKIELESS_PART.replace_all(piece, "$1([redacted])"));
+                out.push_str(&COOKIELESS_PART.replace_all(piece, |c: &regex::Captures| {
+                    format!("{}({})", &c[1], hidden(&c[2]))
+                }));
             }
             _ => out.push_str(&redact_text(piece)),
         }
@@ -595,8 +597,8 @@ pub(crate) fn redact_header(name: &str, value: &str) -> String {
 const SHOWN_AS: [(&str, &str); 10] = [
     (
         MASK,
-        "Hidden for its name, shown beside it, or its place (a cookie, a URL password). It \
-         has no known credential format and does not look generated: it may be a label.",
+        "Hidden for its name, shown beside it, or its place. Not a known credential format \
+         and not generated-looking, or a whole object or list under that name: it may be a label.",
     ),
     (
         RANDOM,
@@ -654,7 +656,11 @@ pub(crate) fn note(result: &serde_json::Value, redact_on: bool) -> Option<serde_
                         found = true;
                     }
                 }
-                if found && !at.iter().any(|a| a == path) && at.len() < NOTE_AT_MAX {
+                if found
+                    && !path.is_empty()
+                    && !at.iter().any(|a| a == path)
+                    && at.len() < NOTE_AT_MAX
+                {
                     at.push(path.to_string());
                 }
             }
@@ -1039,6 +1045,15 @@ mod unit {
         assert_eq!(
             redact_text("X-Api-Key: 3f9a0b1c2d3e4f5a6b7c\nsaid Bearer 3f9a0b1c2d3e4f5a6b7c"),
             "X-Api-Key: [redacted:random]\nsaid Bearer [redacted]"
+        );
+        // A number under a secret name, and an ASP.NET cookieless session id.
+        assert_eq!(
+            redact_text(r#"{"session_id": 8273648237462834, "otp_token": 42}"#),
+            r#"{"session_id":"[redacted:random]", "otp_token":"[redacted]"}"#
+        );
+        assert_eq!(
+            redact_url("http://h.test/(S(a1b2c3d4e5f6g7h8i9j0k1l2))/p.aspx"),
+            "http://h.test/(S([redacted:random]))/p.aspx"
         );
         let n = note(&serde_json::json!({"target_data": r}), true).expect("a note");
         assert_eq!(n["kinds"][1]["shown_as"], RANDOM, "{n}");
