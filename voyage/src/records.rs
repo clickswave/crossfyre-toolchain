@@ -170,7 +170,7 @@ async fn asked(resolver: &TokioResolver, name: &str, fence: &Fence<'_>) -> Recor
     records.answer = if any {
         Answer::Resolves
     } else if let Some(last) = records.cname.last()
-        && crate::takeover::is_nxdomain(resolver, &format!("{last}.")).await
+        && crate::takeover::is_nxdomain(resolver, last).await
     {
         Answer::Dangling
     } else {
@@ -263,6 +263,32 @@ mod tests {
         assert_eq!(r.answer, Answer::Nxdomain, "{r:?}");
         let r = resolve(&resolver, "shop.corp.test", &open()).await;
         assert_eq!(r.answer, Answer::Dangling, "{r:?}");
+    }
+
+    /// Each hop of a CNAME chain is asked as it is too, so a CNAME under a search domain
+    /// takes no part in the chain, the takeover check's included.
+    #[tokio::test]
+    async fn a_cname_hop_is_not_asked_under_the_search_domains() {
+        let lab = Lab::with_zone(&[
+            ("shop.corp.test", Rec::Cname("gone.cdn.test")),
+            ("gone.cdn.test.home.test", Rec::Cname("lb.home.test")),
+            ("lb.home.test", Rec::A("10.0.0.9".parse().unwrap())),
+        ])
+        .await;
+        let resolver = lab.resolver_searching(&["home.test"]);
+        let r = resolve(&resolver, "shop.corp.test", &open()).await;
+        assert_eq!(r.answer, Answer::Dangling, "{r:?}");
+        assert_eq!(r.cname, ["gone.cdn.test"]);
+        let report = crate::takeover::check(&resolver, &lab.probe(), "shop.corp.test", |_| async {
+            None
+        })
+        .await;
+        assert_eq!(report.chain, ["gone.cdn.test"], "{report:?}");
+        assert_eq!(
+            report.verdict,
+            crate::takeover::Verdict::DanglingNxdomain,
+            "{report:?}"
+        );
     }
 
     #[tokio::test]

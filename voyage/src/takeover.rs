@@ -832,8 +832,19 @@ fn fingerprint_for(target: &str) -> Option<&'static Fingerprint> {
 /// unbounded walk on a stranger's zone is a self-inflicted hang.
 const MAX_HOPS: usize = 8;
 
+/// `name` as an absolute name. A relative one is asked again under each domain of the
+/// machine's search list when it does not exist, and one of those can answer for it.
+fn absolute(name: &str) -> String {
+    if name.ends_with('.') {
+        name.to_string()
+    } else {
+        format!("{name}.")
+    }
+}
+
 /// The chain, and whether the resolver answered SERVFAIL for `host` itself, which is
-/// how a name under a lame delegation looks from outside it.
+/// how a name under a lame delegation looks from outside it. Every hop is asked as an
+/// absolute name.
 pub(crate) async fn cname_chain(resolver: &TokioResolver, host: &str) -> (Vec<String>, bool) {
     let mut chain = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
@@ -841,7 +852,7 @@ pub(crate) async fn cname_chain(resolver: &TokioResolver, host: &str) -> (Vec<St
     let mut servfail = false;
 
     for _ in 0..MAX_HOPS {
-        let lookup = match resolver.lookup(current.clone(), RecordType::CNAME).await {
+        let lookup = match resolver.lookup(absolute(&current), RecordType::CNAME).await {
             Ok(l) => l,
             Err(e) => {
                 servfail = chain.is_empty() && crate::delegation::is_servfail(&e);
@@ -871,7 +882,7 @@ pub(crate) async fn cname_chain(resolver: &TokioResolver, host: &str) -> (Vec<St
 /// ask for the specific NXDOMAIN condition rather than treating any lookup
 /// failure as proof, which would flag every host behind a timing-out resolver.
 pub(crate) async fn is_nxdomain(resolver: &TokioResolver, name: &str) -> bool {
-    match resolver.lookup_ip(name).await {
+    match resolver.lookup_ip(absolute(name)).await {
         Ok(_) => false,
         // `is_nx_domain` is specifically ResponseCode::NXDomain, not "the lookup
         // failed". A timeout, SERVFAIL or a NOERROR-with-no-A answer all return
