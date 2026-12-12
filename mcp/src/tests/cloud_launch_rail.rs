@@ -741,3 +741,104 @@ async fn a_launch_declined_sooner_than_a_person_says_the_client_gave_it() {
     assert!(!r.text.contains("sooner than a person"), "{}", r.text);
     assert!(starts(&cloud).is_empty());
 }
+
+/// The scope file's exclusions and its answer for its list with them.
+fn answered_with(entries: &[&str], exclude: &[&str]) -> String {
+    let s = |l: &[&str]| l.iter().map(|e| e.to_string()).collect::<Vec<_>>();
+    format!(
+        "exclude = {:?}\nauthorised_by = \"Ann Example, 2026-12-12\"\n\
+         authorised_list_sha256 = \"{}\"",
+        s(exclude),
+        crate::scope_file::list_sha256(&s(entries), &s(exclude), false, false)
+    )
+}
+
+/// The platform's start cannot be told the scope file's exclusions, so the file's
+/// answer does not stand for a launch that reaches past them or past its entries: the
+/// launch question is asked, and a client that cannot ask is refused.
+#[tokio::test]
+async fn the_files_answer_does_not_stand_for_a_launch_that_reaches_past_it() {
+    let cases: [(&[&str], &[&str], &str, serde_json::Value); 5] = [
+        (
+            &["app.example.com"],
+            &["app.example.com:22"],
+            "start_port_scan",
+            json!({"targets": ["app.example.com"]}),
+        ),
+        (
+            &["app.example.com"],
+            &["app.example.com:8443"],
+            "start_crawl",
+            json!({"url": "https://app.example.com/"}),
+        ),
+        (
+            &["app.example.com:443"],
+            &[],
+            "start_crawl",
+            json!({"url": "https://app.example.com/"}),
+        ),
+        (
+            &["*.example.org"],
+            &["admin.example.org"],
+            "start_recon",
+            json!({"domain": "example.org", "mode": "active"}),
+        ),
+        (
+            &["*.example.org"],
+            &["admin.example.org"],
+            "start_recon",
+            json!({"domain": "admin.example.org", "mode": "active"}),
+        ),
+    ];
+    for (entries, exclude, tool, args) in cases {
+        let file = answered_with(entries, exclude);
+        let (t, cloud, _) = fake_cloud::server_with(entries, &file, World::new("launch")).await;
+        let r = t
+            .call(&FakePeer::new(Elicit::None), tool, args.clone())
+            .await;
+        assert_eq!(reason(&r), "not_confirmed", "{tool} {args}: {}", r.text);
+        assert!(
+            r.text.contains("does not answer for this launch"),
+            "{}",
+            r.text
+        );
+        assert!(starts(&cloud).is_empty(), "{tool} {args}");
+
+        let (t, cloud, _) = fake_cloud::server_with(entries, &file, World::new("launch")).await;
+        let peer = FakePeer::new(Elicit::Accept);
+        ok(&t.call(&peer, tool, args.clone()).await);
+        assert_eq!(peer.asked(), 1, "{tool} {args}");
+        assert_eq!(starts(&cloud).len(), 1);
+        assert_eq!(t.audit_lines().pop().unwrap()["confirmation"], "form");
+    }
+}
+
+/// A launch the file holds whole still starts on its answer, before and after a no to
+/// the question for one it does not, and that no is kept for those.
+#[tokio::test]
+async fn a_no_for_a_launch_past_the_file_leaves_its_answer_for_the_rest() {
+    let entries = ["app.example.com", "*.example.org"];
+    let file = answered_with(&entries, &["admin.example.org"]);
+    let (t, cloud, _) = fake_cloud::server_with(&entries, &file, World::new("launch")).await;
+    let peer = FakePeer::new(Elicit::Decline);
+    let crawl = json!({"url": "https://app.example.com/"});
+    let active = json!({"domain": "example.org", "mode": "active"});
+    ok(&t.call(&peer, "start_crawl", crawl.clone()).await);
+    ok(&t
+        .call(&peer, "start_recon", json!({"domain": "example.org"}))
+        .await);
+    assert_eq!(peer.asked(), 0);
+    let r = t.call(&peer, "start_recon", active.clone()).await;
+    assert_eq!(reason(&r), "declined", "{}", r.text);
+    assert!(r.text.contains("!admin.example.org"), "{}", r.text);
+    assert_eq!(peer.asked(), 1);
+    ok(&t.call(&peer, "start_crawl", crawl).await);
+    assert_eq!(
+        t.audit_lines().pop().unwrap()["confirmation"],
+        "authorised_by"
+    );
+    let r = t.call(&peer, "start_recon", active).await;
+    assert_eq!(reason(&r), "declined", "{}", r.text);
+    assert_eq!(peer.asked(), 1, "the no is kept");
+    assert_eq!(starts(&cloud).len(), 3);
+}

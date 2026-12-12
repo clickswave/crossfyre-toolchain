@@ -136,9 +136,15 @@ enum Asked {
     Form,
     /// The client cannot show a form, so the key's own attestation stands.
     KeyAttestation,
-    /// The scope file holds every launch to its entries, and the person's answer for
-    /// that list is written in it.
+    /// The person's answer for the scope file's list is written in it, and stands for
+    /// every launch the file holds whole.
     Authorised,
+    /// As `Authorised`, and the question for a launch the file does not hold whole was
+    /// answered no: those are refused without asking, and the file's answer still stands
+    /// for the rest.
+    AuthorisedOnly {
+        client_ms: Option<u128>,
+    },
     /// Said no. Latched, as for local traffic. `client_ms` is how soon, when that was
     /// sooner than a person could have said it.
     Declined {
@@ -443,22 +449,40 @@ impl Cloud {
     /// when the key was created, and the audit says so.
     ///
     /// The scope file's own answer (`authorised_by`, in force for its list) stands in
-    /// for the question when the file has entries: every launch is then held to that
-    /// list here, and to the key's attestation by the platform, so both of what a
-    /// launch can reach were answered by a person in writing. A client that shows forms
-    /// gets no more than one that cannot, which proceeds on the attestation alone.
+    /// for the question when the file has entries and holds the whole launch: every
+    /// destination the launch can reach was checked against the entries and exclusions
+    /// here, and the platform holds it to the key's attestation as well. The platform's
+    /// start cannot be told the exclusions, so a launch that reaches past them (`past`
+    /// says how) is asked about as if the file had no answer, and refused when the
+    /// client cannot show the question.
     pub(crate) async fn confirm_launch(
         &self,
         mcp: &Mcp,
         peer: &dyn ClientPeer,
         ct: &CancellationToken,
         note: &mut CallNote,
+        past: Option<&str>,
     ) -> Result<&'static str, Refusal> {
         let mut asked = self.asked.lock().await;
         match *asked {
             Asked::Form => return Ok("form"),
             Asked::KeyAttestation => return Ok("key_attestation"),
-            Asked::Authorised => return Ok("authorised_by"),
+            Asked::Authorised | Asked::AuthorisedOnly { .. } if past.is_none() => {
+                return Ok("authorised_by");
+            }
+            Asked::AuthorisedOnly { client_ms } => {
+                return Err(Refusal::new(
+                    Reason::Declined,
+                    format!(
+                        "A launch the scope file does not hold whole was declined in this \
+                         session, so nothing was sent, and this one is not held whole: {}. \
+                         Launches the file holds whole still start on its authorised_by. \
+                         Restart the MCP server to be asked again.{}",
+                        past.unwrap_or_default(),
+                        launch_answered_by_client(client_ms)
+                    ),
+                ));
+            }
             Asked::Declined { client_ms } => {
                 return Err(Refusal::new(
                     Reason::Declined,
@@ -469,18 +493,32 @@ impl Cloud {
                     ),
                 ));
             }
-            Asked::Unasked => {}
+            Asked::Authorised | Asked::Unasked => {}
         }
-        if mcp.scope.has_entries()
+        let answered = mcp.scope.has_entries()
             && matches!(
                 mcp.scope.statement,
                 crate::scope_file::Statement::InForce { .. }
-            )
-        {
+            );
+        if answered && past.is_none() {
             *asked = Asked::Authorised;
             return Ok("authorised_by");
         }
         if !peer.can_elicit_form() {
+            if let (true, Some(past)) = (answered, past) {
+                return Err(Refusal::new(
+                    Reason::NotConfirmed,
+                    format!(
+                        "Nothing was sent. The scope file's authorised_by answers for its \
+                         entries less its exclusions, and the platform's start cannot be told \
+                         the exclusions, so it does not answer for this launch: {past}. It \
+                         needs a yes to the launch question, which shows everything the key \
+                         may launch against, and this client cannot show it. A launch the \
+                         file holds whole, such as one naming each host and port to reach, \
+                         starts on its authorised_by."
+                    ),
+                ));
+            }
             *asked = Asked::KeyAttestation;
             return Ok("key_attestation");
         }
@@ -521,6 +559,12 @@ impl Cloud {
         if mcp.scope.has_entries() {
             message.push_str(" Launches are also held to the scope file's entries.");
         }
+        if let (true, Some(past)) = (answered, past) {
+            message.push_str(&format!(
+                " The scope file's authorised_by does not answer for this launch, since the \
+                 platform is not told the file's exclusions: {past}."
+            ));
+        }
         let sent = std::time::Instant::now();
         let answer = tokio::select! {
             a = peer.confirm(message, "authorized", "I am authorised to test everything on this list") => a,
@@ -539,17 +583,30 @@ impl Cloud {
                 Ok("form")
             }
             crate::peer::Answer::No => {
-                *asked = Asked::Declined { client_ms };
+                *asked = if answered {
+                    Asked::AuthorisedOnly { client_ms }
+                } else {
+                    Asked::Declined { client_ms }
+                };
                 Err(Refusal::new(
                     Reason::Declined,
                     format!(
-                        "{} so nothing was started. Later launches in this session are refused \
-                         without asking; restart the MCP server to be asked again.{}",
+                        "{} so nothing was started. {} restart the MCP server to be asked \
+                         again.{}",
                         if client_ms.is_some() {
                             "The launch question was declined,"
                         } else {
                             "The person did not confirm they are authorised to test the \
                              destinations this key may launch against,"
+                        },
+                        match past {
+                            Some(past) if answered => format!(
+                                "The scope file does not hold this launch whole: {past}. Later \
+                                 launches it does not hold whole are refused without asking, \
+                                 and those it does still start on its authorised_by;"
+                            ),
+                            _ => "Later launches in this session are refused without asking;"
+                                .to_string(),
                         },
                         launch_answered_by_client(client_ms)
                     ),
@@ -595,9 +652,10 @@ fn launch_answered_by_client(client_ms: Option<u128>) -> String {
     };
     format!(
         " {} A person can answer instead in the scope file: with entries listing the \
-         destinations to launch against, every launch is held to them, and with authorised_by \
-         and authorised_list_sha256 written by hand for that list, above every [table] line \
-         (crossfyre mcp scope status prints them), this question is not asked. Restart the MCP server after editing it.",
+         destinations to launch against, and authorised_by and authorised_list_sha256 written \
+         by hand for that list above every [table] line (crossfyre mcp scope status prints \
+         them), this question is not asked for a launch the file holds whole. Restart the MCP \
+         server after editing it.",
         crate::confirm::answered_by_client(ms)
     )
 }

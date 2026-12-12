@@ -268,6 +268,38 @@ impl Scope {
             .map(|r| format!("!{r}"))
     }
 
+    /// The `host:port` exclusion that keeps one port of `host` out, with its `!`, or
+    /// `None`. [`Scope::matching`] asked about no port in particular cannot see one, so
+    /// whatever goes on to reach every port of a host admitted that way has to ask this
+    /// as well.
+    pub fn excluding_a_port(&self, host: &str) -> Option<String> {
+        let h = bare(host);
+        let addr = h.parse::<IpAddr>().ok();
+        self.excluded
+            .iter()
+            .find(|r| match r {
+                Rule::HostPort(_, p) => takes_in(r, &h, addr, Some(*p)),
+                _ => false,
+            })
+            .map(|r| format!("!{r}"))
+    }
+
+    /// The exclusion that names `domain` or a name under it, with its `!`, or `None`.
+    /// [`Scope::matching_zone`] admits a domain with such a name under it, which is
+    /// refused where it would be contacted, so whatever contacts the names under the
+    /// domain without that check has to ask this as well.
+    pub fn excluding_in_zone(&self, domain: &str) -> Option<String> {
+        let d = bare(domain);
+        let under = |n: &str| *n == d || n.ends_with(&format!(".{d}"));
+        self.excluded
+            .iter()
+            .find(|r| match r {
+                Rule::Host(n) | Rule::HostPort(n, _) | Rule::Suffix(n) => under(n),
+                Rule::Net(..) => false,
+            })
+            .map(|r| format!("!{r}"))
+    }
+
     /// Is this destination one the operator listed?
     ///
     /// `host` is the bare hostname or address with no port and no brackets;
@@ -706,6 +738,50 @@ mod tests {
     }
 
     // ----- Exclusions -----
+
+    #[test]
+    fn a_port_or_a_name_kept_out_under_what_is_admitted_is_named() {
+        let s = scope(&[
+            "app.example.com",
+            "10.0.0.0/24",
+            "*.example.org",
+            "!app.example.com:22",
+            "![::1]:8080",
+            "!10.0.0.5:22",
+            "!admin.example.org",
+            "!*.corp.dev.example.org",
+        ]);
+        // Admitted with no port in particular, and still one port out.
+        assert!(s.admits("app.example.com", None));
+        assert_eq!(
+            s.excluding_a_port("APP.example.com.").as_deref(),
+            Some("!app.example.com:22")
+        );
+        assert_eq!(
+            s.excluding_a_port("10.0.0.5").as_deref(),
+            Some("!10.0.0.5:22")
+        );
+        assert_eq!(s.excluding_a_port("[::1]").as_deref(), Some("![::1]:8080"));
+        assert_eq!(s.excluding_a_port("10.0.0.6"), None);
+        assert_eq!(s.excluding_a_port("api.example.com"), None);
+        // A zone admitted for active work, with names under it kept out.
+        assert!(s.admits_zone("example.org", true));
+        assert_eq!(
+            s.excluding_in_zone("example.org").as_deref(),
+            Some("!admin.example.org")
+        );
+        assert!(s.admits_zone("admin.example.org", true));
+        assert_eq!(
+            s.excluding_in_zone("admin.example.org").as_deref(),
+            Some("!admin.example.org")
+        );
+        assert_eq!(
+            s.excluding_in_zone("dev.example.org").as_deref(),
+            Some("!*.corp.dev.example.org")
+        );
+        assert_eq!(s.excluding_in_zone("www.example.org"), None);
+        assert_eq!(s.excluding_in_zone("xadmin.example.org"), None);
+    }
 
     #[test]
     fn an_exclusion_wins_over_the_wildcard_it_sits_under() {
