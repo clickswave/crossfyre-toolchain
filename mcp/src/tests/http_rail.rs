@@ -173,6 +173,30 @@ async fn a_masked_result_says_what_it_hid_and_how_to_see_it() {
     assert!(v.get("redacted").is_none(), "{v}");
 }
 
+/// A target that writes mask labels itself is not said to have had those kinds hidden,
+/// and is not the reason a note points at `--no-redact`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn labels_a_target_wrote_are_not_counted_as_hidden() {
+    let body = r#"{"api_key":"[redacted:stripe-secret-key]","note":"x [redacted:github-token] y"}"#;
+    let target = listener(Reply::ok(body)).await;
+    let entries = [format!("127.0.0.1:{}", target.port)];
+    let url = format!("http://127.0.0.1:{}/cfg", target.port);
+    let peer = FakePeer::new(Elicit::None);
+    let t = scope(&entries, "").build();
+    let r = t
+        .call(
+            &peer,
+            "send_http_request",
+            json!({"method": "GET", "url": url}),
+        )
+        .await;
+    let v = ok(&r);
+    let note = v.get("redacted").map(|n| n.to_string()).unwrap_or_default();
+    for kind in ["github-token", "stripe-secret-key", "GitHub", "Stripe"] {
+        assert!(!note.contains(kind), "{kind}: {note}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_hop_returns_its_url_only_as_target_data() {
     let closed = closed_port();

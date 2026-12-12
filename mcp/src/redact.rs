@@ -49,12 +49,13 @@ const RANDOM: &str = "[redacted:random]";
 /// format it has as a whole, `[redacted:random]` when it looks generated, or
 /// `[redacted]`.
 pub(crate) fn hidden(value: &str) -> String {
-    hidden_as(value, true)
+    hidden_as(value, true, "")
 }
 
 /// As [`hidden`], and with `shape` false never `[redacted:random]`: a bearer token is a
-/// credential whatever it looks like.
-fn hidden_as(value: &str, shape: bool) -> String {
+/// credential whatever it looks like. A value that is one of these masks already is kept
+/// as it is and not counted again; any other is counted as made, `lead` written before it.
+fn hidden_as(value: &str, shape: bool, lead: &str) -> String {
     let v = value.trim();
     if let Some(kind) = v
         .strip_prefix("[redacted:")
@@ -63,11 +64,13 @@ fn hidden_as(value: &str, shape: bool) -> String {
     {
         return v.to_string();
     }
-    match WHOLE.iter().find(|(_, re)| re.is_match(v)) {
+    let out = match WHOLE.iter().find(|(_, re)| re.is_match(v)) {
         Some((kind, _)) => format!("[redacted:{kind}]"),
         None if shape && looks_generated(v) => RANDOM.to_string(),
         None => MASK.to_string(),
-    }
+    };
+    made(&format!("{lead}{out}"));
+    out
 }
 
 /// A value that looks machine-made: 16 characters or more of those a key or a session id
@@ -248,11 +251,17 @@ pub(crate) fn redact_text(s: &str) -> String {
                 }
                 let mut to = String::new();
                 c.expand(p.pre, &mut to);
+                // What is written before a mask and is not the target's counts with it.
+                let lead = if p.pre.contains('$') { "" } else { p.pre };
                 match &p.mask {
-                    Some(m) => to.push_str(m),
+                    Some(m) => {
+                        made(&format!("{lead}{m}"));
+                        to.push_str(m)
+                    }
                     None => to.push_str(&hidden_as(
                         c.name("val").map_or("", |m| m.as_str()),
                         p.shape,
+                        lead,
                     )),
                 }
                 c.expand(p.post, &mut to);
@@ -325,6 +334,7 @@ fn mask_nested_members(s: &str) -> String {
         out.push('"');
         out.push_str(MASK);
         out.push('"');
+        made(MASK);
         from = end;
     }
     out.push_str(&s[from..]);
@@ -566,6 +576,7 @@ fn mask_cookies(value: &str, set: bool) -> String {
         } else if let Some(v) = v.filter(|_| !k.is_empty()) {
             format!("{k}={}", hidden(v))
         } else {
+            made(MASK);
             MASK.to_string()
         });
     }
@@ -623,6 +634,47 @@ static SHOWN: LazyLock<Regex> = LazyLock::new(|| {
     .expect("redaction pattern")
 });
 
+/// The index in [`SHOWN_AS`] of each mask in `s`, as a note reads them.
+fn shown_in(s: &str) -> impl Iterator<Item = usize> + '_ {
+    SHOWN.captures_iter(s).filter_map(|c| {
+        let shown = if c.name("pem").is_some() {
+            "[redacted private key]".to_string()
+        } else if let Some(k) = c.name("kind") {
+            format!("[redacted:{}]", k.as_str())
+        } else if c.name("bearer").is_some() {
+            "Bearer [redacted]".to_string()
+        } else {
+            MASK.to_string()
+        };
+        SHOWN_AS.iter().position(|(m, _)| *m == shown)
+    })
+}
+
+/// How many masks of each kind in [`SHOWN_AS`] this server made in answering one call.
+type Made = [usize; SHOWN_AS.len()];
+
+tokio::task_local! {
+    /// The masks made so far in the call being answered. A note counts no more of a kind
+    /// than were made, so text a target wrote to look like a mask is not taken for one.
+    static MADE: std::cell::RefCell<Made>;
+}
+
+/// `f`, with the masks made while it runs counted for [`note`].
+pub(crate) async fn counting<F: std::future::Future>(f: F) -> F::Output {
+    MADE.scope(std::cell::RefCell::new([0; SHOWN_AS.len()]), f)
+        .await
+}
+
+/// `mask`, a mask this server wrote, counted as made.
+fn made(mask: &str) {
+    let _ = MADE.try_with(|m| {
+        let mut m = m.borrow_mut();
+        for i in shown_in(mask) {
+            m[i] += 1;
+        }
+    });
+}
+
 /// The most places a note names.
 const NOTE_AT_MAX: usize = 10;
 
@@ -631,30 +683,28 @@ const NOTE_AT_MAX: usize = 10;
 /// it is masked.
 ///
 /// It is read off the result as shown, so it is right whichever tool masked what, and
-/// it says nothing of a value beyond its kind. A place is named down to the
-/// `target_data` (or `workspace_text`) that holds it, since names below that were
-/// written by the target.
+/// counts no more of a kind than this server made in answering the call, so a target
+/// that writes `[redacted:github-token]` itself is not said to have had one hidden. It
+/// says nothing of a value beyond its kind. A place is named down to the `target_data`
+/// (or `workspace_text`) that holds it, since names below that were written by the
+/// target.
 pub(crate) fn note(result: &serde_json::Value, redact_on: bool) -> Option<serde_json::Value> {
     use serde_json::{Value, json};
 
-    fn walk(v: &Value, path: &str, held: bool, counts: &mut [usize], at: &mut Vec<String>) {
+    fn walk(
+        v: &Value,
+        path: &str,
+        held: bool,
+        made: &Made,
+        counts: &mut [usize],
+        at: &mut Vec<String>,
+    ) {
         match v {
             Value::String(s) => {
                 let mut found = false;
-                for c in SHOWN.captures_iter(s) {
-                    let shown = if c.name("pem").is_some() {
-                        "[redacted private key]".to_string()
-                    } else if let Some(k) = c.name("kind") {
-                        format!("[redacted:{}]", k.as_str())
-                    } else if c.name("bearer").is_some() {
-                        "Bearer [redacted]".to_string()
-                    } else {
-                        MASK.to_string()
-                    };
-                    if let Some(i) = SHOWN_AS.iter().position(|(m, _)| *m == shown) {
-                        counts[i] += 1;
-                        found = true;
-                    }
+                for i in shown_in(s).filter(|i| made[*i] > 0) {
+                    counts[i] += 1;
+                    found = true;
                 }
                 if found
                     && !path.is_empty()
@@ -671,7 +721,7 @@ pub(crate) fn note(result: &serde_json::Value, redact_on: bool) -> Option<serde_
                     } else {
                         format!("{path}[{i}]")
                     };
-                    walk(x, &p, held, counts, at);
+                    walk(x, &p, held, made, counts, at);
                 }
             }
             Value::Object(o) => {
@@ -690,16 +740,20 @@ pub(crate) fn note(result: &serde_json::Value, redact_on: bool) -> Option<serde_
                         };
                         (p, k == "target_data" || k == "workspace_text")
                     };
-                    walk(x, &p, h, counts, at);
+                    walk(x, &p, h, made, counts, at);
                 }
             }
             _ => {}
         }
     }
 
+    let made = MADE.try_with(|m| *m.borrow()).unwrap_or_default();
     let mut counts = [0usize; SHOWN_AS.len()];
     let mut at = Vec::new();
-    walk(result, "", false, &mut counts, &mut at);
+    walk(result, "", false, &made, &mut counts, &mut at);
+    for (n, m) in counts.iter_mut().zip(made) {
+        *n = (*n).min(m);
+    }
     let total: usize = counts.iter().sum();
     if total == 0 {
         return None;
@@ -718,7 +772,7 @@ pub(crate) fn note(result: &serde_json::Value, redact_on: bool) -> Option<serde_
          masked."
     } else {
         "The server runs with --no-redact, so these stay masked for another reason: findings \
-         from a Workbench capture are always masked, or the target sent [redacted] itself."
+         from a Workbench capture are always masked."
     };
     Some(json!({"count": total, "kinds": kinds, "at": at, "to_see": to_see}))
 }
@@ -726,6 +780,13 @@ pub(crate) fn note(result: &serde_json::Value, redact_on: bool) -> Option<serde_
 /// Arguments as they are written to the audit log: URLs, headers and body fields
 /// masked, a request body reduced to its size and hash, and the whole thing capped.
 pub(crate) fn audit_args(tool: &str, args: &serde_json::Value) -> serde_json::Value {
+    // Masks made for the log are not in a result, so they are not counted for a note.
+    MADE.sync_scope(std::cell::RefCell::new([0; SHOWN_AS.len()]), || {
+        audit_masked(tool, args)
+    })
+}
+
+fn audit_masked(tool: &str, args: &serde_json::Value) -> serde_json::Value {
     use serde_json::{Value, json};
     const ARGS_MAX: usize = 8 * 1024;
 
@@ -851,6 +912,11 @@ pub(crate) fn audit_args(tool: &str, args: &serde_json::Value) -> serde_json::Va
 mod unit {
     use super::*;
 
+    /// `f`, run as a call is answered, with the masks it makes counted.
+    fn in_call<R>(f: impl FnOnce() -> R) -> R {
+        MADE.sync_scope(std::cell::RefCell::new([0; SHOWN_AS.len()]), f)
+    }
+
     #[test]
     fn names_that_carry_secrets() {
         for n in [
@@ -954,8 +1020,22 @@ mod unit {
     /// how to see them, with no value, length or name a target wrote.
     #[test]
     fn a_result_says_what_it_hid_and_how_to_see_it() {
+        let made_here = [
+            "[redacted]",
+            "[redacted]",
+            "Bearer [redacted]",
+            "[redacted:jwt]",
+            "[redacted:aws-access-key]",
+        ];
+        in_call(|| {
+            made_here.iter().for_each(|m| made(m));
+            says_what_it_hid();
+        });
+    }
+
+    fn says_what_it_hid() {
         use serde_json::{Value, json};
-        let body = r#"{"feature_key_name":"[redacted]","k":"[redacted:aws-access-key]","x":"[redacted:not-ours]"}"#;
+        let body = r#"{"feature_key_name":"[redacted]","k":"[redacted:aws-access-key]","x":"[redacted:not-ours]","y":"[redacted:github-token]"}"#;
         let r = json!({
             "url": "https://h.test/p?token=[redacted]&q=1",
             "status": 200,
@@ -995,7 +1075,13 @@ mod unit {
         assert_eq!(at, ["findings[0].target_data", "target_data", "url"]);
         assert!(n["to_see"].as_str().unwrap().contains("--no-redact"), "{n}");
         let shown = n.to_string();
-        for target_wrote in ["feature_key_name", "x-odd-name", "not-ours", "evidence"] {
+        for target_wrote in [
+            "feature_key_name",
+            "x-odd-name",
+            "not-ours",
+            "evidence",
+            "github",
+        ] {
             assert!(!shown.contains(target_wrote), "{target_wrote}: {shown}");
         }
         fn strings(v: &Value, out: &mut Vec<String>) {
@@ -1019,11 +1105,34 @@ mod unit {
         assert!(note(&json!({"t": "[redacted:not-ours]"}), true).is_none());
     }
 
+    /// Label text a target wrote is not counted as a mask: only masks this server made
+    /// while answering are, so a note never says a target had keys hidden that it only
+    /// wrote the labels of.
+    #[test]
+    fn a_label_a_target_wrote_is_not_said_to_be_hidden() {
+        let body = r#"{"api_key":"[redacted:stripe-secret-key]","note":"x [redacted:github-token] y","b":"Bearer [redacted]","p":"[redacted private key]"}"#;
+        in_call(|| {
+            let shown = redact_text(body);
+            let n = note(&serde_json::json!({"target_data": {"body": shown}}), true);
+            assert!(n.is_none(), "{n:?}");
+            // A mask this server made beside them is counted, and only that one.
+            let shown = redact_text(&format!("{body} token=abc123"));
+            let n =
+                note(&serde_json::json!({"target_data": {"body": shown}}), true).expect("a note");
+            assert_eq!(n["count"], 1, "{n}");
+            assert_eq!(n["kinds"][0]["shown_as"], "[redacted]", "{n}");
+        });
+    }
+
     /// A value hidden for its name says whether it looks generated, and nothing more of
     /// it, so a key under `feature_key_name` is told from a label under the same name. A
     /// bearer token is a credential whatever it looks like, so it is not said of one.
     #[test]
     fn a_value_hidden_for_its_name_says_when_it_looks_generated() {
+        in_call(looks_generated_cases);
+    }
+
+    fn looks_generated_cases() {
         let r = redact_text(
             r#"[{"feature_key_name":"new_onboarding_flow_v2"},{"feature_key_name":"k3J9xQ2mP7vR4tW8zL1n"},{"session":"8273648237462834"},{"token":"2024-12-11T10:00:00Z"},{"secret":"abc123"}]"#,
         );
