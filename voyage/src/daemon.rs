@@ -1534,6 +1534,7 @@ async fn handle_stream_takeover(
 
         let mut processed = 0usize;
         let mut found_count = 0usize;
+        let mut unknown = 0usize;
 
         // Bounded concurrency: `tasks` in flight at a time. DNS dominates the wall
         // clock here and it parallelises well, which is what keeps a 250-host run
@@ -1583,6 +1584,22 @@ async fn handle_stream_takeover(
             while let Some(joined) = set.join_next().await {
                 processed += 1;
                 let Ok(report) = joined else { continue };
+
+                // Not a finding, and not clean either, so it is said.
+                if report.verdict == crate::takeover::Verdict::Unknown {
+                    unknown += 1;
+                    relay(
+                        &mut writer,
+                        &mut keeper,
+                        serde_json::json!({
+                            "type": "log",
+                            "operation_id": operation_id,
+                            "log_level": "warn",
+                            "message": format!("{}: {}", report.host, report.detail),
+                        }),
+                    )
+                    .await?;
+                }
 
                 if report.is_finding() {
                     found_count += 1;
@@ -1643,6 +1660,7 @@ async fn handle_stream_takeover(
                 "type": "done",
                 "operation_id": operation_id,
                 "found": found_count,
+                "unknown": unknown,
                 "processed": processed,
                 "total": total,
                 "truncated": truncated,
@@ -2453,6 +2471,33 @@ mod egress_tests {
                 .any(|e| e["message"] == "names the scope excludes, not checked: 1"),
             "{events:?}"
         );
+    }
+
+    /// A name whose delegation nobody answered about is said to be unknown, in a note,
+    /// and counted, rather than left to read as clean.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_takeover_says_which_names_it_could_not_settle() {
+        use crate::delegation::lab::{Delegated, Lab};
+        let lab = Lab::start(&["ns1.dns.example"], Delegated::Silent, true).await;
+        let dport = daemon().await;
+        let op = serde_json::json!({
+            "operation": "takeover",
+            "response": "stream",
+            "hosts": ["api.sea.corp.test"],
+            "dns_server": lab.dns_server(),
+            "timeout_ms": 1500,
+        });
+        let events = exchange(dport, &op).await;
+        let notes: Vec<&str> = events
+            .iter()
+            .filter(|e| e["type"] == "log")
+            .filter_map(|e| e["message"].as_str())
+            .collect();
+        assert_eq!(notes.len(), 1, "{events:?}");
+        assert!(notes[0].starts_with("api.sea.corp.test: "), "{notes:?}");
+        assert!(notes[0].contains("is not known"), "{notes:?}");
+        let done = events.iter().find(|e| e["type"] == "done").unwrap();
+        assert_eq!(done["unknown"], 1, "{done}");
     }
 
     /// A check given more names than it takes says, in a note its client keeps, how many

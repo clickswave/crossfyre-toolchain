@@ -274,14 +274,25 @@ pub fn is_servfail(e: &NetError) -> bool {
     )
 }
 
+/// Why no delegation is shown for a name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Unfound {
+    /// A name server of the zone above answers for the name itself, so nothing below
+    /// that zone is delegated.
+    NotDelegated(String),
+    /// No name server could be asked, or none gave an answer to read, so whether the
+    /// name is delegated is not known.
+    Unknown(String),
+}
+
 /// The delegation `host` is under and what its name servers say, or why there is none
 /// to show.
 pub async fn find(
     resolver: &TokioResolver,
     probe: &Probe,
     host: &str,
-) -> Result<Delegation, String> {
-    let (parent, parent_ns) = zone_above(resolver, host).await?;
+) -> Result<Delegation, Unfound> {
+    let (parent, parent_ns) = zone_above(resolver, host).await.map_err(Unfound::Unknown)?;
     let r = referral(resolver, probe, &parent, &parent_ns, host).await?;
     let servers = probe.servers_of(resolver, &r.zone, r.named).await;
     Ok(Delegation {
@@ -369,15 +380,18 @@ async fn zone_above(resolver: &TokioResolver, host: &str) -> Result<(String, Vec
     ))
 }
 
-/// Ask `parent`'s name servers where `host` is delegated.
+/// Ask `parent`'s name servers where `host` is delegated. One that fails or answers
+/// with an error is passed over for the next; only an answer that is authoritative for
+/// `host` itself settles that nothing is delegated.
 async fn referral(
     resolver: &TokioResolver,
     probe: &Probe,
     parent: &str,
     parent_ns: &[String],
     host: &str,
-) -> Result<Referral, String> {
-    let qname = Name::from_utf8(host).map_err(|_| format!("{host} is not a name to query"))?;
+) -> Result<Referral, Unfound> {
+    let qname = Name::from_utf8(host)
+        .map_err(|_| Unfound::Unknown(format!("{host} is not a name to query")))?;
     let mut tried: Vec<String> = Vec::new();
     for ns in parent_ns.iter().take(PARENT_SERVERS) {
         let Some(addr) = address(resolver, ns).await else {
@@ -393,11 +407,15 @@ async fn referral(
             }
         };
         let code = reply.metadata.response_code;
-        if reply.metadata.authoritative || code != ResponseCode::NoError {
-            return Err(format!(
+        if reply.metadata.authoritative {
+            return Err(Unfound::NotDelegated(format!(
                 "{by} answers {} for {host} itself, so nothing below {parent} is delegated",
                 code_text(code)
-            ));
+            )));
+        }
+        if code != ResponseCode::NoError {
+            tried.push(format!("{by}: {}", code_text(code)));
+            continue;
         }
         // The deepest NS records between the parent and the host are the delegation.
         let mut cut: Option<String> = None;
@@ -415,7 +433,8 @@ async fn referral(
             }
         }
         let Some(zone) = cut else {
-            return Err(format!("{by} gave no delegation for {host}"));
+            tried.push(format!("{by}: no delegation for {host}"));
+            continue;
         };
         let in_zone: Vec<Record> = reply
             .authorities
@@ -442,10 +461,10 @@ async fn referral(
             .collect();
         return Ok(Referral { by, zone, named });
     }
-    Err(format!(
+    Err(Unfound::Unknown(format!(
         "no name server of {parent} gave a referral: {}",
         tried.join("; ")
-    ))
+    )))
 }
 
 #[cfg(test)]
@@ -464,6 +483,10 @@ pub(crate) mod lab {
     pub(crate) const PARENT: &str = "corp.test";
     pub(crate) const DELEGATED: &str = "sea.corp.test";
     const PARENT_NS: &str = "ns1.corp.test";
+    /// A parent name server named before `PARENT_NS`, at 127.0.0.2, that answers
+    /// every query REFUSED.
+    const REFUSING_PARENT_NS: &str = "ns0.corp.test";
+    const REFUSING_PARENT_AT: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 2);
 
     /// What the delegated name servers do when asked for the delegated zone.
     #[derive(Clone, Copy, Debug)]
@@ -482,6 +505,8 @@ pub(crate) mod lab {
         cname: Option<(String, String)>,
         /// The address the referral gives as glue for every delegated name server.
         glue: Option<Ipv4Addr>,
+        /// Whether the parent zone names `REFUSING_PARENT_NS` first.
+        refusing_parent: bool,
     }
 
     pub(crate) struct Lab {
@@ -500,6 +525,20 @@ pub(crate) mod lab {
                 resolver_fails,
                 cname: None,
                 glue: None,
+                refusing_parent: false,
+            })
+            .await
+        }
+
+        /// The same, with the parent zone's first name server refusing every query.
+        pub(crate) async fn with_refusing_parent(ns: &[&str], delegated: Delegated) -> Lab {
+            Lab::serve(Setup {
+                ns: ns.iter().map(|n| n.to_string()).collect(),
+                delegated,
+                resolver_fails: true,
+                cname: None,
+                glue: None,
+                refusing_parent: true,
             })
             .await
         }
@@ -512,6 +551,7 @@ pub(crate) mod lab {
                 resolver_fails: true,
                 cname: None,
                 glue: Some(glue),
+                refusing_parent: false,
             })
             .await
         }
@@ -524,6 +564,7 @@ pub(crate) mod lab {
                 resolver_fails: false,
                 cname: Some((from.to_string(), to.to_string())),
                 glue: None,
+                refusing_parent: false,
             })
             .await
         }
@@ -538,6 +579,37 @@ pub(crate) mod lab {
                 }
             };
             let port = tcp.local_addr().unwrap().port();
+            if setup.refusing_parent {
+                let refusing = tokio::net::TcpListener::bind((REFUSING_PARENT_AT, port))
+                    .await
+                    .unwrap();
+                tokio::spawn(async move {
+                    while let Ok((mut conn, _)) = refusing.accept().await {
+                        tokio::spawn(async move {
+                            let mut len = [0u8; 2];
+                            if conn.read_exact(&mut len).await.is_err() {
+                                return;
+                            }
+                            let mut msg = vec![0u8; u16::from_be_bytes(len) as usize];
+                            if conn.read_exact(&mut msg).await.is_err() {
+                                return;
+                            }
+                            let Ok(req) = Message::from_vec(&msg) else {
+                                return;
+                            };
+                            let mut resp = Message::response(req.metadata.id, OpCode::Query);
+                            for q in req.queries.iter() {
+                                resp.add_query(q.clone());
+                            }
+                            resp.metadata.response_code = ResponseCode::Refused;
+                            let out = resp.to_vec().unwrap();
+                            let mut framed = (out.len() as u16).to_be_bytes().to_vec();
+                            framed.extend_from_slice(&out);
+                            let _ = conn.write_all(&framed).await;
+                        });
+                    }
+                });
+            }
             let (s, a) = (setup.clone(), Arc::clone(&asked));
             tokio::spawn(async move {
                 let mut buf = [0u8; 4096];
@@ -630,7 +702,7 @@ pub(crate) mod lab {
         let mut resp = Message::response(req.metadata.id, OpCode::Query);
         resp.add_query(q.clone());
         resp.metadata.recursion_desired = req.metadata.recursion_desired;
-        let is_ns = qname == PARENT_NS || setup.ns.contains(&qname);
+        let is_ns = qname == PARENT_NS || qname == REFUSING_PARENT_NS || setup.ns.contains(&qname);
         if req.metadata.recursion_desired {
             resp.metadata.recursion_available = true;
             if let Some((from, to)) = &setup.cname
@@ -654,17 +726,25 @@ pub(crate) mod lab {
                     resp.metadata.response_code = ResponseCode::ServFail;
                 }
             } else if qname == PARENT && qtype == RecordType::NS {
+                if setup.refusing_parent {
+                    resp.add_answer(Record::from_rdata(
+                        name(PARENT),
+                        300,
+                        RData::NS(NS(name(REFUSING_PARENT_NS))),
+                    ));
+                }
                 resp.add_answer(Record::from_rdata(
                     name(PARENT),
                     300,
                     RData::NS(NS(name(PARENT_NS))),
                 ));
             } else if is_ns && qtype == RecordType::A {
-                resp.add_answer(Record::from_rdata(
-                    q.name().clone(),
-                    300,
-                    RData::A(A(Ipv4Addr::LOCALHOST)),
-                ));
+                let at = if qname == REFUSING_PARENT_NS {
+                    REFUSING_PARENT_AT
+                } else {
+                    Ipv4Addr::LOCALHOST
+                };
+                resp.add_answer(Record::from_rdata(q.name().clone(), 300, RData::A(A(at))));
             } else if !is_ns {
                 resp.metadata.response_code = ResponseCode::NXDomain;
             }
@@ -788,6 +868,21 @@ mod tests {
         assert_eq!(soa_asked(&lab), 2, "{:?}", lab.asked());
     }
 
+    /// A parent name server that refuses is passed over for the next one, which gives
+    /// the referral.
+    #[tokio::test]
+    async fn a_parent_that_refuses_is_passed_over_for_the_next() {
+        let lab = Lab::with_refusing_parent(
+            &["ns1.dns.test", "ns2.dns.test"],
+            Delegated::Answer(ResponseCode::Refused),
+        )
+        .await;
+        let d = find(&lab.resolver(), &lab.probe(), HOST).await.unwrap();
+        assert_eq!(d.zone, DELEGATED);
+        assert!(d.referred_by.starts_with("ns1.corp.test"), "{d:?}");
+        assert!(d.lame(), "{d:?}");
+    }
+
     /// With `block_internal`, a name server at a loopback address is not asked.
     #[tokio::test]
     async fn an_internal_name_server_is_not_asked_when_internal_addresses_are_refused() {
@@ -804,7 +899,7 @@ mod tests {
             true,
         );
         let got = find(&lab.resolver(), &probe, HOST).await;
-        assert!(got.is_err(), "{got:?}");
+        assert!(matches!(got, Err(Unfound::Unknown(_))), "{got:?}");
         assert!(lab.asked().is_empty(), "{:?}", lab.asked());
     }
 

@@ -39,7 +39,7 @@
 
 use std::collections::HashSet;
 
-use crate::delegation::{Delegation, Probe, Said};
+use crate::delegation::{Delegation, Probe, Said, Unfound};
 use hickory_resolver::TokioResolver;
 use hickory_resolver::proto::op::ResponseCode;
 use hickory_resolver::proto::rr::{RData, RecordType};
@@ -731,6 +731,9 @@ pub enum Verdict {
     Claimed,
     /// No CNAME, or a CNAME that resolves and matches nothing interesting.
     Clean,
+    /// The resolver answered SERVFAIL and no name server could be asked, or none that
+    /// was asked answered, so whether the name is left behind is not known.
+    Unknown,
 }
 
 impl Verdict {
@@ -741,6 +744,7 @@ impl Verdict {
             Verdict::LameDelegation => "lame_delegation",
             Verdict::Claimed => "claimed",
             Verdict::Clean => "clean",
+            Verdict::Unknown => "unknown",
         }
     }
 }
@@ -1033,10 +1037,20 @@ async fn delegated(resolver: &TokioResolver, probe: &Probe, host: String) -> Rep
         detail,
         delegation,
     };
+    let unknown = |detail: String, delegation: Option<Delegation>| Report {
+        verdict: Verdict::Unknown,
+        ..clean(detail, delegation)
+    };
     let d = match crate::delegation::find(resolver, probe, &host).await {
         Ok(d) => d,
-        Err(why) => {
+        Err(Unfound::NotDelegated(why)) => {
             return clean(
+                format!("The resolver answered SERVFAIL for {host}, but {why}."),
+                None,
+            );
+        }
+        Err(Unfound::Unknown(why)) => {
+            return unknown(
                 format!(
                     "The resolver answered SERVFAIL for {host}, and its delegation could not \
                      be checked: {why}."
@@ -1045,6 +1059,22 @@ async fn delegated(resolver: &TokioResolver, probe: &Probe, host: String) -> Rep
             );
         }
     };
+    // Asking stops at the first server that does not refuse. When that one gave no
+    // answer at all, nothing is shown either way.
+    if let Some(s) = d.servers.last()
+        && !matches!(s.said, Said::Code { .. })
+    {
+        return unknown(
+            format!(
+                "The resolver answered SERVFAIL for {host}, and {} gave {} for {}, so whether \
+                 the delegation is left behind is not known.",
+                s.name,
+                s.said.text(),
+                d.zone
+            ),
+            Some(d),
+        );
+    }
     if !d.lame() {
         let why = match d.servers.last() {
             Some(s) => format!("{} answered {} for {}", s.name, s.said.text(), d.zone),
@@ -1399,11 +1429,47 @@ mod tests {
             assert_eq!(r.verdict, Verdict::Clean, "{}", r.detail);
             assert!(!r.is_finding());
             assert!(r.detail.contains("NOERROR"), "{}", r.detail);
+        }
 
+        /// A delegation nobody answered about is unknown, never clean: whether the
+        /// parent's name servers could not be asked or the delegated ones were silent.
+        #[tokio::test]
+        async fn a_delegation_nobody_answered_about_is_unknown() {
             let lab = Lab::start(&["ns-1.awsdns-01.org"], Delegated::Silent, true).await;
             let r = checked(&lab).await;
-            assert_eq!(r.verdict, Verdict::Clean, "{}", r.detail);
+            assert_eq!(r.verdict, Verdict::Unknown, "{}", r.detail);
+            assert!(!r.is_finding());
             assert!(r.detail.contains("no answer"), "{}", r.detail);
+
+            let lab = Lab::start(
+                &["ns-1.awsdns-01.org"],
+                Delegated::Answer(ResponseCode::Refused),
+                true,
+            )
+            .await;
+            let refusing_internal = Probe::new(
+                lab.port,
+                std::time::Duration::from_millis(300),
+                transport::Egress::Direct,
+                true,
+            );
+            let r = check(&lab.resolver(), &refusing_internal, HOST, no_fetch).await;
+            assert_eq!(r.verdict, Verdict::Unknown, "{}", r.detail);
+            assert!(r.detail.contains("could not be checked"), "{}", r.detail);
+        }
+
+        /// A parent name server that refuses does not end the check: the next one is
+        /// asked, and the delegation it gives is graded.
+        #[tokio::test]
+        async fn a_parent_that_refuses_does_not_make_a_name_clean() {
+            let lab = Lab::with_refusing_parent(
+                &["ns-1.awsdns-01.org", "ns-2.awsdns-02.net"],
+                Delegated::Answer(ResponseCode::Refused),
+            )
+            .await;
+            let r = checked(&lab).await;
+            assert_eq!(r.verdict, Verdict::LameDelegation, "{}", r.detail);
+            assert_eq!(r.severity(), "high", "{}", r.detail);
         }
 
         /// The name servers are asked only about a name the resolver fails on.
