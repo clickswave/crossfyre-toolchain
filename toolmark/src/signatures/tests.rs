@@ -1024,6 +1024,38 @@ async fn version_ranges_hold_together_and_an_exact_version_wins() {
     assert_eq!(none, None);
 }
 
+/// A product found, its version and its distro.
+type Named = (String, Option<String>, Option<String>);
+
+/// What the shipped signatures find on a landing page with `headers` and `cookies`.
+fn shipped(headers: &[(&str, &str)], cookies: &[&str]) -> Vec<Named> {
+    let headers: Vec<(String, String)> = headers
+        .iter()
+        .map(|(name, value)| (name.to_string(), value.to_string()))
+        .collect();
+    let cookies: Vec<String> = cookies.iter().map(ToString::to_string).collect();
+    Host::new(
+        crate::knowledge::compiled_signatures_for_tests(),
+        "http://host.test/",
+        &headers,
+        &cookies,
+        "",
+        STANDARD,
+    )
+    .detections()
+    .into_iter()
+    .map(|d| (d.name, d.version, d.distro))
+    .collect()
+}
+
+/// The version and distro of `name` among `found`, when it is there.
+fn named(name: &str, found: &[Named]) -> Option<(Option<String>, Option<String>)> {
+    found
+        .iter()
+        .find(|(n, _, _)| n == name)
+        .map(|(_, version, distro)| (version.clone(), distro.clone()))
+}
+
 /// PHP that a distribution built writes the package's revision after its version, in
 /// X-Powered-By and in Server: Debian's and Ubuntu's, deb.sury.org's, an RPM release. The
 /// version stays the upstream release the CVE data is filed under, and the revision is
@@ -1032,31 +1064,9 @@ async fn version_ranges_hold_together_and_an_exact_version_wins() {
 /// read as before.
 #[test]
 fn php_names_the_package_revision_a_distribution_built() {
-    let found = |headers: &[(&str, &str)]| {
-        let headers: Vec<(String, String)> = headers
-            .iter()
-            .map(|(name, value)| (name.to_string(), value.to_string()))
-            .collect();
-        let cookies = ["PHPSESSID=1".to_string()];
-        Host::new(
-            crate::knowledge::compiled_signatures_for_tests(),
-            "http://host.test/",
-            &headers,
-            &cookies,
-            "",
-            STANDARD,
-        )
-        .detections()
-        .into_iter()
-        .map(|d| (d.name, d.version, d.distro))
-        .collect::<Vec<_>>()
-    };
-    let read = |name: &str, found: &[(String, Option<String>, Option<String>)]| {
-        found
-            .iter()
-            .find(|(n, _, _)| n == name)
-            .map(|(_, version, distro)| (version.clone(), distro.clone()))
-            .unwrap_or_else(|| panic!("no {name} in {found:?}"))
+    let found = |headers: &[(&str, &str)]| shipped(headers, &["PHPSESSID=1"]);
+    let read = |name: &str, found: &[Named]| {
+        named(name, found).unwrap_or_else(|| panic!("no {name} in {found:?}"))
     };
     let powered = |value| [("server", "Apache"), ("x-powered-by", value)];
     for (headers, version, distro) in [
@@ -1135,4 +1145,60 @@ fn php_names_the_package_revision_a_distribution_built() {
             "{server}"
         );
     }
+}
+
+/// PHP that Apache's mod_php names in Server is found from Server alone, with no
+/// X-Powered-By and no PHPSESSID, beside the Apache it runs in, each with its own version.
+/// A name that only ends in php, as mod_suphp's, is not PHP, and gives PHP found another
+/// way no version.
+#[test]
+fn php_named_only_in_server_is_found() {
+    let server = |value| shipped(&[("server", value)], &[]);
+    for (header, apache, php, distro) in [
+        (
+            "Apache/2.4.7 (Ubuntu) PHP/5.5.9-1ubuntu4.14",
+            "2.4.7",
+            "5.5.9",
+            Some("1ubuntu4.14"),
+        ),
+        (
+            "Apache/2.4.7 (Ubuntu) PHP/5.5.9-1ubuntu4.14 OpenSSL/1.0.1f",
+            "2.4.7",
+            "5.5.9",
+            Some("1ubuntu4.14"),
+        ),
+        ("Apache/2.4.41 (Unix) PHP/7.4.3", "2.4.41", "7.4.3", None),
+        (
+            "Apache/2.4.6 (CentOS) OpenSSL/1.0.2k-fips PHP/5.4.16",
+            "2.4.6",
+            "5.4.16",
+            None,
+        ),
+    ] {
+        let found = server(header);
+        assert_eq!(
+            named("Apache HTTP Server", &found).and_then(|(v, _)| v),
+            Some(apache.to_string()),
+            "{header}: {found:?}"
+        );
+        assert_eq!(
+            named("PHP", &found),
+            Some((Some(php.to_string()), distro.map(str::to_string))),
+            "{header}: {found:?}"
+        );
+    }
+    for header in [
+        "Apache/2.4.62 (Unix) OpenSSL/3.0.13",
+        "nginx/1.18.0 (Ubuntu)",
+        "Apache/2.2.22 (Debian) mod_suphp/0.7.1",
+        "PHP",
+    ] {
+        let found = server(header);
+        assert_eq!(named("PHP", &found), None, "{header}: {found:?}");
+    }
+    let suphp = shipped(
+        &[("server", "Apache/2.2.22 (Debian) mod_suphp/0.7.1")],
+        &["PHPSESSID=1"],
+    );
+    assert_eq!(named("PHP", &suphp), Some((None, None)), "{suphp:?}");
 }
