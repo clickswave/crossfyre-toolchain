@@ -8,9 +8,9 @@
 //! entry for words; voyage is given the file's entries and probes only the names and
 //! ports they admit, with redirects off and no internal address dialled.
 //!
-//! With `resolve`, on unless it is turned off, voyage then asks its resolvers for the A,
-//! AAAA and CNAME records of each name the passive sources found, which goes to the
-//! resolvers and not the target, and sends them with the name. It shows an address only
+//! With `resolve`, on unless it is turned off, voyage also asks its resolvers for the A,
+//! AAAA and CNAME records of each name found, which goes to the resolvers and not the
+//! target, and sends them with the name. It shows an address only
 //! where the file would let a send reach it, by the same rule the guard keeps, and
 //! counts the rest.
 
