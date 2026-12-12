@@ -597,12 +597,19 @@ pub(crate) mod lab {
 
         /// The resolver an op given `dns_server` builds.
         pub(crate) fn resolver(&self) -> TokioResolver {
+            self.resolver_searching(&[])
+        }
+
+        /// The same with `search` as its search list, as a machine's own resolver
+        /// configuration often has.
+        pub(crate) fn resolver_searching(&self, search: &[&str]) -> TokioResolver {
             use hickory_resolver::config::{NameServerConfig, ResolverConfig};
             let mut ns = NameServerConfig::udp_and_tcp(IpAddr::V4(Ipv4Addr::LOCALHOST));
             for c in ns.connections.iter_mut() {
                 c.port = self.port;
             }
-            let cfg = ResolverConfig::from_parts(None, vec![], vec![ns]);
+            let search = search.iter().map(|d| name(d)).collect();
+            let cfg = ResolverConfig::from_parts(None, search, vec![ns]);
             hickory_resolver::Resolver::builder_with_config(
                 cfg,
                 hickory_resolver::net::runtime::TokioRuntimeProvider::default(),

@@ -127,6 +127,10 @@ pub async fn resolve(resolver: &TokioResolver, name: &str, fence: &Fence<'_>) ->
 }
 
 async fn asked(resolver: &TokioResolver, name: &str, fence: &Fence<'_>) -> Records {
+    // Asked as an absolute name: otherwise a name that does not exist is asked again
+    // under each domain of the machine's search list, and one of those can answer.
+    let name = format!("{name}.");
+    let name = name.as_str();
     let (cname, servfail) = crate::takeover::cname_chain(resolver, name).await;
     let mut records = Records {
         answer: Answer::Servfail,
@@ -166,7 +170,7 @@ async fn asked(resolver: &TokioResolver, name: &str, fence: &Fence<'_>) -> Recor
     records.answer = if any {
         Answer::Resolves
     } else if let Some(last) = records.cname.last()
-        && crate::takeover::is_nxdomain(resolver, last).await
+        && crate::takeover::is_nxdomain(resolver, &format!("{last}.")).await
     {
         Answer::Dangling
     } else {
@@ -237,6 +241,28 @@ mod tests {
         // Under the delegation whose name servers fail.
         let r = resolve(&resolver, "api.sea.corp.test", &open()).await;
         assert_eq!(r.answer, Answer::Servfail, "{r:?}");
+    }
+
+    /// A name is asked as it is, never under the machine's search domains.
+    #[tokio::test]
+    async fn a_name_is_not_asked_under_the_search_domains() {
+        let lab = Lab::with_zone(&[
+            (
+                "old.corp.test.home.test",
+                Rec::A("93.184.216.34".parse().unwrap()),
+            ),
+            (
+                "gone.cdn.test.home.test",
+                Rec::A("93.184.216.34".parse().unwrap()),
+            ),
+            ("shop.corp.test", Rec::Cname("gone.cdn.test")),
+        ])
+        .await;
+        let resolver = lab.resolver_searching(&["home.test"]);
+        let r = resolve(&resolver, "old.corp.test", &open()).await;
+        assert_eq!(r.answer, Answer::Nxdomain, "{r:?}");
+        let r = resolve(&resolver, "shop.corp.test", &open()).await;
+        assert_eq!(r.answer, Answer::Dangling, "{r:?}");
     }
 
     #[tokio::test]
