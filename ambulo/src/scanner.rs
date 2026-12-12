@@ -100,6 +100,11 @@ impl<S: Store> Scanner<S> {
         }
     }
 
+    /// The cap every request of the scan is held to, when it was given one.
+    pub fn rate_cap(&self) -> Option<&transport::limit::Cap> {
+        self.config.rate_cap.as_ref()
+    }
+
     /// Run scan headlessly (no TUI) - used by daemon mode.
     /// Blocks until all work is exhausted, then returns the final results.
     pub async fn run_headless(&self) -> Result<ScanResults, String> {

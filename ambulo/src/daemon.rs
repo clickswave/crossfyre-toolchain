@@ -614,9 +614,14 @@ async fn handle_stream_scan(
     let db_clone = Arc::clone(&db);
     // What the scan found and how far it got, as every engine keeps it: a path found is a
     // finding, one tried and not found is not. Its log lines the scan keeps itself.
-    let mut keeper = cfx_db::found::Keeper::new(db.pool(), Some(running.id.as_str()));
+    // The scanner holds its cap itself. This hold of the same cap only counts what the
+    // scan sends, for its row, and ends with the scan.
+    let counted = scanner.rate_cap().cloned().map(transport::limit::hold);
+    let mut keeper = cfx_db::found::Keeper::new(db.pool(), Some(running.id.as_str()))
+        .counting(counted.as_ref().map(transport::limit::Held::sends));
 
     dguard::spawn_busy(async move {
+        let _counted = counted;
         let ran = scanner.run_headless_stream(tx).await;
         // Stopped when the caller went away before every request was sent, so that the
         // same scan again takes it up where it was.
@@ -1267,6 +1272,82 @@ mod kept_tests {
         assert!(!kept(&event("result", Some("not_found"))));
         assert!(!kept(&event("log", None)));
         assert!(kept(&event("progress", None)));
+    }
+
+    /// A capped content discovery keeps on its row how many requests its cap let through,
+    /// calibration included, which is what the target was sent.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs PostgreSQL's programs"]
+    async fn a_capped_scan_keeps_its_request_count_on_its_row() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let scratch = cfx_db::testing::Scratch::new(&crate::libs::ambulo_db::ENGINE).await;
+        let db = Arc::new(AmbuloDb::new(scratch.pool.clone()));
+        let follow = Arc::new(build_probe_client(true, &transport::Egress::Inherit).unwrap());
+        let stay = Arc::new(build_probe_client(false, &transport::Egress::Inherit).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(handle_connection(
+                    stream,
+                    dguard::Gate::default(),
+                    Arc::clone(&db),
+                    Arc::clone(&follow),
+                    Arc::clone(&stay),
+                ));
+            }
+        });
+        let fx = cfx_tunnel::recorder::Fixture::http("text/html", "<html>x</html>".into()).await;
+        let stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let (r, mut w) = stream.into_split();
+        let ask = serde_json::json!({
+            "operation": "scan", "response": "stream",
+            "endpoint": format!("{}/::FUZZ::", fx.base()),
+            "wordlist_follows": "words", "evasive": false,
+            "rate_cap": {"per_second": 50, "parallel": 2,
+                         "hosts": [format!("127.0.0.1:{}", fx.port)]},
+        });
+        for line in [
+            ask,
+            serde_json::json!({"words": ["admin", "login", "backup"]}),
+            serde_json::json!({"words": []}),
+        ] {
+            w.write_all(format!("{line}\n").as_bytes()).await.unwrap();
+        }
+        let mut lines = BufReader::new(r).lines();
+        let mut id = String::new();
+        while let Ok(Ok(Some(l))) =
+            tokio::time::timeout(std::time::Duration::from_secs(60), lines.next_line()).await
+        {
+            let ev: Value = serde_json::from_str(&l).unwrap_or(Value::Null);
+            if let Some(scan) = ev["scan"].as_str() {
+                id = scan.to_string();
+            }
+            if ev["type"] == "done" || ev["type"] == "error" {
+                break;
+            }
+        }
+        assert!(!id.is_empty(), "the ack named no scan");
+        let mut row = Value::Null;
+        for _ in 0..50 {
+            let scans = answer(port, serde_json::json!({"operation": "scans"})).await;
+            row = scans["scans"]
+                .as_array()
+                .and_then(|a| a.iter().find(|r| r["id"] == id.as_str()))
+                .cloned()
+                .unwrap_or(Value::Null);
+            if row["status"] == "completed" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert_eq!(row["status"], "completed", "{row}");
+        let sent = fx.requests().len();
+        assert!(sent >= 3, "the target was sent {sent}");
+        assert_eq!(row["progress"]["requests"], sent, "{row}");
+        scratch.done().await;
     }
 
     /// The paths a scan kept are what the daemon's `findings` and `scan_info` answers give
