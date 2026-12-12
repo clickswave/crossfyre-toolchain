@@ -640,17 +640,19 @@ jobs:
             echo "::error::libsqlite3-sys is now compiled; upgrade it and drop the ignore of RUSTSEC-2026-0459"
             exit 1
           fi
-      # The same for the ignore of RUSTSEC-2023-0071 and rsa 0.9, tests included.
-      # Once rsa 0.9 leaves the lock file, cargo tree finds no such package and
-      # this step fails: drop it then, with the ignore.
-      - name: rsa 0.9 stays out of every build
+      # The same for the ignore of RUSTSEC-2023-0071, which covers every rsa
+      # before 0.10, not only 0.9. So this lists every package compiled, tests
+      # included, and fails on any rsa 0.x below 0.10. The ignore, and this
+      # step, can go once rsa 0.9 leaves the lock file.
+      - name: rsa before 0.10 stays out of every build
         run: |
           set -eu
-          tree=$(cargo tree --locked --workspace --all-features --target all \
-            -e normal,build,dev -i rsa@0.9)
-          if [ -n "$tree" ]; then
-            echo "$tree"
-            echo "::error::rsa 0.9 is now compiled; move what builds it to 0.10 rather than keep ignoring RUSTSEC-2023-0071"
+          pkgs=$(cargo tree --locked --workspace --all-features --target all \
+            -e normal,build,dev --prefix none -f '{p}')
+          old=$(printf '%s\n' "$pkgs" | grep -E '^rsa v0\.[0-9]\.' | sed 's/ (\*)$//' | sort -u || true)
+          if [ -n "$old" ]; then
+            echo "$old"
+            echo "::error::rsa before 0.10 is now compiled; move what builds it to 0.10 rather than keep ignoring RUSTSEC-2023-0071"
             exit 1
           fi
 
