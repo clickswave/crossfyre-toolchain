@@ -127,9 +127,9 @@ struct EnumParams {
     /// the hosts the entries admit. DNS lookups go to the resolvers and are not held.
     #[serde(default)]
     rate_cap: Option<Value>,
-    /// Ask the resolvers for the records of each name the passive sources found, and send
-    /// them with its result. Absent = false: only DNS queries, but one name at a time
-    /// takes three or four of them, which an enum did not use to send.
+    /// Ask the resolvers for the records of each name found, and send them with its
+    /// result. Absent = false: only DNS queries, but one name takes three or four of
+    /// them, which an enum did not use to send.
     #[serde(default)]
     resolve_names: bool,
     /// Set by the daemon from the egress wrapper. See `DaemonRequest::egress`.

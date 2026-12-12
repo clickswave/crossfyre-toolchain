@@ -50,8 +50,8 @@ pub struct EnumConfig {
     pub egress: transport::Egress,
     /// Hard limits on the HTTP and HTTPS probes, held while the enum runs.
     pub rate_cap: Option<transport::limit::Cap>,
-    /// Ask the resolvers for the A, AAAA and CNAME records of each name the passive
-    /// sources found, and send them with its result (see [`crate::records`]).
+    /// Ask the resolvers for the A, AAAA and CNAME records of each name found, by the
+    /// passive sources or a word, and send them with its result (see [`crate::records`]).
     pub resolve_names: bool,
 }
 
@@ -95,7 +95,7 @@ pub struct StreamEvent {
     pub posture: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub score: Option<f64>,
-    /// A passive name's records, when the enum asks for them.
+    /// A found name's records, when the enum asks for them.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dns: Option<crate::records::Records>,
     /// Set on a result only when it is more than a name: `low` for one whose CNAMEs end
@@ -252,18 +252,45 @@ fn passive_event(
     r: crate::store::PassiveResult,
     dns: Option<crate::records::Records>,
 ) -> StreamEvent {
+    result_event(r.full_subdomain, "found", r.source, dns)
+}
+
+/// A name's result, with its records when they were asked for. A name whose CNAMEs end
+/// in a name that does not exist is graded low.
+fn result_event(
+    name: String,
+    status: &str,
+    source: String,
+    dns: Option<crate::records::Records>,
+) -> StreamEvent {
     let dangling = dns
         .as_ref()
         .is_some_and(|d| d.answer == crate::records::Answer::Dangling);
     StreamEvent {
         kind: "result".to_string(),
-        subdomain: Some(r.full_subdomain),
-        status: Some("found".to_string()),
-        source: Some(r.source),
+        subdomain: Some(name),
+        status: Some(status.to_string()),
+        source: Some(source),
         dns,
         severity: dangling.then(|| "low".to_string()),
         ..Default::default()
     }
+}
+
+/// The records of `name`, a name an active worker found, when the enum asks for them.
+async fn found_records(
+    config: &EnumConfig,
+    resolver: &hickory_resolver::TokioResolver,
+    name: &str,
+) -> Option<crate::records::Records> {
+    if !config.resolve_names {
+        return None;
+    }
+    let fence = crate::records::Fence {
+        scope: config.scope.as_ref(),
+        block_internal: config.block_internal,
+    };
+    Some(crate::records::resolve(resolver, name, &fence).await)
 }
 
 /// Send each of `found` with its records, asked of the enum's resolvers a few names at a
@@ -417,20 +444,16 @@ async fn task_handle<S: Store>(
             );
         }
 
-        let _ = event_tx.send(StreamEvent {
-            kind: "result".to_string(),
-            subdomain: Some(work.full_subdomain),
-            status: Some(status.to_string()),
-            source: Some(source.clone()),
-            operation_id: None,
-            total: None,
-            found: None,
-            not_found: None,
-            log_level: None,
-            message: None,
-            error: None,
-            ..Default::default()
-        });
+        let dns = match scan_result.found {
+            true => found_records(&config, &resolver, &work.full_subdomain).await,
+            false => None,
+        };
+        let _ = event_tx.send(result_event(
+            work.full_subdomain,
+            status,
+            source.clone(),
+            dns,
+        ));
     }
 }
 
@@ -701,20 +724,16 @@ async fn adaptive_task_handle<S: Store>(
                 &format!("FOUND: {} ({})", work.full_subdomain, source),
             );
         }
-        let _ = event_tx.send(StreamEvent {
-            kind: "result".to_string(),
-            subdomain: Some(work.full_subdomain),
-            status: Some(status.to_string()),
-            source: Some(source.clone()),
-            operation_id: None,
-            total: None,
-            found: None,
-            not_found: None,
-            log_level: None,
-            message: None,
-            error: None,
-            ..Default::default()
-        });
+        let dns = match scan_result.found {
+            true => found_records(&config, &resolver, &work.full_subdomain).await,
+            false => None,
+        };
+        let _ = event_tx.send(result_event(
+            work.full_subdomain,
+            status,
+            source.clone(),
+            dns,
+        ));
     }
 }
 
@@ -843,6 +862,75 @@ mod tests {
         );
         let line = serde_json::to_value(&got[0]).unwrap();
         assert!(line["dns"]["answer"].is_string(), "{line}");
+    }
+
+    /// A store whose names are all words to try.
+    struct Words(std::sync::Mutex<Vec<&'static str>>);
+
+    impl Store for Words {
+        async fn passive_results(&self, _: &str) -> Result<Vec<PassiveResult>, String> {
+            Ok(Vec::new())
+        }
+        async fn claim(&self, _: &str) -> Result<Option<Work>, String> {
+            Ok(self.0.lock().unwrap().pop().map(|n| Work {
+                entry_id: 1,
+                full_subdomain: n.to_string(),
+            }))
+        }
+        async fn trying(&self, _: &str) -> Result<bool, String> {
+            Ok(false)
+        }
+        async fn record(&self, _: i64, _: &str, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        async fn release(&self, _: i64) -> Result<(), String> {
+            Ok(())
+        }
+        async fn totals(&self, _: &str) -> Result<(i64, i64), String> {
+            Ok((1, 1))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_word_found_is_sent_with_its_records_and_one_not_found_without() {
+        let lab = Lab::with_zone(&[
+            ("www.corp.test", Rec::Cname("edge.cdn.test")),
+            ("edge.cdn.test", Rec::A("93.184.216.34".parse().unwrap())),
+        ])
+        .await;
+        let mut config = config(lab.dns_server(), true);
+        // The lookups only: a probe would go to the name.
+        config.exclude_active_techniques = vec!["http_probing".into(), "https_probing".into()];
+        let scanner = Scanner::new(
+            config,
+            Arc::new(Words(std::sync::Mutex::new(vec![
+                "nope.corp.test",
+                "www.corp.test",
+            ]))),
+        );
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        scanner.run_headless_stream(tx).await.unwrap();
+        let mut got = Vec::new();
+        while let Ok(e) = rx.try_recv() {
+            if e.kind == "result" {
+                got.push(e);
+            }
+        }
+        assert_eq!(got.len(), 2, "{got:?}");
+        let www = got
+            .iter()
+            .find(|e| e.subdomain.as_deref() == Some("www.corp.test"))
+            .unwrap();
+        assert_eq!(www.status.as_deref(), Some("found"));
+        let dns = www.dns.as_ref().expect("its records");
+        assert_eq!(dns.cname, ["edge.cdn.test"]);
+        assert_eq!(dns.a, ["93.184.216.34"]);
+        let nope = got
+            .iter()
+            .find(|e| e.subdomain.as_deref() == Some("nope.corp.test"))
+            .unwrap();
+        assert_eq!(nope.status.as_deref(), Some("not_found"));
+        assert!(nope.dns.is_none());
     }
 
     #[tokio::test]
