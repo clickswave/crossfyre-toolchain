@@ -396,10 +396,9 @@ fn redact_strings(v: &mut Value) {
         Value::Array(a) => a.iter_mut().for_each(redact_strings),
         Value::Object(o) => {
             for (k, x) in o.iter_mut() {
-                if redact::sensitive_name(k) && x.is_string() {
-                    *x = json!(redact::MASK);
-                } else {
-                    redact_strings(x);
+                match x.as_str() {
+                    Some(s) if redact::sensitive_name(k) => *x = json!(redact::hidden(s)),
+                    _ => redact_strings(x),
                 }
             }
         }

@@ -333,6 +333,29 @@ async fn export_findings_gives_one_field_of_every_finding_in_one_call() {
         )
         .await;
     assert!(!r.text.contains("SECRETURL"), "{}", r.text);
+    assert_eq!(
+        ok(&r)["redacted"]["at"],
+        json!(["target_data"]),
+        "{}",
+        r.text
+    );
+    // Values masked into a file are said to be, where the file is named.
+    let r = t
+        .call(
+            &peer,
+            "export_findings",
+            json!({"scan_id": web, "field": "url", "save_to": "urls"}),
+        )
+        .await;
+    let v = ok(&r);
+    let path = v["saved"]["path"].as_str().unwrap();
+    assert!(
+        std::fs::read_to_string(path)
+            .unwrap()
+            .contains("token=[redacted]")
+    );
+    assert_eq!(v["redacted"]["count"], 1, "{v}");
+    assert_eq!(v["redacted"]["at"], json!(["saved"]), "{v}");
     let r = t
         .call(
             &peer,

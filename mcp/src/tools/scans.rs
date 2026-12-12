@@ -449,6 +449,9 @@ pub(crate) async fn export_findings(mcp: &Mcp, args: &Value) -> Result<Done, Ref
         if !text.is_empty() {
             text.push('\n');
         }
+        // What was masked went into the file, and the result says so as it would of
+        // values it held.
+        let hid = redact::note(&json!({ "saved": text }), redact);
         let (dir, label) = (mcp.dir.clone(), label.clone());
         let written = tokio::task::spawn_blocking(move || {
             saved::write(&dir, &label, "txt", text.as_bytes(), None)
@@ -470,6 +473,9 @@ pub(crate) async fn export_findings(mcp: &Mcp, args: &Value) -> Result<Done, Ref
             }
         };
         value["saved"] = s.json();
+        if let Some(n) = hid {
+            value["redacted"] = n;
+        }
         let summary = format!("{what} Saved one a line as {}.", s.id);
         return Ok(Done { value, summary });
     }
