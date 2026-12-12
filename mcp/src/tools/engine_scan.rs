@@ -527,6 +527,11 @@ async fn pump(
                             Some("open" | "found")
                         );
                         let tested = v.get("tested").and_then(|t| t.as_u64());
+                        // A result is info unless its engine graded it.
+                        let sev = findings::severity(
+                            v.get("severity").and_then(|s| s.as_str()).unwrap_or("info"),
+                        )
+                        .to_string();
                         let m = update(&mut |m| {
                             match counting {
                                 Counting::Tested => {
@@ -538,7 +543,7 @@ async fn pump(
                                 Counting::Progress => {}
                             }
                             if found {
-                                m.count("info");
+                                m.count(&sev);
                             }
                         });
                         tx.send_replace(snap_of(&m));

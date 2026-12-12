@@ -160,6 +160,7 @@ async fn subdomains_need_the_domain_listed_and_a_wildcard_for_words() {
     assert_eq!(op["follow_redirects"], false, "{op}");
     assert_eq!(op["block_internal"], true, "{op}");
     assert!(op.get("wordlist_follows").is_none(), "{op}");
+    assert_eq!(op["resolve_names"], true, "{op}");
     let r = t.call(&peer, "list_scans", json!({})).await;
     assert_eq!(listed(&r).len(), 1, "{}", r.text);
     let r = t
@@ -184,6 +185,7 @@ async fn subdomains_need_the_domain_listed_and_a_wildcard_for_words() {
         .await);
     let op = &voyage.ops()[1];
     assert_eq!(op["disable_active"], false, "{op}");
+    assert_eq!(op["resolve_names"], true, "{op}");
     assert!(op["wordlist_follows"].is_string(), "{op}");
     assert_eq!(voyage.kept.lock().unwrap().words, ["www", "api.dev"]);
     let r = t.call(&peer, "list_scans", json!({})).await;
@@ -196,6 +198,49 @@ async fn subdomains_need_the_domain_listed_and_a_wildcard_for_words() {
         assert_eq!(reason(&r), "out_of_scope", "{args}: {}", r.text);
     }
     assert_eq!(voyage.ops().len(), 2);
+    ok(&t
+        .call(
+            &peer,
+            "find_subdomains",
+            json!({"domain": "example.test", "resolve": false, "wait_seconds": 5}),
+        )
+        .await);
+    let op = &voyage.ops()[2];
+    assert_eq!(op["resolve_names"], false, "{op}");
+}
+
+/// A name voyage graded counts at its grade while the scan runs, and the rest as info.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_graded_name_counts_at_its_grade() {
+    let voyage = stub_engine(StubOpts {
+        events: vec![
+            json!({"type": "result", "subdomain": "www.example.test", "status": "found",
+                   "dns": {"answer": "resolves", "a": ["93.184.216.34"]}}),
+            json!({"type": "result", "subdomain": "shop.example.test", "status": "found",
+                   "severity": "low", "dns": {"answer": "dangling"}}),
+            json!({"type": "result", "subdomain": "x.example.test", "status": "not_found"}),
+        ],
+        ..Default::default()
+    })
+    .await;
+    let t = scope(&["example.test".into()], "")
+        .engine("voyage", voyage.port)
+        .build();
+    let r = t
+        .call(
+            &FakePeer::new(Elicit::None),
+            "find_subdomains",
+            json!({"domain": "example.test", "wait_seconds": 5}),
+        )
+        .await;
+    let v = ok(&r);
+    assert_eq!(v["counts"]["findings"], 2, "{}", r.text);
+    assert_eq!(
+        v["counts"]["by_severity"],
+        json!({"info": 1, "low": 1}),
+        "{}",
+        r.text
+    );
 }
 
 /// A port scan of a host the file admits on some ports only is listed only when it tried
