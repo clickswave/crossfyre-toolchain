@@ -226,6 +226,10 @@ pub struct ScanParams {
     /// at a time to hold, so the whole scan is held to them.
     #[serde(default)]
     pub rate_cap: Option<RateCap>,
+    /// Where a capped scan counts the connections it starts, retries included, for its
+    /// row. Set by the daemon, never read from a request.
+    #[serde(skip)]
+    pub sends: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
 }
 
 /// A scan's `rate_cap`, checked as it is read.
@@ -268,13 +272,16 @@ impl TryFrom<AskedCap> for RateCap {
 pub(crate) struct Spacer {
     next: tokio::sync::Mutex<tokio::time::Instant>,
     gap: Duration,
+    /// Each connection spaced adds one.
+    count: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
 }
 
 impl Spacer {
-    fn new(per_second: u32) -> Self {
+    fn new(per_second: u32, count: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>) -> Self {
         Spacer {
             next: tokio::sync::Mutex::new(tokio::time::Instant::now()),
             gap: Duration::from_nanos(1_000_000_000 / u64::from(per_second.max(1))),
+            count,
         }
     }
 
@@ -286,6 +293,9 @@ impl Spacer {
             start
         };
         tokio::time::sleep_until(start).await;
+        if let Some(c) = &self.count {
+            c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 }
 
@@ -488,7 +498,7 @@ async fn run_fixed_scan(
     let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(slots as usize));
     let spacer = params
         .rate_cap
-        .map(|cap| std::sync::Arc::new(Spacer::new(cap.per_second)));
+        .map(|cap| std::sync::Arc::new(Spacer::new(cap.per_second, params.sends.clone())));
 
     let (result_tx, mut result_rx) = mpsc::unbounded_channel::<StreamEvent>();
     let delay = params.delay;
@@ -980,6 +990,7 @@ mod tests {
             resolve: Vec::new(),
             block_internal: false,
             rate_cap: None,
+            sends: None,
         };
 
         let (tx, mut rx) = mpsc::unbounded_channel::<StreamEvent>();
