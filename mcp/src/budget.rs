@@ -5,8 +5,8 @@
 //! and each redirect hop it follows, and each check paced per request (a single
 //! `fingerprint`, `verify_finding`, `workbench_replay`). The requests an engine sends
 //! inside a scan are not counted, as no engine reports them yet. Once either budget is
-//! spent every traffic tool refuses, scans included, so a spent budget stops everything
-//! this server would start.
+//! spent every traffic tool refuses, scans included, so nothing new starts; a scan
+//! already running runs on.
 //!
 //! The count is kept in `requests.jsonl` beside the scope file, one line a request, so a
 //! restart does not give the budget back. A line counts while the loaded scope admits
