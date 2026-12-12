@@ -181,6 +181,40 @@
       "version_range": null
     }
   ],
+  "apache-php-debian-in-server.http": [
+    {
+      "candidates": [],
+      "category": "Web Server",
+      "confidence": 50,
+      "cpe": "cpe:2.3:a:apache:http_server:2.2.22:*:*:*:*:*:*:*",
+      "cpe_names": [
+        "a:apache:http_server"
+      ],
+      "distro": null,
+      "evidence": [
+        "header server: Apache/2.2.22 (Debian) PHP/5.4.45-0+deb7u14 mod_ssl/2.2.22 OpenSSL/1.0.1t"
+      ],
+      "name": "Apache HTTP Server",
+      "version": "2.2.22",
+      "version_range": null
+    },
+    {
+      "candidates": [],
+      "category": "Language",
+      "confidence": 45,
+      "cpe": "cpe:2.3:a:php:php:5.4.45:*:*:*:*:*:*:*",
+      "cpe_names": [
+        "a:php:php"
+      ],
+      "distro": "0+deb7u14",
+      "evidence": [
+        "cookie PHPSESSID"
+      ],
+      "name": "PHP",
+      "version": "5.4.45",
+      "version_range": null
+    }
+  ],
   "apache-php-in-server.http": [
     {
       "candidates": [],
@@ -2132,7 +2166,7 @@
       "cpe_names": [
         "a:php:php"
       ],
-      "distro": null,
+      "distro": "1ubuntu4.14",
       "evidence": [
         "header x-powered-by: PHP/5.5.9-1ubuntu4.14"
       ],

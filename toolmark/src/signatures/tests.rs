@@ -1023,3 +1023,116 @@ async fn version_ranges_hold_together_and_an_exact_version_wins() {
     let none = range(Some("6.10"), None).and(&range(None, Some("6.9")));
     assert_eq!(none, None);
 }
+
+/// PHP that a distribution built writes the package's revision after its version, in
+/// X-Powered-By and in Server: Debian's and Ubuntu's, deb.sury.org's, an RPM release. The
+/// version stays the upstream release the CVE data is filed under, and the revision is
+/// its distro. A version with nothing after it, PHP's own -dev, or a tag on another
+/// product in Server names no distribution, and what Server says of Apache and nginx is
+/// read as before.
+#[test]
+fn php_names_the_package_revision_a_distribution_built() {
+    let found = |headers: &[(&str, &str)]| {
+        let headers: Vec<(String, String)> = headers
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect();
+        let cookies = ["PHPSESSID=1".to_string()];
+        Host::new(
+            crate::knowledge::compiled_signatures_for_tests(),
+            "http://host.test/",
+            &headers,
+            &cookies,
+            "",
+            STANDARD,
+        )
+        .detections()
+        .into_iter()
+        .map(|d| (d.name, d.version, d.distro))
+        .collect::<Vec<_>>()
+    };
+    let read = |name: &str, found: &[(String, Option<String>, Option<String>)]| {
+        found
+            .iter()
+            .find(|(n, _, _)| n == name)
+            .map(|(_, version, distro)| (version.clone(), distro.clone()))
+            .unwrap_or_else(|| panic!("no {name} in {found:?}"))
+    };
+    let powered = |value| [("server", "Apache"), ("x-powered-by", value)];
+    for (headers, version, distro) in [
+        (
+            powered("PHP/5.5.9-1ubuntu4.14"),
+            "5.5.9",
+            Some("1ubuntu4.14"),
+        ),
+        (powered("PHP/7.0.33-0+deb9u12"), "7.0.33", Some("0+deb9u12")),
+        (
+            powered("PHP/5.3.3-7+squeeze19"),
+            "5.3.3",
+            Some("7+squeeze19"),
+        ),
+        (
+            powered("PHP/7.4.33-1+ubuntu20.04.1+deb.sury.org+1"),
+            "7.4.33",
+            Some("1+ubuntu20.04.1+deb.sury.org+1"),
+        ),
+        (powered("PHP/5.4.16-46.el7"), "5.4.16", Some("46.el7")),
+        (
+            powered("PHP/5.5.9-1ubuntu4.14, ASP.NET"),
+            "5.5.9",
+            Some("1ubuntu4.14"),
+        ),
+        (powered("PHP/7.4.3"), "7.4.3", None),
+        (powered("PHP/8.4.0-dev"), "8.4.0", None),
+        (
+            [
+                (
+                    "server",
+                    "Apache/2.2.22 (Debian) PHP/5.4.45-0+deb7u14 OpenSSL/1.0.1t",
+                ),
+                ("x-cache", "MISS"),
+            ],
+            "5.4.45",
+            Some("0+deb7u14"),
+        ),
+        (
+            [
+                (
+                    "server",
+                    "Apache/2.4.6 (CentOS) OpenSSL/1.0.2k-fips PHP/5.4.16",
+                ),
+                ("x-powered-by", "PHP/5.4.16"),
+            ],
+            "5.4.16",
+            None,
+        ),
+    ] {
+        assert_eq!(
+            read("PHP", &found(&headers)),
+            (Some(version.to_string()), distro.map(str::to_string)),
+            "{headers:?}"
+        );
+    }
+    for (server, name, version) in [
+        ("Apache/2.4.7 (Ubuntu)", "Apache HTTP Server", "2.4.7"),
+        ("nginx/1.18.0 (Ubuntu)", "Nginx", "1.18.0"),
+        (
+            "Apache/2.4.6 (CentOS) OpenSSL/1.0.2k-fips",
+            "Apache HTTP Server",
+            "2.4.6",
+        ),
+    ] {
+        let found = found(&[
+            ("server", server),
+            ("x-powered-by", "PHP/5.5.9-1ubuntu4.14"),
+        ]);
+        let (read_version, read_distro) = read(name, &found);
+        assert_eq!(read_version.as_deref(), Some(version), "{server}");
+        assert_ne!(read_distro.as_deref(), Some("1ubuntu4.14"), "{server}");
+        assert_eq!(
+            read("PHP", &found).1.as_deref(),
+            Some("1ubuntu4.14"),
+            "{server}"
+        );
+    }
+}
