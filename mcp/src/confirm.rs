@@ -27,7 +27,7 @@ pub(crate) const ASK_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Nobody reads a list of destinations and answers in less. A no or a dismissal back
 /// sooner came from the client, and the refusal says so.
-const SOONER_THAN_A_PERSON: Duration = Duration::from_secs(1);
+pub(crate) const SOONER_THAN_A_PERSON: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ScopeAnswer {
@@ -259,7 +259,7 @@ fn what_now(scope: &LoadedScope, client_ms: Option<u128>) -> String {
 }
 
 /// Said when an answer came back sooner than a person could have given it.
-fn answered_by_client(ms: u128) -> String {
+pub(crate) fn answered_by_client(ms: u128) -> String {
     format!(
         "The client answered in {ms} ms, sooner than a person can read the question, so it \
          most likely answered on its own without showing it to anybody."

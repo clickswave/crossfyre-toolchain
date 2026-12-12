@@ -136,8 +136,14 @@ enum Asked {
     Form,
     /// The client cannot show a form, so the key's own attestation stands.
     KeyAttestation,
-    /// Said no. Latched, as for local traffic.
-    Declined,
+    /// The scope file holds every launch to its entries, and the person's answer for
+    /// that list is written in it.
+    Authorised,
+    /// Said no. Latched, as for local traffic. `client_ms` is how soon, when that was
+    /// sooner than a person could have said it.
+    Declined {
+        client_ms: Option<u128>,
+    },
 }
 
 struct Inner {
@@ -435,6 +441,12 @@ impl Cloud {
     /// The launch confirmation: once per process, after every other local check. A
     /// client that cannot show a form proceeds on the attestation the key's owner made
     /// when the key was created, and the audit says so.
+    ///
+    /// The scope file's own answer (`authorised_by`, in force for its list) stands in
+    /// for the question when the file has entries: every launch is then held to that
+    /// list here, and to the key's attestation by the platform, so both of what a
+    /// launch can reach were answered by a person in writing. A client that shows forms
+    /// gets no more than one that cannot, which proceeds on the attestation alone.
     pub(crate) async fn confirm_launch(
         &self,
         mcp: &Mcp,
@@ -446,14 +458,27 @@ impl Cloud {
         match *asked {
             Asked::Form => return Ok("form"),
             Asked::KeyAttestation => return Ok("key_attestation"),
-            Asked::Declined => {
+            Asked::Authorised => return Ok("authorised_by"),
+            Asked::Declined { client_ms } => {
                 return Err(Refusal::new(
                     Reason::Declined,
-                    "Starting Cloud scans was declined in this session, so nothing was sent. \
-                     Restart the MCP server to be asked again.",
+                    format!(
+                        "Starting Cloud scans was declined in this session, so nothing was \
+                         sent. Restart the MCP server to be asked again.{}",
+                        launch_answered_by_client(client_ms)
+                    ),
                 ));
             }
             Asked::Unasked => {}
+        }
+        if mcp.scope.has_entries()
+            && matches!(
+                mcp.scope.statement,
+                crate::scope_file::Statement::InForce { .. }
+            )
+        {
+            *asked = Asked::Authorised;
+            return Ok("authorised_by");
         }
         if !peer.can_elicit_form() {
             *asked = Asked::KeyAttestation;
@@ -496,6 +521,7 @@ impl Cloud {
         if mcp.scope.has_entries() {
             message.push_str(" Launches are also held to the scope file's entries.");
         }
+        let sent = std::time::Instant::now();
         let answer = tokio::select! {
             a = peer.confirm(message, "authorized", "I am authorised to test everything on this list") => a,
             _ = ct.cancelled() => {
@@ -505,25 +531,37 @@ impl Cloud {
                 ));
             }
         };
+        let took = sent.elapsed();
+        let client_ms = (took < crate::confirm::SOONER_THAN_A_PERSON).then_some(took.as_millis());
         match answer {
             crate::peer::Answer::Yes => {
                 *asked = Asked::Form;
                 Ok("form")
             }
             crate::peer::Answer::No => {
-                *asked = Asked::Declined;
+                *asked = Asked::Declined { client_ms };
                 Err(Refusal::new(
                     Reason::Declined,
-                    "The person did not confirm they are authorised to test the destinations \
-                     this key may launch against, so nothing was started. Later launches in \
-                     this session are refused without asking; restart the MCP server to be \
-                     asked again.",
+                    format!(
+                        "{} so nothing was started. Later launches in this session are refused \
+                         without asking; restart the MCP server to be asked again.{}",
+                        if client_ms.is_some() {
+                            "The launch question was declined,"
+                        } else {
+                            "The person did not confirm they are authorised to test the \
+                             destinations this key may launch against,"
+                        },
+                        launch_answered_by_client(client_ms)
+                    ),
                 ))
             }
             crate::peer::Answer::Dismissed => Err(Refusal::new(
                 Reason::NotConfirmed,
-                "The confirmation was dismissed or not answered in time, so nothing was \
-                 started. The next launch asks again.",
+                format!(
+                    "The confirmation was dismissed or not answered in time, so nothing was \
+                     started. The next launch asks again.{}",
+                    launch_answered_by_client(client_ms)
+                ),
             )),
         }
     }
@@ -547,6 +585,21 @@ impl Cloud {
             _ => 60,
         }
     }
+}
+
+/// Added to a launch refusal whose answer came back sooner than a person could have
+/// given it: that the client most likely gave it, and how a person answers instead.
+fn launch_answered_by_client(client_ms: Option<u128>) -> String {
+    let Some(ms) = client_ms else {
+        return String::new();
+    };
+    format!(
+        " {} A person can answer instead in the scope file: with entries listing the \
+         destinations to launch against, every launch is held to them, and with authorised_by \
+         and authorised_list_sha256 written by hand for that list (crossfyre mcp scope status \
+         prints them), this question is not asked. Restart the MCP server after editing it.",
+        crate::confirm::answered_by_client(ms)
+    )
 }
 
 /// A key, owner or workspace the platform refuses on every route.
