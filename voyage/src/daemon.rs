@@ -1454,6 +1454,14 @@ async fn handle_stream_takeover(
             found
         };
 
+        // A name the scope excludes is neither looked up nor reported, whether it was
+        // given or found under the domain.
+        let listed = hosts.len();
+        if let Some(s) = &*scope {
+            hosts.retain(|h| s.excluding(h, None).is_none());
+        }
+        let excluded = listed - hosts.len();
+
         hosts.sort();
         hosts.dedup();
         let truncated = hosts.len().saturating_sub(params.max_hosts);
@@ -1494,6 +1502,19 @@ async fn handle_stream_takeover(
             .await?;
         }
 
+        if excluded > 0 {
+            relay(
+                &mut writer,
+                &mut keeper,
+                serde_json::json!({
+                    "type": "log",
+                    "operation_id": operation_id,
+                    "log_level": "info",
+                    "message": format!("names the scope excludes, not checked: {excluded}"),
+                }),
+            )
+            .await?;
+        }
         if dropped > 0 {
             relay(
                 &mut writer,
@@ -2392,6 +2413,46 @@ mod egress_tests {
             assert_eq!(events[0]["type"], "error", "{key}: {events:?}");
         }
         assert!(lab.asked().is_empty(), "{:?}", lab.asked());
+    }
+
+    /// A name the scope excludes is not asked about and not reported, and the check
+    /// says how many it left out.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_takeover_leaves_out_the_names_the_scope_excludes() {
+        use crate::delegation::lab::{Delegated, Lab};
+        let lab = Lab::start(
+            &["ns-1.awsdns-01.org", "ns-2.awsdns-02.net"],
+            Delegated::Answer(hickory_resolver::proto::op::ResponseCode::Refused),
+            true,
+        )
+        .await;
+        let dport = daemon().await;
+        let op = serde_json::json!({
+            "operation": "takeover",
+            "response": "stream",
+            "hosts": ["a.sea.corp.test", "b.sea.corp.test"],
+            "dns_server": lab.dns_server(),
+            "timeout_ms": 3000,
+            "scope": ["*.corp.test", "!b.sea.corp.test"],
+        });
+        let events = exchange(dport, &op).await;
+        let found: Vec<&str> = events
+            .iter()
+            .filter(|e| e["type"] == "finding")
+            .filter_map(|e| e["data"]["target"].as_str())
+            .collect();
+        assert_eq!(found, ["a.sea.corp.test"], "{events:?}");
+        assert!(
+            !lab.asked().iter().any(|(n, _)| n == "b.sea.corp.test"),
+            "{:?}",
+            lab.asked()
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| e["message"] == "names the scope excludes, not checked: 1"),
+            "{events:?}"
+        );
     }
 
     /// A check given more names than it takes says, in a note its client keeps, how many
