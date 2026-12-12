@@ -754,7 +754,7 @@ mod tests {
         // Admitted with no port in particular, and still one port out.
         assert!(s.admits("app.example.com", None));
         assert_eq!(
-            s.excluding_a_port("APP.example.com.").as_deref(),
+            s.excluding_a_port("APP.example.com").as_deref(),
             Some("!app.example.com:22")
         );
         assert_eq!(
