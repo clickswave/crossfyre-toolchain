@@ -39,8 +39,9 @@
 
 use std::collections::HashSet;
 
-use crate::delegation::{Delegation, Probe};
+use crate::delegation::{Delegation, Probe, Said};
 use hickory_resolver::TokioResolver;
+use hickory_resolver::proto::op::ResponseCode;
 use hickory_resolver::proto::rr::{RData, RecordType};
 
 /// What a fingerprint match means in practice.
@@ -613,9 +614,9 @@ pub struct DnsHost {
     pub service: &'static str,
     /// Domains its name servers are named under.
     pub suffixes: &'static [&'static str],
-    /// The start of a label its name servers' names carry, for a host whose name
-    /// servers are spread over numbered domains, as Route 53's `awsdns-NN` are.
-    pub label_prefixes: &'static [&'static str],
+    /// How its name servers are named, for a host whose name servers are spread over
+    /// numbered domains, as Route 53's are.
+    pub named: Option<fn(&str) -> bool>,
     /// Whether a stranger can create a deleted zone again on its name servers.
     pub status: Status,
 }
@@ -629,7 +630,7 @@ pub const DNS_HOSTS: &[DnsHost] = &[
     DnsHost {
         service: "AWS Route 53",
         suffixes: &[],
-        label_prefixes: &["awsdns-"],
+        named: Some(route53_name_server),
         status: Status::Vulnerable,
     },
     DnsHost {
@@ -640,46 +641,63 @@ pub const DNS_HOSTS: &[DnsHost] = &[
             "azure-dns.org",
             "azure-dns.info",
         ],
-        label_prefixes: &[],
+        named: None,
         status: Status::Unverified,
     },
     DnsHost {
         service: "Google Cloud DNS",
         suffixes: &["googledomains.com"],
-        label_prefixes: &[],
+        named: None,
         status: Status::Unverified,
     },
     DnsHost {
         service: "Cloudflare",
         suffixes: &["ns.cloudflare.com"],
-        label_prefixes: &[],
+        named: None,
         status: Status::Unverified,
     },
     DnsHost {
         service: "DigitalOcean",
         suffixes: &["digitalocean.com"],
-        label_prefixes: &[],
+        named: None,
         status: Status::Unverified,
     },
     DnsHost {
         service: "NS1",
         suffixes: &["nsone.net"],
-        label_prefixes: &[],
+        named: None,
         status: Status::Unverified,
     },
     DnsHost {
         service: "Linode",
         suffixes: &["linode.com"],
-        label_prefixes: &[],
+        named: None,
         status: Status::Unverified,
     },
     DnsHost {
         service: "GoDaddy",
         suffixes: &["domaincontrol.com"],
-        label_prefixes: &[],
+        named: None,
         status: Status::Unverified,
     },
 ];
+
+/// Whether `n`, lowercase and without the root's dot, is named as Route 53 names its
+/// name servers: `ns-<number>.awsdns-<two digits>.` and then `com`, `net`, `org` or
+/// `co.uk`.
+fn route53_name_server(n: &str) -> bool {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let mut labels = n.split('.');
+    let (Some(server), Some(pool)) = (labels.next(), labels.next()) else {
+        return false;
+    };
+    let rest: Vec<&str> = labels.collect();
+    server.strip_prefix("ns-").is_some_and(digits)
+        && pool
+            .strip_prefix("awsdns-")
+            .is_some_and(|d| d.len() == 2 && digits(d))
+        && matches!(rest.as_slice(), ["com"] | ["net"] | ["org"] | ["co", "uk"])
+}
 
 /// The DNS host a name server named `ns` belongs to.
 fn dns_host_for(ns: &str) -> Option<&'static DnsHost> {
@@ -688,8 +706,7 @@ fn dns_host_for(ns: &str) -> Option<&'static DnsHost> {
         h.suffixes
             .iter()
             .any(|s| n == *s || n.ends_with(&format!(".{s}")))
-            || n.split('.')
-                .any(|label| h.label_prefixes.iter().any(|p| label.starts_with(p)))
+            || h.named.is_some_and(|named| named(&n))
     })
 }
 
@@ -1043,7 +1060,22 @@ async fn delegated(resolver: &TokioResolver, probe: &Probe, host: String) -> Rep
     }
 
     let dns_host = dns_host_of_all(d.servers.iter().map(|s| s.name.as_str()));
-    let status = dns_host.map_or(Status::Unverified, |h| h.status);
+    // A host that answers REFUSED for a zone it does not hold says so only with
+    // REFUSED: a SERVFAIL can be a zone it holds and cannot serve, so it is a lead.
+    let refused = d.servers.iter().all(|s| {
+        matches!(
+            s.said,
+            Said::Code {
+                code: ResponseCode::Refused,
+                ..
+            }
+        )
+    });
+    let status = match dns_host {
+        Some(h) if h.status == Status::Vulnerable && !refused => Status::Unverified,
+        Some(h) => h.status,
+        None => Status::Unverified,
+    };
     let n = d.servers.len();
     let said = {
         let mut codes: Vec<String> = d.servers.iter().map(|s| s.said.text()).collect();
@@ -1068,6 +1100,12 @@ async fn delegated(resolver: &TokioResolver, probe: &Probe, host: String) -> Rep
             "{seen} The zone was deleted at {} and the delegation left behind. Anyone can \
              create a hosted zone for {zone} in their own account, and one given any of these \
              name servers answers for {zone} and every name under it, {host} included.",
+            h.service
+        ),
+        (_, Some(h)) if h.status == Status::Vulnerable => format!(
+            "{seen} {} answers REFUSED for a zone it does not hold, and not every one of \
+             these did, so the zone is not shown to be deleted there; check it by hand \
+             before calling it a takeover.",
             h.service
         ),
         (_, Some(h)) => format!(
@@ -1211,6 +1249,27 @@ mod tests {
         );
         assert!(dns_host_for("dns1.evilnsone.net").is_none());
         assert!(dns_host_for("ns1.notawsdns.com").is_none());
+        // Route 53 by its whole pattern, not by a label that starts like its pools.
+        for n in [
+            "ns1.awsdns-cache.example.net",
+            "ns-1.awsdns-01.org.example.net",
+            "ns-1.awsdns-1.org",
+            "ns-x.awsdns-01.org",
+            "awsdns-01.org",
+        ] {
+            assert!(dns_host_for(n).is_none(), "{n}");
+        }
+        for n in [
+            "ns-0.awsdns-00.com",
+            "NS-2047.awsdns-63.net.",
+            "ns-512.awsdns-64.co.uk",
+        ] {
+            assert_eq!(
+                dns_host_for(n).map(|h| h.service),
+                Some("AWS Route 53"),
+                "{n}"
+            );
+        }
         // Every one of them, or none: a delegation split across hosts is graded by
         // nobody's rules.
         assert_eq!(
@@ -1225,7 +1284,7 @@ mod tests {
     fn every_dns_host_is_usable() {
         for h in DNS_HOSTS {
             assert!(
-                !h.suffixes.is_empty() || !h.label_prefixes.is_empty(),
+                !h.suffixes.is_empty() || h.named.is_some(),
                 "{}: nothing to match a name server by",
                 h.service
             );
@@ -1312,6 +1371,25 @@ mod tests {
                 assert!(r.detail.contains("check it by hand"), "{}", r.detail);
                 assert!(r.detail.contains("SERVFAIL"), "{}", r.detail);
             }
+        }
+
+        /// Route 53 servers that answer SERVFAIL rather than REFUSED are a lead, not a
+        /// zone shown to be deleted.
+        #[tokio::test]
+        async fn route53_servers_that_answer_servfail_are_a_lead() {
+            let lab = Lab::start(
+                &["ns-1.awsdns-01.org", "ns-2.awsdns-02.net"],
+                Delegated::Answer(ResponseCode::ServFail),
+                true,
+            )
+            .await;
+            let r = checked(&lab).await;
+            assert_eq!(r.verdict, Verdict::LameDelegation, "{}", r.detail);
+            assert_eq!(r.service, Some("AWS Route 53"));
+            assert_eq!(r.status, Some(Status::Unverified));
+            assert_eq!((r.severity(), r.confidence()), ("medium", "tentative"));
+            assert!(r.detail.contains("check it by hand"), "{}", r.detail);
+            assert!(!r.detail.contains("Anyone can create"), "{}", r.detail);
         }
 
         #[tokio::test]
