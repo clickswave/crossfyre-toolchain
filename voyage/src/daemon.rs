@@ -1611,24 +1611,14 @@ async fn handle_stream_takeover(
                 processed += 1;
                 let Ok(report) = joined else { continue };
 
-                // Not a finding, and not clean either, so it is said.
-                if report.verdict == crate::takeover::Verdict::Unknown {
-                    unknown += 1;
-                    relay(
-                        &mut writer,
-                        &mut keeper,
-                        serde_json::json!({
-                            "type": "log",
-                            "operation_id": operation_id,
-                            "log_level": "warn",
-                            "message": format!("{}: {}", report.host, report.detail),
-                        }),
-                    )
-                    .await?;
-                }
-
+                // A name not settled either way is not a finding, and not clean either,
+                // so it goes with the findings at `info`, where it is read.
                 if report.is_finding() {
                     found_count += 1;
+                } else if report.verdict == crate::takeover::Verdict::Unknown {
+                    unknown += 1;
+                }
+                if report.is_shown() {
                     relay(
                         &mut writer,
                         &mut keeper,
@@ -2590,8 +2580,9 @@ mod egress_tests {
         );
     }
 
-    /// A name whose delegation nobody answered about is said to be unknown, in a note,
-    /// and counted, rather than left to read as clean.
+    /// A name whose delegation nobody answered about is shown with the findings at
+    /// `info`, as not settled, and counted apart from them, rather than left to read as
+    /// clean.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_takeover_says_which_names_it_could_not_settle() {
         use crate::delegation::lab::{Delegated, Lab};
@@ -2605,16 +2596,26 @@ mod egress_tests {
             "timeout_ms": 1500,
         });
         let events = exchange(dport, &op).await;
-        let notes: Vec<&str> = events
-            .iter()
-            .filter(|e| e["type"] == "log")
-            .filter_map(|e| e["message"].as_str())
-            .collect();
-        assert_eq!(notes.len(), 1, "{events:?}");
-        assert!(notes[0].starts_with("api.sea.corp.test: "), "{notes:?}");
-        assert!(notes[0].contains("is not known"), "{notes:?}");
+        let shown: Vec<&Value> = events.iter().filter(|e| e["type"] == "finding").collect();
+        assert_eq!(shown.len(), 1, "{events:?}");
+        let data = &shown[0]["data"];
+        assert_eq!(data["target"], "api.sea.corp.test", "{data}");
+        assert_eq!(data["verdict"], "unknown", "{data}");
+        assert_eq!(data["severity"], "info", "{data}");
+        assert_eq!(data["confidence"], "tentative", "{data}");
+        assert_eq!(data["name"], "Takeover check not settled", "{data}");
+        assert!(
+            data["description"]
+                .as_str()
+                .is_some_and(|d| d.contains("is not known")),
+            "{data}"
+        );
         let done = events.iter().find(|e| e["type"] == "done").unwrap();
-        assert_eq!(done["unknown"], 1, "{done}");
+        assert_eq!(
+            (done["found"].as_u64(), done["unknown"].as_u64()),
+            (Some(0), Some(1)),
+            "{done}"
+        );
     }
 
     /// A check says it can be cancelled, and a cancel line stops it at once and is

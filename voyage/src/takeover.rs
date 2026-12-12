@@ -786,11 +786,12 @@ impl Report {
 
     /// How sure the finding is. A dangling CNAME is seen whole. A lame delegation is
     /// seen too, but claiming one at Route 53 still takes being given one of its name
-    /// servers, so it is firm rather than confirmed, and anywhere else it is a lead.
+    /// servers, so it is firm rather than confirmed, and anywhere else it is a lead. A
+    /// name not settled either way is shown no more firmly than that.
     pub fn confidence(&self) -> &'static str {
         match (self.verdict, self.status) {
             (Verdict::LameDelegation, Some(Status::Vulnerable)) => "firm",
-            (Verdict::LameDelegation, _) => "tentative",
+            (Verdict::LameDelegation, _) | (Verdict::Unknown, _) => "tentative",
             _ => "confirmed",
         }
     }
@@ -798,6 +799,7 @@ impl Report {
     /// The finding's name.
     pub fn title(&self) -> String {
         let what = match self.verdict {
+            Verdict::Unknown => return "Takeover check not settled".to_string(),
             Verdict::LameDelegation => "Dangling NS delegation",
             _ => "Dangling CNAME",
         };
@@ -827,6 +829,12 @@ impl Report {
             ));
         }
         Some(lines.join("\n"))
+    }
+
+    /// Whether it is shown with the findings: a finding, or a name the check could not
+    /// settle, which is shown at `info` so that it is not read as clean.
+    pub fn is_shown(&self) -> bool {
+        self.is_finding() || self.verdict == Verdict::Unknown
     }
 
     pub fn is_finding(&self) -> bool {
