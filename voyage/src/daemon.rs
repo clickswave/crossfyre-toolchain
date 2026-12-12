@@ -127,6 +127,11 @@ struct EnumParams {
     /// the hosts the entries admit. DNS lookups go to the resolvers and are not held.
     #[serde(default)]
     rate_cap: Option<Value>,
+    /// Ask the resolvers for the records of each name found, and send them with its
+    /// result. Absent = false: only DNS queries, but one name takes three or four of
+    /// them, which an enum did not use to send.
+    #[serde(default)]
+    resolve_names: bool,
     /// Set by the daemon from the egress wrapper. See `DaemonRequest::egress`.
     #[serde(skip)]
     egress: transport::Egress,
@@ -917,6 +922,7 @@ async fn prepare_enum(
             identify: params.identify.clone(),
             egress: params.egress.clone(),
             rate_cap,
+            resolve_names: params.resolve_names,
         };
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>((config, total))
     }
@@ -1884,6 +1890,23 @@ mod wordlist_tests {
         );
     }
 
+    /// An enum looks names up only when it is asked to, by the field crossfyre mcp sets.
+    #[test]
+    fn an_enum_looks_names_up_only_when_asked() {
+        let asked = |extra: serde_json::Value| {
+            let mut v = serde_json::json!({"domain": "example.com"});
+            v.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            serde_json::from_value::<EnumParams>(v)
+                .expect("enum params")
+                .resolve_names
+        };
+        assert!(!asked(serde_json::json!({})));
+        assert!(asked(serde_json::json!({"resolve_names": true})));
+        assert!(!asked(serde_json::json!({"resolve_names": false})));
+    }
+
     fn enum_params(wordlist: &str, disable_active: bool) -> EnumParams {
         serde_json::from_value(serde_json::json!({
             "domain": "example.com",
@@ -2132,6 +2155,7 @@ mod egress_tests {
             follow_redirects: true,
             egress: proxied(&proxy),
             rate_cap: None,
+            resolve_names: false,
         };
         let client = crate::scanner::probe_client(&config, "voyage-test").unwrap();
         let got = crate::scanners::techniques::http_probing::execute(

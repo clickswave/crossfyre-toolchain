@@ -11,6 +11,7 @@ mod client_tui;
 mod daemon;
 mod delegation;
 mod libs;
+mod records;
 mod scanner;
 mod scanners;
 mod store;

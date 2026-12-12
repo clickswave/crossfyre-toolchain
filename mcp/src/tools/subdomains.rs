@@ -7,6 +7,12 @@
 //! the domain for the passive sources alone, and cover the names under it with a `*.`
 //! entry for words; voyage is given the file's entries and probes only the names and
 //! ports they admit, with redirects off and no internal address dialled.
+//!
+//! With `resolve`, on unless it is turned off, voyage also asks its resolvers for the A,
+//! AAAA and CNAME records of each name found, which goes to the resolvers and not the
+//! target, and sends them with the name. It shows an address only
+//! where the file would let a send reach it, by the same rule the guard keeps, and
+//! counts the rest.
 
 use super::engine_scan::{Counting, EngineRun, Plan, Run, start_scan};
 use super::{in_range, parse_args};
@@ -34,6 +40,8 @@ struct Args {
     words: Option<Vec<String>>,
     #[serde(default)]
     wait_seconds: Option<u64>,
+    #[serde(default)]
+    resolve: Option<bool>,
 }
 
 /// The domain, lowercased and checked: a name of labels, not an address or a URL.
@@ -139,6 +147,7 @@ pub(crate) async fn run(
     let mut fields = Map::new();
     fields.insert("domain".into(), json!(domain));
     fields.insert("disable_active".into(), json!(!active));
+    fields.insert("resolve_names".into(), json!(a.resolve.unwrap_or(true)));
     let plan = Plan {
         tool: "find_subdomains",
         target: domain.clone(),

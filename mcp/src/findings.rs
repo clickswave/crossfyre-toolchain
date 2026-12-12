@@ -275,9 +275,13 @@ pub(crate) fn from_result(engine: &str, data: &Value, st: Stamp<'_>) -> Value {
             .unwrap_or("")
             .to_string()
     };
+    let mut description = String::new();
     let (class, name, url, evidence) = match engine {
         "voyage" => {
             let host = text("subdomain");
+            if let Some(dns) = data.get("dns") {
+                description = resolved(dns);
+            }
             ("subdomain", host.clone(), host, String::new())
         }
         "doorward" => {
@@ -324,8 +328,66 @@ pub(crate) fn from_result(engine: &str, data: &Value, st: Stamp<'_>) -> Value {
                 .collect()
         })
         .unwrap_or_default();
-    o.insert("target_data".into(), target_data("", &evidence, extra));
+    o.insert(
+        "target_data".into(),
+        target_data(&description, &evidence, extra),
+    );
     Value::Object(o)
+}
+
+/// What voyage's resolvers said of a name, in a line that a list of findings keeps: the
+/// answer first, then the records. The records are what the name's zone says.
+fn resolved(dns: &Value) -> String {
+    let list = |k: &str| -> Vec<String> {
+        dns[k]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let (cname, a, aaaa) = (list("cname"), list("a"), list("aaaa"));
+    let withheld = dns["withheld"].as_u64().unwrap_or(0);
+    let via = match cname.as_slice() {
+        [] => String::new(),
+        chain => format!(" through CNAME {}", chain.join(" > ")),
+    };
+    match dns["answer"].as_str().unwrap_or_default() {
+        "resolves" => {
+            let mut parts = Vec::new();
+            if !a.is_empty() {
+                parts.push(format!("A {}", a.join(", ")));
+            }
+            if !aaaa.is_empty() {
+                parts.push(format!("AAAA {}", aaaa.join(", ")));
+            }
+            match withheld {
+                0 => {}
+                1 => parts.push(
+                    "1 address withheld, which the scope file would not let a send reach"
+                        .to_string(),
+                ),
+                n => parts.push(format!(
+                    "{n} addresses withheld, which the scope file would not let a send reach"
+                )),
+            }
+            format!("Resolves{via}: {}.", parts.join("; "))
+        }
+        "dangling" => format!(
+            "Dangling: its CNAME chain ends in a name that does not exist ({}). A takeover \
+             lead: check it with check_takeover.",
+            cname.join(" > ")
+        ),
+        "nxdomain" => "Does not resolve: the name does not exist.".to_string(),
+        "no_address" => format!("Does not resolve: the name exists{via} with no A or AAAA record."),
+        "servfail" => "Does not resolve: the resolvers answered SERVFAIL, which a lame NS \
+                       delegation gives too; check_takeover checks that."
+            .to_string(),
+        "unanswered" => "Not known: the resolvers did not answer in time.".to_string(),
+        _ => String::new(),
+    }
 }
 
 fn redact_strings(v: &mut Value) {

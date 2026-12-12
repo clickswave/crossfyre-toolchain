@@ -370,3 +370,95 @@ async fn export_findings_gives_one_field_of_every_finding_in_one_call() {
         assert_eq!(reason(&r), "invalid_arguments", "{args}: {}", r.text);
     }
 }
+
+/// A name voyage looked up says in a list of findings whether it resolves, with its
+/// records in full on the finding, and a dangling one is graded so it can be listed alone.
+#[tokio::test]
+async fn a_looked_up_name_says_whether_it_resolves() {
+    let voyage = stub_engine(StubOpts::default()).await;
+    let subs = {
+        let mut v = voyage.kept.lock().unwrap();
+        let subs = v.scan("example.test", "completed", json!({}), &at(1));
+        for (n, (name, dns, severity)) in [
+            (
+                "www.example.test",
+                json!({"answer": "resolves", "cname": ["edge.cdn.test"],
+                       "a": ["93.184.216.34"], "aaaa": [], "withheld": 1}),
+                None,
+            ),
+            (
+                "shop.example.test",
+                json!({"answer": "dangling", "cname": ["gone.herokuapp.test"], "a": [], "aaaa": []}),
+                Some("low"),
+            ),
+            (
+                "old.example.test",
+                json!({"answer": "nxdomain", "cname": [], "a": [], "aaaa": []}),
+                None,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut data = json!({"type": "result", "subdomain": name, "status": "found",
+                                  "source": "crtsh", "dns": dns});
+            if let Some(s) = severity {
+                data["severity"] = json!(s);
+            }
+            v.finding(&subs, data, &at(10 + n as u64));
+        }
+        format!("s_voyage_{subs}")
+    };
+    let t = scope(&["*.example.test".into()], "")
+        .engine("voyage", voyage.port)
+        .build();
+    let peer = FakePeer::new(Elicit::None);
+    let r = t
+        .call(&peer, "list_findings", json!({"scan_id": subs}))
+        .await;
+    let listed = ok(&r)["findings"].as_array().cloned().unwrap();
+    let said: Vec<(&str, &str, &str)> = listed
+        .iter()
+        .map(|f| {
+            (
+                f["name"].as_str().unwrap(),
+                f["severity"].as_str().unwrap(),
+                f["target_data"]["description"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(said.len(), 3, "{}", r.text);
+    assert_eq!(said[0].0, "www.example.test");
+    assert_eq!(said[0].1, "info");
+    assert_eq!(
+        said[0].2,
+        "Resolves through CNAME edge.cdn.test: A 93.184.216.34; 1 address withheld, which \
+         the scope file would not let a send reach."
+    );
+    assert_eq!(said[1].1, "low");
+    assert_eq!(
+        said[1].2,
+        "Dangling: its CNAME chain ends in a name that does not exist \
+         (gone.herokuapp.test). A takeover lead: check it with check_takeover."
+    );
+    assert_eq!(said[2].2, "Does not resolve: the name does not exist.");
+
+    let r = t
+        .call(
+            &peer,
+            "list_findings",
+            json!({"scan_id": subs, "severity_min": "low"}),
+        )
+        .await;
+    let low = ok(&r)["findings"].as_array().cloned().unwrap();
+    assert_eq!(low.len(), 1, "{}", r.text);
+    assert_eq!(low[0]["name"], "shop.example.test");
+
+    let id = listed[0]["id"].as_str().unwrap();
+    let r = t
+        .call(&peer, "get_finding", json!({"finding_id": id}))
+        .await;
+    let dns = &ok(&r)["target_data"]["extra"]["dns"];
+    assert_eq!(dns["a"], json!(["93.184.216.34"]), "{}", r.text);
+    assert_eq!(dns["withheld"], 1, "{}", r.text);
+}

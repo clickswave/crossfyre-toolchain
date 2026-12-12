@@ -50,7 +50,13 @@ pub struct EnumConfig {
     pub egress: transport::Egress,
     /// Hard limits on the HTTP and HTTPS probes, held while the enum runs.
     pub rate_cap: Option<transport::limit::Cap>,
+    /// Ask the resolvers for the A, AAAA and CNAME records of each name found, by the
+    /// passive sources or a word, and send them with its result (see [`crate::records`]).
+    pub resolve_names: bool,
 }
+
+/// How many names' records are asked for at once.
+const RESOLVING_AT_ONCE: usize = 16;
 
 /// Events streamed from the daemon to the enum client over TCP.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -89,6 +95,13 @@ pub struct StreamEvent {
     pub posture: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub score: Option<f64>,
+    /// A found name's records, when the enum asks for them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dns: Option<crate::records::Records>,
+    /// Set on a result only when it is more than a name: `low` for one whose CNAMEs end
+    /// in a name that does not exist, a takeover lead the takeover check grades.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub severity: Option<String>,
 }
 
 pub struct Scanner<S: Store> {
@@ -114,23 +127,15 @@ impl<S: Store> Scanner<S> {
         // Held until the enum ends.
         let _cap = self.config.rate_cap.clone().map(transport::limit::hold);
 
-        // Emit passive results first (already inserted by prepare_enum)
+        // The passive results first, which prepare_enum stored, each with its records
+        // when they are asked for.
         let passive_results = self.store.passive_results(&self.config.scan_id).await?;
-        for r in &passive_results {
-            let _ = arc_tx.send(StreamEvent {
-                kind: "result".to_string(),
-                subdomain: Some(r.full_subdomain.clone()),
-                status: Some("found".to_string()),
-                source: Some(r.source.clone()),
-                operation_id: None,
-                total: None,
-                found: None,
-                not_found: None,
-                log_level: None,
-                message: None,
-                error: None,
-                ..Default::default()
-            });
+        if self.config.resolve_names {
+            resolve_passive(&self.config, passive_results, &arc_tx).await;
+        } else {
+            for r in passive_results {
+                let _ = arc_tx.send(passive_event(r, None));
+            }
         }
 
         // Spawn active worker tasks. When adaptive is on, a controller ticker sizes
@@ -242,6 +247,103 @@ impl<S: Store> Scanner<S> {
     }
 }
 
+/// The result a name the passive sources found is sent as.
+fn passive_event(
+    r: crate::store::PassiveResult,
+    dns: Option<crate::records::Records>,
+) -> StreamEvent {
+    result_event(r.full_subdomain, "found", r.source, dns)
+}
+
+/// A name's result, with its records when they were asked for. A name whose CNAMEs end
+/// in a name that does not exist is graded low.
+fn result_event(
+    name: String,
+    status: &str,
+    source: String,
+    dns: Option<crate::records::Records>,
+) -> StreamEvent {
+    let dangling = dns
+        .as_ref()
+        .is_some_and(|d| d.answer == crate::records::Answer::Dangling);
+    StreamEvent {
+        kind: "result".to_string(),
+        subdomain: Some(name),
+        status: Some(status.to_string()),
+        source: Some(source),
+        dns,
+        severity: dangling.then(|| "low".to_string()),
+        ..Default::default()
+    }
+}
+
+/// The records of `name`, a name found, when the enum asks for them.
+async fn records_of(
+    config: &EnumConfig,
+    resolver: &hickory_resolver::TokioResolver,
+    name: &str,
+) -> Option<crate::records::Records> {
+    if !config.resolve_names {
+        return None;
+    }
+    let fence = crate::records::Fence {
+        scope: config.scope.as_ref(),
+        block_internal: config.block_internal,
+    };
+    Some(crate::records::resolve(resolver, name, &fence).await)
+}
+
+/// Send each of `found` with its records, asked of the enum's resolvers a few names at a
+/// time. A name is sent as soon as its records are in, so the order is not kept. When no
+/// resolver can be built the names are sent without records, with a line saying why.
+async fn resolve_passive(
+    config: &Arc<EnumConfig>,
+    found: Vec<crate::store::PassiveResult>,
+    tx: &Arc<mpsc::UnboundedSender<StreamEvent>>,
+) {
+    // To a String before any await: the resolver's error is not Send.
+    let built = crate::libs::dns::create_resolver(Some(config.dns_server.as_str()))
+        .map_err(|e| e.to_string());
+    let resolver = match built {
+        Ok(r) => Arc::new(r),
+        Err(e) => {
+            emit_log(
+                &Some(Arc::clone(tx)),
+                "error",
+                &format!("DNS resolver error, so no records were asked for: {e}"),
+            );
+            for r in found {
+                let _ = tx.send(passive_event(r, None));
+            }
+            return;
+        }
+    };
+    let mut left = found.into_iter();
+    let mut asking = tokio::task::JoinSet::new();
+    loop {
+        while asking.len() < RESOLVING_AT_ONCE
+            && let Some(r) = left.next()
+        {
+            let (config, resolver) = (Arc::clone(config), Arc::clone(&resolver));
+            asking.spawn(async move {
+                let dns = records_of(&config, &resolver, &r.full_subdomain).await;
+                (r, dns)
+            });
+        }
+        match asking.join_next().await {
+            Some(Ok((r, dns))) => {
+                let _ = tx.send(passive_event(r, dns));
+            }
+            Some(Err(e)) => emit_log(
+                &Some(Arc::clone(tx)),
+                "error",
+                &format!("asking for a name's records failed: {e}"),
+            ),
+            None => return,
+        }
+    }
+}
+
 async fn task_handle<S: Store>(
     config: Arc<EnumConfig>,
     store: Arc<S>,
@@ -338,20 +440,17 @@ async fn task_handle<S: Store>(
             );
         }
 
-        let _ = event_tx.send(StreamEvent {
-            kind: "result".to_string(),
-            subdomain: Some(work.full_subdomain),
-            status: Some(status.to_string()),
-            source: Some(source.clone()),
-            operation_id: None,
-            total: None,
-            found: None,
-            not_found: None,
-            log_level: None,
-            message: None,
-            error: None,
-            ..Default::default()
-        });
+        let dns = if scan_result.found {
+            records_of(&config, &resolver, &work.full_subdomain).await
+        } else {
+            None
+        };
+        let _ = event_tx.send(result_event(
+            work.full_subdomain,
+            status,
+            source.clone(),
+            dns,
+        ));
     }
 }
 
@@ -622,19 +721,235 @@ async fn adaptive_task_handle<S: Store>(
                 &format!("FOUND: {} ({})", work.full_subdomain, source),
             );
         }
-        let _ = event_tx.send(StreamEvent {
-            kind: "result".to_string(),
-            subdomain: Some(work.full_subdomain),
-            status: Some(status.to_string()),
-            source: Some(source.clone()),
-            operation_id: None,
-            total: None,
-            found: None,
-            not_found: None,
-            log_level: None,
-            message: None,
-            error: None,
-            ..Default::default()
-        });
+        let dns = if scan_result.found {
+            records_of(&config, &resolver, &work.full_subdomain).await
+        } else {
+            None
+        };
+        let _ = event_tx.send(result_event(
+            work.full_subdomain,
+            status,
+            source.clone(),
+            dns,
+        ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::delegation::lab::{Lab, Rec};
+    use crate::records::Answer;
+    use crate::store::PassiveResult;
+
+    /// A store that holds only the names the passive sources found.
+    struct Passive(Vec<&'static str>);
+
+    impl Store for Passive {
+        async fn passive_results(&self, _: &str) -> Result<Vec<PassiveResult>, String> {
+            Ok(self
+                .0
+                .iter()
+                .map(|n| PassiveResult {
+                    full_subdomain: n.to_string(),
+                    source: "crtsh".into(),
+                })
+                .collect())
+        }
+        async fn claim(&self, _: &str) -> Result<Option<Work>, String> {
+            Ok(None)
+        }
+        async fn trying(&self, _: &str) -> Result<bool, String> {
+            Ok(false)
+        }
+        async fn record(&self, _: i64, _: &str, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        async fn release(&self, _: i64) -> Result<(), String> {
+            Ok(())
+        }
+        async fn totals(&self, _: &str) -> Result<(i64, i64), String> {
+            Ok((self.0.len() as i64, 0))
+        }
+    }
+
+    fn config(dns_server: String, resolve_names: bool) -> EnumConfig {
+        EnumConfig {
+            scan_id: "s".into(),
+            tasks: 1,
+            interval_ms: 0,
+            exclude_active_techniques: vec![],
+            http_probing_ports: vec![],
+            https_probing_ports: vec![],
+            active_user_agent: "voyage-test".into(),
+            active_random_user_agent: false,
+            dns_server,
+            adaptive_rate: false,
+            adaptive_resilience: false,
+            posture: "balanced".into(),
+            evasive: false,
+            identify: None,
+            block_internal: true,
+            scope: None,
+            follow_redirects: false,
+            egress: transport::Egress::Direct,
+            rate_cap: None,
+            resolve_names,
+        }
+    }
+
+    /// The results an enum of `names`, all found by the passive sources, sends.
+    async fn results(config: EnumConfig, names: Vec<&'static str>) -> Vec<StreamEvent> {
+        let scanner = Scanner::new(config, Arc::new(Passive(names)));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        scanner.run_headless_stream(tx).await.unwrap();
+        let mut out = Vec::new();
+        while let Ok(e) = rx.try_recv() {
+            if e.kind == "result" {
+                out.push(e);
+            }
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn each_passive_name_is_sent_with_its_records_when_they_are_asked_for() {
+        let lab = Lab::with_zone(&[
+            ("www.corp.test", Rec::A("93.184.216.34".parse().unwrap())),
+            ("shop.corp.test", Rec::Cname("gone.herokuapp.test")),
+            ("in.corp.test", Rec::A("10.0.0.5".parse().unwrap())),
+        ])
+        .await;
+        let names = vec![
+            "www.corp.test",
+            "shop.corp.test",
+            "old.corp.test",
+            "in.corp.test",
+        ];
+        let got = results(config(lab.dns_server(), true), names.clone()).await;
+        assert_eq!(got.len(), names.len(), "{got:?}");
+        assert!(got.iter().all(|e| e.status.as_deref() == Some("found")));
+        let of = |n: &str| {
+            got.iter()
+                .find(|e| e.subdomain.as_deref() == Some(n))
+                .and_then(|e| e.dns.clone())
+                .unwrap_or_else(|| panic!("{n} came without its records: {got:?}"))
+        };
+        let www = of("www.corp.test");
+        assert_eq!(
+            (www.answer, www.a.as_slice()),
+            (Answer::Resolves, &["93.184.216.34".to_string()][..])
+        );
+        let shop = of("shop.corp.test");
+        assert_eq!(
+            (shop.answer, shop.cname.as_slice()),
+            (Answer::Dangling, &["gone.herokuapp.test".to_string()][..])
+        );
+        assert_eq!(of("old.corp.test").answer, Answer::Nxdomain);
+        // Only the dangling name is more than a name.
+        let graded: Vec<_> = got
+            .iter()
+            .filter_map(|e| Some((e.subdomain.as_deref()?, e.severity.as_deref()?)))
+            .collect();
+        assert_eq!(graded, [("shop.corp.test", "low")]);
+        // Internal addresses are blocked, so this one is counted and not shown.
+        let inside = of("in.corp.test");
+        assert_eq!(
+            (inside.answer, inside.a.len(), inside.withheld),
+            (Answer::Resolves, 0, 1)
+        );
+        // As the line the daemon sends and keeps says it.
+        let shop = got
+            .iter()
+            .find(|e| e.subdomain.as_deref() == Some("shop.corp.test"))
+            .unwrap();
+        let line = serde_json::to_value(shop).unwrap();
+        assert_eq!(line["dns"]["answer"], "dangling", "{line}");
+        assert_eq!(
+            line["dns"]["cname"],
+            serde_json::json!(["gone.herokuapp.test"]),
+            "{line}"
+        );
+        assert_eq!(line["severity"], "low", "{line}");
+        assert!(line["dns"].get("withheld").is_none(), "{line}");
+    }
+
+    /// A store whose names are all words to try.
+    struct Words(std::sync::Mutex<Vec<&'static str>>);
+
+    impl Store for Words {
+        async fn passive_results(&self, _: &str) -> Result<Vec<PassiveResult>, String> {
+            Ok(Vec::new())
+        }
+        async fn claim(&self, _: &str) -> Result<Option<Work>, String> {
+            Ok(self.0.lock().unwrap().pop().map(|n| Work {
+                entry_id: 1,
+                full_subdomain: n.to_string(),
+            }))
+        }
+        async fn trying(&self, _: &str) -> Result<bool, String> {
+            Ok(false)
+        }
+        async fn record(&self, _: i64, _: &str, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        async fn release(&self, _: i64) -> Result<(), String> {
+            Ok(())
+        }
+        async fn totals(&self, _: &str) -> Result<(i64, i64), String> {
+            Ok((1, 1))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_word_found_is_sent_with_its_records_and_one_not_found_without() {
+        let lab = Lab::with_zone(&[
+            ("www.corp.test", Rec::Cname("edge.cdn.test")),
+            ("edge.cdn.test", Rec::A("93.184.216.34".parse().unwrap())),
+        ])
+        .await;
+        let mut config = config(lab.dns_server(), true);
+        // The lookups only: a probe would go to the name.
+        config.exclude_active_techniques = vec!["http_probing".into(), "https_probing".into()];
+        let scanner = Scanner::new(
+            config,
+            Arc::new(Words(std::sync::Mutex::new(vec![
+                "nope.corp.test",
+                "www.corp.test",
+            ]))),
+        );
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        scanner.run_headless_stream(tx).await.unwrap();
+        let mut got = Vec::new();
+        while let Ok(e) = rx.try_recv() {
+            if e.kind == "result" {
+                got.push(e);
+            }
+        }
+        assert_eq!(got.len(), 2, "{got:?}");
+        let www = got
+            .iter()
+            .find(|e| e.subdomain.as_deref() == Some("www.corp.test"))
+            .unwrap();
+        assert_eq!(www.status.as_deref(), Some("found"));
+        let dns = www.dns.as_ref().expect("its records");
+        assert_eq!(dns.cname, ["edge.cdn.test"]);
+        assert_eq!(dns.a, ["93.184.216.34"]);
+        let nope = got
+            .iter()
+            .find(|e| e.subdomain.as_deref() == Some("nope.corp.test"))
+            .unwrap();
+        assert_eq!(nope.status.as_deref(), Some("not_found"));
+        assert!(nope.dns.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_name_is_sent_without_records_when_they_are_not_asked_for() {
+        let lab =
+            Lab::with_zone(&[("www.corp.test", Rec::A("93.184.216.34".parse().unwrap()))]).await;
+        let got = results(config(lab.dns_server(), false), vec!["www.corp.test"]).await;
+        assert_eq!(got.len(), 1);
+        assert!(got[0].dns.is_none());
+        assert!(serde_json::to_value(&got[0]).unwrap().get("dns").is_none());
     }
 }
