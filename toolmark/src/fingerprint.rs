@@ -1739,6 +1739,11 @@ mod cve_lead_tests {
 
     /// A server whose every answer says it is `server`.
     fn server(server: &'static str) -> u16 {
+        answering(format!("Server: {server}\r\n"))
+    }
+
+    /// A server whose every answer carries the header lines `head`.
+    fn answering(head: String) -> u16 {
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
         std::thread::spawn(move || {
@@ -1748,7 +1753,7 @@ mod cve_lead_tests {
                 let _ = stream.read(&mut buf);
                 let _ = stream.write_all(
                     format!(
-                        "HTTP/1.1 200 OK\r\nServer: {server}\r\nContent-Length: 0\r\n\
+                        "HTTP/1.1 200 OK\r\n{head}Content-Length: 0\r\n\
                          Connection: close\r\n\r\n"
                     )
                     .as_bytes(),
@@ -1857,6 +1862,26 @@ mod cve_lead_tests {
             (found[0]["severity"].as_str(), found[0]["cvss"].as_f64()),
             (Some("high"), Some(7.5))
         );
+    }
+
+    /// PHP that Ubuntu built gets the leads of its upstream version, each saying the build
+    /// may carry a backported fix. The same version built from source gets them without.
+    #[tokio::test]
+    async fn php_a_distribution_built_gives_leads_that_may_be_backported() {
+        let cves = crate::knowledge::with_dataset_for_tests(
+            r#"{"format": 1, "sequence": 4, "made": "2026-11-22T15:00:00Z",
+                "products": [{"part": "a", "vendor": "php", "product": "php",
+                  "affected": [{"cve": "CVE-2099-0559",
+                                "ranges": [{"ge": "5.5.0", "lt": "5.5.10"}]}]}],
+                "cves": {"CVE-2099-0559": {"severity": "high", "score": 7.5}}}"#,
+        );
+        for (powered, backport) in [("PHP/5.5.9-1ubuntu4.14", true), ("PHP/5.5.9", false)] {
+            let found = leads(answering(format!("X-Powered-By: {powered}\r\n")), &cves).await;
+            assert_eq!(found.len(), 1, "{powered}: {found:?}");
+            assert_eq!(found[0]["cve"], "CVE-2099-0559", "{powered}");
+            assert_eq!(found[0]["version"], "5.5.9", "{powered}");
+            assert_eq!(found[0]["backport"], backport, "{powered}");
+        }
     }
 }
 
