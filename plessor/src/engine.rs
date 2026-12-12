@@ -103,6 +103,11 @@ pub struct ScanParams {
     /// asked when there are any, since it would look the name up itself.
     #[serde(default)]
     pub resolve: Vec<(String, std::net::SocketAddr)>,
+    /// Whether the challenge solver may be asked to clear the target. Its browser looks
+    /// names up itself and goes wherever the page sends it, held to no address rule, so a
+    /// caller with one, as crossfyre mcp is, turns it off.
+    #[serde(default = "d_true")]
+    pub challenge_solver: bool,
     /// Template-id allowlist. Empty = every template the severity filter admits.
     ///
     /// The severity filter alone cannot express "run the exposure pack and
@@ -195,13 +200,27 @@ pub(crate) fn announce_as(ident: &mut adaptive::identity::Identity, ua: Option<&
 }
 
 /// Why the challenge solver is not asked to clear this scan's target, or None when it
-/// may be: the scan's egress rules it out, or the scan dials only the addresses its names
-/// were pinned to, and the solver's browser would look them up again itself.
+/// may be: the scan's egress rules it out, its caller did, it refuses internal addresses,
+/// or it dials only the addresses its names were pinned to. The solver's browser looks
+/// names up again itself and follows the page wherever it leads, redirects and scripts
+/// included, so none of those would hold for it.
 fn solver_not_used(params: &ScanParams) -> Option<&'static str> {
-    crate::solver::not_used(&params.egress).or_else(|| {
-        (!params.resolve.is_empty())
-            .then_some("challenge solver not used: this op dials only the addresses it was given")
-    })
+    crate::solver::not_used(&params.egress)
+        .or_else(|| {
+            (!params.challenge_solver)
+                .then_some("challenge solver not used: the op's caller ruled it out")
+        })
+        .or_else(|| {
+            params.block_internal.then_some(
+                "challenge solver not used: this op refuses internal addresses, and the \
+                 solver's browser would not",
+            )
+        })
+        .or_else(|| {
+            (!params.resolve.is_empty()).then_some(
+                "challenge solver not used: this op dials only the addresses it was given",
+            )
+        })
 }
 
 /// Whether this scan should present a browser TLS/HTTP2 fingerprint.
@@ -1061,6 +1080,22 @@ mod tests {
             super::solver_not_used(&scan(serde_json::json!({"target": "http://h"}))),
             None
         );
+    }
+
+    /// An address literal needs no pin, so a scan of one has none, and its page could
+    /// send the solver's browser to loopback, a private address or cloud metadata. The
+    /// solver is not asked for a scan that refuses internal addresses, nor for one whose
+    /// caller turned it off.
+    #[test]
+    fn the_solver_is_not_asked_for_a_scan_held_to_an_address_rule() {
+        let scan =
+            |v: serde_json::Value| -> super::ScanParams { serde_json::from_value(v).unwrap() };
+        let blocked = scan(serde_json::json!({"target": "http://203.0.113.7/",
+                                              "block_internal": true}));
+        assert!(super::solver_not_used(&blocked).is_some_and(|w| w.contains("internal")));
+        let ruled_out = scan(serde_json::json!({"target": "http://203.0.113.7/",
+                                                "challenge_solver": false}));
+        assert!(super::solver_not_used(&ruled_out).is_some_and(|w| w.contains("ruled it out")));
     }
 
     /// The node's scans do not name `pack`, and must keep running exactly the

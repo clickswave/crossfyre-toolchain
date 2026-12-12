@@ -401,8 +401,13 @@ pub(crate) async fn stub_engine(opts: StubOpts) -> Stub {
                     }
                     if !opts.old && !opts.no_scan_pins {
                         // What plessor, doorward and ambulo each list under `scan`, together.
-                        answer["scan"] =
-                            json!(["follow_redirects", "resolve", "block_internal", "rate_cap"]);
+                        answer["scan"] = json!([
+                            "follow_redirects",
+                            "resolve",
+                            "block_internal",
+                            "rate_cap",
+                            "challenge_solver"
+                        ]);
                         answer["verify"] = json!(["follow_redirects", "resolve", "rate_cap"]);
                         answer["enum"] =
                             json!(["scope", "follow_redirects", "block_internal", "rate_cap"]);

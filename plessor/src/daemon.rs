@@ -371,8 +371,12 @@ async fn handle_connection(
                             "verify_certs",
                             "rate_cap"
                         ]);
-                        caps["scan"] =
-                            serde_json::json!(["follow_redirects", "resolve", "rate_cap"]);
+                        caps["scan"] = serde_json::json!([
+                            "follow_redirects",
+                            "resolve",
+                            "rate_cap",
+                            "challenge_solver"
+                        ]);
                         caps["verify"] =
                             serde_json::json!(["follow_redirects", "resolve", "rate_cap"]);
                     }

@@ -73,6 +73,7 @@ async fn a_template_scan_is_pinned_and_chosen_by_what_toolmark_saw() {
         "{op}"
     );
     assert_eq!(op["block_internal"], true, "{op}");
+    assert_eq!(op["challenge_solver"], false, "{op}");
     assert_eq!(op["test_writes"], false, "{op}");
     assert_eq!(op["products"], json!(["a:apache:http_server"]), "{op}");
     assert_eq!(op["leads"][0]["cve"], "CVE-2021-41773", "{op}");

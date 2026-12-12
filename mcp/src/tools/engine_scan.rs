@@ -219,6 +219,12 @@ pub(crate) async fn start_scan(
     // the handshake for the host would be sent the session.
     let options: &[&str] = match &plan.run {
         Run::Engine(r) => r.options,
+        Run::Templates { .. } => &[
+            "follow_redirects",
+            "resolve",
+            "rate_cap",
+            "challenge_solver",
+        ],
         _ if has_auth => &["follow_redirects", "resolve", "verify_certs", "rate_cap"],
         _ => &["follow_redirects", "resolve", "rate_cap"],
     };
@@ -272,6 +278,9 @@ pub(crate) async fn start_scan(
                 op[k] = v;
             }
             op["rate_cap"] = mcp.scope.rate_cap();
+            // The challenge solver's browser looks names up and follows a page wherever it
+            // leads, and none of this server's address rules would hold for it.
+            op["challenge_solver"] = json!(false);
             leads_to = to;
         }
         Run::Engine(run) => {
