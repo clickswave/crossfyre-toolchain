@@ -6,6 +6,7 @@
 //! engagement's scope, and a scan of a target outside it is another engagement's: it is
 //! not listed, and an id of one is answered as if there were none.
 
+use crate::budget::ScanSent;
 use crate::core::Mcp;
 use crate::jobs::{self, Counts, JobMeta, Owner, Progress};
 use serde_json::{Value, json};
@@ -221,28 +222,15 @@ fn meta_of(mcp: &Mcp, engine: &str, row: &Value) -> JobMeta {
         test_writes: said["test_writes"].as_bool().unwrap_or(false),
         source: said.get("source").filter(|s| !s.is_null()).cloned(),
         scan_start: said["scan_start"].as_bool().unwrap_or(false),
-        requests: progress["requests"].as_u64().unwrap_or(0),
         id,
     }
 }
 
 /// Every scan the engines keep whose target is in scope, newest first.
 pub(crate) async fn scans(mcp: &Mcp) -> Vec<JobMeta> {
-    // The engines are asked together, so one that is not running costs one refused
-    // connect and not one each. On Windows a refused connect is tried again before it
-    // fails, which took half a second an engine when they were asked in turn.
-    let listed = |engine: &'static str| async move {
-        let op = json!({"operation": "scans", "response": "instant"});
-        (engine, ask(mcp, engine, op).await)
-    };
-    let [a, b, c, d, e] = ENGINES;
-    let (a, b, c, d, e) = tokio::join!(listed(a), listed(b), listed(c), listed(d), listed(e));
     let mut all = Vec::new();
-    for (engine, answer) in [a, b, c, d, e] {
-        let Some(answer) = answer else {
-            continue;
-        };
-        for row in answer["scans"].as_array().into_iter().flatten() {
+    for (engine, rows) in listings(mcp).await {
+        for row in rows.iter().flatten() {
             if row_in_scope(mcp, engine, row) {
                 all.push(meta_of(mcp, engine, row));
             }
@@ -250,6 +238,61 @@ pub(crate) async fn scans(mcp: &Mcp) -> Vec<JobMeta> {
     }
     all.sort_by(|x, y| (y.created_ms, &y.id).cmp(&(x.created_ms, &x.id)));
     all
+}
+
+/// What the scans of each installed engine sent, in scope or not, as its daemon lists
+/// them, or None for an engine that did not answer. A scan that sent nothing is left out.
+pub(crate) async fn sent(mcp: &Mcp) -> Vec<(&'static str, Option<Vec<ScanSent>>)> {
+    let sent = |engine: &str, row: &Value| {
+        Some(ScanSent {
+            engine: engine.to_string(),
+            id: row["id"].as_str()?.to_string(),
+            requests: row["progress"]["requests"].as_u64().filter(|n| *n > 0)?,
+            updated_ms: millis(row["updated_at"].as_str().unwrap_or_default()),
+            target: row["target"].clone(),
+            ports: row["settings"]["ports"].clone(),
+        })
+    };
+    listings(mcp)
+        .await
+        .into_iter()
+        .map(|(engine, rows)| {
+            let rows = rows.map(|rows| rows.iter().filter_map(|r| sent(engine, r)).collect());
+            (engine, rows)
+        })
+        .collect()
+}
+
+/// Whether a scan the request budget keeps is inside the loaded scope file, as its row is.
+pub(crate) fn sent_in_scope(mcp: &Mcp, s: &ScanSent) -> bool {
+    let row = json!({"target": s.target, "settings": {"ports": s.ports}});
+    row_in_scope(mcp, &s.engine, &row)
+}
+
+/// Each installed engine's scans as its daemon lists them, or None for an engine that
+/// did not answer.
+async fn listings(mcp: &Mcp) -> Vec<(&'static str, Option<Vec<Value>>)> {
+    // The engines are asked together, so one that is not running costs one refused
+    // connect and not one each. On Windows a refused connect is tried again before it
+    // fails, which took half a second an engine when they were asked in turn.
+    let listed = |engine: &'static str| async move {
+        let op = json!({"operation": "scans", "response": "instant"});
+        let rows = ask(mcp, engine, op)
+            .await
+            .map(|a| a["scans"].as_array().cloned().unwrap_or_default());
+        (engine, rows)
+    };
+    let [a, b, c, d, e] = ENGINES;
+    let (a, b, c, d, e) = tokio::join!(listed(a), listed(b), listed(c), listed(d), listed(e));
+    [a, b, c, d, e]
+        .into_iter()
+        .filter(|(engine, _)| {
+            mcp.settings
+                .engines
+                .iter()
+                .any(|e| e.name == *engine && e.installed)
+        })
+        .collect()
 }
 
 /// Scan `id` as its engine keeps it, with what it said, or None when there is none in

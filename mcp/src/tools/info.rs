@@ -210,8 +210,9 @@ pub(crate) async fn get_scope(mcp: &Mcp, args: &Value) -> Result<Done, Refusal> 
     });
     if mcp.budget.is_set() {
         let scans = mcp.scan_requests().await;
-        value["requests_counted"] = match mcp.budget.counted(&s.scope, crate::jobs::now_ms()) {
-            Ok((total, last_hour)) => json!({
+        let counted = mcp.budget.counted(&s.scope, crate::jobs::now_ms());
+        value["requests_counted"] = match (counted, scans) {
+            (Ok((total, last_hour)), Ok(scans)) => json!({
                 "total": total + scans.0,
                 "last_hour": last_hour + scans.1,
                 "by_this_server": total,
@@ -219,7 +220,7 @@ pub(crate) async fn get_scope(mcp: &Mcp, args: &Value) -> Result<Done, Refusal> 
                 "file": mcp.budget.path().display().to_string(),
                 "counts": "requests this server sends or paces itself, and those an engine kept on the row of a scan inside the scope",
             }),
-            Err(_) => Value::Null,
+            _ => Value::Null,
         };
     }
     if s.state != ScopeState::Loaded {

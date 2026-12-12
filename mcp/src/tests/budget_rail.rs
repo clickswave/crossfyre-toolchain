@@ -185,6 +185,39 @@ async fn what_a_scan_in_scope_sent_counts_and_one_out_of_scope_does_not() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_scan_its_engine_no_longer_lists_still_counts() {
+    let target = listener(Reply::ok("x")).await;
+    let toolmark = stub_engine(StubOpts::default()).await;
+    {
+        let mut kept = toolmark.kept.lock().unwrap();
+        let url = format!("http://127.0.0.1:{}/", target.port);
+        kept.scan(&url, "completed", json!({}), &now_utc());
+        kept.scans.last_mut().unwrap()["progress"] = json!({"requests": 5});
+    }
+    let entries = [format!("127.0.0.1:{}", target.port)];
+    let settings = format!("{FAST}max_requests_total = 6\n");
+    let t = scope(&entries, &settings).toolmark(toolmark.port).build();
+    let peer = FakePeer::new(Elicit::None);
+    ok(&get(&t, &peer, target.port).await);
+    // Newer scans push it off the engine's listing, which shows only the newest.
+    toolmark.kept.lock().unwrap().scans.clear();
+    let r = get(&t, &peer, target.port).await;
+    assert_eq!(reason(&r), "budget_spent", "{}", r.text);
+    assert_eq!(target.conns(), 1, "the scan's requests were given back");
+    let s = t.call(&peer, "get_scope", json!({})).await;
+    assert_eq!(ok(&s)["requests_counted"]["by_scans"], 5, "{}", s.text);
+
+    // A server started again reads what the first one kept of it.
+    let again = scope(&entries, &settings).toolmark(toolmark.port).build();
+    for file in ["requests.jsonl", "scans.jsonl"] {
+        std::fs::copy(t.dir.path().join(file), again.dir.path().join(file)).unwrap();
+    }
+    let r = get(&again, &peer, target.port).await;
+    assert_eq!(reason(&r), "budget_spent", "{}", r.text);
+    assert_eq!(target.conns(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn without_a_budget_nothing_is_counted_or_kept() {
     let target = listener(Reply::ok("x")).await;
     let t = scope(&[format!("127.0.0.1:{}", target.port)], FAST).build();

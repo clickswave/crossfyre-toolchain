@@ -10,13 +10,15 @@
 //! refuses, scans included, so nothing new starts; a scan already running runs on.
 //!
 //! The count is kept in `requests.jsonl` beside the scope file, one line a request, so a
-//! restart does not give the budget back. A line counts while the loaded scope admits
+//! restart does not give the budget back. What scans sent is kept beside it in
+//! `scans.jsonl`, the most each scan was seen to have sent, so a scan its engine no longer
+//! lists, or one whose engine is down, still counts. A line counts while the loaded scope admits
 //! its host and port, the way a kept scan counts toward the scan caps, so one file can
 //! serve several programs in turn. The file is written only when a budget is set.
 
 use cfx_scope::Scope;
-use serde_json::json;
-use std::collections::VecDeque;
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -44,6 +46,30 @@ pub(crate) struct Budget {
     per_hour: Option<u32>,
     path: PathBuf,
     ledger: Mutex<Ledger>,
+    scans_path: PathBuf,
+    seen: Mutex<Seen>,
+}
+
+/// A scan as an engine listed it: what it is of, the requests its row says it sent, and
+/// when its row last changed.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ScanSent {
+    pub engine: String,
+    pub id: String,
+    pub requests: u64,
+    pub updated_ms: i64,
+    /// The row's `target` and its settings' `ports`, all that tells whether it is in scope.
+    pub target: Value,
+    pub ports: Value,
+}
+
+#[derive(Default)]
+struct Seen {
+    offset: u64,
+    /// By engine and the engine's own id, the most each scan was seen to have sent.
+    scans: HashMap<(String, String), ScanSent>,
+    /// The engines whose scans were read at least once.
+    read: HashSet<String>,
 }
 
 #[derive(Default)]
@@ -63,7 +89,105 @@ impl Budget {
             per_hour,
             path: dir.join("requests.jsonl"),
             ledger: Mutex::new(Ledger::default()),
+            scans_path: dir.join("scans.jsonl"),
+            seen: Mutex::new(Seen::default()),
         }
+    }
+
+    /// Keep what each scan in `listed` sent when it is more than was kept for it, and
+    /// give back every scan kept, with the engines whose scans were ever read. `listed` is
+    /// each engine's scans as its daemon listed them, None for one that did not answer.
+    pub(crate) fn scans(
+        &self,
+        listed: &[(&str, Option<Vec<ScanSent>>)],
+        now_ms: i64,
+    ) -> Result<(Vec<ScanSent>, HashSet<String>), Spent> {
+        let mut s = self
+            .seen
+            .lock()
+            .map_err(|_| Spent::Unavailable("the count is not readable".into()))?;
+        self.read_seen(&mut s)?;
+        let mut lines = String::new();
+        for (engine, rows) in listed {
+            let Some(rows) = rows else {
+                continue;
+            };
+            if !s.read.contains(*engine) {
+                lines.push_str(&json!({"engine": engine, "read_ms": now_ms}).to_string());
+                lines.push('\n');
+            }
+            for row in rows {
+                let key = (row.engine.clone(), row.id.clone());
+                if row.requests > s.scans.get(&key).map_or(0, |k| k.requests) {
+                    lines.push_str(
+                        &json!({"engine": row.engine, "id": row.id, "requests": row.requests,
+                                "updated_ms": row.updated_ms, "target": row.target,
+                                "ports": row.ports})
+                        .to_string(),
+                    );
+                    lines.push('\n');
+                }
+            }
+        }
+        if !lines.is_empty() {
+            append(&self.scans_path, lines.as_bytes())
+                .map_err(|e| Spent::Unavailable(format!("{}: {e}", self.scans_path.display())))?;
+            self.read_seen(&mut s)?;
+        }
+        Ok((s.scans.values().cloned().collect(), s.read.clone()))
+    }
+
+    /// Read the lines of `scans.jsonl` written since the last read.
+    fn read_seen(&self, s: &mut Seen) -> Result<(), Spent> {
+        let unreadable =
+            |e: std::io::Error| Spent::Unavailable(format!("{}: {e}", self.scans_path.display()));
+        let buf = match std::fs::File::open(&self.scans_path) {
+            Ok(mut f) => {
+                f.seek(SeekFrom::Start(s.offset)).map_err(unreadable)?;
+                let mut buf = Vec::new();
+                f.read_to_end(&mut buf).map_err(unreadable)?;
+                buf
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(unreadable(e)),
+        };
+        let whole = buf.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+        for line in buf[..whole].split(|b| *b == b'\n') {
+            let Ok(v) = serde_json::from_slice::<Value>(line) else {
+                continue;
+            };
+            let Some(engine) = v["engine"].as_str() else {
+                continue;
+            };
+            if v["read_ms"].is_i64() {
+                s.read.insert(engine.to_string());
+                continue;
+            }
+            let (Some(id), Some(requests), Some(updated_ms)) = (
+                v["id"].as_str(),
+                v["requests"].as_u64(),
+                v["updated_ms"].as_i64(),
+            ) else {
+                continue;
+            };
+            let row = ScanSent {
+                engine: engine.to_string(),
+                id: id.to_string(),
+                requests,
+                updated_ms,
+                target: v["target"].clone(),
+                ports: v["ports"].clone(),
+            };
+            let key = (row.engine.clone(), row.id.clone());
+            match s.scans.get(&key) {
+                Some(k) if (k.requests, k.updated_ms) >= (requests, updated_ms) => {}
+                _ => {
+                    s.scans.insert(key, row);
+                }
+            }
+        }
+        s.offset += whole as u64;
+        Ok(())
     }
 
     pub(crate) fn is_set(&self) -> bool {

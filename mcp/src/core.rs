@@ -988,7 +988,10 @@ impl Mcp {
         } else {
             Vec::new()
         };
-        let scanned = self.scan_requests().await;
+        let scanned = self
+            .scan_requests()
+            .await
+            .map_err(|s| self.budget_refusal(s))?;
         self.budget
             .check(
                 &self.scope.scope,
@@ -1140,7 +1143,10 @@ impl Mcp {
         )
         .await
         .map_err(|e| self.address_refusal(&dest, e, "redirect_hop"))?;
-        let scanned = self.scan_requests().await;
+        let scanned = self
+            .scan_requests()
+            .await
+            .map_err(|s| self.budget_refusal(s).with_refused(refused()))?;
         self.budget
             .check(&self.scope.scope, 1, scanned, jobs::now_ms())
             .map_err(|s| self.budget_refusal(s).with_refused(refused()))?;
@@ -1171,20 +1177,25 @@ impl Mcp {
     }
 
     /// The requests the engines kept on the rows of scans inside the scope, as the scan
-    /// caps count those scans: ever, and of the scans that changed in the last hour.
-    /// Nothing is asked of the engines when the scope file sets no budget.
-    pub(crate) async fn scan_requests(&self) -> (u64, u64) {
+    /// caps count those scans: ever, and of the scans that changed in the last hour. Each
+    /// scan counts the most it was ever seen here to have sent, so one its engine no
+    /// longer lists still counts. Nothing is asked of the engines when the scope file
+    /// sets no budget.
+    pub(crate) async fn scan_requests(&self) -> Result<(u64, u64), Spent> {
         if !self.budget.is_set() {
-            return (0, 0);
+            return Ok((0, 0));
         }
-        let since = jobs::now_ms() - 3_600_000;
-        crate::kept::scans(self)
-            .await
+        let now = jobs::now_ms();
+        let listed = crate::kept::sent(self).await;
+        let (kept, _read) = self.budget.scans(&listed, now)?;
+        let since = now - 3_600_000;
+        Ok(kept
             .iter()
+            .filter(|s| crate::kept::sent_in_scope(self, s))
             .fold((0, 0), |(ever, hour), s| {
                 let recent = if s.updated_ms > since { s.requests } else { 0 };
                 (ever + s.requests, hour + recent)
-            })
+            }))
     }
 
     /// Why the scope file's request budget lets nothing more go.
