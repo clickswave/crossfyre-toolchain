@@ -16,6 +16,49 @@ use std::sync::LazyLock;
 
 pub(crate) const MASK: &str = "[redacted]";
 
+/// Credential formats known by sight, by the label a masked one is shown with:
+/// `[redacted:aws-access-key]`. A value hidden for its name that has one of these formats
+/// as a whole is shown with its label too, so a plain `[redacted]` is a value that has
+/// none of them.
+const FORMATS: [(&str, &str); 6] = [
+    ("jwt", r"eyJ[\w-]+\.eyJ[\w-]+\.[\w-]*"),
+    ("aws-access-key", r"AKIA[0-9A-Z]{16}"),
+    ("github-token", r"gh[pousr]_[A-Za-z0-9]{36,}"),
+    ("slack-token", r"xox[baprs]-[\w-]+"),
+    ("google-api-key", r"AIza[\w-]{35}"),
+    ("stripe-secret-key", r"sk_live_\w+"),
+];
+
+/// Each format matching a whole value, or the mask a format was already given.
+static WHOLE: LazyLock<Vec<(&'static str, Regex)>> = LazyLock::new(|| {
+    FORMATS
+        .iter()
+        .map(|(kind, re)| {
+            (
+                *kind,
+                Regex::new(&format!("^(?:{re})$")).expect("redaction pattern"),
+            )
+        })
+        .collect()
+});
+
+/// What a value hidden for its name or its place is shown as: the label of a known
+/// format it has as a whole, or `[redacted]`.
+pub(crate) fn hidden(value: &str) -> String {
+    let v = value.trim();
+    if let Some(kind) = v
+        .strip_prefix("[redacted:")
+        .and_then(|k| k.strip_suffix(']'))
+        && FORMATS.iter().any(|(f, _)| *f == kind)
+    {
+        return v.to_string();
+    }
+    match WHOLE.iter().find(|(_, re)| re.is_match(v)) {
+        Some((kind, _)) => format!("[redacted:{kind}]"),
+        None => MASK.to_string(),
+    }
+}
+
 /// Names masked wherever they appear in them: `x-auth-token`, `client_secret`,
 /// `session_id`, `api_key`, `PHPSESSID`, `X-Goog-Signature`.
 const NAME_WORDS: [&str; 8] = [
@@ -58,72 +101,95 @@ fn sensitive_names(chars: &str) -> String {
 
 struct Pattern {
     re: Regex,
-    with: &'static str,
+    /// `Captures::expand` templates for what is written before and after the mask.
+    pre: &'static str,
+    post: &'static str,
+    /// The mask, or None for [`hidden`] of the `val` group.
+    mask: Option<String>,
     /// Replace only when the `name` group passes [`sensitive_name`].
     named: bool,
 }
 
 static PATTERNS: LazyLock<Vec<Pattern>> = LazyLock::new(|| {
-    let p = |re: &str, with: &'static str| Pattern {
+    let p = |re: &str, pre: &'static str, mask: Option<&str>, post: &'static str| Pattern {
         re: Regex::new(re).expect("redaction pattern"),
-        with,
+        pre,
+        post,
+        mask: mask.map(str::to_string),
         named: false,
     };
     // Header field name characters (RFC 9110 `tchar`).
     let header = sensitive_names(r"!#$%&'*+.^_`|~0-9A-Za-z-");
     let member = sensitive_names(r#"^"\\"#);
     let field = sensitive_names("A-Za-z0-9_.-");
-    vec![
+    let mut v = vec![
         // A raw request or response pasted as evidence keeps its header names. Every
         // header `sensitive_name` would mask is masked here too: `X-Auth-Token:` and
         // `Api-Key:` as well as `Authorization:`.
         p(
-            &format!(r"(?im)^(?P<head>[ \t]*{header}[ \t]*:)[^\r\n]*"),
-            "${head} [redacted]",
+            &format!(r"(?im)^(?P<head>[ \t]*{header}[ \t]*:)(?P<val>[^\r\n]*)"),
+            "${head} ",
+            None,
+            "",
         ),
         p(
             r"(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\z)",
-            "[redacted private key]",
+            "",
+            Some("[redacted private key]"),
+            "",
         ),
-        p(r"(?i)\bbearer\s+[A-Za-z0-9\-._~+/]+=*", "Bearer [redacted]"),
-        p(r"eyJ[\w-]+\.eyJ[\w-]+\.[\w-]*", MASK),
-        p(r"AKIA[0-9A-Z]{16}", MASK),
-        p(r"gh[pousr]_[A-Za-z0-9]{36,}", MASK),
-        p(r"xox[baprs]-[\w-]+", MASK),
-        p(r"AIza[\w-]{35}", MASK),
-        p(r"sk_live_\w+", MASK),
+        p(
+            r"(?i)\bbearer\s+(?P<val>[A-Za-z0-9\-._~+/]+=*)",
+            "Bearer ",
+            None,
+            "",
+        ),
+    ];
+    for (kind, re) in FORMATS {
+        v.push(p(re, "", Some(&format!("[redacted:{kind}]")), ""));
+    }
+    v.extend([
         // A JSON member with one of those names and a string value: `"password":"x"`,
         // `"access_token": "..."`. Escapes inside the value are stepped over, so `\"`
         // does not end it early, and a value a body cap cut off before its closing
         // quote is masked to the end of what was captured.
         p(
-            &format!(r#"(?i)"(?P<name>{member})"\s*:\s*"(?:[^"\\]|\\.)*(?:"|\\?\z)"#),
-            r#""$name":"[redacted]""#,
+            &format!(r#"(?i)"(?P<name>{member})"\s*:\s*"(?P<val>(?:[^"\\]|\\.)*)(?:"|\\?\z)"#),
+            r#""$name":""#,
+            None,
+            r#"""#,
         ),
         // The same with a number for a value: `"session_id": 123456`.
         p(
             &format!(r#"(?i)"(?P<name>{member})"\s*:\s*-?[0-9][0-9.eE+-]*"#),
-            r#""$name":"[redacted]""#,
+            r#""$name":""#,
+            Some(MASK),
+            r#"""#,
         ),
         // A multipart/form-data part with one of those names: its headers are kept and
         // its body, up to the next boundary or the end of what was captured, is masked.
         // `\bname` so a `filename=` is not read as the part's name.
         Pattern {
             re: Regex::new(
-                r#"(?i)(?P<head>content-disposition:[^\r\n]*\bname="?(?P<name>[^"\r\n;]*)"?[^\r\n]*\r?\n(?:[^\r\n]+\r?\n)*?\r?\n)(?s:.*?)(?P<end>\r?\n--|\z)"#,
+                r#"(?i)(?P<head>content-disposition:[^\r\n]*\bname="?(?P<name>[^"\r\n;]*)"?[^\r\n]*\r?\n(?:[^\r\n]+\r?\n)*?\r?\n)(?P<val>(?s:.*?))(?P<end>\r?\n--|\z)"#,
             )
             .expect("redaction pattern"),
-            with: "${head}[redacted]${end}",
+            pre: "${head}",
+            post: "${end}",
+            mask: None,
             named: true,
         },
         // `name=value` with one of those names, prefixed or not: `access_token=`,
         // `client_secret=`, `api_key=`, `code=`. The character before the name is kept
         // and is what makes `code` a whole name.
         p(
-            &format!(r#"(?i)(?P<pre>^|[^A-Za-z0-9_.-])(?P<name>{field})=[^&\s#"']+"#),
-            "${pre}${name}=[redacted]",
+            &format!(r#"(?i)(?P<pre>^|[^A-Za-z0-9_.-])(?P<name>{field})=(?P<val>[^&\s#"']+)"#),
+            "${pre}${name}=",
+            None,
+            "",
         ),
-    ]
+    ]);
+    v
 });
 
 /// Mask secrets recognised by name or format anywhere in free text.
@@ -133,21 +199,21 @@ pub(crate) fn redact_text(s: &str) -> String {
         if !p.re.is_match(&out) {
             continue;
         }
-        out = if p.named {
+        out =
             p.re.replace_all(&out, |c: &regex::Captures| {
-                let name = c.name("name").map_or("", |m| m.as_str());
-                if sensitive_name(name) {
-                    let mut to = String::new();
-                    c.expand(p.with, &mut to);
-                    to
-                } else {
-                    c[0].to_string()
+                if p.named && !sensitive_name(c.name("name").map_or("", |m| m.as_str())) {
+                    return c[0].to_string();
                 }
+                let mut to = String::new();
+                c.expand(p.pre, &mut to);
+                match &p.mask {
+                    Some(m) => to.push_str(m),
+                    None => to.push_str(&hidden(c.name("val").map_or("", |m| m.as_str()))),
+                }
+                c.expand(p.post, &mut to);
+                to
             })
-            .into_owned()
-        } else {
-            p.re.replace_all(&out, p.with).into_owned()
-        };
+            .into_owned();
     }
     mask_nested_members(&out)
 }
@@ -251,12 +317,12 @@ pub(crate) fn redact_url(s: &str) -> String {
     match s[from..to].rsplit_once('@') {
         Some((userinfo, host)) => {
             match userinfo.split_once(':') {
-                Some((user, _)) => {
+                Some((user, password)) => {
                     out.push_str(&redact_text(user));
                     out.push(':');
-                    out.push_str(MASK);
+                    out.push_str(&hidden(password));
                 }
-                None if !userinfo.is_empty() => out.push_str(MASK),
+                None if !userinfo.is_empty() => out.push_str(&hidden(userinfo)),
                 None => {}
             }
             out.push('@');
@@ -292,7 +358,7 @@ pub(crate) fn redact_path(path: &str) -> String {
             Some((k, v)) if !v.is_empty() && sensitive_name(&percent_decoded(k)) => {
                 out.push_str(k);
                 out.push('=');
-                out.push_str(MASK);
+                out.push_str(&hidden(v));
             }
             _ if COOKIELESS.is_match(piece) => {
                 out.push_str(&COOKIELESS_PART.replace_all(piece, "$1([redacted])"));
@@ -339,7 +405,7 @@ fn redact_pair(pair: &str) -> String {
         return redact_text(pair);
     };
     if sensitive_name(&percent_decoded(k)) {
-        return format!("{k}={MASK}");
+        return format!("{k}={}", hidden(v));
     }
     if v.contains(['%', '+']) {
         let decoded = percent_decoded(v);
@@ -442,16 +508,16 @@ fn mask_cookies(value: &str, set: bool) -> String {
         if part.is_empty() {
             continue;
         }
-        let (k, has_value) = match part.split_once('=') {
-            Some((k, _)) => (k.trim(), true),
-            None => (part, false),
+        let (k, v) = match part.split_once('=') {
+            Some((k, v)) => (k.trim(), Some(v)),
+            None => (part, None),
         };
         let attribute =
             set && i > 0 && COOKIE_ATTRIBUTES.contains(&k.to_ascii_lowercase().as_str());
         out.push(if attribute {
             part.to_string()
-        } else if has_value && !k.is_empty() {
-            format!("{k}={MASK}")
+        } else if let Some(v) = v.filter(|_| !k.is_empty()) {
+            format!("{k}={}", hidden(v))
         } else {
             MASK.to_string()
         });
@@ -471,7 +537,7 @@ pub(crate) fn redact_header(name: &str, value: &str) -> String {
     } else if n.eq_ignore_ascii_case("set-cookie") {
         mask_cookies(value, true)
     } else if sensitive_name(name) {
-        MASK.to_string()
+        hidden(value)
     } else if name.eq_ignore_ascii_case("location") || name.eq_ignore_ascii_case("content-location")
     {
         redact_url(value)
@@ -654,6 +720,57 @@ mod unit {
             assert!(!r.contains(secret), "{secret} survived: {r}");
         }
         assert!(r.contains("x=1"));
+    }
+
+    /// A value with a known credential format is shown as that format, whether it was
+    /// found by its format or under a secret name, so a plain `[redacted]` is a value
+    /// hidden for its name that has none of them.
+    #[test]
+    fn a_masked_value_says_which_credential_format_it_had() {
+        let aws = "AKIAABCDEFGHIJKLMNOP";
+        let google = "AIzaSyA0123456789abcdefghijklmnopqrstuv";
+        let jwt = "eyJhbGciOi.eyJzdWIiOi.sig";
+        let r = redact_text(&format!("key {aws} in a page, jwt {jwt}"));
+        assert_eq!(
+            r,
+            "key [redacted:aws-access-key] in a page, jwt [redacted:jwt]"
+        );
+        let r = redact_text(&format!(
+            r#"{{"api_key":"{google}","feature_key_name":"dark_mode","token":"{jwt}"}}"#
+        ));
+        assert_eq!(
+            r,
+            r#"{"api_key":"[redacted:google-api-key]","feature_key_name":"[redacted]","token":"[redacted:jwt]"}"#
+        );
+        let r = redact_text(&format!(
+            "X-Api-Key: {google}\r\nAuthorization: Bearer {jwt}\r\n\r\napi_key={aws}&q=1"
+        ));
+        assert_eq!(
+            r,
+            "X-Api-Key: [redacted:google-api-key]\r\nAuthorization: [redacted]\r\n\r\n\
+             api_key=[redacted:aws-access-key]&q=1"
+        );
+        assert_eq!(
+            redact_text(&format!("auth was Bearer {jwt}")),
+            "auth was Bearer [redacted:jwt]"
+        );
+        assert_eq!(
+            redact_url(&format!("https://h.test/p?key={aws}&state=s1")),
+            "https://h.test/p?key=[redacted:aws-access-key]&state=s1"
+        );
+        assert_eq!(
+            redact_header("x-api-key", google),
+            "[redacted:google-api-key]"
+        );
+        assert_eq!(
+            redact_header("Cookie", &format!("k={aws}; theme=dark")),
+            "k=[redacted:aws-access-key]; theme=[redacted]"
+        );
+        // Only a whole value is a format: a name's value that merely holds one is not.
+        assert_eq!(
+            redact_header("x-api-key", &format!("v1 {aws}")),
+            "[redacted]"
+        );
     }
 
     #[test]
