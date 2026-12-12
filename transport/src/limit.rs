@@ -166,8 +166,9 @@ struct GateState {
 
 #[derive(Default)]
 struct Limits {
-    /// The caps of the scans running now, by the id their [`Held`] carries.
-    active: Vec<(u64, Cap)>,
+    /// The caps of the scans running now, by the id their [`Held`] carries, each with the
+    /// count of the sends it let through.
+    active: Vec<(u64, Cap, Arc<AtomicU64>)>,
     hosts: HashMap<String, Arc<Gate>>,
 }
 
@@ -182,15 +183,24 @@ fn with_limits<R>(f: impl FnOnce(&mut Limits) -> R) -> R {
 
 /// A capped scan, running. Its cap stops holding when this is dropped.
 #[must_use = "the cap holds only while this is kept"]
-pub struct Held(u64);
+pub struct Held(u64, Arc<AtomicU64>);
+
+impl Held {
+    /// The sends to the hosts the cap holds that it has let through, from any scan of
+    /// those hosts while it held, so a scan can keep the count of what it cost. It
+    /// stays readable after the cap ends.
+    pub fn sends(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.1)
+    }
+}
 
 impl Drop for Held {
     fn drop(&mut self) {
         with_limits(|l| {
-            l.active.retain(|(id, _)| *id != self.0);
+            l.active.retain(|(id, _, _)| *id != self.0);
             // A host no cap admits any more starts afresh under the next one.
             let Limits { active, hosts } = l;
-            hosts.retain(|h, _| active.iter().any(|(_, c)| c.hosts.admits(h, None)));
+            hosts.retain(|h, _| active.iter().any(|(_, c, _)| c.hosts.admits(h, None)));
         });
     }
 }
@@ -199,8 +209,9 @@ impl Drop for Held {
 pub fn hold(cap: Cap) -> Held {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
-    with_limits(|l| l.active.push((id, cap)));
-    Held(id)
+    let sends = Arc::new(AtomicU64::new(0));
+    with_limits(|l| l.active.push((id, cap, Arc::clone(&sends))));
+    Held(id, sends)
 }
 
 fn host_port(url: &str) -> Option<(String, Option<u16>)> {
@@ -217,12 +228,18 @@ fn normal(host: &str) -> String {
 /// every header any of them carries, the first cap's value where two name one header.
 fn strictest(l: &Limits, host: &str, port: Option<u16>) -> Option<HostRules> {
     let mut held: Option<HostRules> = None;
-    for (_, c) in l.active.iter().filter(|(_, c)| c.hosts.admits(host, port)) {
+    for (_, c, sends) in l
+        .active
+        .iter()
+        .filter(|(_, c, _)| c.hosts.admits(host, port))
+    {
         let h = held.get_or_insert_with(|| HostRules {
             per_second: c.per_second,
             parallel: c.parallel,
             headers: Vec::new(),
+            counts: Vec::new(),
         });
+        h.counts.push(Arc::clone(sends));
         h.per_second = h.per_second.min(c.per_second);
         h.parallel = h.parallel.min(c.parallel);
         for (k, v) in &c.headers {
@@ -239,6 +256,8 @@ struct HostRules {
     per_second: u32,
     parallel: u32,
     headers: Vec<(String, String)>,
+    /// The counts of the caps holding the host, each of which a send adds one to.
+    counts: Vec<Arc<AtomicU64>>,
 }
 
 /// Whether a cap holds `url`'s host, so a check that only means something with many
@@ -296,6 +315,7 @@ pub async fn admit(host: &str, port: Option<u16>) -> Option<Permit> {
                 per_second,
                 parallel,
                 headers,
+                counts,
             },
             gate,
         ) = with_limits(|l| {
@@ -330,6 +350,9 @@ pub async fn admit(host: &str, port: Option<u16>) -> Option<Permit> {
                 // waits gives it back.
                 let permit = Permit(gate, headers);
                 tokio::time::sleep_until(start).await;
+                for c in &counts {
+                    c.fetch_add(1, Ordering::Relaxed);
+                }
                 return Some(permit);
             }
             None => freed.await,
@@ -435,6 +458,24 @@ mod tests {
             Duration::from_millis(500),
             "b is under the first only"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn each_cap_counts_the_sends_it_let_through() {
+        let a = hold(cap(20, 4, &["*.lim9.test"]));
+        let b = hold(cap(20, 4, &["a.lim9.test"]));
+        for _ in 0..3 {
+            assert!(admit("a.lim9.test", None).await.is_some());
+        }
+        assert!(admit("b.lim9.test", None).await.is_some());
+        assert!(admit_url("https://other.lim9x.test/").await.is_none());
+        assert_eq!(a.sends().load(Ordering::Relaxed), 4);
+        assert_eq!(b.sends().load(Ordering::Relaxed), 3);
+        // The count outlives the cap, for the scan's row to be written after it.
+        let kept = a.sends();
+        drop(a);
+        drop(b);
+        assert_eq!(kept.load(Ordering::Relaxed), 4);
     }
 
     #[tokio::test(start_paused = true)]
