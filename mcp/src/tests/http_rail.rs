@@ -116,7 +116,7 @@ async fn redirect_locations_are_masked_like_everything_else() {
 /// see it, and one with nothing masked says nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_masked_result_says_what_it_hid_and_how_to_see_it() {
-    let body = r#"{"features":[{"feature_key_name":"onboarding_v2"},{"feature_key_name":"dark_mode"}],"cfg":{"api_key":"AKIAABCDEFGHIJKLMNOP"}}"#;
+    let body = r#"{"features":[{"feature_key_name":"onboarding_v2"},{"feature_key_name":"dark_mode"},{"feature_key_name":"k3J9xQ2mP7vR4tW8zL1n"}],"cfg":{"api_key":"AKIAABCDEFGHIJKLMNOP"}}"#;
     let target = listener(Reply::ok(body)).await;
     let entries = [format!("127.0.0.1:{}", target.port)];
     let url = format!("http://127.0.0.1:{}/widget/features", target.port);
@@ -126,18 +126,31 @@ async fn a_masked_result_says_what_it_hid_and_how_to_see_it() {
     let t = scope(&entries, "").build();
     let r = t.call(&peer, "send_http_request", get.clone()).await;
     let v = ok(&r);
-    for value in ["onboarding_v2", "dark_mode", "AKIAABCDEFGHIJKLMNOP"] {
+    for value in [
+        "onboarding_v2",
+        "dark_mode",
+        "k3J9xQ2mP7vR4tW8zL1n",
+        "AKIAABCDEFGHIJKLMNOP",
+    ] {
         assert!(!r.text.contains(value), "{value} was shown: {}", r.text);
     }
     let n = &v["redacted"];
-    assert_eq!(n["count"], 3, "{v}");
+    assert_eq!(n["count"], 4, "{v}");
     let shown: Vec<&str> = n["kinds"]
         .as_array()
         .unwrap()
         .iter()
         .map(|k| k["shown_as"].as_str().unwrap())
         .collect();
-    assert_eq!(shown, ["[redacted]", "[redacted:aws-access-key]"], "{n}");
+    assert_eq!(
+        shown,
+        [
+            "[redacted]",
+            "[redacted:random]",
+            "[redacted:aws-access-key]"
+        ],
+        "{n}"
+    );
     assert!(
         n["kinds"][0]["what"].as_str().unwrap().contains("label"),
         "{n}"

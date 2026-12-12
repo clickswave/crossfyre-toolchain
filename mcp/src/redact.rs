@@ -42,21 +42,56 @@ static WHOLE: LazyLock<Vec<(&'static str, Regex)>> = LazyLock::new(|| {
         .collect()
 });
 
+/// A value hidden for its name that has no known format but looks generated.
+const RANDOM: &str = "[redacted:random]";
+
 /// What a value hidden for its name or its place is shown as: the label of a known
-/// format it has as a whole, or `[redacted]`.
+/// format it has as a whole, `[redacted:random]` when it looks generated, or
+/// `[redacted]`.
 pub(crate) fn hidden(value: &str) -> String {
+    hidden_as(value, true)
+}
+
+/// As [`hidden`], and with `shape` false never `[redacted:random]`: a bearer token is a
+/// credential whatever it looks like.
+fn hidden_as(value: &str, shape: bool) -> String {
     let v = value.trim();
     if let Some(kind) = v
         .strip_prefix("[redacted:")
         .and_then(|k| k.strip_suffix(']'))
-        && FORMATS.iter().any(|(f, _)| *f == kind)
+        && (FORMATS.iter().any(|(f, _)| *f == kind) || (shape && v == RANDOM))
     {
         return v.to_string();
     }
     match WHOLE.iter().find(|(_, re)| re.is_match(v)) {
         Some((kind, _)) => format!("[redacted:{kind}]"),
+        None if shape && looks_generated(v) => RANDOM.to_string(),
         None => MASK.to_string(),
     }
+}
+
+/// A value that looks machine-made: 16 characters or more of those a key or a session id
+/// is written in, all digits or with letters and digits changing places at least four
+/// times. A label such as `onboarding_flow_v2` does not, nor does a timestamp. This is
+/// said of a value in place of anything about the value itself.
+fn looks_generated(v: &str) -> bool {
+    let b = v.as_bytes();
+    if b.len() < 16
+        || !b
+            .iter()
+            .all(|c| c.is_ascii_alphanumeric() || b"+/=_-.~%".contains(c))
+    {
+        return false;
+    }
+    if b.iter().all(u8::is_ascii_digit) {
+        return true;
+    }
+    let changes = b
+        .windows(2)
+        .filter(|w| w[0].is_ascii_alphabetic() != w[1].is_ascii_alphabetic())
+        .filter(|w| w.iter().all(u8::is_ascii_alphanumeric))
+        .count();
+    changes >= 4
 }
 
 /// Names masked wherever they appear in them: `x-auth-token`, `client_secret`,
@@ -106,6 +141,8 @@ struct Pattern {
     post: &'static str,
     /// The mask, or None for [`hidden`] of the `val` group.
     mask: Option<String>,
+    /// With `mask` None, whether a value that looks generated is said to.
+    shape: bool,
     /// Replace only when the `name` group passes [`sensitive_name`].
     named: bool,
 }
@@ -116,6 +153,7 @@ static PATTERNS: LazyLock<Vec<Pattern>> = LazyLock::new(|| {
         pre,
         post,
         mask: mask.map(str::to_string),
+        shape: true,
         named: false,
     };
     // Header field name characters (RFC 9110 `tchar`).
@@ -138,12 +176,15 @@ static PATTERNS: LazyLock<Vec<Pattern>> = LazyLock::new(|| {
             Some("[redacted private key]"),
             "",
         ),
-        p(
-            r"(?i)\bbearer\s+(?P<val>[A-Za-z0-9\-._~+/]+=*)",
-            "Bearer ",
-            None,
-            "",
-        ),
+        Pattern {
+            shape: false,
+            ..p(
+                r"(?i)\bbearer\s+(?P<val>[A-Za-z0-9\-._~+/]+=*)",
+                "Bearer ",
+                None,
+                "",
+            )
+        },
     ];
     for (kind, re) in FORMATS {
         v.push(p(re, "", Some(&format!("[redacted:{kind}]")), ""));
@@ -177,6 +218,7 @@ static PATTERNS: LazyLock<Vec<Pattern>> = LazyLock::new(|| {
             pre: "${head}",
             post: "${end}",
             mask: None,
+            shape: true,
             named: true,
         },
         // `name=value` with one of those names, prefixed or not: `access_token=`,
@@ -208,7 +250,10 @@ pub(crate) fn redact_text(s: &str) -> String {
                 c.expand(p.pre, &mut to);
                 match &p.mask {
                     Some(m) => to.push_str(m),
-                    None => to.push_str(&hidden(c.name("val").map_or("", |m| m.as_str()))),
+                    None => to.push_str(&hidden_as(
+                        c.name("val").map_or("", |m| m.as_str()),
+                        p.shape,
+                    )),
                 }
                 c.expand(p.post, &mut to);
                 to
@@ -547,11 +592,16 @@ pub(crate) fn redact_header(name: &str, value: &str) -> String {
 }
 
 /// What each mask a result can hold stands for, in the order a note lists them.
-const SHOWN_AS: [(&str, &str); 9] = [
+const SHOWN_AS: [(&str, &str); 10] = [
     (
         MASK,
         "Hidden for its name, shown beside it, or its place (a cookie, a URL password). It \
-         has no known credential format, so it may be a label or setting as well as a secret.",
+         has no known credential format and does not look generated: it may be a label.",
+    ),
+    (
+        RANDOM,
+        "Hidden for its name, shown beside it, or its place. It looks generated, letters \
+         and digits mixed like a key or a session id, so it is likely a credential.",
     ),
     ("Bearer [redacted]", "A bearer token."),
     ("[redacted private key]", "A private key in PEM form."),
@@ -961,6 +1011,38 @@ mod unit {
         );
         assert!(note(&json!({"url": "https://h.test/", "n": 1}), true).is_none());
         assert!(note(&json!({"t": "[redacted:not-ours]"}), true).is_none());
+    }
+
+    /// A value hidden for its name says whether it looks generated, and nothing more of
+    /// it, so a key under `feature_key_name` is told from a label under the same name. A
+    /// bearer token is a credential whatever it looks like, so it is not said of one.
+    #[test]
+    fn a_value_hidden_for_its_name_says_when_it_looks_generated() {
+        let r = redact_text(
+            r#"[{"feature_key_name":"new_onboarding_flow_v2"},{"feature_key_name":"k3J9xQ2mP7vR4tW8zL1n"},{"session":"8273648237462834"},{"token":"2024-12-11T10:00:00Z"},{"secret":"abc123"}]"#,
+        );
+        assert_eq!(
+            r,
+            r#"[{"feature_key_name":"[redacted]"},{"feature_key_name":"[redacted:random]"},{"session":"[redacted:random]"},{"token":"[redacted]"},{"secret":"[redacted]"}]"#
+        );
+        assert_eq!(
+            redact_header(
+                "Cookie",
+                "sid=3f9a0b1c2d3e4f5a6b7c; theme=dark_mode_v2_enabled"
+            ),
+            "sid=[redacted:random]; theme=[redacted]"
+        );
+        assert_eq!(
+            redact_url("https://h.test/cb?code=4b7e1f9a2c8d3e6f0a5b&state=s1"),
+            "https://h.test/cb?code=[redacted:random]&state=s1"
+        );
+        assert_eq!(
+            redact_text("X-Api-Key: 3f9a0b1c2d3e4f5a6b7c\nsaid Bearer 3f9a0b1c2d3e4f5a6b7c"),
+            "X-Api-Key: [redacted:random]\nsaid Bearer [redacted]"
+        );
+        let n = note(&serde_json::json!({"target_data": r}), true).expect("a note");
+        assert_eq!(n["kinds"][1]["shown_as"], RANDOM, "{n}");
+        assert_eq!(n["kinds"][1]["count"], 2, "{n}");
     }
 
     #[test]
