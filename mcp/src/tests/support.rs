@@ -389,11 +389,11 @@ pub(crate) async fn stub_engine(opts: StubOpts) -> Stub {
                     } else if opts.no_verify_certs {
                         json!({"type": "capabilities", "cancel": true,
                                "inject": ["follow_redirects", "resolve", "rate_cap"],
-                               "fingerprint": ["resolve", "block_internal", "rate_cap", "targets", "scope"]})
+                               "fingerprint": ["resolve", "block_internal", "rate_cap", "targets", "scope", "allow_private"]})
                     } else {
                         json!({"type": "capabilities", "cancel": true,
                                "inject": ["follow_redirects", "resolve", "verify_certs", "rate_cap"],
-                               "fingerprint": ["resolve", "block_internal", "rate_cap", "targets", "scope"]})
+                               "fingerprint": ["resolve", "block_internal", "rate_cap", "targets", "scope", "allow_private"]})
                     };
                     if !opts.old {
                         answer["pacing"] = json!("module stub 1");

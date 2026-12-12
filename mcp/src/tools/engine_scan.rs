@@ -284,6 +284,7 @@ pub(crate) async fn start_scan(
                     "block_internal" => json!(block_internal),
                     "follow_redirects" => json!(false),
                     "scope" => json!(mcp.scope.fence()),
+                    "allow_private" => json!(mcp.scope.allow_private),
                     "rate_cap" => mcp.scope.rate_cap(),
                     _ => continue,
                 };

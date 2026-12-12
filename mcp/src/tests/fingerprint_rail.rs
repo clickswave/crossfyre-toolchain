@@ -414,3 +414,38 @@ async fn a_list_counts_toward_the_hourly_starts_and_one_url_does_not() {
     assert_eq!(reason(&r), "scan_limit", "{}", r.text);
     assert_eq!(toolmark.ops().len(), 4);
 }
+
+/// toolmark holds a redirect hop's address to the file's allow_private, which it is sent
+/// for a list and for one URL alike. A target at an internal address the file lists turns
+/// block_internal off for the whole op, and must not stand in for allow_private.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn toolmark_is_sent_the_files_allow_private() {
+    for (extra, allowed) in [("", false), ("allow_private = true", true)] {
+        let toolmark = stub_engine(StubOpts {
+            events: list_events(),
+            ..Default::default()
+        })
+        .await;
+        let t = scope(&["*.app.test".into(), "10.0.0.5".into()], extra)
+            .resolver(names())
+            .toolmark(toolmark.port)
+            .build();
+        let peer = FakePeer::new(Elicit::None);
+        ok(&t
+            .call(
+                &peer,
+                "fingerprint",
+                json!({"urls": ["http://10.0.0.5/", "http://one.app.test/"], "wait_seconds": 5}),
+            )
+            .await);
+        ok(&t
+            .call(&peer, "fingerprint", json!({"url": "http://10.0.0.5/"}))
+            .await);
+        let ops = toolmark.ops();
+        assert_eq!(ops.len(), 2, "{ops:?}");
+        for op in &ops {
+            assert_eq!(op["block_internal"], false, "{op}");
+            assert_eq!(op["allow_private"], allowed, "{op}");
+        }
+    }
+}
