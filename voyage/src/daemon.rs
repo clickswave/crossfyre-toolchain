@@ -127,6 +127,11 @@ struct EnumParams {
     /// the hosts the entries admit. DNS lookups go to the resolvers and are not held.
     #[serde(default)]
     rate_cap: Option<Value>,
+    /// Ask the resolvers for the records of each name the passive sources found, and send
+    /// them with its result. Absent = false: only DNS queries, but one name at a time
+    /// takes three or four of them, which an enum did not use to send.
+    #[serde(default)]
+    resolve_names: bool,
     /// Set by the daemon from the egress wrapper. See `DaemonRequest::egress`.
     #[serde(skip)]
     egress: transport::Egress,
@@ -917,6 +922,7 @@ async fn prepare_enum(
             identify: params.identify.clone(),
             egress: params.egress.clone(),
             rate_cap,
+            resolve_names: params.resolve_names,
         };
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>((config, total))
     }
@@ -2132,6 +2138,7 @@ mod egress_tests {
             follow_redirects: true,
             egress: proxied(&proxy),
             rate_cap: None,
+            resolve_names: false,
         };
         let client = crate::scanner::probe_client(&config, "voyage-test").unwrap();
         let got = crate::scanners::techniques::http_probing::execute(

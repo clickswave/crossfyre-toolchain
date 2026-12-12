@@ -451,8 +451,8 @@ pub(crate) mod lab {
 
     use super::*;
     use hickory_resolver::proto::op::OpCode;
-    use hickory_resolver::proto::rr::rdata::{A, CNAME, NS, SOA};
-    use std::net::Ipv4Addr;
+    use hickory_resolver::proto::rr::rdata::{A, AAAA, CNAME, NS, SOA};
+    use std::net::{Ipv4Addr, Ipv6Addr};
 
     pub(crate) const PARENT: &str = "corp.test";
     pub(crate) const DELEGATED: &str = "sea.corp.test";
@@ -473,6 +473,18 @@ pub(crate) mod lab {
         resolver_fails: bool,
         /// A CNAME the resolver gives, whose target is at 127.0.0.1.
         cname: Option<(String, String)>,
+        /// Records the resolver holds, when it holds any (see [`Lab::with_zone`]).
+        zone: Vec<(String, Rec)>,
+    }
+
+    /// A record the lab's resolver holds for a name.
+    #[derive(Clone, Debug)]
+    pub(crate) enum Rec {
+        A(Ipv4Addr),
+        Aaaa(Ipv6Addr),
+        Cname(&'static str),
+        /// A record of another type: the name exists, with no address.
+        Other,
     }
 
     pub(crate) struct Lab {
@@ -490,6 +502,7 @@ pub(crate) mod lab {
                 delegated,
                 resolver_fails,
                 cname: None,
+                zone: Vec::new(),
             })
             .await
         }
@@ -501,6 +514,24 @@ pub(crate) mod lab {
                 delegated: Delegated::Serve,
                 resolver_fails: false,
                 cname: Some((from.to_string(), to.to_string())),
+                zone: Vec::new(),
+            })
+            .await
+        }
+
+        /// A resolver that holds `zone`'s records and answers as a recursive one does,
+        /// following a name's CNAMEs, with NXDOMAIN for a name it holds nothing for and
+        /// SERVFAIL for the names under `sea.corp.test`.
+        pub(crate) async fn with_zone(zone: &[(&str, Rec)]) -> Lab {
+            Lab::serve(Setup {
+                ns: vec!["ns1.dns.test".to_string()],
+                delegated: Delegated::Serve,
+                resolver_fails: true,
+                cname: None,
+                zone: zone
+                    .iter()
+                    .map(|(n, r)| (n.to_string(), r.clone()))
+                    .collect(),
             })
             .await
         }
@@ -595,6 +626,43 @@ pub(crate) mod lab {
         Name::from_utf8(n).unwrap()
     }
 
+    /// What a recursive resolver holding `zone` answers for `qname`'s `qtype` records.
+    fn held(zone: &[(String, Rec)], qname: &str, qtype: RecordType, resp: &mut Message) {
+        let mut current = qname.to_string();
+        for _ in 0..8 {
+            let recs: Vec<&Rec> = zone
+                .iter()
+                .filter(|(n, _)| *n == current)
+                .map(|(_, r)| r)
+                .collect();
+            if recs.is_empty() {
+                resp.metadata.response_code = ResponseCode::NXDomain;
+                return;
+            }
+            if let Some(Rec::Cname(to)) = recs.iter().find(|r| matches!(r, Rec::Cname(_))) {
+                resp.add_answer(Record::from_rdata(
+                    name(&current),
+                    300,
+                    RData::CNAME(CNAME(name(to))),
+                ));
+                if qtype == RecordType::CNAME {
+                    return;
+                }
+                current = to.to_string();
+                continue;
+            }
+            for r in recs {
+                let data = match (r, qtype) {
+                    (Rec::A(a), RecordType::A) => RData::A(A(*a)),
+                    (Rec::Aaaa(a), RecordType::AAAA) => RData::AAAA(AAAA(*a)),
+                    _ => continue,
+                };
+                resp.add_answer(Record::from_rdata(name(&current), 300, data));
+            }
+            return;
+        }
+    }
+
     fn answer(
         bytes: &[u8],
         setup: &Setup,
@@ -610,6 +678,10 @@ pub(crate) mod lab {
         let is_ns = qname == PARENT_NS || setup.ns.contains(&qname);
         if req.metadata.recursion_desired {
             resp.metadata.recursion_available = true;
+            if !setup.zone.is_empty() && !under(&qname, DELEGATED) {
+                held(&setup.zone, &qname, qtype, &mut resp);
+                return resp.to_vec().ok();
+            }
             if let Some((from, to)) = &setup.cname
                 && (qname == *from || qname == *to)
             {

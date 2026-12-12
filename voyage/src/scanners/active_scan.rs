@@ -172,6 +172,7 @@ mod tests {
             follow_redirects,
             egress: transport::Egress::Direct,
             rate_cap: None,
+            resolve_names: false,
         }
     }
 

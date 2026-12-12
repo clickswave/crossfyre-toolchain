@@ -834,7 +834,7 @@ const MAX_HOPS: usize = 8;
 
 /// The chain, and whether the resolver answered SERVFAIL for `host` itself, which is
 /// how a name under a lame delegation looks from outside it.
-async fn cname_chain(resolver: &TokioResolver, host: &str) -> (Vec<String>, bool) {
+pub(crate) async fn cname_chain(resolver: &TokioResolver, host: &str) -> (Vec<String>, bool) {
     let mut chain = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     let mut current = host.to_string();
@@ -870,7 +870,7 @@ async fn cname_chain(resolver: &TokioResolver, host: &str) -> (Vec<String>, bool
 /// only the second is a dangling record. hickory reports both as errors, so we
 /// ask for the specific NXDOMAIN condition rather than treating any lookup
 /// failure as proof, which would flag every host behind a timing-out resolver.
-async fn is_nxdomain(resolver: &TokioResolver, name: &str) -> bool {
+pub(crate) async fn is_nxdomain(resolver: &TokioResolver, name: &str) -> bool {
     match resolver.lookup_ip(name).await {
         Ok(_) => false,
         // `is_nx_domain` is specifically ResponseCode::NXDomain, not "the lookup
