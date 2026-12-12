@@ -1890,6 +1890,23 @@ mod wordlist_tests {
         );
     }
 
+    /// An enum looks names up only when it is asked to, by the field crossfyre mcp sets.
+    #[test]
+    fn an_enum_looks_names_up_only_when_asked() {
+        let asked = |extra: serde_json::Value| {
+            let mut v = serde_json::json!({"domain": "example.com"});
+            v.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            serde_json::from_value::<EnumParams>(v)
+                .expect("enum params")
+                .resolve_names
+        };
+        assert!(!asked(serde_json::json!({})));
+        assert!(asked(serde_json::json!({"resolve_names": true})));
+        assert!(!asked(serde_json::json!({"resolve_names": false})));
+    }
+
     fn enum_params(wordlist: &str, disable_active: bool) -> EnumParams {
         serde_json::from_value(serde_json::json!({
             "domain": "example.com",
