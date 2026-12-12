@@ -365,3 +365,37 @@ async fn get_scope_shows_the_list_hash_and_whether_the_answer_is_in_force() {
         assert_eq!(hinted, state == "stale", "{st}");
     }
 }
+
+/// A write the client declines on its own says so too, and the answer in the file does
+/// not stand in for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_write_declined_sooner_than_a_person_says_the_client_gave_it() {
+    let target = listener(Reply::ok("x")).await;
+    let entries = [format!("127.0.0.1:{}", target.port)];
+    let sha = crate::scope_file::list_sha256(&entries, &[], true, false);
+    let extra = format!("allow_writes = true\n{}", answered(&sha));
+    let post = json!({"method": "POST", "url": format!("http://127.0.0.1:{}/x", target.port), "body": "a=1"});
+
+    let t = scope(&entries, &extra).build();
+    let peer = FakePeer::new(Elicit::Decline);
+    let r = t.call(&peer, "send_http_request", post.clone()).await;
+    assert_eq!(reason(&r), "declined");
+    assert!(r.text.contains("sooner than a person"), "{}", r.text);
+    assert_eq!(peer.asked(), 1, "only the write was asked about");
+    let r = t
+        .call(
+            &FakePeer::new(Elicit::Dismiss),
+            "send_http_request",
+            post.clone(),
+        )
+        .await;
+    assert_eq!(reason(&r), "not_confirmed");
+    assert!(r.text.contains("sooner than a person"), "{}", r.text);
+
+    let mut peer = FakePeer::new(Elicit::Decline);
+    peer.answer_after = std::time::Duration::from_millis(1100);
+    let r = t.call(&peer, "send_http_request", post).await;
+    assert_eq!(reason(&r), "declined");
+    assert!(!r.text.contains("sooner than a person"), "{}", r.text);
+    assert_eq!(target.conns(), 0);
+}

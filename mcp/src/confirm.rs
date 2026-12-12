@@ -207,15 +207,31 @@ impl Confirmations {
         if !peer.can_elicit_form() {
             return Err(Refusal::new(Reason::NotConfirmed, cannot));
         }
-        match peer.confirm(ask.message, "allow", label).await {
+        let asked = Instant::now();
+        let answer = peer.confirm(ask.message, "allow", label).await;
+        let took = asked.elapsed();
+        // Nothing can be written in the file for this one: a write needs a person each time.
+        let tail = if took < SOONER_THAN_A_PERSON {
+            format!(
+                " {} It needs a person's yes, so use a client that shows the question.",
+                answered_by_client(took.as_millis())
+            )
+        } else {
+            String::new()
+        };
+        match answer {
             Answer::Yes => {
                 if let (Some(key), Ok(mut s)) = (ask.remember, self.write_hosts.lock()) {
                     s.insert(key);
                 }
                 Ok(())
             }
-            Answer::No => Err(Refusal::new(Reason::Declined, declined)),
-            Answer::Dismissed => Err(not_answered()),
+            Answer::No => Err(Refusal::new(Reason::Declined, format!("{declined}{tail}"))),
+            Answer::Dismissed => {
+                let mut r = not_answered();
+                r.message.push_str(&tail);
+                Err(r)
+            }
         }
     }
 }
