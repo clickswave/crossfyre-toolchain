@@ -596,8 +596,8 @@ fn launch_answered_by_client(client_ms: Option<u128>) -> String {
     format!(
         " {} A person can answer instead in the scope file: with entries listing the \
          destinations to launch against, every launch is held to them, and with authorised_by \
-         and authorised_list_sha256 written by hand for that list (crossfyre mcp scope status \
-         prints them), this question is not asked. Restart the MCP server after editing it.",
+         and authorised_list_sha256 written by hand for that list, above every [table] line \
+         (crossfyre mcp scope status prints them), this question is not asked. Restart the MCP server after editing it.",
         crate::confirm::answered_by_client(ms)
     )
 }

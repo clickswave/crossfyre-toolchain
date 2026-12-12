@@ -29,15 +29,16 @@ max_scan_starts_per_hour = 20         # 1..=200
 requests_per_second_per_host = 2      # 1..=20, every tool's requests to one host, scans included
 max_parallel_per_host = 2             # 1..=20, requests open at once to one host, in every scan
 
+# Only for a client that does not show you the authorisation question: your answer, by
+# hand, for this list. `crossfyre mcp scope status` prints the list's list_sha256;
+# editing the entries, exclude, allow_writes or allow_private voids it. These two lines
+# go above every [table] line, such as [request_headers], or that table takes them in.
+# authorised_by = "Your Name, 2026-12-12"
+# authorised_list_sha256 = "<list_sha256 from crossfyre mcp scope status>"
+
 # Only when a program asks for one: headers every request to these hosts carries.
 # [request_headers]
 # "X-HackerOne-Research" = "your-username"
-
-# Only for a client that does not show you the authorisation question: your answer, by
-# hand, for this list. `crossfyre mcp scope status` prints the list's list_sha256;
-# editing the entries, exclude, allow_writes or allow_private voids it.
-# authorised_by = "Your Name, 2026-12-12"
-# authorised_list_sha256 = "<list_sha256 from crossfyre mcp scope status>"
 "#;
 
 #[derive(Debug, Deserialize)]
@@ -450,6 +451,19 @@ pub(crate) fn load(path: &Path) -> Result<LoadedScope, String> {
         .into_iter()
         .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
         .collect();
+    // A key written after the `[request_headers]` line belongs to that table, so the
+    // answer's two keys there would be no answer at all, and a header carrying the
+    // person's name to every host.
+    if let Some((k, _)) = out.request_headers.iter().find(|(k, _)| {
+        let k = k.to_ascii_lowercase();
+        k == "authorised_by" || k == "authorised_list_sha256"
+    }) {
+        return Err(format!(
+            "the scope file {shown} has {k:?} under [request_headers], where it would be sent \
+             to every host as a header and answer nothing; move the authorised_by and \
+             authorised_list_sha256 lines above the first [table] line in the file"
+        ));
+    }
     transport::limit::check_headers(&out.request_headers)
         .map_err(|e| format!("the scope file {shown}: request_headers: {e}"))?;
 
@@ -758,6 +772,57 @@ mod unit {
             let e = load(&write(&d, &format!("entries = [\"a.test\"]\n{keys}\n"))).unwrap_err();
             assert!(e.contains(named), "{keys}: {e}");
         }
+    }
+
+    /// TOML puts a key written below `[request_headers]` into that table, where the
+    /// answer would be a header naming the person on every request and no answer at all.
+    #[test]
+    fn the_answer_under_request_headers_stops_the_server_and_the_example_puts_it_above() {
+        let d = TempDir::new();
+        let sha = "0".repeat(64);
+        for key in ["authorised_by", "Authorised_By", "AUTHORISED_LIST_SHA256"] {
+            let text = format!(
+                "entries = [\"a.test\"]\n[request_headers]\n\"X-HackerOne-Research\" = \"me\"\n\
+                 {key} = \"Ann, 2026-12-12\"\n"
+            );
+            let e = load(&write(&d, &text)).unwrap_err();
+            assert!(e.contains("above the first [table] line"), "{key}: {e}");
+        }
+        let both = format!(
+            "entries = [\"a.test\"]\n[request_headers]\n\"X-HackerOne-Research\" = \"me\"\n\
+             authorised_by = \"Ann, 2026-12-12\"\nauthorised_list_sha256 = \"{sha}\"\n"
+        );
+        assert!(load(&write(&d, &both)).is_err());
+
+        // The example with every commented line written in, in the order it gives.
+        let filled: String = EXAMPLE
+            .lines()
+            .map(|l| match l.strip_prefix("# ") {
+                Some(rest)
+                    if rest.starts_with("authorised_")
+                        || rest.starts_with("[request_headers]")
+                        || rest.starts_with("\"X-HackerOne") =>
+                {
+                    rest.replace("<list_sha256 from crossfyre mcp scope status>", &sha)
+                }
+                _ => l.to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let s = load(&write(&d, &filled)).unwrap();
+        assert_eq!(
+            s.statement,
+            Statement::Stale {
+                by: "Your Name, 2026-12-12".into()
+            }
+        );
+        assert_eq!(
+            s.request_headers,
+            [(
+                "X-HackerOne-Research".to_string(),
+                "your-username".to_string()
+            )]
+        );
     }
 
     /// `authorised_by` is printed as written, by `crossfyre mcp scope status` and at

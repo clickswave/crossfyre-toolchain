@@ -270,9 +270,10 @@ pub(crate) fn answered_by_client(ms: u128) -> String {
 fn answer_in_file(scope: &LoadedScope) -> String {
     format!(
         "To answer it in the scope file instead, the person authorised to test these \
-         destinations, never a model, adds these two lines to {} by hand and restarts the MCP \
-         server: authorised_by = \"<their name>, <YYYY-MM-DD>\" and authorised_list_sha256 = \
-         \"{}\". `crossfyre mcp scope status` prints the same in a terminal.",
+         destinations, never a model, adds these two lines to {} by hand, above every [table] \
+         line such as [request_headers], and restarts the MCP server: authorised_by = \
+         \"<their name>, <YYYY-MM-DD>\" and authorised_list_sha256 = \"{}\". `crossfyre mcp \
+         scope status` prints the same in a terminal.",
         scope.path.display(),
         scope.list_sha256
     )

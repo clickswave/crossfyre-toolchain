@@ -32,15 +32,16 @@ max_scan_starts_per_hour = 20         # 1..=200
 requests_per_second_per_host = 2      # 1..=20, every tool's requests to one host, scans included
 max_parallel_per_host = 2             # 1..=20, requests open at once to one host, in every scan
 
+# Only for a client that does not show you the authorisation question: your answer, by
+# hand, for this list. `crossfyre mcp scope status` prints the list's list_sha256;
+# editing the entries, exclude, allow_writes or allow_private voids it. These two lines
+# go above every [table] line, such as [request_headers], or that table takes them in.
+# authorised_by = "Your Name, 2026-12-12"
+# authorised_list_sha256 = "<list_sha256 from crossfyre mcp scope status>"
+
 # Only when a program asks for one: headers every request to these hosts carries.
 # [request_headers]
 # "X-HackerOne-Research" = "your-username"
-
-# Only for a client that does not show you the authorisation question: your answer, by
-# hand, for this list. `crossfyre mcp scope status` prints the list's list_sha256;
-# editing the entries, exclude, allow_writes or allow_private voids it.
-# authorised_by = "Your Name, 2026-12-12"
-# authorised_list_sha256 = "<list_sha256 from crossfyre mcp scope status>"
 ```
 
 | Key | Meaning |
@@ -139,7 +140,7 @@ Some clients say they can show the question and then answer it without showing i
 To answer the question in the file:
 
 1. Run `crossfyre mcp scope status`, with `--scope-file` if the server is started with one. It reads the file the way the server does and prints the list's `list_sha256`, whether an answer is in force, and the lines to add. It sends nothing and writes nothing.
-2. Check the list, and add `authorised_by = "<your name>, <YYYY-MM-DD>"` and `authorised_list_sha256 = "<the hash it printed>"` to the file yourself.
+2. Check the list, and add `authorised_by = "<your name>, <YYYY-MM-DD>"` and `authorised_list_sha256 = "<the hash it printed>"` to the file yourself, above every `[table]` line such as `[request_headers]`. TOML puts a key written below a table's line into that table, so the server refuses to start when either key is under `[request_headers]`, where it would otherwise be sent to every host as a header.
 3. Restart the MCP server. `crossfyre mcp scope status` and `status` then say the answer is in force. How fast an answer came never lets anything through, and a no from the client still holds until the server restarts. With `authorised_by` in force the question is not asked and the audit log records `"confirmation":"authorised_by"`. A call refused because the answer was written for another list records `authorised_by_stale`. `authorised_by` answers only this question: write actions still need a yes each time.
 
 A write action needs `allow_writes` and a yes each time: every `test_injection`, `scan_templates`, `verify_finding` and `workbench_test_injection` call with `test_writes`, and the first request with a write method to each host and port in `send_http_request` and in `workbench_replay`. A GET, HEAD or OPTIONS request that asks for another method through `X-HTTP-Method-Override`, `X-HTTP-Method` or `X-Method-Override` (with `-` or `_` in the name, since a CGI or FastCGI front end reads both the same), a `_method` query field, or a `_method` form field, JSON member or multipart part in its body counts as a write in `send_http_request`, and so does a proof's request in `verify_finding`, where POST is a write too. A field whose name only ends in `_method`, such as `payment_method`, does not. A redirect whose Location asks for a write that way is not followed without `allow_writes`, and is asked about unless a write to that host and port was already allowed. A client that cannot show a confirmation gets the first-traffic check from the file alone, unless the file's `authorised_by` was written for another list, and is refused write actions.
