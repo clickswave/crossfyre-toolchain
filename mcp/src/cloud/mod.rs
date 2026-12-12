@@ -504,6 +504,20 @@ impl Cloud {
             *asked = Asked::Authorised;
             return Ok("authorised_by");
         }
+        // Written for another list: the file changed after the person answered, so a
+        // launch is treated as local traffic is, asked about or refused.
+        if let crate::scope_file::Statement::Stale { by } = &mcp.scope.statement
+            && !peer.can_elicit_form()
+        {
+            note.confirmation = Some("authorised_by_stale");
+            return Err(Refusal::new(
+                Reason::NotConfirmed,
+                format!(
+                    "Nothing was sent. {}",
+                    crate::confirm::stale(&mcp.scope, by)
+                ),
+            ));
+        }
         if !peer.can_elicit_form() {
             if let (true, Some(past)) = (answered, past) {
                 return Err(Refusal::new(

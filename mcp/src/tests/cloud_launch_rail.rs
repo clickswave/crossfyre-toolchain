@@ -842,3 +842,28 @@ async fn a_no_for_a_launch_past_the_file_leaves_its_answer_for_the_rest() {
     assert_eq!(peer.asked(), 1, "the no is kept");
     assert_eq!(starts(&cloud).len(), 3);
 }
+
+/// An answer written for another list stands for no launch: the file changed after the
+/// person answered, so a launch is asked about, or refused as local traffic is when the
+/// client cannot ask.
+#[tokio::test]
+async fn a_stale_answer_is_asked_about_or_refused_for_a_launch() {
+    let crawl = json!({"url": "https://app.example.com/"});
+    let entries = ["app.example.com"];
+    let file = answered_for(&["other.example.com"]);
+    let (t, cloud, _) = fake_cloud::server_with(&entries, &file, World::new("launch")).await;
+    let r = t
+        .call(&FakePeer::new(Elicit::None), "start_crawl", crawl.clone())
+        .await;
+    assert_eq!(reason(&r), "not_confirmed", "{}", r.text);
+    assert!(r.text.contains("written for another list"), "{}", r.text);
+    assert_eq!(
+        t.audit_lines().pop().unwrap()["confirmation"],
+        "authorised_by_stale"
+    );
+    assert!(starts(&cloud).is_empty());
+    let peer = FakePeer::new(Elicit::Accept);
+    ok(&t.call(&peer, "start_crawl", crawl).await);
+    assert_eq!(peer.asked(), 1);
+    assert_eq!(starts(&cloud).len(), 1);
+}

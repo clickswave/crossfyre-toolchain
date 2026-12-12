@@ -280,7 +280,7 @@ fn answer_in_file(scope: &LoadedScope) -> String {
 }
 
 /// Said when the file's answer was written for a list other than the one it holds.
-fn stale(scope: &LoadedScope, by: &str) -> String {
+pub(crate) fn stale(scope: &LoadedScope, by: &str) -> String {
     format!(
         "The authorisation in the scope file ({}) was written for another list: the entries, \
          exclude, allow_writes or allow_private changed after it, so it answers for none of \
