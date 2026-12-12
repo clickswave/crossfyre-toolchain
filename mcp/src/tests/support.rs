@@ -618,6 +618,8 @@ pub(crate) struct FakePeer {
     pub url: Elicit,
     /// Every URL a person was sent to.
     pub urls: Mutex<Vec<String>>,
+    /// How long a person takes to answer a confirmation. None, unless a test sets it.
+    pub answer_after: Duration,
 }
 
 impl FakePeer {
@@ -632,6 +634,7 @@ impl FakePeer {
             list_changed: AtomicUsize::new(0),
             url: Elicit::None,
             urls: Mutex::new(Vec::new()),
+            answer_after: Duration::ZERO,
         }
     }
     pub(crate) fn asked(&self) -> usize {
@@ -658,6 +661,7 @@ impl ClientPeer for FakePeer {
             if self.elicit == Elicit::Hang {
                 std::future::pending::<()>().await;
             }
+            tokio::time::sleep(self.answer_after).await;
             match self.elicit {
                 Elicit::Accept => Answer::Yes,
                 Elicit::Dismiss => Answer::Dismissed,

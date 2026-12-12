@@ -3,7 +3,7 @@
 
 use super::{NoArgs, parse_args};
 use crate::core::{Done, Mcp, Refusal};
-use crate::scope_file::{EXAMPLE, ScopeState};
+use crate::scope_file::{EXAMPLE, ScopeState, Statement};
 use crate::{guard, untrusted};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -36,6 +36,7 @@ fn scope_summary(mcp: &Mcp) -> Value {
         "exclude": s.exclude,
         "allow_writes": s.allow_writes,
         "allow_private": s.allow_private,
+        "authorised": s.statement.to_json(),
         "changed_on_disk": changed,
     })
 }
@@ -97,6 +98,15 @@ pub(crate) async fn status(mcp: &Mcp, args: &Value) -> Result<Done, Refusal> {
              to load it"
                 .into(),
         );
+    }
+    if let Statement::Stale { .. } = mcp.scope.statement {
+        hints.push(format!(
+            "the scope file's authorised_by was written for another list, so it answers for \
+             none of this one; if the person who wrote it is authorised to test the list as it \
+             is now, they set authorised_list_sha256 = \"{}\" by hand and restart the MCP \
+             server",
+            mcp.scope.list_sha256
+        ));
     }
     if !mcp.audit.healthy() {
         hints.push(
@@ -202,6 +212,8 @@ pub(crate) fn get_scope(mcp: &Mcp, args: &Value) -> Result<Done, Refusal> {
         "requests_per_second_per_host": s.requests_per_second_per_host,
         "max_parallel_per_host": s.max_parallel_per_host,
         "request_headers": s.request_headers.iter().map(|(k, v)| json!([k, v])).collect::<Vec<_>>(),
+        "list_sha256": s.list_sha256,
+        "authorised": s.statement.to_json(),
         "loaded_at": s.loaded_at,
     });
     if s.state != ScopeState::Loaded {

@@ -362,6 +362,174 @@ impl Client {
     }
 }
 
+/// `crossfyre mcp scope status`, with `args` after it.
+fn scope_status(data: &std::path::Path, args: &[&str]) -> (bool, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_crossfyre"))
+        .arg("--data-dir")
+        .arg(data)
+        .args(["mcp", "scope", "status"])
+        .args(args)
+        .output()
+        .expect("crossfyre runs");
+    (
+        out.status.success(),
+        String::from_utf8(out.stdout).unwrap() + &String::from_utf8_lossy(&out.stderr),
+    )
+}
+
+/// The list_sha256 line `scope status` printed.
+fn printed_hash(out: &str) -> String {
+    out.lines()
+        .find_map(|l| l.strip_prefix("list_sha256: "))
+        .unwrap_or_else(|| panic!("no list_sha256 in: {out}"))
+        .to_string()
+}
+
+/// What `get_scope` says, from a server started with `args`.
+fn served_scope(data: &std::path::Path, args: &[&str]) -> Value {
+    let mut child = spawn_with(data, args);
+    let (mut c, _) = Client::attach(&mut child);
+    c.initialize(false);
+    let r = c.call(2, "get_scope", json!({}));
+    drop(c.stdin);
+    wait_exit(&mut child, Duration::from_secs(5));
+    r["structuredContent"].clone()
+}
+
+/// A person reading the hash outside a client gets the one the server checks, from the
+/// default file and from one named with --scope-file.
+#[test]
+fn scope_status_prints_the_hash_the_server_checks() {
+    let data = temp_dir("scopest");
+    let _gone = RemoveOnDrop(data.clone());
+    write_config(&data, closed_port(), closed_port());
+    write_scope(
+        &data,
+        "entries = [\"b.example.test\", \"*.a.example.test\"]\n\
+         exclude = [\"x.a.example.test\"]\nallow_private = true\n",
+    );
+    let (ok, out) = scope_status(&data, &[]);
+    assert!(ok, "{out}");
+    let list = printed_hash(&out);
+    assert!(out.contains("authorised_by: none written"), "{out}");
+    let served = served_scope(&data, &[]);
+    assert_eq!(served["list_sha256"], list.as_str(), "{served}");
+    assert_eq!(served["authorised"]["state"], "none", "{served}");
+
+    // Another file, answered for the list above, then for a list since widened.
+    let other = data.join("other");
+    std::fs::create_dir(&other).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let file = other.join("program.toml");
+    let named = file.to_str().unwrap();
+    let answered = |entries: &str| {
+        let text = format!(
+            "authorised_by = \"Ann Example, 2026-12-12\"\n\
+             authorised_list_sha256 = \"{list}\"\n\
+             entries = [{entries}]\nexclude = [\"x.a.example.test\"]\nallow_private = true\n"
+        );
+        std::fs::write(&file, text).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+    };
+    answered("\"*.a.example.test\", \"b.example.test\"");
+    let (ok, out) = scope_status(&data, &["--scope-file", named]);
+    assert!(ok, "{out}");
+    assert_eq!(printed_hash(&out), list, "{out}");
+    assert!(
+        out.contains("authorised_by: in force (Ann Example, 2026-12-12)"),
+        "{out}"
+    );
+    let served = served_scope(&data, &["--scope-file", named]);
+    assert_eq!(served["list_sha256"], list.as_str(), "{served}");
+    assert_eq!(served["authorised"]["state"], "in_force", "{served}");
+
+    answered("\"*.a.example.test\", \"b.example.test\", \"c.example.test\"");
+    let (ok, out) = scope_status(&data, &["--scope-file", named]);
+    assert!(ok, "{out}");
+    let wider = printed_hash(&out);
+    assert_ne!(wider, list);
+    assert!(out.contains("written for another list"), "{out}");
+    assert!(
+        out.contains(&format!("authorised_list_sha256 = \"{wider}\"")),
+        "{out}"
+    );
+    let served = served_scope(&data, &["--scope-file", named]);
+    assert_eq!(served["list_sha256"], wider.as_str(), "{served}");
+    assert_eq!(served["authorised"]["state"], "stale", "{served}");
+}
+
+/// A client that says it shows forms is not asked when the person's answer is in the
+/// scope file, and the audit keeps whose answer it was and for which list.
+#[test]
+fn the_answer_in_the_scope_file_is_used_and_kept_in_the_audit() {
+    let (port_in, hits_in) = target();
+    let (tm_port, _ops) = toolmark();
+    let data = temp_dir("answered");
+    let _gone = RemoveOnDrop(data.clone());
+    write_config(&data, tm_port, closed_port());
+    let entries = format!("entries = [\"127.0.0.1:{port_in}\"]\n");
+    write_scope(&data, &entries);
+
+    let mut child = spawn(&data);
+    let (mut c, _) = Client::attach(&mut child);
+    c.initialize(true);
+    let r = c.call(2, "get_scope", json!({}));
+    assert_eq!(r["structuredContent"]["authorised"]["state"], "none", "{r}");
+    let list = r["structuredContent"]["list_sha256"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    drop(c.stdin);
+    wait_exit(&mut child, Duration::from_secs(5));
+
+    write_scope(
+        &data,
+        &format!(
+            "{entries}authorised_by = \"Ann Example, 2026-12-12\"\n\
+             authorised_list_sha256 = \"{list}\"\n"
+        ),
+    );
+    let mut child = spawn(&data);
+    let (mut c, _) = Client::attach(&mut child);
+    c.initialize(true);
+    let r = c.call(
+        2,
+        "fingerprint",
+        json!({"url": format!("http://127.0.0.1:{port_in}/")}),
+    );
+    assert_eq!(r["isError"], false, "{r}");
+    assert!(c.seen.lock().unwrap().is_empty(), "nobody was asked");
+    assert!(hits_in.load(Ordering::SeqCst) >= 1);
+    drop(c.stdin);
+    wait_exit(&mut child, Duration::from_secs(5));
+
+    let audit = std::fs::read_to_string(data.join("mcp/audit.jsonl")).unwrap();
+    let lines: Vec<Value> = audit
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .collect();
+    let starts: Vec<&Value> = lines.iter().filter(|v| v["event"] == "start").collect();
+    assert_eq!(starts.len(), 2, "{audit}");
+    assert_eq!(starts[0]["authorised"]["state"], "none", "{audit}");
+    assert_eq!(starts[1]["authorised"]["state"], "in_force", "{audit}");
+    assert_eq!(
+        starts[1]["authorised"]["by"], "Ann Example, 2026-12-12",
+        "{audit}"
+    );
+    assert_eq!(starts[1]["list_sha256"], list.as_str(), "{audit}");
+    let call = lines.iter().rfind(|v| v["event"] == "call").unwrap();
+    assert_eq!(call["tool"], "fingerprint", "{audit}");
+    assert_eq!(call["confirmation"], "authorised_by", "{audit}");
+}
+
 #[test]
 fn a_client_session_over_stdio() {
     let (port_in, hits_in) = target();

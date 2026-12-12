@@ -35,6 +35,12 @@ max_parallel_per_host = 2             # 1..=20, requests open at once to one hos
 # Only when a program asks for one: headers every request to these hosts carries.
 # [request_headers]
 # "X-HackerOne-Research" = "your-username"
+
+# Only for a client that does not show you the authorisation question: your answer, by
+# hand, for this list. `crossfyre mcp scope status` prints the list's list_sha256;
+# editing the entries, exclude, allow_writes or allow_private voids it.
+# authorised_by = "Your Name, 2026-12-12"
+# authorised_list_sha256 = "<list_sha256 from crossfyre mcp scope status>"
 ```
 
 | Key | Meaning |
@@ -45,6 +51,7 @@ max_parallel_per_host = 2             # 1..=20, requests open at once to one hos
 | `allow_private` | Lets a name in `entries` reach a private, loopback or link-local address. An address you list yourself is always allowed. |
 | `max_concurrent_scans`, `max_scan_starts_per_hour` | Caps on `find_subdomains`, `check_takeover`, `scan_ports`, `discover_content`, `test_injection`, `scan_templates`, `workbench_test_injection` and a `fingerprint` of a list (`urls`), counted together. A `fingerprint` of one `url` is not counted. |
 | `request_headers` | Headers every request to the hosts in `entries` carries, from every tool and engine: hand requests, scans, follow-ups, retries and raw template requests alike. Write them only when a program asks for them, such as a research header naming you; with none written, none is sent. A header the call sets itself wins in `send_http_request`. Credentials, cookies, the User-Agent and the transport's own headers cannot be given this way. |
+| `authorised_by`, `authorised_list_sha256` | Your answer to the authorisation question below, written in the file for a client that says it can show the question and then answers it on its own. `authorised_by` is `"<your name>, <YYYY-MM-DD>"`. `authorised_list_sha256` is the `list_sha256` that `crossfyre mcp scope status` prints and `get_scope` shows, a hash of `entries`, `exclude`, `allow_writes` and `allow_private`. While it matches, the server takes the file's answer and asks nobody. Change any of those four and the answer no longer counts until you write the new hash: the server asks as if there were no answer, refuses traffic in a client that cannot ask, and `status` says why. Rates, caps and headers are not in the hash. Only you write these, by hand; never let the agent write them. |
 | `requests_per_second_per_host`, `max_parallel_per_host` | What each host in `entries` is sent, at most. Every engine scan and check (`scan_ports`, `discover_content`, `find_subdomains`, `check_takeover`, `test_injection`, `scan_templates`, `fingerprint`, `verify_finding`) is held to both on every request it sends, retries and follow-ups included, and an engine that cannot say it honours them is not used. `send_http_request` and `workbench_replay` keep to the rate on their own, so a hand request sent while a scan of the same host runs adds to the scan's rate: when a program counts every tool together, set the rate below its limit. |
 
 The server refuses to start if an entry does not parse, a key is unknown, a number is out of range, or, on Linux and macOS, the file or its directory belongs to another user or can be written by its group or by everyone. A missing file, or one with no entries, starts the server with every traffic tool refusing until you write it. Changes take effect when the server restarts; `status` says when the file on disk no longer matches what was loaded.
@@ -127,7 +134,15 @@ Secrets in responses and evidence (bearer tokens, common key formats, and header
 
 The first time a tool would send traffic, the server asks you, through the client, to confirm that you are authorised to test everything in the scope file. It asks once per server process. If you say no, every later traffic call in that process is refused without asking again; restart the server to be asked again. If you dismiss the question, or leave it unanswered for two minutes, only that call is refused, and the next one asks again. A call cancelled while the question is open ends at once.
 
-A write action needs `allow_writes` and a yes each time: every `test_injection`, `scan_templates`, `verify_finding` and `workbench_test_injection` call with `test_writes`, and the first request with a write method to each host and port in `send_http_request` and in `workbench_replay`. A GET, HEAD or OPTIONS request that asks for another method through `X-HTTP-Method-Override`, `X-HTTP-Method` or `X-Method-Override` (with `-` or `_` in the name, since a CGI or FastCGI front end reads both the same), a `_method` query field, or a `_method` form field, JSON member or multipart part in its body counts as a write in `send_http_request`, and so does a proof's request in `verify_finding`, where POST is a write too. A field whose name only ends in `_method`, such as `payment_method`, does not. A redirect whose Location asks for a write that way is not followed without `allow_writes`, and is asked about unless a write to that host and port was already allowed. A client that cannot show a confirmation gets the first-traffic check from the file alone, and is refused write actions.
+Some clients say they can show the question and then answer it without showing it to anybody. A no or a dismissal back in under a second is taken to be the client's, and the refusal says so and gives the two lines to write in the scope file. A write action refused that way says so too.
+
+To answer the question in the file:
+
+1. Run `crossfyre mcp scope status`, with `--scope-file` if the server is started with one. It reads the file the way the server does and prints the list's `list_sha256`, whether an answer is in force, and the lines to add. It sends nothing and writes nothing.
+2. Check the list, and add `authorised_by = "<your name>, <YYYY-MM-DD>"` and `authorised_list_sha256 = "<the hash it printed>"` to the file yourself.
+3. Restart the MCP server. `crossfyre mcp scope status` and `status` then say the answer is in force. How fast an answer came never lets anything through, and a no from the client still holds until the server restarts. With `authorised_by` in force the question is not asked and the audit log records `"confirmation":"authorised_by"`. A call refused because the answer was written for another list records `authorised_by_stale`. `authorised_by` answers only this question: write actions still need a yes each time.
+
+A write action needs `allow_writes` and a yes each time: every `test_injection`, `scan_templates`, `verify_finding` and `workbench_test_injection` call with `test_writes`, and the first request with a write method to each host and port in `send_http_request` and in `workbench_replay`. A GET, HEAD or OPTIONS request that asks for another method through `X-HTTP-Method-Override`, `X-HTTP-Method` or `X-Method-Override` (with `-` or `_` in the name, since a CGI or FastCGI front end reads both the same), a `_method` query field, or a `_method` form field, JSON member or multipart part in its body counts as a write in `send_http_request`, and so does a proof's request in `verify_finding`, where POST is a write too. A field whose name only ends in `_method`, such as `payment_method`, does not. A redirect whose Location asks for a write that way is not followed without `allow_writes`, and is asked about unless a write to that host and port was already allowed. A client that cannot show a confirmation gets the first-traffic check from the file alone, unless the file's `authorised_by` was written for another list, and is refused write actions.
 
 A POST of GraphQL queries is a read in `send_http_request`, since most GraphQL APIs take nothing but POST. It has to go to a path ending in `/graphql`, `/graphql.json` or `/gql`, every segment of it plain characters, with no query string, since express-graphql takes `query` from the query string ahead of the body. It has to be sent with `Content-Type: application/json` (UTF-8 if a charset is given), since a form body can carry a second `query` inside a JSON string. The body has to be one JSON object of `query`, `operationName` and `variables`, or a list of them, with no member given twice and no `extensions`, where a persisted query names a stored document in place of the text. Every `query` is parsed, not matched, and has to hold only query operations and fragments. A mutation or a subscription anywhere, a document that does not parse, and a batch with any write in it are writes, and so is a redirect that takes the POST to a path that is not a GraphQL endpoint. A query whose resolver changes data, against the GraphQL spec, still changes it.
 
@@ -135,7 +150,7 @@ A POST of GraphQL queries is a read in `send_http_request`, since most GraphQL A
 
 ## Audit log
 
-Every tool call, refusals and malformed calls included, writes one line to `audit.jsonl` next to the scope file. A call still open when the server stops gets its line then, with `"decision":"interrupted"`. Each line carries the hash of the scope file the server loaded, so a line can be matched to the permission it was made under. Arguments are masked: URLs lose secret query and fragment values, header values are masked by name, and a request body is reduced to its length and hash. A `workbench_*` call also records the Workbench it went to, as `"workbench":{"pid":4242,"project_uid":"3f9a..."}`.
+Every tool call, refusals and malformed calls included, writes one line to `audit.jsonl` next to the scope file. A call still open when the server stops gets its line then, with `"decision":"interrupted"`. Each line carries the hash of the scope file the server loaded, so a line can be matched to the permission it was made under. The `start` line also keeps the file's `authorised_by`, if it has one, with whether it was in force and the `list_sha256` it was checked against, since the file can be edited later. Arguments are masked: URLs lose secret query and fragment values, header values are masked by name, and a request body is reduced to its length and hash. A `workbench_*` call also records the Workbench it went to, as `"workbench":{"pid":4242,"project_uid":"3f9a..."}`.
 
 ```json
 {"ts":"2026-10-30T09:12:44.512Z","event":"call","session":"m_5c1e0a9b2f","seq":7,"pid":4242,"client":"example-client 1.0","tool":"send_http_request","args":{"method":"GET","url":"https://evil.example/?token=[redacted]"},"scope_sha256":"9f2c...","decision":"refused","reason":"out_of_scope","message":"Out of scope: evil.example:443. Nothing was sent. ...","refused":[{"host":"evil.example","port":443,"at":"tool_boundary"}],"confirmation":null,"scan_id":null,"result":null,"workbench":null,"duration_ms":1}
@@ -248,6 +263,8 @@ When the scope file has entries, `crossfyre mcp` also holds every launch to them
 
 The first launch in a server process asks you to confirm that you are authorised to test everything the key may launch against, with the list shown. A no holds until the server restarts. A client that cannot show a form proceeds on the confirmation you gave when the key was made, and the audit log records `key_attestation`.
 
+When the scope file has entries and its `authorised_by` is in force for them, that answer stands for this question too: every launch is then held to that list here, and to the entries you confirmed for the key by the platform, so nobody is asked, and the audit log records `authorised_by`. A file with no entries holds no launch to anything, so its answer stands for nothing here. A no or a dismissal back in under a second says the client most likely gave it, and how to answer in the scope file instead.
+
 A workspace can hold launches for a person. Then the launch call waits, up to 100 seconds or the approval's 10 minute expiry, whichever is sooner:
 
 - If you have a phone registered in the Crossfyre app, only the phone can approve. The call waits and reports which phone it is waiting on.
@@ -266,7 +283,7 @@ The platform is ours, but most of what it holds was written by someone else. Ids
 
 ### Audit
 
-With a key set up, each line, the one written for a call still open when the server stops included, also carries `backend` (`local`, `cloud` or `both`), `key_prefix`, `workspace_id`, `cloud_call_id` (the platform's record of the request, for matching the two logs) and `approval_id`. `confirmation` can also be `key_attestation`, `approval:phone`, `approval:dashboard` or `approval:agent_client`.
+With a key set up, each line, the one written for a call still open when the server stops included, also carries `backend` (`local`, `cloud` or `both`), `key_prefix`, `workspace_id`, `cloud_call_id` (the platform's record of the request, for matching the two logs) and `approval_id`. `confirmation` can also be `key_attestation`, `authorised_by`, `approval:phone`, `approval:dashboard` or `approval:agent_client`.
 
 ## Known limits
 

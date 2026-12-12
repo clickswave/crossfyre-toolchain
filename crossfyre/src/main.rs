@@ -287,6 +287,20 @@ enum McpCommand {
     /// Connect `crossfyre mcp` to a Crossfyre Cloud workspace with an MCP key
     #[command(subcommand)]
     Cloud(CloudCommand),
+    /// Read the scope file the way `crossfyre mcp` does
+    #[command(subcommand)]
+    Scope(ScopeCommand),
+}
+
+#[derive(Subcommand, Debug)]
+enum ScopeCommand {
+    /// Show the scope file's state, the list_sha256 an authorised_by answer written in
+    /// it names, and whether such an answer is in force. Sends and writes nothing.
+    Status {
+        /// The scope file. Defaults to `<data-dir>/mcp/scope.toml`.
+        #[arg(long, value_name = "PATH")]
+        scope_file: Option<std::path::PathBuf>,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -927,6 +941,20 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         } => {
             mcp_cloud(&base, cloud).await;
         }
+        Commands::Mcp {
+            command: Some(McpCommand::Scope(ScopeCommand::Status { scope_file })),
+            ..
+        } => match cfx_mcp::scope_status(scope_file.as_deref(), &base.join("mcp")) {
+            Ok(lines) => {
+                for l in lines {
+                    println!("{l}");
+                }
+            }
+            Err(e) => {
+                eprintln!("crossfyre mcp scope: {e}");
+                std::process::exit(1);
+            }
+        },
         Commands::Mcp {
             command: None,
             scope_file,

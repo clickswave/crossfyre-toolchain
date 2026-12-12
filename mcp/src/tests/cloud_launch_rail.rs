@@ -649,3 +649,95 @@ async fn the_platform_checks_the_launch_before_it_makes_anything() {
     assert_eq!(world.lock().unwrap().scans.len(), 5);
     assert_eq!(starts(&cloud).len(), 11);
 }
+
+/// The scope file's lines answering its own authorisation question, for `entries`.
+fn answered_for(entries: &[&str]) -> String {
+    let list: Vec<String> = entries.iter().map(|e| e.to_string()).collect();
+    format!(
+        "authorised_by = \"Ann Example, 2026-12-12\"\nauthorised_list_sha256 = \"{}\"",
+        crate::scope_file::list_sha256(&list, &[], false, false)
+    )
+}
+
+/// A client that says it shows forms and declines on its own: the scope file's answer
+/// stands in for the launch question when the file holds every launch to its list,
+/// and only then.
+#[tokio::test]
+async fn the_scope_files_answer_stands_for_the_launch_question_only_with_entries() {
+    let crawl = json!({"url": "https://app.example.com/"});
+    let entries = ["app.example.com"];
+    let (t, cloud, _) =
+        fake_cloud::server_with(&entries, &answered_for(&entries), World::new("launch")).await;
+    let peer = FakePeer::new(Elicit::Decline);
+    ok(&t.call(&peer, "start_crawl", crawl.clone()).await);
+    ok(&t.call(&peer, "start_crawl", crawl.clone()).await);
+    assert_eq!(peer.asked(), 0);
+    assert_eq!(starts(&cloud).len(), 2);
+    assert_eq!(
+        t.audit_lines().pop().unwrap()["confirmation"],
+        "authorised_by"
+    );
+
+    // Written for another list: no answer, and the client's no stands.
+    let (t, cloud, _) = fake_cloud::server_with(
+        &entries,
+        &answered_for(&["other.example.com"]),
+        World::new("launch"),
+    )
+    .await;
+    let peer = FakePeer::new(Elicit::Decline);
+    assert_eq!(
+        reason(&t.call(&peer, "start_crawl", crawl.clone()).await),
+        "declined"
+    );
+    assert_eq!(peer.asked(), 1);
+    assert!(starts(&cloud).is_empty());
+
+    // An answer for an empty list holds no launch to anything, so it answers nothing.
+    let (t, cloud, _) =
+        fake_cloud::server_with(&[], &answered_for(&[]), World::new("launch")).await;
+    let peer = FakePeer::new(Elicit::Decline);
+    assert_eq!(
+        reason(&t.call(&peer, "start_crawl", crawl).await),
+        "declined"
+    );
+    assert_eq!(peer.asked(), 1);
+    assert!(starts(&cloud).is_empty());
+}
+
+/// A launch question declined sooner than a person could read it says the client
+/// declined it, and how a person answers instead; a slower no is the person's.
+#[tokio::test]
+async fn a_launch_declined_sooner_than_a_person_says_the_client_gave_it() {
+    let crawl = json!({"url": "https://app.example.com/"});
+    let (t, cloud, _) = fake_cloud::server(&[], World::new("launch")).await;
+    let peer = FakePeer::new(Elicit::Decline);
+    for _ in 0..2 {
+        let r = t.call(&peer, "start_crawl", crawl.clone()).await;
+        assert_eq!(reason(&r), "declined");
+        assert!(r.text.contains("sooner than a person"), "{}", r.text);
+        assert!(r.text.contains("crossfyre mcp scope status"), "{}", r.text);
+        assert!(!r.text.contains("The person did not"), "{}", r.text);
+    }
+    assert_eq!(peer.asked(), 1, "a no from the client is still remembered");
+
+    let (t, _, _) = fake_cloud::server(&[], World::new("launch")).await;
+    let r = t
+        .call(
+            &FakePeer::new(Elicit::Dismiss),
+            "start_crawl",
+            crawl.clone(),
+        )
+        .await;
+    assert_eq!(reason(&r), "not_confirmed");
+    assert!(r.text.contains("sooner than a person"), "{}", r.text);
+
+    let (t, _, _) = fake_cloud::server(&[], World::new("launch")).await;
+    let mut peer = FakePeer::new(Elicit::Decline);
+    peer.answer_after = std::time::Duration::from_millis(1100);
+    let r = t.call(&peer, "start_crawl", crawl).await;
+    assert_eq!(reason(&r), "declined");
+    assert!(r.text.contains("The person did not"), "{}", r.text);
+    assert!(!r.text.contains("sooner than a person"), "{}", r.text);
+    assert!(starts(&cloud).is_empty());
+}

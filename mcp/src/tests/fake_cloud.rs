@@ -1572,13 +1572,22 @@ pub(crate) async fn server(
     entries: &[&str],
     world: World,
 ) -> (TestMcp, FakeCloud, Arc<Mutex<World>>) {
+    server_with(entries, "", world).await
+}
+
+/// As [`server`], with `extra` lines in the scope file.
+pub(crate) async fn server_with(
+    entries: &[&str],
+    extra: &str,
+    world: World,
+) -> (TestMcp, FakeCloud, Arc<Mutex<World>>) {
     let world = Arc::new(Mutex::new(world));
     let cloud = FakeCloud::start(platform(Arc::clone(&world))).await;
     world.lock().unwrap().origin = cloud.url();
     let list: Vec<String> = entries.iter().map(|e| e.to_string()).collect();
     // A plessor whose kept scans a test seeds, as the local side of a merged list.
     let plessor = super::support::stub_engine(super::support::StubOpts::default()).await;
-    let mut t = super::support::scope(&list, "")
+    let mut t = super::support::scope(&list, extra)
         .plessor(plessor.port)
         .build();
     t.kept = Some(Arc::clone(&plessor.kept));

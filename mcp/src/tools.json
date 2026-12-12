@@ -29,7 +29,7 @@
   {
     "name": "get_scope",
     "title": "Read the scope",
-    "description": "Show the scope file this server loaded at start: the destinations traffic may go to, whether write methods and private addresses are allowed, and the scan limits. Only a person can change the file, and the server reads it only when it starts; no tool can widen it. When there is no scope yet, how_to explains what the person should write. Sends no traffic.",
+    "description": "Show the scope file this server loaded at start: the destinations traffic may go to, whether write methods and private addresses are allowed, and the scan limits. Only a person can change the file, and the server reads it only when it starts; no tool can widen it. When there is no scope yet, how_to explains what the person should write. authorised says whether the person's answer to the authorisation question is written in the file for this list, and list_sha256 is the hash that answer names; only the person writes it, by hand. Sends no traffic.",
     "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false},
     "outputSchema": {
       "type": "object",
@@ -43,10 +43,19 @@
         "max_concurrent_scans": {"type": "integer"},
         "max_scan_starts_per_hour": {"type": "integer"},
         "requests_per_second_per_host": {"type": "integer"},
+        "list_sha256": {"type": "string"},
+        "authorised": {
+          "type": "object",
+          "properties": {
+            "state": {"type": "string", "enum": ["none", "in_force", "stale"]},
+            "by": {"type": "string"}
+          },
+          "required": ["state"]
+        },
         "loaded_at": {"type": "string"},
         "how_to": {"type": "string"}
       },
-      "required": ["state", "path", "sha256", "entries", "allow_writes", "allow_private", "max_concurrent_scans", "max_scan_starts_per_hour", "requests_per_second_per_host", "loaded_at"]
+      "required": ["state", "path", "sha256", "entries", "allow_writes", "allow_private", "max_concurrent_scans", "max_scan_starts_per_hour", "requests_per_second_per_host", "list_sha256", "authorised", "loaded_at"]
     },
     "annotations": {"title": "Read the scope", "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}
   },
