@@ -1340,17 +1340,22 @@ pub(crate) fn refusal_result(r: &Refusal, redact_on: bool) -> ToolResult {
             o.insert(k.clone(), v.clone());
         }
     }
-    // The sentence is read too, as `message`: it can quote what a Workbench or an engine
-    // said.
+    // The sentence can quote what a Workbench, an engine or the Cloud said, so it is
+    // masked as the audit line's is, and read for the note as `message`.
+    let message = if redact_on {
+        redact::redact_text(&r.message)
+    } else {
+        r.message.clone()
+    };
     let mut shown = j.clone();
-    shown["message"] = json!(r.message);
+    shown["message"] = json!(message);
     if let (Some(n), Some(o)) = (redact::note(&shown, redact_on), j.as_object_mut()) {
         o.insert("redacted".into(), n);
     }
     let text = if j.get("target_data").is_some() {
-        format!("{}\n{}\n{}", r.message, untrusted::UNTRUSTED_SENTENCE, j)
+        format!("{message}\n{}\n{j}", untrusted::UNTRUSTED_SENTENCE)
     } else {
-        format!("{}\n{}", r.message, j)
+        format!("{message}\n{j}")
     };
     ToolResult {
         structured: None,
