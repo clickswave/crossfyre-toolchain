@@ -249,14 +249,18 @@ impl OastClient {
         let k = b64d(blob["k"].as_str()?)?;
         let n = b64d(blob["n"].as_str()?)?;
         let c = b64d(blob["c"].as_str()?)?;
+        // from_slice panics on a wrong length, and the server decides both lengths. The
+        // nonce is checked first, so a malformed seal costs no private-key operation.
+        if n.len() != 12 {
+            return None;
+        }
         // Blinded with the system RNG, so the time the private-key operation takes does
         // not follow the ciphertext.
         let aes_key = self
             .priv_key
             .oaep_decrypt_with_rng::<Sha256, _>(&mut getrandom::SysRng, &k)
             .ok()?;
-        // from_slice panics on a wrong length, and the server decides these lengths.
-        if aes_key.len() != 32 || n.len() != 12 {
+        if aes_key.len() != 32 {
             return None;
         }
         let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&aes_key));
