@@ -858,8 +858,20 @@ mod tests {
             (inside.answer, inside.a.len(), inside.withheld),
             (Answer::Resolves, 0, 1)
         );
-        let line = serde_json::to_value(&got[0]).unwrap();
-        assert!(line["dns"]["answer"].is_string(), "{line}");
+        // As the line the daemon sends and keeps says it.
+        let shop = got
+            .iter()
+            .find(|e| e.subdomain.as_deref() == Some("shop.corp.test"))
+            .unwrap();
+        let line = serde_json::to_value(shop).unwrap();
+        assert_eq!(line["dns"]["answer"], "dangling", "{line}");
+        assert_eq!(
+            line["dns"]["cname"],
+            serde_json::json!(["gone.herokuapp.test"]),
+            "{line}"
+        );
+        assert_eq!(line["severity"], "low", "{line}");
+        assert!(line["dns"].get("withheld").is_none(), "{line}");
     }
 
     /// A store whose names are all words to try.
