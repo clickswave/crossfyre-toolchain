@@ -188,7 +188,7 @@ pub(crate) async fn status(mcp: &Mcp, args: &Value) -> Result<Done, Refusal> {
     Ok(Done { value, summary })
 }
 
-pub(crate) fn get_scope(mcp: &Mcp, args: &Value) -> Result<Done, Refusal> {
+pub(crate) async fn get_scope(mcp: &Mcp, args: &Value) -> Result<Done, Refusal> {
     let _: NoArgs = parse_args(args)?;
     let s = &mcp.scope;
     let mut value = json!({
@@ -209,12 +209,15 @@ pub(crate) fn get_scope(mcp: &Mcp, args: &Value) -> Result<Done, Refusal> {
         "loaded_at": s.loaded_at,
     });
     if mcp.budget.is_set() {
+        let scans = mcp.scan_requests().await;
         value["requests_counted"] = match mcp.budget.counted(&s.scope, crate::jobs::now_ms()) {
             Ok((total, last_hour)) => json!({
-                "total": total,
-                "last_hour": last_hour,
+                "total": total + scans.0,
+                "last_hour": last_hour + scans.1,
+                "by_this_server": total,
+                "by_scans": scans.0,
                 "file": mcp.budget.path().display().to_string(),
-                "counts": "requests this server sends or paces itself; not yet the requests an engine sends inside a scan",
+                "counts": "requests this server sends or paces itself, and those an engine kept on the row of a scan inside the scope",
             }),
             Err(_) => Value::Null,
         };

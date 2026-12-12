@@ -124,6 +124,10 @@ pub(crate) struct JobMeta {
     /// counts toward `max_scan_starts_per_hour`.
     #[serde(skip)]
     pub scan_start: bool,
+    /// The requests its engine's cap let through, as the engine kept them on its row,
+    /// which count against the scope file's request budget. 0 when none were kept.
+    #[serde(skip)]
+    pub requests: u64,
 }
 
 pub(crate) struct NewJob<'a> {
@@ -167,6 +171,7 @@ impl JobMeta {
             test_writes: n.test_writes,
             source: None,
             scan_start: true,
+            requests: 0,
         }
     }
 

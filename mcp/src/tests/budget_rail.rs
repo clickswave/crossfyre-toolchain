@@ -153,6 +153,38 @@ async fn a_request_nobody_confirmed_is_not_counted() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_a_scan_in_scope_sent_counts_and_one_out_of_scope_does_not() {
+    let target = listener(Reply::ok("x")).await;
+    let toolmark = stub_engine(StubOpts::default()).await;
+    {
+        let mut kept = toolmark.kept.lock().unwrap();
+        for (port, requests) in [(target.port, 5), (1, 100)] {
+            kept.scan(
+                &format!("http://127.0.0.1:{port}/"),
+                "completed",
+                json!({}),
+                &now_utc(),
+            );
+            kept.scans.last_mut().unwrap()["progress"] = json!({"requests": requests});
+        }
+    }
+    let t = scope(
+        &[format!("127.0.0.1:{}", target.port)],
+        &format!("{FAST}max_requests_total = 6\n"),
+    )
+    .toolmark(toolmark.port)
+    .build();
+    let peer = FakePeer::new(Elicit::None);
+    ok(&get(&t, &peer, target.port).await);
+    let r = get(&t, &peer, target.port).await;
+    assert_eq!(reason(&r), "budget_spent", "{}", r.text);
+    assert_eq!(target.conns(), 1, "a request went past what the scan spent");
+    let s = t.call(&peer, "get_scope", json!({})).await;
+    assert_eq!(ok(&s)["requests_counted"]["by_scans"], 5, "{}", s.text);
+    assert_eq!(ok(&s)["requests_counted"]["total"], 6, "{}", s.text);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn without_a_budget_nothing_is_counted_or_kept() {
     let target = listener(Reply::ok("x")).await;
     let t = scope(&[format!("127.0.0.1:{}", target.port)], FAST).build();

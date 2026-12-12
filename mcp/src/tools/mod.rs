@@ -146,7 +146,7 @@ pub(crate) async fn dispatch(
     }
     let r = match tool {
         "status" => info::status(mcp, args).await,
-        "get_scope" => info::get_scope(mcp, args),
+        "get_scope" => info::get_scope(mcp, args).await,
         "check_scope" => info::check_scope(mcp, args),
         "fingerprint" => fingerprint::run(mcp, args, peer, ct, note).await,
         "find_subdomains" => subdomains::run(mcp, args, peer, ct, note).await,

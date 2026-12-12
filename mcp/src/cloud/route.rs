@@ -61,7 +61,7 @@ async fn get_scope(
     peer: &dyn ClientPeer,
     note: &mut CallNote,
 ) -> Result<Done, Refusal> {
-    let Done { mut value, summary } = info::get_scope(mcp, args)?;
+    let Done { mut value, summary } = info::get_scope(mcp, args).await?;
     let mut c = match cloud
         .request::<wire::ScopeList>(
             mcp,

@@ -3,10 +3,11 @@
 //!
 //! What is counted is what this server sends or paces itself: each `send_http_request`
 //! and each redirect hop it follows, and each check paced per request (a single
-//! `fingerprint`, `verify_finding`, `workbench_replay`). The requests an engine sends
-//! inside a scan are not counted, as no engine reports them yet. Once either budget is
-//! spent every traffic tool refuses, scans included, so nothing new starts; a scan
-//! already running runs on.
+//! `fingerprint`, `verify_finding`, `workbench_replay`). To that are added the requests
+//! an engine kept on the row of a scan inside the scope, as its cap counted them (see
+//! `transport::limit`), given to each call here as `scans`: ever, and those of scans
+//! that changed in the last hour. Once either budget is spent every traffic tool
+//! refuses, scans included, so nothing new starts; a scan already running runs on.
 //!
 //! The count is kept in `requests.jsonl` beside the scope file, one line a request, so a
 //! restart does not give the budget back. A line counts while the loaded scope admits
@@ -73,7 +74,7 @@ impl Budget {
         &self.path
     }
 
-    /// The requests counted ever and in the last hour, when a budget is set.
+    /// The requests this server counted itself, ever and in the last hour.
     pub(crate) fn counted(&self, scope: &Scope, now_ms: i64) -> Result<(u64, u64), Spent> {
         let mut l = self.lock()?;
         self.read_new(&mut l, scope, now_ms)?;
@@ -82,20 +83,11 @@ impl Budget {
 
     /// Whether `n` more requests fit, without counting them. With `n` 0 it asks whether
     /// the budget has anything left at all, as a scan start does.
-    pub(crate) fn check(&self, scope: &Scope, n: u64, now_ms: i64) -> Result<(), Spent> {
-        if !self.is_set() {
-            return Ok(());
-        }
-        let mut l = self.lock()?;
-        self.read_new(&mut l, scope, now_ms)?;
-        self.fits(&l, n, now_ms)
-    }
-
-    /// Count a request to each of `dests`, or refuse them all when they do not fit.
-    pub(crate) fn take(
+    pub(crate) fn check(
         &self,
         scope: &Scope,
-        dests: &[(&str, u16)],
+        n: u64,
+        scans: (u64, u64),
         now_ms: i64,
     ) -> Result<(), Spent> {
         if !self.is_set() {
@@ -103,7 +95,23 @@ impl Budget {
         }
         let mut l = self.lock()?;
         self.read_new(&mut l, scope, now_ms)?;
-        self.fits(&l, dests.len() as u64, now_ms)?;
+        self.fits(&l, n, scans, now_ms)
+    }
+
+    /// Count a request to each of `dests`, or refuse them all when they do not fit.
+    pub(crate) fn take(
+        &self,
+        scope: &Scope,
+        dests: &[(&str, u16)],
+        scans: (u64, u64),
+        now_ms: i64,
+    ) -> Result<(), Spent> {
+        if !self.is_set() {
+            return Ok(());
+        }
+        let mut l = self.lock()?;
+        self.read_new(&mut l, scope, now_ms)?;
+        self.fits(&l, dests.len() as u64, scans, now_ms)?;
         let mut lines = String::new();
         for (host, port) in dests {
             lines.push_str(&json!({"at_ms": now_ms, "host": host, "port": port}).to_string());
@@ -122,18 +130,18 @@ impl Budget {
             .map_err(|_| Spent::Unavailable("the count is not readable".into()))
     }
 
-    fn fits(&self, l: &Ledger, n: u64, now_ms: i64) -> Result<(), Spent> {
+    fn fits(&self, l: &Ledger, n: u64, scans: (u64, u64), now_ms: i64) -> Result<(), Spent> {
         let need = n.max(1);
         if let Some(max) = self.total
-            && l.total + need > u64::from(max)
+            && l.total + scans.0 + need > u64::from(max)
         {
             return Err(Spent::Total {
                 max,
-                counted: l.total,
+                counted: l.total + scans.0,
             });
         }
         if let Some(max) = self.per_hour {
-            let counted = l.recent.len() as u64;
+            let counted = l.recent.len() as u64 + scans.1;
             if counted + need > u64::from(max) {
                 // The line whose leaving the hour makes room for these.
                 let over = (counted + need - u64::from(max)) as usize;
@@ -214,6 +222,8 @@ mod unit {
     use super::*;
     use crate::tests::support::TempDir;
 
+    const NONE: (u64, u64) = (0, 0);
+
     fn scope(entries: &[&str]) -> Scope {
         let e: Vec<String> = entries.iter().map(|s| s.to_string()).collect();
         cfx_scope::parse(&e).0
@@ -225,21 +235,21 @@ mod unit {
         let s = scope(&["a.test"]);
         let b = Budget::new(d.path(), Some(3), None);
         for _ in 0..3 {
-            b.take(&s, &[("a.test", 443)], 1_000).unwrap();
+            b.take(&s, &[("a.test", 443)], NONE, 1_000).unwrap();
         }
         assert_eq!(
-            b.take(&s, &[("a.test", 443)], 1_000),
+            b.take(&s, &[("a.test", 443)], NONE, 1_000),
             Err(Spent::Total { max: 3, counted: 3 })
         );
-        assert!(b.check(&s, 0, 1_000).is_err());
+        assert!(b.check(&s, 0, NONE, 1_000).is_err());
         // A new server reads the same count from the file.
         let again = Budget::new(d.path(), Some(3), None);
-        assert!(again.check(&s, 0, 9_000_000).is_err());
+        assert!(again.check(&s, 0, NONE, 9_000_000).is_err());
         assert_eq!(again.counted(&s, 9_000_000).unwrap(), (3, 0));
         // A larger budget lets the rest through.
         let more = Budget::new(d.path(), Some(4), None);
-        more.take(&s, &[("a.test", 443)], 1_000).unwrap();
-        assert!(more.check(&s, 0, 1_000).is_err());
+        more.take(&s, &[("a.test", 443)], NONE, 1_000).unwrap();
+        assert!(more.check(&s, 0, NONE, 1_000).is_err());
     }
 
     #[test]
@@ -247,10 +257,10 @@ mod unit {
         let d = TempDir::new();
         let s = scope(&["a.test", "b.test"]);
         let b = Budget::new(d.path(), Some(3), None);
-        b.take(&s, &[("a.test", 443), ("b.test", 443)], 1_000)
+        b.take(&s, &[("a.test", 443), ("b.test", 443)], NONE, 1_000)
             .unwrap();
         assert!(
-            b.take(&s, &[("a.test", 443), ("b.test", 443)], 1_000)
+            b.take(&s, &[("a.test", 443), ("b.test", 443)], NONE, 1_000)
                 .is_err()
         );
         assert_eq!(b.counted(&s, 1_000).unwrap().0, 2);
@@ -261,9 +271,9 @@ mod unit {
         let d = TempDir::new();
         let s = scope(&["a.test"]);
         let b = Budget::new(d.path(), None, Some(2));
-        b.take(&s, &[("a.test", 80)], 10_000).unwrap();
-        b.take(&s, &[("a.test", 80)], 70_000).unwrap();
-        match b.take(&s, &[("a.test", 80)], 100_000) {
+        b.take(&s, &[("a.test", 80)], NONE, 10_000).unwrap();
+        b.take(&s, &[("a.test", 80)], NONE, 70_000).unwrap();
+        match b.take(&s, &[("a.test", 80)], NONE, 100_000) {
             Err(Spent::Hour {
                 max: 2,
                 counted: 2,
@@ -272,8 +282,9 @@ mod unit {
             other => panic!("{other:?}"),
         }
         // Once the first is an hour old there is room for one more.
-        b.take(&s, &[("a.test", 80)], 10_000 + HOUR_MS).unwrap();
-        assert!(b.check(&s, 0, 10_000 + HOUR_MS).is_err());
+        b.take(&s, &[("a.test", 80)], NONE, 10_000 + HOUR_MS)
+            .unwrap();
+        assert!(b.check(&s, 0, NONE, 10_000 + HOUR_MS).is_err());
         assert_eq!(b.counted(&s, 10_000 + HOUR_MS).unwrap(), (3, 2));
     }
 
@@ -282,13 +293,34 @@ mod unit {
         let d = TempDir::new();
         let earlier = Budget::new(d.path(), Some(100), None);
         earlier
-            .take(&scope(&["old.test"]), &[("old.test", 443)], 1_000)
+            .take(&scope(&["old.test"]), &[("old.test", 443)], NONE, 1_000)
             .unwrap();
         let b = Budget::new(d.path(), Some(1), None);
         let s = scope(&["*.new.test"]);
-        b.take(&s, &[("api.new.test", 443)], 1_000).unwrap();
-        assert!(b.check(&s, 0, 1_000).is_err());
+        b.take(&s, &[("api.new.test", 443)], NONE, 1_000).unwrap();
+        assert!(b.check(&s, 0, NONE, 1_000).is_err());
         assert_eq!(b.counted(&s, 1_000).unwrap(), (1, 1));
+    }
+
+    #[test]
+    fn what_scans_sent_counts_with_what_was_sent_by_hand() {
+        let d = TempDir::new();
+        let s = scope(&["a.test"]);
+        let b = Budget::new(d.path(), Some(10), Some(4));
+        b.take(&s, &[("a.test", 443)], (8, 0), 1_000).unwrap();
+        assert_eq!(
+            b.check(&s, 0, (9, 0), 1_000),
+            Err(Spent::Total {
+                max: 10,
+                counted: 10
+            })
+        );
+        // A scan that changed in the last hour fills the hour too.
+        assert!(matches!(
+            b.check(&s, 0, (0, 3), 1_000),
+            Err(Spent::Hour { counted: 4, .. })
+        ));
+        assert!(b.check(&s, 0, (0, 2), 1_000).is_ok());
     }
 
     #[test]
@@ -297,9 +329,9 @@ mod unit {
         let s = scope(&["a.test"]);
         let b = Budget::new(d.path(), None, None);
         for _ in 0..50 {
-            b.take(&s, &[("a.test", 443)], 1_000).unwrap();
+            b.take(&s, &[("a.test", 443)], NONE, 1_000).unwrap();
         }
-        assert!(b.check(&s, 0, 1_000).is_ok());
+        assert!(b.check(&s, 0, NONE, 1_000).is_ok());
         assert!(!b.path().exists());
     }
 

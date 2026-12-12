@@ -221,6 +221,7 @@ fn meta_of(mcp: &Mcp, engine: &str, row: &Value) -> JobMeta {
         test_writes: said["test_writes"].as_bool().unwrap_or(false),
         source: said.get("source").filter(|s| !s.is_null()).cloned(),
         scan_start: said["scan_start"].as_bool().unwrap_or(false),
+        requests: progress["requests"].as_u64().unwrap_or(0),
         id,
     }
 }

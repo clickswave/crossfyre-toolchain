@@ -295,6 +295,8 @@ pub(crate) struct Pending {
     cleared: Vec<Cleared>,
     /// The requests counted against the budget once the person has confirmed.
     charge: Vec<(String, u16)>,
+    /// What in-scope scans sent, as their engines kept it, when the checks ran.
+    scanned: (u64, u64),
 }
 
 impl Pending {
@@ -986,8 +988,14 @@ impl Mcp {
         } else {
             Vec::new()
         };
+        let scanned = self.scan_requests().await;
         self.budget
-            .check(&self.scope.scope, charge.len() as u64, jobs::now_ms())
+            .check(
+                &self.scope.scope,
+                charge.len() as u64,
+                scanned,
+                jobs::now_ms(),
+            )
             .map_err(|s| self.budget_refusal(s))?;
         if req.scan_start {
             self.check_scan_caps().await?;
@@ -1002,7 +1010,14 @@ impl Mcp {
         if !self.audit.healthy() {
             return Err(audit_down());
         }
-        Ok((Pending { cleared, charge }, left_out))
+        Ok((
+            Pending {
+                cleared,
+                charge,
+                scanned,
+            },
+            left_out,
+        ))
     }
 
     /// The addresses each of `dests` may be dialled at, in their order, looked up
@@ -1080,7 +1095,7 @@ impl Mcp {
                 .map(|(h, p)| (h.as_str(), *p))
                 .collect();
             self.budget
-                .take(&self.scope.scope, &charge, jobs::now_ms())
+                .take(&self.scope.scope, &charge, pending.scanned, jobs::now_ms())
                 .map_err(|s| self.budget_refusal(s))?;
         }
         Ok(Clearance {
@@ -1125,8 +1140,9 @@ impl Mcp {
         )
         .await
         .map_err(|e| self.address_refusal(&dest, e, "redirect_hop"))?;
+        let scanned = self.scan_requests().await;
         self.budget
-            .check(&self.scope.scope, 1, jobs::now_ms())
+            .check(&self.scope.scope, 1, scanned, jobs::now_ms())
             .map_err(|s| self.budget_refusal(s).with_refused(refused()))?;
         if let Err(retry) = self.pacer.wait(&dest.key()).await {
             return Err(rate_limited_host(&dest, retry));
@@ -1144,6 +1160,7 @@ impl Mcp {
             .take(
                 &self.scope.scope,
                 &[(&dest.host, dest.port)],
+                scanned,
                 jobs::now_ms(),
             )
             .map_err(|s| self.budget_refusal(s).with_refused(refused()))?;
@@ -1153,6 +1170,23 @@ impl Mcp {
         })
     }
 
+    /// The requests the engines kept on the rows of scans inside the scope, as the scan
+    /// caps count those scans: ever, and of the scans that changed in the last hour.
+    /// Nothing is asked of the engines when the scope file sets no budget.
+    pub(crate) async fn scan_requests(&self) -> (u64, u64) {
+        if !self.budget.is_set() {
+            return (0, 0);
+        }
+        let since = jobs::now_ms() - 3_600_000;
+        crate::kept::scans(self)
+            .await
+            .iter()
+            .fold((0, 0), |(ever, hour), s| {
+                let recent = if s.updated_ms > since { s.requests } else { 0 };
+                (ever + s.requests, hour + recent)
+            })
+    }
+
     /// Why the scope file's request budget lets nothing more go.
     pub(crate) fn budget_refusal(&self, spent: Spent) -> Refusal {
         match spent {
@@ -1160,7 +1194,8 @@ impl Mcp {
                 Reason::BudgetSpent,
                 format!(
                     "The request budget is spent: {counted} requests to the scope file's hosts \
-                     are counted in {} and the scope file allows max_requests_total = {max}. \
+                     are counted, in {} and on the scans the engines kept, and the scope file \
+                     allows max_requests_total = {max}. \
                      Nothing was sent. Only the person who wrote the scope file can raise it, \
                      and the server reads it only when it starts.",
                     self.budget.path().display()
