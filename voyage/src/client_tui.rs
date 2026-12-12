@@ -2,19 +2,60 @@
 //!
 //! The screen, the keys and the logs come from `cfx_tui`. What stays here is
 //! the part that is about subdomain enumeration: counting results and listing
-//! what turned up, alongside the source that found it.
+//! what turned up, alongside the source that found it and, when the scan asked for
+//! them, its records.
 
+use crate::records::{Answer, Records};
 use crate::scanner::StreamEvent;
-use cfx_tui::{Cell, Column, Dashboard, Level, Logs, Progress, Stat, View};
+use cfx_tui::{Cell, Column, Dashboard, Level, Logs, Progress, Stat, Tone, View};
 use tokio::sync::mpsc;
 
 const FOUND: char = 'f';
 const VIEWS: &[View] = &[View::new(FOUND, "Found")];
 const COLUMNS: &[Column] = &[Column::new("Source", 14), Column::rest("Subdomain")];
+/// Once a name comes with its records, what the resolvers said goes beside it.
+const WITH_RECORDS: &[Column] = &[
+    Column::new("Source", 14),
+    Column::rest("Subdomain"),
+    Column::new("Answer", 11),
+    Column::rest("Records"),
+];
 
 struct Subdomain {
     name: String,
     source: String,
+    dns: Option<Records>,
+}
+
+/// What the resolvers said of a name, in the word its JSON uses.
+fn answer(dns: &Records) -> Cell {
+    let (word, tone) = match dns.answer {
+        Answer::Resolves => ("resolves", Tone::Good),
+        Answer::Dangling => ("dangling", Tone::Warn),
+        Answer::Nxdomain => ("nxdomain", Tone::Muted),
+        Answer::NoAddress => ("no_address", Tone::Muted),
+        Answer::Servfail => ("servfail", Tone::Muted),
+        Answer::Unanswered => ("unanswered", Tone::Muted),
+    };
+    Cell::toned(word, tone)
+}
+
+/// A name's records on one line: its CNAME chain in order, its addresses, and how many
+/// addresses were withheld.
+fn records_line(dns: &Records) -> String {
+    let mut parts = Vec::new();
+    if !dns.cname.is_empty() {
+        parts.push(format!("cname {}", dns.cname.join(" > ")));
+    }
+    for (kind, addresses) in [("a", &dns.a), ("aaaa", &dns.aaaa)] {
+        if !addresses.is_empty() {
+            parts.push(format!("{kind} {}", addresses.join(", ")));
+        }
+    }
+    if dns.withheld > 0 {
+        parts.push(format!("{} withheld", dns.withheld));
+    }
+    parts.join("; ")
 }
 
 struct Voyage {
@@ -24,6 +65,8 @@ struct Voyage {
     found: usize,
     not_found: usize,
     subdomains: Vec<Subdomain>,
+    /// A name has come with its records.
+    records: bool,
     logs: Logs,
     done: bool,
     #[cfg(feature = "tuning")]
@@ -39,6 +82,7 @@ impl Voyage {
             found: 0,
             not_found: 0,
             subdomains: Vec::new(),
+            records: false,
             logs: Logs::new(),
             done: false,
             #[cfg(feature = "tuning")]
@@ -54,9 +98,11 @@ impl Voyage {
                     "found" => {
                         self.found += 1;
                         if let Some(name) = event.subdomain {
+                            self.records |= event.dns.is_some();
                             self.subdomains.push(Subdomain {
                                 name,
                                 source: event.source.unwrap_or_default(),
+                                dns: event.dns,
                             });
                         }
                     }
@@ -139,7 +185,7 @@ impl Dashboard for Voyage {
     }
 
     fn columns(&self, _view: char) -> &'static [Column] {
-        COLUMNS
+        if self.records { WITH_RECORDS } else { COLUMNS }
     }
 
     fn len(&self, _view: char) -> usize {
@@ -148,7 +194,14 @@ impl Dashboard for Voyage {
 
     fn row(&self, _view: char, index: usize) -> Vec<Cell> {
         let found = &self.subdomains[index];
-        vec![Cell::muted(&found.source), Cell::plain(&found.name)]
+        let mut cells = vec![Cell::muted(&found.source), Cell::plain(&found.name)];
+        if self.records {
+            match &found.dns {
+                Some(dns) => cells.extend([answer(dns), Cell::plain(records_line(dns))]),
+                None => cells.extend([Cell::muted(""), Cell::muted("")]),
+            }
+        }
+        cells
     }
 
     fn logs(&mut self) -> &mut Logs {
@@ -185,4 +238,96 @@ pub async fn run(
     })
     .await?
     .map_err(|e| -> Box<dyn std::error::Error> { format!("{e}").into() })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn found(name: &str, dns: Option<Records>) -> StreamEvent {
+        StreamEvent {
+            kind: "result".to_string(),
+            subdomain: Some(name.to_string()),
+            status: Some("found".to_string()),
+            source: Some("crtsh".to_string()),
+            dns,
+            ..Default::default()
+        }
+    }
+
+    fn records(
+        answer: Answer,
+        cname: &[&str],
+        a: &[&str],
+        aaaa: &[&str],
+        withheld: usize,
+    ) -> Records {
+        let owned = |v: &[&str]| v.iter().map(|s| s.to_string()).collect();
+        Records {
+            answer,
+            cname: owned(cname),
+            a: owned(a),
+            aaaa: owned(aaaa),
+            withheld,
+        }
+    }
+
+    fn titles(app: &Voyage) -> Vec<&'static str> {
+        app.columns(FOUND).iter().map(|c| c.title).collect()
+    }
+
+    fn texts(app: &Voyage, index: usize) -> Vec<String> {
+        app.row(FOUND, index).into_iter().map(|c| c.text).collect()
+    }
+
+    /// A name that comes with its records shows the answer and the records beside it,
+    /// and the columns stay as they were until one does.
+    #[test]
+    fn a_name_with_records_shows_its_answer_and_records() {
+        let mut app = Voyage::new("lab.test".to_string(), 3);
+        app.apply(found("plain.lab.test", None));
+        assert_eq!(titles(&app), ["Source", "Subdomain"]);
+        assert_eq!(texts(&app, 0), ["crtsh", "plain.lab.test"]);
+
+        app.apply(found(
+            "shop.lab.test",
+            Some(records(
+                Answer::Dangling,
+                &["shop.cdn.test", "gone.cdn.test"],
+                &[],
+                &[],
+                0,
+            )),
+        ));
+        app.apply(found(
+            "www.lab.test",
+            Some(records(
+                Answer::Resolves,
+                &[],
+                &["192.0.2.1", "192.0.2.2"],
+                &["2001:db8::1"],
+                1,
+            )),
+        ));
+        assert_eq!(titles(&app), ["Source", "Subdomain", "Answer", "Records"]);
+        assert_eq!(texts(&app, 0), ["crtsh", "plain.lab.test", "", ""]);
+        assert_eq!(
+            texts(&app, 1),
+            [
+                "crtsh",
+                "shop.lab.test",
+                "dangling",
+                "cname shop.cdn.test > gone.cdn.test"
+            ]
+        );
+        assert_eq!(
+            texts(&app, 2),
+            [
+                "crtsh",
+                "www.lab.test",
+                "resolves",
+                "a 192.0.2.1, 192.0.2.2; aaaa 2001:db8::1; 1 withheld"
+            ]
+        );
+    }
 }
