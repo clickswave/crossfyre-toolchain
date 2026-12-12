@@ -260,14 +260,22 @@ fn statement(by: Option<String>, sha: Option<String>, list: &str) -> Result<Stat
                     .into(),
             );
         }
+        // Checked as written, before any trimming, since it is printed as written.
+        (Some(b), _) if b.chars().any(hidden) => {
+            return Err(format!(
+                "authorised_by = {b:?} has a character in it that does not print, such as a \
+                 control, direction or zero-width one; write it as \"<your name>, <YYYY-MM-DD>\" \
+                 in plain text"
+            ));
+        }
         (Some(b), Some(s)) => (b.trim().to_string(), s.trim().to_ascii_lowercase()),
     };
     let written = by.rsplit_once(',').is_some_and(|(name, date)| {
         let name = name.trim();
         !name.is_empty()
             && name.chars().count() <= 100
-            && !name.chars().any(|c| c.is_control() || c == '<' || c == '>')
-            && chrono::NaiveDate::parse_from_str(date.trim(), "%Y-%m-%d").is_ok()
+            && !name.contains(['<', '>'])
+            && plain_date(date.trim())
     });
     if !written {
         return Err(format!(
@@ -284,6 +292,36 @@ fn statement(by: Option<String>, sha: Option<String>, list: &str) -> Result<Stat
     } else {
         Statement::Stale { by }
     })
+}
+
+/// A character that prints nothing yet can change what a terminal shows around it:
+/// controls, the bidi controls and the zero-width ones.
+fn hidden(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{061C}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
+        )
+}
+
+/// `YYYY-MM-DD` and nothing else: four digits, two and two, that make a real date. chrono
+/// on its own also takes a sign, a fifth digit and one-digit months and days.
+fn plain_date(d: &str) -> bool {
+    let b = d.as_bytes();
+    b.len() == 10
+        && b.iter().enumerate().all(|(i, c)| {
+            if i == 4 || i == 7 {
+                *c == b'-'
+            } else {
+                c.is_ascii_digit()
+            }
+        })
+        && chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").is_ok()
 }
 
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
@@ -719,6 +757,53 @@ mod unit {
         ] {
             let e = load(&write(&d, &format!("entries = [\"a.test\"]\n{keys}\n"))).unwrap_err();
             assert!(e.contains(named), "{keys}: {e}");
+        }
+    }
+
+    /// `authorised_by` is printed as written, by `crossfyre mcp scope status` and at
+    /// start, so a character that hides or reorders text is refused wherever it is, and
+    /// the date is the one form the instructions give.
+    #[test]
+    fn an_answer_with_a_hidden_character_or_a_loose_date_stops_the_server() {
+        let d = TempDir::new();
+        let sha = "0".repeat(64);
+        let load_by = |by: &str| {
+            load(&write(
+                &d,
+                &format!(
+                    "entries = [\"a.test\"]\nauthorised_by = \"{by}\"\n\
+                     authorised_list_sha256 = \"{sha}\"\n"
+                ),
+            ))
+        };
+        for by in [
+            "Ann\\r, 2026-12-12",
+            "Ann, 2026-12-12\\n",
+            "\\tAnn, 2026-12-12",
+            "Ann\\u061C, 2026-12-12",
+            "Ann\\u200B, 2026-12-12",
+            "Ann\\u200D, 2026-12-12",
+            "Ann\\u200E, 2026-12-12",
+            "Ann\\u200F, 2026-12-12",
+            "Ann\\u202A, 2026-12-12",
+            "Ann\\u202E, 2026-12-12",
+            "\\u2066Ann, 2026-12-12",
+            "Ann\\u2069, 2026-12-12",
+            "Ann\\u2060, 2026-12-12",
+            "\\uFEFFAnn, 2026-12-12",
+            "Ann, +2026-12-12",
+            "Ann, 2026-1-2",
+            "Ann, -0001-01-01",
+            "Ann, 12026-12-12",
+            "Ann, 2026-12-1",
+            "Ann, 2026/12/12",
+        ] {
+            let e = load_by(by).unwrap_err();
+            assert!(e.contains("YYYY-MM-DD"), "{by}: {e}");
+        }
+        for by in [" Ann Example ,  2026-12-12 ", "Zoë Ångström, 2026-02-28"] {
+            let st = load_by(by).unwrap().statement;
+            assert!(matches!(st, Statement::Stale { .. }), "{by}: {st:?}");
         }
     }
 
