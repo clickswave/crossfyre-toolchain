@@ -1257,6 +1257,34 @@ fn takeover_client(
     )
 }
 
+/// Whether `name` is a host name: dot-separated labels of letters, digits, '-' and
+/// '_', none empty or longer than 63 characters. A name a passive source returned is
+/// checked only when it is one, since anything else can read as one host to the scope
+/// and as another to the URL parser.
+fn host_name(name: &str) -> bool {
+    name.len() <= 253
+        && name.split('.').all(|l| {
+            !l.is_empty()
+                && l.len() <= 63
+                && l.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        })
+}
+
+/// The URL a confirmation fetch of `host` over `scheme` is sent to, when the URL goes to
+/// `host` itself and `scope`, if there is one, admits the host and port the URL goes to.
+/// Both are read from the parsed URL, which is where the request goes.
+fn takeover_url(scheme: &str, host: &str, scope: Option<&cfx_scope::Scope>) -> Option<String> {
+    let url = format!("{scheme}://{host}/");
+    let parsed = transport::Url::parse(&url).ok()?;
+    let to = parsed.host_str()?;
+    let port = parsed.port_or_known_default()?;
+    if to != host || scope.is_some_and(|s| !s.admits(to, Some(port))) {
+        return None;
+    }
+    Some(url)
+}
+
 /// Send `event` to the client and keep it with the scan, when the scan is kept.
 async fn relay(
     writer: &mut OwnedWriteHalf,
@@ -1403,6 +1431,7 @@ async fn handle_stream_takeover(
 
         // Resolve the host list. An explicit list wins; otherwise enumerate the
         // domain passively, which is what makes "check my whole domain" one call.
+        let mut dropped = 0usize;
         let mut hosts: Vec<String> = if !params.hosts.is_empty() {
             params.hosts.clone()
         } else {
@@ -1416,6 +1445,9 @@ async fn handle_stream_takeover(
                     vec![]
                 }
             };
+            let listed = found.len();
+            found.retain(|n| host_name(n));
+            dropped = listed - found.len();
             // The apex is checked too: a dangling CNAME on the apex is rarer but
             // strictly worse than one on a subdomain.
             found.push(domain);
@@ -1462,6 +1494,23 @@ async fn handle_stream_takeover(
             .await?;
         }
 
+        if dropped > 0 {
+            relay(
+                &mut writer,
+                &mut keeper,
+                serde_json::json!({
+                    "type": "log",
+                    "operation_id": operation_id,
+                    "log_level": "warn",
+                    "message": format!(
+                        "not checked, as they are not host names: {dropped} of the names \
+                         the passive sources gave"
+                    ),
+                }),
+            )
+            .await?;
+        }
+
         let mut processed = 0usize;
         let mut found_count = 0usize;
 
@@ -1481,13 +1530,11 @@ async fn handle_stream_takeover(
                         // https first, then http: a host whose TLS is broken is
                         // exactly the kind that has been abandoned, so falling back
                         // is the difference between finding it and missing it.
-                        for (scheme, port) in [("https", 443), ("http", 80)] {
-                            if let Some(s) = &*scope
-                                && !s.admits(&h, Some(port))
-                            {
+                        for scheme in ["https", "http"] {
+                            let Some(url) = takeover_url(scheme, &h, scope.as_ref().as_ref())
+                            else {
                                 continue;
-                            }
-                            let url = format!("{scheme}://{h}/");
+                            };
                             let cap = transport::limit::admit_url(&url).await;
                             let fetch = transport::limit::carry(client.get(url), &cap);
                             let Ok(resp) = fetch.send().await else {
@@ -2624,5 +2671,47 @@ mod flag_tests {
             r#"{"type":"result","subdomain":"a.example.com"}"#,
             &args.log_level
         ));
+    }
+}
+
+#[cfg(test)]
+mod takeover_name_tests {
+    use super::*;
+
+    const ODD: &str = "attacker.net\\.x.example.com";
+
+    /// A name the scope reads as under its zone and the URL parser reads as another
+    /// host is not fetched: the fetch is checked by the host the URL goes to.
+    #[test]
+    fn a_fetch_goes_only_to_the_host_its_url_names() {
+        let scope = probe_scope(&["*.example.com".to_string()])
+            .unwrap()
+            .unwrap();
+        assert!(scope.admits(ODD, Some(443)), "the scope reads it as in");
+        for scheme in ["https", "http"] {
+            assert_eq!(takeover_url(scheme, ODD, Some(&scope)), None, "{scheme}");
+            assert_eq!(takeover_url(scheme, ODD, None), None, "{scheme}");
+        }
+        assert_eq!(
+            takeover_url("https", "www.example.com", Some(&scope)).as_deref(),
+            Some("https://www.example.com/")
+        );
+        assert_eq!(takeover_url("https", "www.other.test", Some(&scope)), None);
+    }
+
+    /// A name a passive source gave is checked only when it is a host name.
+    #[test]
+    fn a_passive_name_that_is_not_a_host_name_is_not_checked() {
+        for n in [
+            ODD,
+            "attacker.net#.example.com",
+            "attacker.net/.example.com",
+            "x@y.example.com",
+            "a..example.com",
+            "",
+        ] {
+            assert!(!host_name(n), "{n:?}");
+        }
+        assert!(host_name("_dmarc.www-1.example.com"));
     }
 }
