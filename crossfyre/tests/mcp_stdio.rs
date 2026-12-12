@@ -362,6 +362,70 @@ impl Client {
     }
 }
 
+/// A client that says it shows forms is not asked when the person's answer is in the
+/// scope file, and the audit keeps whose answer it was and for which list.
+#[test]
+fn the_answer_in_the_scope_file_is_used_and_kept_in_the_audit() {
+    let (port_in, hits_in) = target();
+    let (tm_port, _ops) = toolmark();
+    let data = temp_dir("answered");
+    let _gone = RemoveOnDrop(data.clone());
+    write_config(&data, tm_port, closed_port());
+    let entries = format!("entries = [\"127.0.0.1:{port_in}\"]\n");
+    write_scope(&data, &entries);
+
+    let mut child = spawn(&data);
+    let (mut c, _) = Client::attach(&mut child);
+    c.initialize(true);
+    let r = c.call(2, "get_scope", json!({}));
+    assert_eq!(r["structuredContent"]["authorised"]["state"], "none", "{r}");
+    let list = r["structuredContent"]["list_sha256"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    drop(c.stdin);
+    wait_exit(&mut child, Duration::from_secs(5));
+
+    write_scope(
+        &data,
+        &format!(
+            "{entries}authorised_by = \"Ann Example, 2026-12-12\"\n\
+             authorised_list_sha256 = \"{list}\"\n"
+        ),
+    );
+    let mut child = spawn(&data);
+    let (mut c, _) = Client::attach(&mut child);
+    c.initialize(true);
+    let r = c.call(
+        2,
+        "fingerprint",
+        json!({"url": format!("http://127.0.0.1:{port_in}/")}),
+    );
+    assert_eq!(r["isError"], false, "{r}");
+    assert!(c.seen.lock().unwrap().is_empty(), "nobody was asked");
+    assert!(hits_in.load(Ordering::SeqCst) >= 1);
+    drop(c.stdin);
+    wait_exit(&mut child, Duration::from_secs(5));
+
+    let audit = std::fs::read_to_string(data.join("mcp/audit.jsonl")).unwrap();
+    let lines: Vec<Value> = audit
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .collect();
+    let starts: Vec<&Value> = lines.iter().filter(|v| v["event"] == "start").collect();
+    assert_eq!(starts.len(), 2, "{audit}");
+    assert_eq!(starts[0]["authorised"]["state"], "none", "{audit}");
+    assert_eq!(starts[1]["authorised"]["state"], "in_force", "{audit}");
+    assert_eq!(
+        starts[1]["authorised"]["by"], "Ann Example, 2026-12-12",
+        "{audit}"
+    );
+    assert_eq!(starts[1]["list_sha256"], list.as_str(), "{audit}");
+    let call = lines.iter().rfind(|v| v["event"] == "call").unwrap();
+    assert_eq!(call["tool"], "fingerprint", "{audit}");
+    assert_eq!(call["confirmation"], "authorised_by", "{audit}");
+}
+
 #[test]
 fn a_client_session_over_stdio() {
     let (port_in, hits_in) = target();

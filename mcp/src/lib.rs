@@ -248,6 +248,10 @@ pub async fn serve(opts: Options) -> Result<(), StartError> {
         "entries": mcp.scope.entries.len(),
         "allow_writes": mcp.scope.allow_writes,
         "allow_private": mcp.scope.allow_private,
+        // Whose answer to the authorisation question the file carries, and for which list,
+        // kept here since the file can be edited later.
+        "authorised": mcp.scope.statement.to_json(),
+        "list_sha256": mcp.scope.list_sha256,
         "redaction": mcp.settings.redact,
         "pacing": pacing.label(),
     });
@@ -276,6 +280,17 @@ pub async fn serve(opts: Options) -> Result<(), StartError> {
         mcp.scope.short_sha(),
         mcp.audit.path().display()
     );
+    match &mcp.scope.statement {
+        scope_file::Statement::None => {}
+        scope_file::Statement::InForce { by } => {
+            eprintln!("crossfyre mcp: the scope file answers the authorisation question ({by})")
+        }
+        scope_file::Statement::Stale { by } => eprintln!(
+            "crossfyre mcp: the scope file's authorised_by ({by}) was written for another list \
+             and answers for none of this one; this list's hash is {}",
+            mcp.scope.list_sha256
+        ),
+    }
 
     let handler = server::Server {
         mcp: Arc::clone(&mcp),

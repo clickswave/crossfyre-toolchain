@@ -115,6 +115,17 @@ pub(crate) enum Statement {
     },
 }
 
+impl Statement {
+    /// As `get_scope`, `status` and the audit's start line show it.
+    pub(crate) fn to_json(&self) -> serde_json::Value {
+        match self {
+            Statement::None => serde_json::json!({"state": "none"}),
+            Statement::InForce { by } => serde_json::json!({"state": "in_force", "by": by}),
+            Statement::Stale { by } => serde_json::json!({"state": "stale", "by": by}),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct LoadedScope {
     pub path: PathBuf,

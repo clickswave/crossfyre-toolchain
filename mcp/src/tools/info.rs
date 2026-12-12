@@ -25,15 +25,6 @@ fn env_set(name: &str) -> bool {
     std::env::var(name).is_ok_and(|v| !v.trim().is_empty())
 }
 
-/// The authorisation answer written in the file, as `get_scope` and `status` show it.
-fn authorised(s: &crate::scope_file::LoadedScope) -> Value {
-    match &s.statement {
-        Statement::None => json!({"state": "none"}),
-        Statement::InForce { by } => json!({"state": "in_force", "by": by}),
-        Statement::Stale { by } => json!({"state": "stale", "by": by}),
-    }
-}
-
 fn scope_summary(mcp: &Mcp) -> Value {
     let s = &mcp.scope;
     let changed = s.current_sha256() != s.sha256;
@@ -45,7 +36,7 @@ fn scope_summary(mcp: &Mcp) -> Value {
         "exclude": s.exclude,
         "allow_writes": s.allow_writes,
         "allow_private": s.allow_private,
-        "authorised": authorised(s),
+        "authorised": s.statement.to_json(),
         "changed_on_disk": changed,
     })
 }
@@ -222,7 +213,7 @@ pub(crate) fn get_scope(mcp: &Mcp, args: &Value) -> Result<Done, Refusal> {
         "max_parallel_per_host": s.max_parallel_per_host,
         "request_headers": s.request_headers.iter().map(|(k, v)| json!([k, v])).collect::<Vec<_>>(),
         "list_sha256": s.list_sha256,
-        "authorised": authorised(s),
+        "authorised": s.statement.to_json(),
         "loaded_at": s.loaded_at,
     });
     if s.state != ScopeState::Loaded {
