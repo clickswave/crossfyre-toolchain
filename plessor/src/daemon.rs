@@ -494,7 +494,7 @@ where
     let asked = params.clone();
     // Held until the operation ends, however it ends. A kept scan carries its cap, so a
     // scan taken up again is held to it as well.
-    let _cap = match rate_cap(&asked) {
+    let held = match rate_cap(&asked) {
         Ok(cap) => cap.map(transport::limit::hold),
         Err(message) => {
             db.finish(taken, Status::Stopped).await;
@@ -530,7 +530,9 @@ where
         None => db.start(what, &asked).await,
     };
     let id = scan.as_ref().map(|s| s.id.clone());
-    let mut keeper = cfx_db::found::Keeper::new(db.pool(), id.as_deref());
+    // What the cap lets through is kept on the scan's row as its request count.
+    let mut keeper = cfx_db::found::Keeper::new(db.pool(), id.as_deref())
+        .counting(held.as_ref().map(transport::limit::Held::sends));
     let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
     let op = dguard::spawn_busy(run(p, tx, id.clone()));
     let mut reading = true;
@@ -1619,6 +1621,56 @@ mod tests {
             verified(dport, &replay(&widget)).await["answer"],
             "unreachable"
         );
+    }
+
+    /// A capped scan keeps on its row how many requests its cap let through, which is what
+    /// the target was sent.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "needs PostgreSQL's programs"]
+    async fn a_capped_scan_keeps_its_request_count_on_its_row() {
+        let scratch = cfx_db::testing::Scratch::new(&crate::plessor_db::ENGINE).await;
+        let db = PlessorDb::new(scratch.pool.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let dport = listener.local_addr().expect("addr").port();
+        tokio::spawn(serve(
+            listener,
+            dguard::Gate::default(),
+            db.clone(),
+            std::sync::Arc::new(Packs::load(None)),
+            Role::Plessor,
+        ));
+        let (port, starts, _) = timed_target("127.0.0.41").await;
+        let cap = serde_json::json!({"per_second": 50, "parallel": 2, "hosts": ["127.0.0.41"]});
+        let events = run_to_done(dport, &timed_inject("127.0.0.41", port, Some(cap))).await;
+        let ack = events.iter().find(|e| e["type"] == "ack").expect("an ack");
+        let id = ack["scan"].as_str().expect("the scan id").to_string();
+        let mut row = Value::Null;
+        for _ in 0..50 {
+            let scans = verified(
+                dport,
+                &serde_json::json!({"operation": "scans", "response": "instant"}),
+            )
+            .await;
+            row = scans["scans"]
+                .as_array()
+                .and_then(|a| a.iter().find(|r| r["id"] == id.as_str()))
+                .cloned()
+                .unwrap_or(Value::Null);
+            if row["status"] == "completed" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(row["status"], "completed", "{row}");
+        let sent: usize = starts
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, said)| said.matches(" HTTP/1.1\r\n").count())
+            .sum();
+        assert!(sent >= 1, "the target was sent nothing");
+        assert_eq!(row["progress"]["requests"], sent, "{row}");
+        scratch.done().await;
     }
 
     /// A finding kept with its proof is listed, and verified by its id, and what that came
