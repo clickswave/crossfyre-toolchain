@@ -277,8 +277,8 @@ fn result_event(
     }
 }
 
-/// The records of `name`, a name an active worker found, when the enum asks for them.
-async fn found_records(
+/// The records of `name`, a name found, when the enum asks for them.
+async fn records_of(
     config: &EnumConfig,
     resolver: &hickory_resolver::TokioResolver,
     name: &str,
@@ -326,17 +326,13 @@ async fn resolve_passive(
         {
             let (config, resolver) = (Arc::clone(config), Arc::clone(&resolver));
             asking.spawn(async move {
-                let fence = crate::records::Fence {
-                    scope: config.scope.as_ref(),
-                    block_internal: config.block_internal,
-                };
-                let dns = crate::records::resolve(&resolver, &r.full_subdomain, &fence).await;
+                let dns = records_of(&config, &resolver, &r.full_subdomain).await;
                 (r, dns)
             });
         }
         match asking.join_next().await {
             Some(Ok((r, dns))) => {
-                let _ = tx.send(passive_event(r, Some(dns)));
+                let _ = tx.send(passive_event(r, dns));
             }
             Some(Err(e)) => emit_log(
                 &Some(Arc::clone(tx)),
@@ -444,9 +440,10 @@ async fn task_handle<S: Store>(
             );
         }
 
-        let dns = match scan_result.found {
-            true => found_records(&config, &resolver, &work.full_subdomain).await,
-            false => None,
+        let dns = if scan_result.found {
+            records_of(&config, &resolver, &work.full_subdomain).await
+        } else {
+            None
         };
         let _ = event_tx.send(result_event(
             work.full_subdomain,
@@ -724,9 +721,10 @@ async fn adaptive_task_handle<S: Store>(
                 &format!("FOUND: {} ({})", work.full_subdomain, source),
             );
         }
-        let dns = match scan_result.found {
-            true => found_records(&config, &resolver, &work.full_subdomain).await,
-            false => None,
+        let dns = if scan_result.found {
+            records_of(&config, &resolver, &work.full_subdomain).await
+        } else {
+            None
         };
         let _ = event_tx.send(result_event(
             work.full_subdomain,
