@@ -1179,15 +1179,27 @@ impl Mcp {
     /// The requests the engines kept on the rows of scans inside the scope, as the scan
     /// caps count those scans: ever, and of the scans that changed in the last hour. Each
     /// scan counts the most it was ever seen here to have sent, so one its engine no
-    /// longer lists still counts. Nothing is asked of the engines when the scope file
-    /// sets no budget.
+    /// longer lists still counts, and an installed engine that cannot say and was never
+    /// read here makes the count unavailable. Nothing is asked of the engines when the
+    /// scope file sets no budget.
     pub(crate) async fn scan_requests(&self) -> Result<(u64, u64), Spent> {
         if !self.budget.is_set() {
             return Ok((0, 0));
         }
         let now = jobs::now_ms();
         let listed = crate::kept::sent(self).await;
-        let (kept, _read) = self.budget.scans(&listed, now)?;
+        let (kept, read) = self.budget.scans(&listed, now)?;
+        // An engine that did not list its scans may have sent on some never kept here.
+        // One whose scans were read here before counts what was kept of them.
+        if let Some((engine, _)) = listed
+            .iter()
+            .find(|(engine, rows)| rows.is_none() && !read.contains(*engine))
+        {
+            return Err(Spent::Unavailable(format!(
+                "{engine} is installed and did not list its scans, which were never read \
+                 here, so what they sent is not known; start {engine} and try again"
+            )));
+        }
         let since = now - 3_600_000;
         Ok(kept
             .iter()

@@ -8,6 +8,14 @@ use serde_json::{Value, json};
 
 const FAST: &str = "requests_per_second_per_host = 20\n";
 
+/// `b` with a toolmark and a plessor that answer and list no scans, as the budget reads
+/// every installed engine's; a test that gives its own engine overrides one.
+async fn quiet(b: Build) -> Build {
+    let toolmark = stub_engine(StubOpts::default()).await;
+    let plessor = stub_engine(StubOpts::default()).await;
+    b.toolmark(toolmark.port).plessor(plessor.port)
+}
+
 async fn get(t: &TestMcp, peer: &FakePeer, port: u16) -> ToolResult {
     t.call(
         peer,
@@ -22,7 +30,7 @@ async fn hand_requests_stop_at_the_total_and_a_restart_does_not_give_it_back() {
     let target = listener(Reply::ok("x")).await;
     let entries = [format!("127.0.0.1:{}", target.port)];
     let settings = format!("{FAST}max_requests_total = 3\n");
-    let t = scope(&entries, &settings).build();
+    let t = quiet(scope(&entries, &settings)).await.build();
     let peer = FakePeer::new(Elicit::None);
     for _ in 0..3 {
         ok(&get(&t, &peer, target.port).await);
@@ -36,7 +44,7 @@ async fn hand_requests_stop_at_the_total_and_a_restart_does_not_give_it_back() {
     assert_eq!(ok(&s)["requests_counted"]["total"], 3, "{}", s.text);
 
     // Another server for the same program reads the count the first one kept.
-    let again = scope(&entries, &settings).build();
+    let again = quiet(scope(&entries, &settings)).await.build();
     std::fs::copy(
         t.dir.path().join("requests.jsonl"),
         again.dir.path().join("requests.jsonl"),
@@ -61,7 +69,9 @@ async fn a_redirect_hop_counts_and_is_not_followed_once_the_budget_is_spent() {
         format!("127.0.0.1:{}", first.port),
         format!("127.0.0.1:{}", second.port),
     ];
-    let t = scope(&entries, &format!("{FAST}max_requests_total = 1\n")).build();
+    let t = quiet(scope(&entries, &format!("{FAST}max_requests_total = 1\n")))
+        .await
+        .build();
     let r = t
         .call(
             &FakePeer::new(Elicit::None),
@@ -80,7 +90,9 @@ async fn a_redirect_hop_counts_and_is_not_followed_once_the_budget_is_spent() {
     assert_eq!(second.conns(), 0, "the hop went past the budget");
 
     // With room for both, the hop is followed and counted.
-    let t = scope(&entries, &format!("{FAST}max_requests_total = 2\n")).build();
+    let t = quiet(scope(&entries, &format!("{FAST}max_requests_total = 2\n")))
+        .await
+        .build();
     let peer = FakePeer::new(Elicit::None);
     let r = t
         .call(
@@ -100,10 +112,11 @@ async fn a_redirect_hop_counts_and_is_not_followed_once_the_budget_is_spent() {
 async fn a_scan_does_not_start_once_the_budget_is_spent() {
     let target = listener(Reply::ok("x")).await;
     let plessor = stub_engine(StubOpts::default()).await;
-    let t = scope(
+    let t = quiet(scope(
         &[format!("127.0.0.1:{}", target.port)],
         &format!("{FAST}max_requests_total = 1\n"),
-    )
+    ))
+    .await
     .plessor(plessor.port)
     .build();
     let peer = FakePeer::new(Elicit::None);
@@ -120,10 +133,11 @@ async fn a_scan_does_not_start_once_the_budget_is_spent() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_hourly_budget_refuses_with_the_wait() {
     let target = listener(Reply::ok("x")).await;
-    let t = scope(
+    let t = quiet(scope(
         &[format!("127.0.0.1:{}", target.port)],
         &format!("{FAST}max_requests_per_hour = 2\n"),
-    )
+    ))
+    .await
     .build();
     let peer = FakePeer::new(Elicit::None);
     ok(&get(&t, &peer, target.port).await);
@@ -139,10 +153,11 @@ async fn the_hourly_budget_refuses_with_the_wait() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_request_nobody_confirmed_is_not_counted() {
     let target = listener(Reply::ok("x")).await;
-    let t = scope(
+    let t = quiet(scope(
         &[format!("127.0.0.1:{}", target.port)],
         &format!("{FAST}max_requests_total = 1\n"),
-    )
+    ))
+    .await
     .build();
     let declined = get(&t, &FakePeer::new(Elicit::Decline), target.port).await;
     assert_eq!(reason(&declined), "declined", "{}", declined.text);
@@ -168,10 +183,11 @@ async fn what_a_scan_in_scope_sent_counts_and_one_out_of_scope_does_not() {
             kept.scans.last_mut().unwrap()["progress"] = json!({"requests": requests});
         }
     }
-    let t = scope(
+    let t = quiet(scope(
         &[format!("127.0.0.1:{}", target.port)],
         &format!("{FAST}max_requests_total = 6\n"),
-    )
+    ))
+    .await
     .toolmark(toolmark.port)
     .build();
     let peer = FakePeer::new(Elicit::None);
@@ -196,7 +212,10 @@ async fn a_scan_its_engine_no_longer_lists_still_counts() {
     }
     let entries = [format!("127.0.0.1:{}", target.port)];
     let settings = format!("{FAST}max_requests_total = 6\n");
-    let t = scope(&entries, &settings).toolmark(toolmark.port).build();
+    let t = quiet(scope(&entries, &settings))
+        .await
+        .toolmark(toolmark.port)
+        .build();
     let peer = FakePeer::new(Elicit::None);
     ok(&get(&t, &peer, target.port).await);
     // Newer scans push it off the engine's listing, which shows only the newest.
@@ -208,7 +227,52 @@ async fn a_scan_its_engine_no_longer_lists_still_counts() {
     assert_eq!(ok(&s)["requests_counted"]["by_scans"], 5, "{}", s.text);
 
     // A server started again reads what the first one kept of it.
-    let again = scope(&entries, &settings).toolmark(toolmark.port).build();
+    let again = quiet(scope(&entries, &settings))
+        .await
+        .toolmark(toolmark.port)
+        .build();
+    for file in ["requests.jsonl", "scans.jsonl"] {
+        std::fs::copy(t.dir.path().join(file), again.dir.path().join(file)).unwrap();
+    }
+    let r = get(&again, &peer, target.port).await;
+    assert_eq!(reason(&r), "budget_spent", "{}", r.text);
+    assert_eq!(target.conns(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_engine_that_cannot_list_its_scans_refuses_unless_they_were_kept() {
+    let target = listener(Reply::ok("x")).await;
+    let toolmark = stub_engine(StubOpts::default()).await;
+    {
+        let mut kept = toolmark.kept.lock().unwrap();
+        let url = format!("http://127.0.0.1:{}/", target.port);
+        kept.scan(&url, "completed", json!({}), &now_utc());
+        kept.scans.last_mut().unwrap()["progress"] = json!({"requests": 5});
+    }
+    let entries = [format!("127.0.0.1:{}", target.port)];
+    let settings = format!("{FAST}max_requests_total = 6\n");
+    // plessor is installed and not running, and its scans were never read here.
+    let down = scope(&entries, &settings).toolmark(toolmark.port).build();
+    let peer = FakePeer::new(Elicit::None);
+    let r = get(&down, &peer, target.port).await;
+    assert_eq!(reason(&r), "budget_unavailable", "{}", r.text);
+    assert_eq!(
+        target.conns(),
+        0,
+        "a request went while plessor could not say"
+    );
+
+    // Once both were read, toolmark going away leaves what was kept of its scan counted.
+    let t = quiet(scope(&entries, &settings))
+        .await
+        .toolmark(toolmark.port)
+        .build();
+    ok(&get(&t, &peer, target.port).await);
+    let gone = closed_port();
+    let again = quiet(scope(&entries, &settings))
+        .await
+        .toolmark(gone.port)
+        .build();
     for file in ["requests.jsonl", "scans.jsonl"] {
         std::fs::copy(t.dir.path().join(file), again.dir.path().join(file)).unwrap();
     }
@@ -220,7 +284,9 @@ async fn a_scan_its_engine_no_longer_lists_still_counts() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn without_a_budget_nothing_is_counted_or_kept() {
     let target = listener(Reply::ok("x")).await;
-    let t = scope(&[format!("127.0.0.1:{}", target.port)], FAST).build();
+    let t = quiet(scope(&[format!("127.0.0.1:{}", target.port)], FAST))
+        .await
+        .build();
     let peer = FakePeer::new(Elicit::None);
     for _ in 0..5 {
         ok(&get(&t, &peer, target.port).await);
