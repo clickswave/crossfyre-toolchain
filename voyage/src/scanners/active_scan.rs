@@ -30,29 +30,32 @@ fn excluded(exclude_techniques: &[String], technique: &str) -> bool {
     exclude_techniques.iter().any(|t| t == technique)
 }
 
-/// The ports of `ports` the scope lets a probe of `name` go to, with a line for each one
-/// it does not, or every port when there is no scope.
+/// The URL a probe of `name` over `scheme` goes to on each port of `ports`, for the ports
+/// whose URL goes to `name` itself on that port and, when there is a scope, to a host and
+/// port it admits, with a line for each port left out.
 fn admitted(
     scope: Option<&cfx_scope::Scope>,
+    scheme: &str,
     name: &str,
     ports: &[u16],
     negatives: &mut Vec<NegativeResult>,
-) -> Vec<u16> {
-    let Some(scope) = scope else {
-        return ports.to_vec();
-    };
+) -> Vec<(u16, String)> {
     ports
         .iter()
-        .copied()
-        .filter(|port| {
-            let ok = scope.admits(name, Some(*port));
-            if !ok {
+        .filter_map(|&port| {
+            let url = crate::fence::url_to(scheme, name, Some(port), scope);
+            if url.is_none() {
+                let why = if scope.is_some() {
+                    "outside the scope given"
+                } else {
+                    "its URL would go to another host"
+                };
                 negatives.push(NegativeResult {
                     level: "debug".to_string(),
-                    description: format!("{name}:{port} not probed: outside the scope given"),
+                    description: format!("{name}:{port} not probed: {why}"),
                 });
             }
-            ok
+            url.map(|url| (port, url))
         })
         .collect()
 }
@@ -102,6 +105,7 @@ pub async fn execute(
     // http probing
     let http_probing_ports = admitted(
         config.scope.as_ref(),
+        "http",
         &domain,
         &config.http_probing_ports,
         &mut scan_result.negatives,
@@ -122,6 +126,7 @@ pub async fn execute(
     // https probing
     let https_probing_ports = admitted(
         config.scope.as_ref(),
+        "https",
         &domain,
         &config.https_probing_ports,
         &mut scan_result.negatives,

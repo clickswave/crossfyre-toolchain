@@ -877,7 +877,7 @@ async fn prepare_enum(
                     .filter(|w| !w.trim().is_empty())
                     .map(|word| {
                         (
-                            format!("{}.{}", word.trim(), params.domain),
+                            word_name(word, &params.domain),
                             "active".to_string(),
                             String::new(),
                             "queued".to_string(),
@@ -1262,6 +1262,11 @@ fn takeover_client(
     )
 }
 
+/// The name an enum tries for `word` from its wordlist under `domain`.
+pub(crate) fn word_name(word: &str, domain: &str) -> String {
+    format!("{}.{}", word.trim(), domain)
+}
+
 /// Whether `name` is a host name: dot-separated labels of letters, digits, '-' and
 /// '_', none empty or longer than 63 characters. A name a passive source returned is
 /// checked only when it is one, since anything else can read as one host to the scope
@@ -1274,20 +1279,6 @@ fn host_name(name: &str) -> bool {
                 && l.bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
         })
-}
-
-/// The URL a confirmation fetch of `host` over `scheme` is sent to, when the URL goes to
-/// `host` itself and `scope`, if there is one, admits the host and port the URL goes to.
-/// Both are read from the parsed URL, which is where the request goes.
-fn takeover_url(scheme: &str, host: &str, scope: Option<&cfx_scope::Scope>) -> Option<String> {
-    let url = format!("{scheme}://{host}/");
-    let parsed = transport::Url::parse(&url).ok()?;
-    let to = parsed.host_str()?;
-    let port = parsed.port_or_known_default()?;
-    if to != host || scope.is_some_and(|s| !s.admits(to, Some(port))) {
-        return None;
-    }
-    Some(url)
 }
 
 /// Send `event` to the client and keep it with the scan, when the scan is kept.
@@ -1587,7 +1578,8 @@ async fn handle_stream_takeover(
                         // exactly the kind that has been abandoned, so falling back
                         // is the difference between finding it and missing it.
                         for scheme in ["https", "http"] {
-                            let Some(url) = takeover_url(scheme, &h, scope.as_ref().as_ref())
+                            let Some(url) =
+                                crate::fence::url_to(scheme, &h, None, scope.as_ref().as_ref())
                             else {
                                 continue;
                             };
@@ -2029,6 +2021,80 @@ mod wordlist_tests {
         .expect("enum params")
     }
 
+    /// A word in an operator's wordlist that makes a name such as
+    /// `localhost:<port>\.example.com` is read by the scope as a name under
+    /// `example.com`, and by the URL parser as `localhost` on that port. It is not
+    /// probed there, or anywhere else outside the scope.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_wordlist_name_is_probed_only_where_its_url_goes_in_the_scope() {
+        use cfx_tunnel::recorder::Fixture;
+        let fx = Fixture::http("text/html", "ok".into()).await;
+        let dir = std::env::temp_dir().join(format!(
+            "{}voyage-backslash-{}",
+            dguard::HANDOFF_PREFIX,
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let wl = dir.join("wl.txt");
+        std::fs::write(&wl, format!("localhost:{}\\\nwww\n", fx.port)).expect("write");
+        let params = enum_params(&wl.to_string_lossy(), false);
+        let opened = active_wordlist(&params)
+            .expect("contained")
+            .expect("active");
+        let words = crate::libs::wordlist::read_lines_from(opened)
+            .await
+            .expect("read");
+        let _ = std::fs::remove_dir_all(&dir);
+        let names: Vec<String> = words.iter().map(|w| word_name(w, &params.domain)).collect();
+        let odd = format!("localhost:{}\\.example.com", fx.port);
+        assert_eq!(names, [odd.as_str(), "www.example.com"]);
+
+        let scope = probe_scope(&["*.example.com".to_string()]).unwrap();
+        assert!(scope.as_ref().unwrap().admits(&odd, Some(fx.port)));
+        let config = crate::scanner::EnumConfig {
+            scan_id: "s".into(),
+            tasks: 1,
+            interval_ms: 0,
+            // The lookups go to resolvers, which a test does not reach.
+            exclude_active_techniques: vec![
+                crate::scanners::active_scan::IPV4_LOOKUP.into(),
+                crate::scanners::active_scan::IPV6_LOOKUP.into(),
+            ],
+            http_probing_ports: vec![fx.port],
+            https_probing_ports: vec![fx.port],
+            active_user_agent: "voyage-test".into(),
+            active_random_user_agent: false,
+            dns_server: String::new(),
+            adaptive_rate: false,
+            adaptive_resilience: false,
+            posture: "balanced".into(),
+            evasive: false,
+            identify: None,
+            block_internal: false,
+            scope,
+            follow_redirects: false,
+            egress: transport::Egress::Direct,
+            rate_cap: None,
+        };
+        let resolver = crate::libs::dns::create_resolver(Some("127.0.0.1:9")).unwrap();
+        let client = crate::scanner::probe_client(&config, "voyage-test").unwrap();
+        let got =
+            crate::scanners::active_scan::execute(&resolver, &client, &config, &names[0]).await;
+        assert!(!got.found);
+        assert!(
+            got.negatives.iter().any(|n| n
+                .description
+                .contains("not probed: outside the scope given")),
+            "{:?}",
+            got.negatives
+                .iter()
+                .map(|n| &n.description)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(fx.connections(), 0, "probed at a host outside the scope");
+    }
+
     #[test]
     fn a_wordlist_outside_the_permitted_directories_is_refused() {
         // This crate's own manifest: a readable file that is in none of the roots.
@@ -2270,10 +2336,11 @@ mod egress_tests {
             rate_cap: None,
         };
         let client = crate::scanner::probe_client(&config, "voyage-test").unwrap();
+        let url = crate::fence::url_to("http", ONLY_THE_PROXY, Some(fx.port), None).unwrap();
         let got = crate::scanners::techniques::http_probing::execute(
             &client,
-            &ONLY_THE_PROXY.to_string(),
-            &[fx.port],
+            ONLY_THE_PROXY,
+            &[(fx.port, url)],
         )
         .await;
         assert!(got.is_ok(), "the probe did not arrive");
@@ -2878,25 +2945,6 @@ mod takeover_name_tests {
     use super::*;
 
     const ODD: &str = "attacker.net\\.x.example.com";
-
-    /// A name the scope reads as under its zone and the URL parser reads as another
-    /// host is not fetched: the fetch is checked by the host the URL goes to.
-    #[test]
-    fn a_fetch_goes_only_to_the_host_its_url_names() {
-        let scope = probe_scope(&["*.example.com".to_string()])
-            .unwrap()
-            .unwrap();
-        assert!(scope.admits(ODD, Some(443)), "the scope reads it as in");
-        for scheme in ["https", "http"] {
-            assert_eq!(takeover_url(scheme, ODD, Some(&scope)), None, "{scheme}");
-            assert_eq!(takeover_url(scheme, ODD, None), None, "{scheme}");
-        }
-        assert_eq!(
-            takeover_url("https", "www.example.com", Some(&scope)).as_deref(),
-            Some("https://www.example.com/")
-        );
-        assert_eq!(takeover_url("https", "www.other.test", Some(&scope)), None);
-    }
 
     /// A name a passive source gave is checked only when it is a host name.
     #[test]
