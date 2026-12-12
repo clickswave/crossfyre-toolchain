@@ -646,9 +646,9 @@ async fn a_graphql_read_stays_one_only_while_it_goes_to_a_graphql_endpoint() {
     assert_eq!(end.conns(), 1, "the POST went on to /api/users");
 }
 
-/// Many GraphQL servers run a document sent in a GET's query string, mutations too. With
-/// writes off, a GET or HEAD carrying one is refused, while a search for a word and a
-/// GET of queries go out as reads.
+/// Many GraphQL servers run a document sent in a GET's query string, mutations too, and
+/// some on any method. With writes off, a GET, HEAD or OPTIONS carrying one is refused,
+/// while a search for a word and a GET of queries go out as reads.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_get_that_carries_a_graphql_mutation_is_a_write() {
     let target = listener(Reply::ok("{\"data\":{}}")).await;
@@ -659,6 +659,7 @@ async fn a_get_that_carries_a_graphql_mutation_is_a_write() {
     for args in [
         json!({"method": "GET", "url": mutation}),
         json!({"method": "HEAD", "url": mutation}),
+        json!({"method": "OPTIONS", "url": mutation}),
         json!({"method": "GET", "url": format!("{base}/api?query=subscription%7Bevents%7D")}),
         json!({"method": "GET", "url": format!("{base}/graphql?query=%7Bme")}),
         json!({"method": "GET", "url": format!("{base}/graphql?documentId=abc")}),

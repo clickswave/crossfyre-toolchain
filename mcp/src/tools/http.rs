@@ -97,7 +97,8 @@ struct Reading {
     overridden: Option<Asked>,
     /// Why a POST is not a GraphQL read, when it is a POST and is not one.
     not_graphql: Option<&'static str>,
-    /// What a GET or HEAD carries in its query string that makes it a GraphQL write.
+    /// What a GET, HEAD or OPTIONS carries in its query string that makes it a GraphQL
+    /// write.
     graphql_in_query: Option<&'static str>,
 }
 
@@ -108,10 +109,11 @@ impl Reading {
     }
 }
 
-/// What a GET or HEAD of `url` carries in its query string that a GraphQL server could
-/// run as a write (see `graphql::in_query`). Other methods are not looked at here.
+/// What a request of `url` by a method `safe` counts as a read carries in its query
+/// string that a GraphQL server could run as a write (see `graphql::in_query`). Other
+/// methods are writes already, so they are not looked at here.
 pub(crate) fn graphql_in_query(method: &str, url: &str) -> Option<&'static str> {
-    if matches!(method, "GET" | "HEAD") {
+    if safe(method) {
         graphql::in_query(url)
     } else {
         None
@@ -119,8 +121,8 @@ pub(crate) fn graphql_in_query(method: &str, url: &str) -> Option<&'static str> 
 }
 
 /// GET, HEAD and OPTIONS read, and so does a POST of GraphQL queries (see `graphql`),
-/// unless the request asks for a write method by override, or a GET or HEAD carries a
-/// GraphQL write in its query string.
+/// unless the request asks for a write method by override, or a GET, HEAD or OPTIONS
+/// carries a GraphQL write in its query string.
 fn reading(method: &str, url: &str, headers: &[(String, String)], body: Option<&str>) -> Reading {
     let graphql = (method == "POST").then(|| graphql::reads(url, headers, body));
     let graphql_in_query = graphql_in_query(method, url);

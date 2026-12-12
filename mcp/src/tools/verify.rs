@@ -59,7 +59,8 @@ fn requests(proof: &Value) -> Vec<Request> {
 
 /// How a write question names the first of `reqs` that can change the target, or None
 /// when none can: a method other than GET, HEAD or OPTIONS, one that asks for another
-/// method by override, or a GET or HEAD that carries a GraphQL write in its query string.
+/// method by override, or a GET, HEAD or OPTIONS that carries a GraphQL write in its
+/// query string.
 fn first_write(reqs: &[Request]) -> Option<String> {
     reqs.iter().find_map(|r| {
         let overridden = if safe(&r.method) {
