@@ -139,6 +139,10 @@ pub struct ClientConfig {
     /// the like, and cannot be built while `CROSSFYRE_EGRESS_PROXY` is set. Under
     /// [`Egress::Proxy`] the filter is the proxy's job, which a node's gateway does.
     pub block_internal: bool,
+    /// Refuse a name that resolves to a cloud metadata address, as
+    /// [`guard::is_metadata`] names them, where `block_internal` is off. Enforced at the
+    /// resolver, as `block_internal` is, and through a proxy left to the proxy.
+    pub block_metadata: bool,
     /// Follow a redirect only while it stays on the origin of the request that
     /// started it (the same host, port and scheme, or the same host moved from
     /// `http` to `https` on the default ports). A redirect anywhere else comes back
@@ -168,6 +172,7 @@ impl Default for ClientConfig {
             emulate: false,
             resolve: Vec::new(),
             block_internal: false,
+            block_metadata: false,
             same_origin_redirects: false,
         }
     }
@@ -254,6 +259,8 @@ pub fn build_client(cfg: ClientConfig, egress: &Egress) -> Result<Client, BuildE
         // Both backends expose the same `dns_resolver` hook and an identical
         // `Resolve` trait, so one value serves whichever is compiled.
         b = b.dns_resolver(std::sync::Arc::new(guard::PublicOnlyResolver));
+    } else if cfg.block_metadata && !proxied {
+        b = b.dns_resolver(std::sync::Arc::new(guard::NoMetadataResolver));
     }
     if let Some(t) = cfg.timeout {
         b = b.timeout(t);
@@ -474,6 +481,7 @@ pub fn build_scan_client_with(
             emulate: spec.emulate,
             resolve: spec.resolve,
             block_internal: spec.block_internal,
+            block_metadata: false,
             same_origin_redirects,
         },
         egress,

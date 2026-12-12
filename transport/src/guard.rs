@@ -97,24 +97,29 @@ pub fn is_metadata(ip: &IpAddr) -> bool {
 /// Shared by both backend impls below and by [`crate::dial`], so the filtering
 /// logic exists once. The addresses come back on port 0, for the caller to set.
 pub(crate) async fn resolve_public(host: &str) -> io::Result<Vec<SocketAddr>> {
+    resolve_except(host, is_internal).await
+}
+
+/// Resolve `host` and keep every address but a cloud metadata one.
+pub(crate) async fn resolve_no_metadata(host: &str) -> io::Result<Vec<SocketAddr>> {
+    resolve_except(host, is_metadata).await
+}
+
+/// Resolve `host` and drop the addresses `refused` says no to, refusing it when none is
+/// left. The addresses come back on port 0.
+async fn resolve_except(host: &str, refused: fn(&IpAddr) -> bool) -> io::Result<Vec<SocketAddr>> {
     let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, 0))
         .await
         .map_err(|e| io::Error::new(e.kind(), format!("could not resolve {host}: {e}")))?
+        .filter(|a| !refused(&a.ip()))
         .collect();
-
-    let public: Vec<SocketAddr> = addrs
-        .iter()
-        .copied()
-        .filter(|a| !is_internal(&a.ip()))
-        .collect();
-
-    if public.is_empty() {
+    if addrs.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             NOT_PERMITTED,
         ));
     }
-    Ok(public)
+    Ok(addrs)
 }
 
 /// A DNS resolver that only ever returns publicly routable addresses.
@@ -145,9 +150,46 @@ impl wreq::dns::Resolve for PublicOnlyResolver {
     }
 }
 
+/// A DNS resolver that returns every address but a cloud metadata one, for a client
+/// that may reach private addresses. Installed on either backend, as
+/// [`PublicOnlyResolver`] is.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoMetadataResolver;
+
+impl reqwest::dns::Resolve for NoMetadataResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let addrs = resolve_no_metadata(&host).await?;
+            Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
+#[cfg(feature = "impersonate")]
+impl wreq::dns::Resolve for NoMetadataResolver {
+    fn resolve(&self, name: wreq::dns::Name) -> wreq::dns::Resolving {
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let addrs = resolve_no_metadata(&host).await?;
+            Ok(Box::new(addrs.into_iter()) as wreq::dns::Addrs)
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A metadata address is refused where private ones are let through. Both are
+    /// literals, which resolve without a query.
+    #[tokio::test]
+    async fn only_a_metadata_address_is_refused_when_private_ones_are_allowed() {
+        assert!(resolve_no_metadata("169.254.169.254").await.is_err());
+        assert!(resolve_no_metadata("100.100.100.200").await.is_err());
+        let loopback = resolve_no_metadata("127.0.0.1").await.unwrap();
+        assert_eq!(loopback[0].ip().to_string(), "127.0.0.1");
+    }
 
     #[tokio::test]
     async fn a_name_resolving_only_inward_is_refused() {

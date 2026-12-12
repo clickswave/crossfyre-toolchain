@@ -1253,6 +1253,9 @@ fn takeover_client(
             user_agent: Some(ua.to_string()),
             emulate: false,
             block_internal: params.block_internal,
+            // A name that resolves to a cloud metadata address is not fetched, also
+            // where private addresses are allowed.
+            block_metadata: true,
             ..Default::default()
         },
         egress,
