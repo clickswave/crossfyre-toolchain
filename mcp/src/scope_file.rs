@@ -29,8 +29,8 @@ max_scan_starts_per_hour = 20         # 1..=200
 requests_per_second_per_host = 2      # 1..=20, every tool's requests to one host, scans included
 max_parallel_per_host = 2             # 1..=20, requests open at once to one host, in every scan
 # Only when a program caps volume: requests to the hosts above, ever and in any hour.
-# Each request this server sends or paces counts, and what a scan sent where its engine
-# keeps the count; once either is spent every traffic tool refuses. Unset means none.
+# Each request this server sends or paces counts, and what each scan sent as its engine
+# counted it; once either is spent every traffic tool refuses. Unset means none.
 # max_requests_total = 5000           # 1..=10000000
 # max_requests_per_hour = 500         # 1..=1000000
 
