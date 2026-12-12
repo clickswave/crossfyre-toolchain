@@ -28,6 +28,10 @@ max_concurrent_scans = 3              # 1..=10
 max_scan_starts_per_hour = 20         # 1..=200
 requests_per_second_per_host = 2      # 1..=20, every tool's requests to one host, scans included
 max_parallel_per_host = 2             # 1..=20, requests open at once to one host, in every scan
+# Only when a program caps volume: requests to the hosts above, over the program's life
+# and in any hour, after which traffic tools refuse. Unset means no budget.
+# max_requests_total = 5000           # 1..=10000000
+# max_requests_per_hour = 500         # 1..=1000000
 
 # Only when a program asks for one: headers every request to these hosts carries.
 # [request_headers]
@@ -53,6 +57,10 @@ struct ScopeFile {
     requests_per_second_per_host: u32,
     #[serde(default = "d_parallel")]
     max_parallel_per_host: u32,
+    #[serde(default)]
+    max_requests_total: Option<u32>,
+    #[serde(default)]
+    max_requests_per_hour: Option<u32>,
     #[serde(default)]
     request_headers: Option<std::collections::BTreeMap<String, String>>,
 }
@@ -110,6 +118,10 @@ pub(crate) struct LoadedScope {
     pub max_scan_starts_per_hour: u32,
     pub requests_per_second_per_host: u32,
     pub max_parallel_per_host: u32,
+    /// Requests to the hosts the entries admit, ever and in any hour, after which every
+    /// traffic tool refuses. None unless the person wrote one.
+    pub max_requests_total: Option<u32>,
+    pub max_requests_per_hour: Option<u32>,
     /// Headers every request to the hosts in `entries` carries, from every tool. None
     /// unless the person wrote them, which they do when a program asks for them.
     pub request_headers: Vec<(String, String)>,
@@ -238,6 +250,8 @@ pub(crate) fn load(path: &Path) -> Result<LoadedScope, String> {
         max_scan_starts_per_hour: d_starts(),
         requests_per_second_per_host: d_rate(),
         max_parallel_per_host: d_parallel(),
+        max_requests_total: None,
+        max_requests_per_hour: None,
         request_headers: Vec::new(),
         loaded_at: loaded_at.clone(),
     };
@@ -288,6 +302,14 @@ pub(crate) fn load(path: &Path) -> Result<LoadedScope, String> {
         1,
         20,
     ))?;
+    out.max_requests_total = file
+        .max_requests_total
+        .map(|v| check(bounded("max_requests_total", v, 1, 10_000_000)))
+        .transpose()?;
+    out.max_requests_per_hour = file
+        .max_requests_per_hour
+        .map(|v| check(bounded("max_requests_per_hour", v, 1, 1_000_000)))
+        .transpose()?;
     out.request_headers = file
         .request_headers
         .unwrap_or_default()
@@ -502,10 +524,41 @@ mod unit {
             "requests_per_second_per_host = 21",
             "max_parallel_per_host = 0",
             "max_parallel_per_host = 21",
+            "max_requests_total = 0",
+            "max_requests_total = 10000001",
+            "max_requests_total = -1",
+            "max_requests_per_hour = 0",
+            "max_requests_per_hour = 1000001",
         ] {
             let p = write(&d, &format!("entries = [\"a.test\"]\n{bad}\n"));
             assert!(load(&p).is_err(), "{bad} was accepted");
         }
+    }
+
+    #[test]
+    fn a_request_budget_is_read_and_none_is_set_unless_written() {
+        let d = TempDir::new();
+        let s = load(&write(&d, EXAMPLE)).unwrap();
+        assert_eq!(
+            (s.max_requests_total, s.max_requests_per_hour),
+            (None, None)
+        );
+        let p = write(
+            &d,
+            "entries = [\"a.test\"]\nmax_requests_total = 5000\nmax_requests_per_hour = 300\n",
+        );
+        let s = load(&p).unwrap();
+        assert_eq!(s.max_requests_total, Some(5000));
+        assert_eq!(s.max_requests_per_hour, Some(300));
+        let s = load(&write(
+            &d,
+            "entries = [\"a.test\"]\nmax_requests_per_hour = 9\n",
+        ))
+        .unwrap();
+        assert_eq!(
+            (s.max_requests_total, s.max_requests_per_hour),
+            (None, Some(9))
+        );
     }
 
     #[test]

@@ -166,6 +166,8 @@ pub(crate) async fn status(mcp: &Mcp, args: &Value) -> Result<Done, Refusal> {
             "max_scan_starts_per_hour": mcp.scope.max_scan_starts_per_hour,
             "requests_per_second_per_host": mcp.scope.requests_per_second_per_host,
             "max_parallel_per_host": mcp.scope.max_parallel_per_host,
+            "max_requests_total": mcp.scope.max_requests_total,
+            "max_requests_per_hour": mcp.scope.max_requests_per_hour,
             "scan_time_limit_minutes": crate::core::SCAN_TIME_LIMIT.as_secs() / 60,
         },
         "refusals": {"total": mcp.guard.refused_total(), "recent": recent},
@@ -201,6 +203,8 @@ pub(crate) fn get_scope(mcp: &Mcp, args: &Value) -> Result<Done, Refusal> {
         "max_scan_starts_per_hour": s.max_scan_starts_per_hour,
         "requests_per_second_per_host": s.requests_per_second_per_host,
         "max_parallel_per_host": s.max_parallel_per_host,
+        "max_requests_total": s.max_requests_total,
+        "max_requests_per_hour": s.max_requests_per_hour,
         "request_headers": s.request_headers.iter().map(|(k, v)| json!([k, v])).collect::<Vec<_>>(),
         "loaded_at": s.loaded_at,
     });
