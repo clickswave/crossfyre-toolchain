@@ -59,11 +59,23 @@ pub use cfx_tunnel::is_internal;
 /// Is `host`, as a URL spells it, an internal address? A name is not: names are
 /// filtered when they are resolved. IPv6 may come with or without its brackets.
 pub fn is_internal_literal(host: &str) -> bool {
-    let bare = host
-        .strip_prefix('[')
+    literal(host).is_some_and(|ip| is_internal(&ip))
+}
+
+/// Is `host`, as a URL spells it, a cloud metadata address? A name is not, as for
+/// [`is_internal_literal`].
+pub fn is_metadata_literal(host: &str) -> bool {
+    literal(host).is_some_and(|ip| is_metadata(&ip))
+}
+
+/// The address `host` spells out, if it is one. IPv6 may come with or without its
+/// brackets.
+fn literal(host: &str) -> Option<IpAddr> {
+    host.strip_prefix('[')
         .and_then(|h| h.strip_suffix(']'))
-        .unwrap_or(host);
-    bare.parse::<IpAddr>().is_ok_and(|ip| is_internal(&ip))
+        .unwrap_or(host)
+        .parse()
+        .ok()
 }
 
 /// Does `host`, as a URL spells it, name this machine or its network outright: an

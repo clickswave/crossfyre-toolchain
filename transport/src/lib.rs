@@ -268,18 +268,17 @@ pub fn build_client(cfg: ClientConfig, egress: &Egress) -> Result<Client, BuildE
     let same_origin = cfg.same_origin_redirects || !cfg.extra_headers.is_empty();
     b = match cfg.redirect {
         Redirect::None => b.redirect(redirect::Policy::none()),
-        Redirect::Limited(n) if cfg.block_internal || same_origin => {
+        Redirect::Limited(n) if cfg.block_internal || cfg.block_metadata || same_origin => {
             let limit = redirect::Policy::limited(n);
             let block_internal = cfg.block_internal;
+            let block_metadata = cfg.block_metadata;
             b.redirect(redirect::Policy::custom(move |attempt| {
                 // The resolver above is never asked about an address written into a
-                // URL, so a hop to `http://127.0.0.1/` would get past it. Such a hop
-                // is refused here, before it is dialled.
-                if block_internal
-                    && attempt
-                        .url()
-                        .host_str()
-                        .is_some_and(guard::is_internal_literal)
+                // URL, so a hop to `http://127.0.0.1/` or `http://169.254.169.254/`
+                // would get past it. Such a hop is refused here, before it is dialled.
+                let host = attempt.url().host_str();
+                if block_internal && host.is_some_and(guard::is_internal_literal)
+                    || block_metadata && host.is_some_and(guard::is_metadata_literal)
                 {
                     return attempt.error(guard::NOT_PERMITTED);
                 }
@@ -574,6 +573,45 @@ mod tests {
         let r = client(false).get(&url).send().await.unwrap();
         assert_eq!(r.status().as_u16(), 200);
         assert_eq!(inner_seen.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn block_metadata_stops_a_redirect_to_a_metadata_address_literal() {
+        // A takeover fetch has block_metadata on and block_internal off. Its resolver
+        // never sees an address written into a URL, so every spelling of the metadata
+        // address has to be refused by the redirect policy, before it is dialled.
+        for to in [
+            "http://169.254.169.254/latest/meta-data/iam/security-credentials/",
+            "http://[::ffff:169.254.169.254]/",
+            "http://2852039166/",
+        ] {
+            let (outer, _) = counting_listener(format!(
+                "HTTP/1.1 302 Found\r\nLocation: {to}\r\n\
+                 Content-Length: 0\r\nConnection: close\r\n\r\n"
+            ));
+            let client = build_client(
+                ClientConfig {
+                    timeout: Some(Duration::from_secs(3)),
+                    redirect: Redirect::Limited(3),
+                    block_metadata: true,
+                    ..Default::default()
+                },
+                &Egress::Direct,
+            )
+            .unwrap();
+            let e = client
+                .get(format!("http://127.0.0.1:{outer}/"))
+                .send()
+                .await
+                .expect_err(to);
+            // A dial would end in a failed connect or a timeout. The redirect policy's
+            // refusal comes back as a redirect error carrying its message.
+            assert!(e.is_redirect(), "{to}: {e:?}");
+            assert!(
+                format!("{e:?}").contains(guard::NOT_PERMITTED),
+                "{to}: {e:?}"
+            );
+        }
     }
 
     #[test]
