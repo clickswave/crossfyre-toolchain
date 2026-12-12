@@ -263,6 +263,8 @@ When the scope file has entries, `crossfyre mcp` also holds every launch to them
 
 The first launch in a server process asks you to confirm that you are authorised to test everything the key may launch against, with the list shown. A no holds until the server restarts. A client that cannot show a form proceeds on the confirmation you gave when the key was made, and the audit log records `key_attestation`.
 
+When the scope file has entries and its `authorised_by` is in force for them, that answer stands for this question too: every launch is then held to that list here, and to the entries you confirmed for the key by the platform, so nobody is asked, and the audit log records `authorised_by`. A file with no entries holds no launch to anything, so its answer stands for nothing here. A no or a dismissal back in under a second says the client most likely gave it, and how to answer in the scope file instead.
+
 A workspace can hold launches for a person. Then the launch call waits, up to 100 seconds or the approval's 10 minute expiry, whichever is sooner:
 
 - If you have a phone registered in the Crossfyre app, only the phone can approve. The call waits and reports which phone it is waiting on.
@@ -281,7 +283,7 @@ The platform is ours, but most of what it holds was written by someone else. Ids
 
 ### Audit
 
-With a key set up, each line, the one written for a call still open when the server stops included, also carries `backend` (`local`, `cloud` or `both`), `key_prefix`, `workspace_id`, `cloud_call_id` (the platform's record of the request, for matching the two logs) and `approval_id`. `confirmation` can also be `key_attestation`, `approval:phone`, `approval:dashboard` or `approval:agent_client`.
+With a key set up, each line, the one written for a call still open when the server stops included, also carries `backend` (`local`, `cloud` or `both`), `key_prefix`, `workspace_id`, `cloud_call_id` (the platform's record of the request, for matching the two logs) and `approval_id`. `confirmation` can also be `key_attestation`, `authorised_by`, `approval:phone`, `approval:dashboard` or `approval:agent_client`.
 
 ## Known limits
 
