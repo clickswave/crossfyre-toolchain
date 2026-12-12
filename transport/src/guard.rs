@@ -78,6 +78,10 @@ pub fn is_internal_host(host: &str) -> bool {
 /// Cloud instance metadata. Refused even where private addresses are allowed, because
 /// reaching one through a name is how a scan of a web app turns into credentials for the
 /// account it runs in. A scope file that lists the address itself still reaches it.
+///
+/// An IPv6 address that carries one of the IPv4 addresses is one too, in every form
+/// [`is_internal`] unwraps (mapped, IPv4-compatible, NAT64's well-known prefix, 6to4),
+/// and wherever NAT64's local-use prefix may carry it.
 pub fn is_metadata(ip: &IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
@@ -85,11 +89,32 @@ pub fn is_metadata(ip: &IpAddr) -> bool {
         }
         IpAddr::V6(v6) => {
             *v6 == Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x254)
-                || v6
-                    .to_ipv4_mapped()
-                    .is_some_and(|m| is_metadata(&IpAddr::V4(m)))
+                || cfx_tunnel::carried_v4(v6)
+                    .into_iter()
+                    .chain(local_nat64_v4(v6))
+                    .any(|m| is_metadata(&IpAddr::V4(m)))
         }
     }
+}
+
+/// The IPv4 addresses an address in `64:ff9b:1::/48`, NAT64's prefix for use inside one
+/// network, may carry. RFC 6052 puts it at a place that depends on the length of the
+/// prefix the network chose, /48, /56, /64 or /96, which the address does not say, so
+/// each place is read.
+fn local_nat64_v4(v6: &Ipv6Addr) -> Vec<Ipv4Addr> {
+    if v6.segments()[..3] != [0x64, 0xff9b, 1] {
+        return Vec::new();
+    }
+    let o = v6.octets();
+    [
+        [o[6], o[7], o[9], o[10]],
+        [o[7], o[9], o[10], o[11]],
+        [o[9], o[10], o[11], o[12]],
+        [o[12], o[13], o[14], o[15]],
+    ]
+    .into_iter()
+    .map(Ipv4Addr::from)
+    .collect()
 }
 
 /// Resolve `host` and keep only the addresses that are safe to dial.
@@ -219,6 +244,47 @@ mod tests {
             assert!(is_metadata(&a.parse().unwrap()), "{a}");
         }
         assert!(!is_metadata(&"169.254.1.1".parse().unwrap()));
+    }
+
+    fn metadata(a: &str) -> bool {
+        is_metadata(&a.parse().unwrap())
+    }
+
+    /// NAT64's well-known prefix, which a translator on the path dials as the IPv4
+    /// address it carries.
+    #[test]
+    fn a_metadata_address_behind_nat64_is_one() {
+        assert!(metadata("64:ff9b::a9fe:a9fe"));
+        assert!(metadata("64:ff9b::100.100.100.200"));
+        assert!(!metadata("64:ff9b::808:808"));
+    }
+
+    /// NAT64's local-use prefix, at each place RFC 6052 may put the IPv4 address.
+    #[test]
+    fn a_metadata_address_behind_local_nat64_is_one() {
+        for a in [
+            "64:ff9b:1::a9fe:a9fe",       // /96
+            "64:ff9b:1:0:a9:fea9:fe00:0", // /64
+            "64:ff9b:1:a9:fe:a9fe::",     // /56
+            "64:ff9b:1:a9fe:a9:fe00::",   // /48
+        ] {
+            assert!(metadata(a), "{a}");
+        }
+        assert!(!metadata("64:ff9b:1::808:808"));
+    }
+
+    #[test]
+    fn a_metadata_address_in_6to4_is_one() {
+        assert!(metadata("2002:a9fe:a9fe::"));
+        assert!(metadata("2002:a9fe:a9fe:1::1"));
+        assert!(!metadata("2002:808:808::"));
+    }
+
+    #[test]
+    fn a_metadata_address_written_ipv4_compatible_is_one() {
+        assert!(metadata("::a9fe:a9fe"));
+        assert!(metadata("::100.100.100.200"));
+        assert!(!metadata("::808:808"));
     }
 }
 

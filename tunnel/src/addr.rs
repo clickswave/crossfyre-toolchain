@@ -48,7 +48,7 @@ pub fn is_internal(ip: &IpAddr) -> bool {
 /// The IPv4 address an IPv6 address stands for, where one is written into it: mapped
 /// (`::ffff:0:0/96`), IPv4-compatible (`::/96`), NAT64's well-known prefix
 /// (`64:ff9b::/96`), whose translator dials it, and 6to4 (`2002::/16`).
-fn carried_v4(v6: &Ipv6Addr) -> Option<Ipv4Addr> {
+pub fn carried_v4(v6: &Ipv6Addr) -> Option<Ipv4Addr> {
     let s = v6.segments();
     let low = |hi: u16, lo: u16| Ipv4Addr::from((u32::from(hi) << 16) | u32::from(lo));
     match s {
