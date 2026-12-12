@@ -194,12 +194,14 @@ impl OastClient {
         (format!("{}{}.{}", reg.corr_id, marker, domain), marker)
     }
 
-    /// Poll once and return the hostnames that were actually called back.
+    /// Poll once and return the hostnames the OAST server reports were called back.
     ///
     /// The sealed plaintext carries `full_host`, so a batched scan can match a
-    /// callback to the payload that caused it. Only interactions we can decrypt
-    /// count, which is what makes a callback proof: nobody else can produce one
-    /// sealed to this scan's key.
+    /// callback to the payload that caused it. Only interactions that open with this
+    /// scan's private key count. A seal keeps an interaction confidential on its way
+    /// from the server to this client, and proves no more than that: the server holds
+    /// the public key and can seal anything, so a seal is not proof that the callback
+    /// really happened.
     pub async fn poll_hosts(&self, http: &Client, reg: &OastReg) -> Vec<String> {
         self.poll(http, reg)
             .await
