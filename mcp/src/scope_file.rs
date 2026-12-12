@@ -218,12 +218,15 @@ pub(crate) fn list_sha256(
         v.dedup();
         v
     };
-    let canon = serde_json::json!({
-        "entries": sorted(entries),
-        "exclude": sorted(exclude),
-        "allow_writes": allow_writes,
-        "allow_private": allow_private,
-    });
+    // An array, not an object: the order of an object's keys would follow whatever
+    // serde_json features the build unifies, and a person's written hash must not.
+    let canon = serde_json::json!([
+        "crossfyre scope list 1",
+        sorted(entries),
+        sorted(exclude),
+        allow_writes,
+        allow_private,
+    ]);
     sha256_hex(canon.to_string().as_bytes())
 }
 
@@ -647,6 +650,23 @@ mod unit {
             assert!(matches!(st, Statement::Stale { .. }), "{wider}: {st:?}");
         }
         assert_eq!(load(&write(&d, base)).unwrap().statement, Statement::None);
+    }
+
+    /// People write this hash into their files, so its form is a contract: a change
+    /// voids every answer written.
+    #[test]
+    fn the_list_hash_has_one_form() {
+        let s = |l: &[&str]| l.iter().map(|v| v.to_string()).collect::<Vec<_>>();
+        let canon = r#"["crossfyre scope list 1",["*.b.test","a.test"],["x.b.test"],false,true]"#;
+        assert_eq!(
+            list_sha256(
+                &s(&["a.test", "*.b.test", "a.test"]),
+                &s(&["x.b.test"]),
+                false,
+                true
+            ),
+            sha256_hex(canon.as_bytes())
+        );
     }
 
     #[test]
