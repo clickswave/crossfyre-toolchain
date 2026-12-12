@@ -69,6 +69,9 @@ pub fn headers_from_pairs(pairs: &[(&'static str, String)]) -> HeaderMap {
     m
 }
 
+/// Why a [`Redirect::SameOrigin`] client did not follow a redirect.
+const OFF_ORIGIN: &str = "redirect to another origin refused";
+
 /// Redirect handling for a client.
 #[derive(Clone, Copy, Debug)]
 pub enum Redirect {
@@ -76,6 +79,12 @@ pub enum Redirect {
     None,
     /// Follow up to `n` redirects.
     Limited(usize),
+    /// Follow up to `n` redirects, each to the very origin (scheme, host and port) the
+    /// request was first sent to. A redirect anywhere else is refused with an error, so
+    /// neither the request nor its body goes on to another origin, not even its own
+    /// host over https. For a client of one service of our own, such as the out-of-band
+    /// API, which has no reason to send us anywhere else.
+    SameOrigin(usize),
 }
 
 /// Backend-agnostic client configuration. The engines fill this from the scan
@@ -291,6 +300,19 @@ pub fn build_client(cfg: ClientConfig, egress: &Egress) -> Result<Client, BuildE
             }))
         }
         Redirect::Limited(n) => b.redirect(redirect::Policy::limited(n)),
+        Redirect::SameOrigin(n) => {
+            let limit = redirect::Policy::limited(n);
+            b.redirect(redirect::Policy::custom(move |attempt| {
+                let stays = attempt
+                    .previous()
+                    .first()
+                    .is_some_and(|from| from.origin() == attempt.url().origin());
+                if !stays {
+                    return attempt.error(OFF_ORIGIN);
+                }
+                limit.redirect(attempt)
+            }))
+        }
     };
     if cfg.cookie_store {
         b = b.cookie_store(true);

@@ -165,7 +165,9 @@ fn build(
 /// session handed in for the target is never sent there, and none of the target's name
 /// pins. It always checks the certificate: what the scan accepts from the target says
 /// nothing about our own server, and whoever answered in its place would read each
-/// correlation's secret and decide which callbacks the scan is shown.
+/// correlation's secret and decide which callbacks the scan is shown. For the same reason
+/// it follows a redirect only on the API's own origin: one that leaves it is refused, so a
+/// registration's body is never carried anywhere else.
 pub fn oast_client(
     evasive: bool,
     identify: Option<String>,
@@ -186,10 +188,10 @@ pub fn oast_client(
             egress,
             verify_certs: true,
         },
-        transport::Redirect::Limited(3),
+        transport::Redirect::SameOrigin(3),
         Vec::new(),
-        // The out-of-band API is the node's own service, not a scanned target,
-        // and this client carries nothing for it.
+        // The out-of-band API is the node's own service, not a scanned target, and
+        // SameOrigin already holds every hop to it.
         false,
     )
 }
@@ -1159,5 +1161,104 @@ mod oast_client_tests {
             0,
             "a request reached a server whose certificate nothing vouches for"
         );
+    }
+    /// A plain HTTP listener answering each request with `answer(path)`, and what it was
+    /// sent, each request whole.
+    async fn api(
+        answer: impl Fn(&str) -> String + Send + Sync + 'static,
+    ) -> (u16, Arc<std::sync::Mutex<Vec<String>>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let kept = Arc::clone(&seen);
+        let answer = Arc::new(answer);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let (kept, answer) = (Arc::clone(&kept), Arc::clone(&answer));
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    // The head, then as much body as it says there is.
+                    loop {
+                        let n = stream.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        request.extend_from_slice(&buf[..n]);
+                        let text = String::from_utf8_lossy(&request).to_string();
+                        if let Some(head) = text.find("\r\n\r\n") {
+                            let length = text[..head]
+                                .lines()
+                                .find_map(|l| {
+                                    l.to_ascii_lowercase()
+                                        .strip_prefix("content-length:")
+                                        .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                                })
+                                .unwrap_or(0);
+                            if request.len() >= head + 4 + length {
+                                break;
+                            }
+                        }
+                    }
+                    let text = String::from_utf8_lossy(&request).to_string();
+                    let path = text.split(' ').nth(1).unwrap_or("/").to_string();
+                    kept.lock().unwrap().push(text);
+                    let _ = stream.write_all(answer(&path).as_bytes()).await;
+                });
+            }
+        });
+        (port, seen)
+    }
+
+    /// The out-of-band client follows a redirect on the API's own origin and refuses one
+    /// that leaves it. Here the API moves a registration once on its own origin, then
+    /// with a 307, which would carry the body along, to another port: the call fails and
+    /// nothing reaches the other origin.
+    #[tokio::test]
+    async fn the_out_of_band_client_follows_no_redirect_off_the_api_origin() {
+        let ok = |_: &str| {
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_string()
+        };
+        let (other, other_seen) = api(ok).await;
+        let (port, seen) = api(move |path| {
+            let to = match path {
+                "/register" => "/register-here".to_string(),
+                _ => format!("http://127.0.0.1:{other}/collect"),
+            };
+            format!(
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: {to}\r\nContent-Length: 0\r\n\
+                 Connection: close\r\n\r\n"
+            )
+        })
+        .await;
+        let http = super::oast_client(
+            false,
+            None,
+            "https://target.example/",
+            5000,
+            false,
+            &transport::Egress::Direct,
+        )
+        .expect("client builds");
+        let r = http
+            .post(format!("http://127.0.0.1:{port}/register"))
+            .body("correlation-secret")
+            .send()
+            .await;
+        assert!(
+            r.is_err(),
+            "a redirect off the API's origin was followed: {:?}",
+            r.map(|r| r.status())
+        );
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert!(seen[1].starts_with("POST /register-here "), "{seen:?}");
+        assert!(seen[1].ends_with("correlation-secret"), "{seen:?}");
+        assert_eq!(*other_seen.lock().unwrap(), Vec::<String>::new());
     }
 }
