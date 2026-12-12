@@ -430,18 +430,18 @@ async fn a_looked_up_name_says_whether_it_resolves() {
     assert_eq!(said.len(), 3, "{}", r.text);
     assert_eq!(said[0].0, "www.example.test");
     assert_eq!(said[0].1, "info");
-    assert!(
-        said[0]
-            .2
-            .starts_with("Resolves through CNAME edge.cdn.test: A 93.184.216.34; 1 address"),
-        "{}",
-        said[0].2
+    assert_eq!(
+        said[0].2,
+        "Resolves through CNAME edge.cdn.test: A 93.184.216.34; 1 address withheld, which \
+         the scope file would not let a send reach."
     );
     assert_eq!(said[1].1, "low");
-    assert!(said[1].2.starts_with("Dangling:"), "{}", said[1].2);
-    assert!(said[1].2.contains("gone.herokuapp.test"), "{}", said[1].2);
-    assert!(said[1].2.contains("check_takeover"), "{}", said[1].2);
-    assert!(said[2].2.starts_with("Does not resolve"), "{}", said[2].2);
+    assert_eq!(
+        said[1].2,
+        "Dangling: its CNAME chain ends in a name that does not exist \
+         (gone.herokuapp.test). A takeover lead: check it with check_takeover."
+    );
+    assert_eq!(said[2].2, "Does not resolve: the name does not exist.");
 
     let r = t
         .call(

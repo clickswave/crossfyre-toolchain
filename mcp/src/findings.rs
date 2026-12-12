@@ -363,20 +363,27 @@ fn resolved(dns: &Value) -> String {
             if !aaaa.is_empty() {
                 parts.push(format!("AAAA {}", aaaa.join(", ")));
             }
-            if withheld > 0 {
-                parts.push(format!(
-                    "{withheld} address(es) withheld, as the scope file would not let a send                      reach them"
-                ));
+            match withheld {
+                0 => {}
+                1 => parts.push(
+                    "1 address withheld, which the scope file would not let a send reach"
+                        .to_string(),
+                ),
+                n => parts.push(format!(
+                    "{n} addresses withheld, which the scope file would not let a send reach"
+                )),
             }
             format!("Resolves{via}: {}.", parts.join("; "))
         }
         "dangling" => format!(
-            "Dangling: its CNAME chain ends in a name that does not exist ({}). A takeover              lead: check it with check_takeover.",
+            "Dangling: its CNAME chain ends in a name that does not exist ({}). A takeover \
+             lead: check it with check_takeover.",
             cname.join(" > ")
         ),
         "nxdomain" => "Does not resolve: the name does not exist.".to_string(),
         "no_address" => format!("Does not resolve: the name exists{via} with no A or AAAA record."),
-        "servfail" => "Does not resolve: the resolvers answered SERVFAIL, which a lame NS                        delegation gives too; check_takeover checks that."
+        "servfail" => "Does not resolve: the resolvers answered SERVFAIL, which a lame NS \
+                       delegation gives too; check_takeover checks that."
             .to_string(),
         "unanswered" => "Not known: the resolvers did not answer in time.".to_string(),
         _ => String::new(),
