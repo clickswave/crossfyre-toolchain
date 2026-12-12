@@ -335,6 +335,9 @@ pub(crate) fn from_result(engine: &str, data: &Value, st: Stamp<'_>) -> Value {
     Value::Object(o)
 }
 
+/// The most CNAMEs voyage follows from a name. A chain that long may go on past its last.
+const CNAME_HOPS: usize = 8;
+
 /// What voyage's resolvers said of a name, in a line that a list of findings keeps: the
 /// answer first, then the records. The records are what the name's zone says.
 fn resolved(dns: &Value) -> String {
@@ -375,6 +378,12 @@ fn resolved(dns: &Value) -> String {
             }
             format!("Resolves{via}: {}.", parts.join("; "))
         }
+        "dangling" if cname.len() >= CNAME_HOPS => format!(
+            "Dangling: its CNAME chain ends in a name that does not exist, at or past the \
+             last of the {} names followed ({}). A takeover lead: check it with check_takeover.",
+            cname.len(),
+            cname.join(" > ")
+        ),
         "dangling" => format!(
             "Dangling: its CNAME chain ends in a name that does not exist ({}). A takeover \
              lead: check it with check_takeover.",
@@ -488,4 +497,32 @@ pub(crate) fn shrink_evidence(f: &mut Value) -> bool {
     td.insert("evidence".into(), json!(e));
     td.insert("truncated".into(), json!(true));
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A chain voyage stopped following names the end it reached, which still exists, so
+    /// the text says the name that does not exist is that one or past it.
+    #[test]
+    fn a_dangling_chain_cut_at_the_hop_limit_says_where_it_was_cut() {
+        let chain: Vec<String> = (1..=CNAME_HOPS)
+            .map(|n| format!("c{n}.corp.test"))
+            .collect();
+        let said = resolved(&json!({"answer": "dangling", "cname": chain, "a": [], "aaaa": []}));
+        assert_eq!(
+            said,
+            "Dangling: its CNAME chain ends in a name that does not exist, at or past the last \
+             of the 8 names followed (c1.corp.test > c2.corp.test > c3.corp.test > c4.corp.test \
+             > c5.corp.test > c6.corp.test > c7.corp.test > c8.corp.test). A takeover lead: \
+             check it with check_takeover."
+        );
+        let said = resolved(&json!({"answer": "dangling", "cname": ["c1.corp.test"]}));
+        assert_eq!(
+            said,
+            "Dangling: its CNAME chain ends in a name that does not exist (c1.corp.test). A \
+             takeover lead: check it with check_takeover."
+        );
+    }
 }
