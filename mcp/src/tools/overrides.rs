@@ -101,16 +101,21 @@ pub(crate) fn header(name: &str) -> Option<&'static str> {
 /// opening `[` in a key as `_`, so `.method` reaches the target as `_method`, and PHP
 /// and Rails read `_method[]` or `_method[0]` as the field holding a list.
 pub(crate) fn is_field(key: &str) -> bool {
+    key_name(key) == FIELD
+}
+
+/// A decoded query or body key as PHP and Rails read it, lowercased: `.` and an opening
+/// `[` read as `_`, and `[]` or `[0]` after the name dropped.
+pub(crate) fn key_name(key: &str) -> String {
     let key = key.trim();
     let key = match key.find('[') {
         Some(i) if key[i..].contains(']') => &key[..i],
         _ => key,
     };
-    let k: String = key
-        .chars()
+    key.chars()
         .map(|c| if c == '.' || c == '[' { '_' } else { c })
-        .collect();
-    k.eq_ignore_ascii_case(FIELD)
+        .collect::<String>()
+        .to_ascii_lowercase()
 }
 
 /// Percent-decoding with `+` as a space, as a form is read. Invalid escapes stay as
@@ -159,7 +164,12 @@ pub(crate) fn encode(s: &str) -> String {
 /// The decoded pairs of a query or form body. `;` separates pairs as well as `&`,
 /// since some servers read it so.
 pub(crate) fn pairs(s: &str) -> Vec<(String, String)> {
-    s.split(['&', ';'])
+    split_pairs(s, &['&', ';'])
+}
+
+/// The decoded pairs of a query or form body split on `separators` alone.
+pub(crate) fn split_pairs(s: &str, separators: &[char]) -> Vec<(String, String)> {
+    s.split(separators)
         .filter(|p| !p.is_empty())
         .map(|p| match p.split_once('=') {
             Some((k, v)) => (decode(k), decode(v)),
@@ -169,7 +179,7 @@ pub(crate) fn pairs(s: &str) -> Vec<(String, String)> {
 }
 
 /// The raw query of a URL, without its fragment.
-fn query_of(url: &str) -> &str {
+pub(crate) fn query_of(url: &str) -> &str {
     let url = url.split('#').next().unwrap_or("");
     url.split_once('?').map_or("", |(_, q)| q)
 }
