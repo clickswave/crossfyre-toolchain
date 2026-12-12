@@ -276,11 +276,13 @@ pub(crate) fn from_result(engine: &str, data: &Value, st: Stamp<'_>) -> Value {
             .to_string()
     };
     let mut description = String::new();
+    let mut next = None;
     let (class, name, url, evidence) = match engine {
         "voyage" => {
             let host = text("subdomain");
             if let Some(dns) = data.get("dns") {
                 description = resolved(dns);
+                next = next_step(dns);
             }
             ("subdomain", host.clone(), host, String::new())
         }
@@ -319,6 +321,9 @@ pub(crate) fn from_result(engine: &str, data: &Value, st: Stamp<'_>) -> Value {
     o.insert("param".into(), Value::Null);
     o.insert("location".into(), Value::Null);
     o.insert("template".into(), Value::Null);
+    if let Some(n) = next {
+        o.insert("next_step".into(), json!(n));
+    }
     let extra: Map<String, Value> = data
         .as_object()
         .map(|m| {
@@ -380,22 +385,31 @@ fn resolved(dns: &Value) -> String {
         }
         "dangling" if cname.len() >= CNAME_HOPS => format!(
             "Dangling: its CNAME chain ends in a name that does not exist, at or past the \
-             last of the {} names followed ({}). A takeover lead: check it with check_takeover.",
+             last of the {} names followed ({}).",
             cname.len(),
             cname.join(" > ")
         ),
         "dangling" => format!(
-            "Dangling: its CNAME chain ends in a name that does not exist ({}). A takeover \
-             lead: check it with check_takeover.",
+            "Dangling: its CNAME chain ends in a name that does not exist ({}).",
             cname.join(" > ")
         ),
         "nxdomain" => "Does not resolve: the name does not exist.".to_string(),
         "no_address" => format!("Does not resolve: the name exists{via} with no A or AAAA record."),
         "servfail" => "Does not resolve: the resolvers answered SERVFAIL, which a lame NS \
-                       delegation gives too; check_takeover checks that."
+                       delegation gives too."
             .to_string(),
         "unanswered" => "Not known: the resolvers did not answer in time.".to_string(),
         _ => String::new(),
+    }
+}
+
+/// What to do next with a name voyage looked up, when there is something: said outside
+/// `target_data`, since it is the toolchain's own advice and not what the target wrote.
+fn next_step(dns: &Value) -> Option<&'static str> {
+    match dns["answer"].as_str()? {
+        "dangling" => Some("A takeover lead: check the name with check_takeover."),
+        "servfail" => Some("check_takeover asks the name servers whether the delegation is lame."),
+        _ => None,
     }
 }
 
@@ -515,14 +529,12 @@ mod tests {
             said,
             "Dangling: its CNAME chain ends in a name that does not exist, at or past the last \
              of the 8 names followed (c1.corp.test > c2.corp.test > c3.corp.test > c4.corp.test \
-             > c5.corp.test > c6.corp.test > c7.corp.test > c8.corp.test). A takeover lead: \
-             check it with check_takeover."
+             > c5.corp.test > c6.corp.test > c7.corp.test > c8.corp.test)."
         );
         let said = resolved(&json!({"answer": "dangling", "cname": ["c1.corp.test"]}));
         assert_eq!(
             said,
-            "Dangling: its CNAME chain ends in a name that does not exist (c1.corp.test). A \
-             takeover lead: check it with check_takeover."
+            "Dangling: its CNAME chain ends in a name that does not exist (c1.corp.test)."
         );
     }
 }
