@@ -232,3 +232,107 @@ async fn a_dismissed_question_refuses_that_call_and_is_asked_again() {
     ok(&get(&t, &peer, target.port).await);
     assert_eq!(peer.asked(), 1, "a dismissal is not a no");
 }
+
+/// The two lines a person writes in the file, answering for `sha`.
+fn answered(sha: &str) -> String {
+    format!("authorised_by = \"Ann Example, 2026-12-12\"\nauthorised_list_sha256 = \"{sha}\"")
+}
+
+fn list_of(entries: &[String]) -> String {
+    crate::scope_file::list_sha256(entries, &[], false, false)
+}
+
+/// A client that says it shows forms and declines the question on its own, as the VS
+/// Code extension did, gets through on the answer the person wrote in the file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_answer_in_the_file_for_this_list_is_used_and_nobody_is_asked() {
+    let target = listener(Reply::ok("x")).await;
+    let entries = [format!("127.0.0.1:{}", target.port)];
+    for elicit in [Elicit::Decline, Elicit::Accept, Elicit::None] {
+        let t = scope(&entries, &answered(&list_of(&entries))).build();
+        let peer = FakePeer::new(elicit);
+        ok(&get(&t, &peer, target.port).await);
+        ok(&get(&t, &peer, target.port).await);
+        assert_eq!(peer.asked(), 0);
+        assert!(
+            t.audit_lines()
+                .iter()
+                .all(|l| l["confirmation"] == "authorised_by")
+        );
+    }
+    assert_eq!(target.conns(), 6);
+}
+
+/// An answer written before the list changed answers for none of it: a person is asked,
+/// and with nobody to ask, nothing goes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_answer_written_for_another_list_answers_for_none_of_this_one() {
+    let target = listener(Reply::ok("x")).await;
+    let entries = [format!("127.0.0.1:{}", target.port)];
+    let before = list_of(&["other.test".to_string()]);
+    let now = list_of(&entries);
+
+    let t = scope(&entries, &answered(&before)).build();
+    let r = get(&t, &FakePeer::new(Elicit::None), target.port).await;
+    assert_eq!(reason(&r), "not_confirmed");
+    assert!(
+        r.text.contains("another list") && r.text.contains(&now),
+        "{}",
+        r.text
+    );
+    assert_eq!(t.audit_lines()[0]["confirmation"], "authorised_by_stale");
+
+    let t = scope(&entries, &answered(&before)).build();
+    let peer = FakePeer::new(Elicit::Decline);
+    let r = get(&t, &peer, target.port).await;
+    assert_eq!(reason(&r), "declined");
+    assert!(
+        r.text.contains("another list") && r.text.contains(&now),
+        "{}",
+        r.text
+    );
+    assert_eq!(peer.asked(), 1);
+    assert_eq!(target.conns(), 0);
+
+    let t = scope(&entries, &answered(&before)).build();
+    let peer = FakePeer::new(Elicit::Accept);
+    ok(&get(&t, &peer, target.port).await);
+    assert_eq!(peer.asked(), 1);
+    assert_eq!(t.audit_lines()[0]["confirmation"], "elicited");
+}
+
+/// A no back sooner than anybody could read the question is the client's, and the
+/// refusal says so and how to answer in the file. A slower no is the person's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_no_sooner_than_a_person_says_the_client_gave_it() {
+    let target = listener(Reply::ok("x")).await;
+    let entries = [format!("127.0.0.1:{}", target.port)];
+    let sha = list_of(&entries);
+
+    let t = scope(&entries, "").build();
+    let peer = FakePeer::new(Elicit::Decline);
+    for _ in 0..2 {
+        let r = get(&t, &peer, target.port).await;
+        assert_eq!(reason(&r), "declined");
+        assert!(r.text.contains("sooner than a person"), "{}", r.text);
+        assert!(r.text.contains("authorised_by = "), "{}", r.text);
+        assert!(r.text.contains(&sha), "{}", r.text);
+        assert!(!r.text.contains("The person did not"), "{}", r.text);
+    }
+    assert_eq!(peer.asked(), 1, "a no from the client is still remembered");
+
+    let t = scope(&entries, "").build();
+    let r = get(&t, &FakePeer::new(Elicit::Dismiss), target.port).await;
+    assert_eq!(reason(&r), "not_confirmed");
+    assert!(r.text.contains("sooner than a person"), "{}", r.text);
+    assert!(r.text.contains(&sha), "{}", r.text);
+
+    let t = scope(&entries, "").build();
+    let mut peer = FakePeer::new(Elicit::Decline);
+    peer.answer_after = std::time::Duration::from_millis(1100);
+    let r = get(&t, &peer, target.port).await;
+    assert_eq!(reason(&r), "declined");
+    assert!(r.text.contains("The person did not"), "{}", r.text);
+    assert!(!r.text.contains("sooner than a person"), "{}", r.text);
+    assert_eq!(target.conns(), 0);
+}

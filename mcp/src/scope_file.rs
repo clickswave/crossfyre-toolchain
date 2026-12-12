@@ -32,6 +32,12 @@ max_parallel_per_host = 2             # 1..=20, requests open at once to one hos
 # Only when a program asks for one: headers every request to these hosts carries.
 # [request_headers]
 # "X-HackerOne-Research" = "your-username"
+
+# Only for a client that does not show you the authorisation question: your answer, by
+# hand, for this list. get_scope shows the list's list_sha256; editing the entries,
+# exclude, allow_writes or allow_private voids it.
+# authorised_by = "Your Name, 2026-12-12"
+# authorised_list_sha256 = "<list_sha256 from get_scope>"
 "#;
 
 #[derive(Debug, Deserialize)]
@@ -55,6 +61,10 @@ struct ScopeFile {
     max_parallel_per_host: u32,
     #[serde(default)]
     request_headers: Option<std::collections::BTreeMap<String, String>>,
+    #[serde(default)]
+    authorised_by: Option<String>,
+    #[serde(default)]
+    authorised_list_sha256: Option<String>,
 }
 fn d_concurrent() -> u32 {
     3
@@ -89,6 +99,22 @@ impl ScopeState {
     }
 }
 
+/// The authorisation answer a person wrote in the file, for a client that answers the
+/// question without showing it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Statement {
+    None,
+    /// Written for the list this file holds now. `by` is who and when, as written.
+    InForce {
+        by: String,
+    },
+    /// Written for another list: the entries, exclusions, `allow_writes` or
+    /// `allow_private` changed after it, so it answers for none of this one.
+    Stale {
+        by: String,
+    },
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct LoadedScope {
     pub path: PathBuf,
@@ -113,6 +139,10 @@ pub(crate) struct LoadedScope {
     /// Headers every request to the hosts in `entries` carries, from every tool. None
     /// unless the person wrote them, which they do when a program asks for them.
     pub request_headers: Vec<(String, String)>,
+    /// Of what decides where traffic may go and what it may do there, which is what an
+    /// authorisation statement answers for. See [`list_sha256`].
+    pub list_sha256: String,
+    pub statement: Statement,
     pub loaded_at: String,
 }
 
@@ -168,6 +198,78 @@ impl LoadedScope {
             .map(|s| s[..12.min(s.len())].to_string())
             .unwrap_or_else(|| "none".into())
     }
+}
+
+/// The hash an `authorised_by` statement is tied to: the entries and exclusions, each
+/// sorted, and `allow_writes` and `allow_private`. Any change to those voids a statement,
+/// since it could reach a destination or do something there the person did not answer
+/// for. The rates, caps and headers are left out, so tuning them keeps it.
+///
+/// Not the file's own hash, which a statement inside the file cannot name.
+pub(crate) fn list_sha256(
+    entries: &[String],
+    exclude: &[String],
+    allow_writes: bool,
+    allow_private: bool,
+) -> String {
+    let sorted = |l: &[String]| {
+        let mut v = l.to_vec();
+        v.sort();
+        v.dedup();
+        v
+    };
+    let canon = serde_json::json!({
+        "entries": sorted(entries),
+        "exclude": sorted(exclude),
+        "allow_writes": allow_writes,
+        "allow_private": allow_private,
+    });
+    sha256_hex(canon.to_string().as_bytes())
+}
+
+/// The two `authorised_` keys, checked. One without the other, a name without a date,
+/// or a hash that is not one is an error, so a person never believes an answer is in
+/// force that the server could not read.
+fn statement(by: Option<String>, sha: Option<String>, list: &str) -> Result<Statement, String> {
+    let (by, sha) = match (by, sha) {
+        (None, None) => return Ok(Statement::None),
+        (Some(_), None) => {
+            return Err(format!(
+                "authorised_by needs authorised_list_sha256 next to it, the hash of the list \
+                 it answers for, which for this file is {list}"
+            ));
+        }
+        (None, Some(_)) => {
+            return Err(
+                "authorised_list_sha256 needs authorised_by next to it, saying who \
+                        answered and when, as \"<your name>, <YYYY-MM-DD>\""
+                    .into(),
+            );
+        }
+        (Some(b), Some(s)) => (b.trim().to_string(), s.trim().to_ascii_lowercase()),
+    };
+    let written = by.rsplit_once(',').is_some_and(|(name, date)| {
+        let name = name.trim();
+        !name.is_empty()
+            && name.chars().count() <= 100
+            && !name.chars().any(|c| c.is_control() || c == '<' || c == '>')
+            && chrono::NaiveDate::parse_from_str(date.trim(), "%Y-%m-%d").is_ok()
+    });
+    if !written {
+        return Err(format!(
+            "authorised_by = {by:?} is not \"<your name>, <YYYY-MM-DD>\""
+        ));
+    }
+    if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!(
+            "authorised_list_sha256 is not a sha256 in hex; for this file it is {list}"
+        ));
+    }
+    Ok(if sha == list {
+        Statement::InForce { by }
+    } else {
+        Statement::Stale { by }
+    })
 }
 
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
@@ -239,6 +341,8 @@ pub(crate) fn load(path: &Path) -> Result<LoadedScope, String> {
         requests_per_second_per_host: d_rate(),
         max_parallel_per_host: d_parallel(),
         request_headers: Vec::new(),
+        list_sha256: list_sha256(&[], &[], false, false),
+        statement: Statement::None,
         loaded_at: loaded_at.clone(),
     };
     let raw = match std::fs::read(path) {
@@ -322,6 +426,13 @@ pub(crate) fn load(path: &Path) -> Result<LoadedScope, String> {
         ));
     }
     out.exclude = exclude;
+    out.list_sha256 = list_sha256(&entries, &out.exclude, out.allow_writes, out.allow_private);
+    out.statement = statement(
+        file.authorised_by,
+        file.authorised_list_sha256,
+        &out.list_sha256,
+    )
+    .map_err(|e| format!("the scope file {shown}: {e}"))?;
     if entries.is_empty() {
         return Ok(out);
     }
@@ -488,6 +599,95 @@ mod unit {
                 &format!("entries = [\"a.test\"]\n[request_headers]\n{bad}\n"),
             );
             assert!(load(&p).is_err(), "{bad} was accepted");
+        }
+    }
+
+    #[test]
+    fn a_statement_answers_for_its_own_list_and_any_widening_voids_it() {
+        let d = TempDir::new();
+        let list = |e: &[&str], x: &[&str], w: bool, p: bool| {
+            let s = |l: &[&str]| l.iter().map(|v| v.to_string()).collect::<Vec<_>>();
+            list_sha256(&s(e), &s(x), w, p)
+        };
+        let sha = list(&["a.test", "*.b.test"], &["x.b.test"], false, false);
+        // The keys first, since a `[request_headers]` table would take them in.
+        let file = |body: &str| {
+            format!(
+                "authorised_by = \"Ann Example, 2026-12-12\"\n\
+                 authorised_list_sha256 = \"{}\"\n{body}\n",
+                sha.to_uppercase()
+            )
+        };
+        let base = "entries = [\"a.test\", \"*.b.test\"]\nexclude = [\"x.b.test\"]";
+        let s = load(&write(&d, &file(base))).unwrap();
+        assert_eq!(s.list_sha256, sha);
+        assert_eq!(
+            s.statement,
+            Statement::InForce {
+                by: "Ann Example, 2026-12-12".into()
+            }
+        );
+
+        // Order, blanks, rates, caps and headers are not what it answers for.
+        for same in [
+            "entries = [\"*.b.test\", \" a.test \", \"\"]\nexclude = [\"x.b.test\"]",
+            &format!("{base}\nrequests_per_second_per_host = 5\nmax_parallel_per_host = 4"),
+            &format!("{base}\n[request_headers]\n\"X-Research\" = \"me\""),
+        ] {
+            let st = load(&write(&d, &file(same))).unwrap().statement;
+            assert!(matches!(st, Statement::InForce { .. }), "{same}: {st:?}");
+        }
+        for wider in [
+            "entries = [\"a.test\", \"*.b.test\", \"c.test\"]\nexclude = [\"x.b.test\"]",
+            "entries = [\"a.test\", \"*.b.test\"]",
+            &format!("{base}\nallow_writes = true"),
+            &format!("{base}\nallow_private = true"),
+        ] {
+            let st = load(&write(&d, &file(wider))).unwrap().statement;
+            assert!(matches!(st, Statement::Stale { .. }), "{wider}: {st:?}");
+        }
+        assert_eq!(load(&write(&d, base)).unwrap().statement, Statement::None);
+    }
+
+    #[test]
+    fn a_statement_the_server_cannot_read_stops_it() {
+        let d = TempDir::new();
+        let sha = "0".repeat(64);
+        for (keys, named) in [
+            (
+                "authorised_by = \"Ann, 2026-12-12\"".to_string(),
+                "authorised_list_sha256",
+            ),
+            (
+                format!("authorised_list_sha256 = \"{sha}\""),
+                "authorised_by",
+            ),
+            (
+                format!("authorised_by = \"Ann\"\nauthorised_list_sha256 = \"{sha}\""),
+                "YYYY-MM-DD",
+            ),
+            (
+                format!("authorised_by = \", 2026-12-12\"\nauthorised_list_sha256 = \"{sha}\""),
+                "YYYY-MM-DD",
+            ),
+            (
+                format!(
+                    "authorised_by = \"<your name>, 2026-12-12\"\n\
+                     authorised_list_sha256 = \"{sha}\""
+                ),
+                "YYYY-MM-DD",
+            ),
+            (
+                format!("authorised_by = \"Ann, 2026-13-01\"\nauthorised_list_sha256 = \"{sha}\""),
+                "YYYY-MM-DD",
+            ),
+            (
+                "authorised_by = \"Ann, 2026-12-12\"\nauthorised_list_sha256 = \"abc123\"".into(),
+                "not a sha256",
+            ),
+        ] {
+            let e = load(&write(&d, &format!("entries = [\"a.test\"]\n{keys}\n"))).unwrap_err();
+            assert!(e.contains(named), "{keys}: {e}");
         }
     }
 

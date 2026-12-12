@@ -1024,14 +1024,7 @@ impl Mcp {
         let asked = async {
             let kind = match self.confirms.scope(peer, &self.scope).await {
                 Ok(kind) => kind,
-                Err(r) => {
-                    let kind = if r.reason == Reason::Declined {
-                        "declined"
-                    } else {
-                        "not_answered"
-                    };
-                    return (Some(kind), Err(r));
-                }
+                Err((kind, r)) => return (Some(kind), Err(r)),
             };
             if let Some(w) = write
                 && let Err(r) = self.confirms.write(peer, w).await
