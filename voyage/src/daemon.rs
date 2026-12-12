@@ -337,7 +337,9 @@ async fn handle_connection(
         // taken up again streams as it did.
         if req.response == "stream" {
             match req.operation.as_str() {
-                "takeover" => handle_stream_takeover(req, writer, Arc::clone(&db)).await?,
+                "takeover" => {
+                    handle_stream_takeover(req, writer, &mut lines, &gate, Arc::clone(&db)).await?
+                }
                 // Zone transfer: when a nameserver answers it, the zone lists
                 // every name it holds and the brute-force phase is redundant.
                 "axfr" => handle_stream_axfr(req, writer).await?,
@@ -1295,9 +1297,34 @@ async fn relay(
     write_json(writer, &event).await
 }
 
+/// Whether `line` asks for the operation on its connection to be stopped.
+fn is_cancel(line: &str, gate: &dguard::Gate) -> bool {
+    let Ok(v) = serde_json::from_str::<Value>(line.trim()) else {
+        return false;
+    };
+    v.get("operation").and_then(|o| o.as_str()) == Some("cancel")
+        && gate.allows(v.get("token").and_then(|t| t.as_str()))
+}
+
+/// Ends when a cancel line comes on the connection. A client that closes it instead
+/// stops the check at its next write.
+async fn cancel_asked(lines: &mut dguard::Lines<BufReader<OwnedReadHalf>>, gate: &dguard::Gate) {
+    loop {
+        match lines.next_line().await {
+            Ok(Some(l)) if is_cancel(&l, gate) => return,
+            Ok(Some(_)) => continue,
+            Ok(None) | Err(_) => std::future::pending::<()>().await,
+        }
+    }
+}
+
+/// A takeover check, streamed. Its `ack` says `"cancellable": true`: a cancel line on
+/// the connection stops it and is answered with `{"type":"done","cancelled":true}`.
 async fn handle_stream_takeover(
     req: DaemonRequest,
     mut writer: OwnedWriteHalf,
+    lines: &mut dguard::Lines<BufReader<OwnedReadHalf>>,
+    gate: &dguard::Gate,
     db: Arc<VoyageDb>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let operation_id = Uuid::new_v4().to_string();
@@ -1423,7 +1450,11 @@ async fn handle_stream_takeover(
     // A client that goes away part way ends the check at the next line it is sent,
     // which is kept as stopped rather than left running.
     let ran = async {
-        let mut ack = serde_json::json!({"type": "ack", "operation_id": operation_id});
+        let mut ack = serde_json::json!({
+            "type": "ack",
+            "operation_id": operation_id,
+            "cancellable": true,
+        });
         if let Some(r) = &running {
             ack["scan"] = serde_json::json!(r.id);
         }
@@ -1668,17 +1699,33 @@ async fn handle_stream_takeover(
         )
         .await?;
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
-    }
-    .await;
+    };
+    let ran = tokio::select! {
+        ran = ran => Some(ran),
+        () = cancel_asked(lines, gate) => None,
+    };
     if let Some(r) = running {
-        let status = if ran.is_ok() {
+        let status = if matches!(ran, Some(Ok(()))) {
             cfx_db::scans::Status::Completed
         } else {
             cfx_db::scans::Status::Stopped
         };
         let _ = cfx_db::scans::finish(r, status).await;
     }
-    ran
+    match ran {
+        Some(ran) => ran,
+        None => {
+            write_json(
+                &mut writer,
+                &serde_json::json!({
+                    "type": "done",
+                    "operation_id": operation_id,
+                    "cancelled": true,
+                }),
+            )
+            .await
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2498,6 +2545,49 @@ mod egress_tests {
         assert!(notes[0].contains("is not known"), "{notes:?}");
         let done = events.iter().find(|e| e["type"] == "done").unwrap();
         assert_eq!(done["unknown"], 1, "{done}");
+    }
+
+    /// A check says it can be cancelled, and a cancel line stops it at once and is
+    /// answered with a done that says so.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_takeover_stops_on_a_cancel_line() {
+        use crate::delegation::lab::{Delegated, Lab};
+        // Name servers that never answer hold each name for a second and more.
+        let lab = Lab::start(&["ns1.dns.example"], Delegated::Silent, true).await;
+        let dport = daemon().await;
+        let stream = TcpStream::connect(("127.0.0.1", dport)).await.unwrap();
+        let (r, mut w) = stream.into_split();
+        let mut lines = BufReader::new(r).lines();
+        let op = serde_json::json!({
+            "operation": "takeover",
+            "response": "stream",
+            "tasks": 1,
+            "timeout_ms": 1500,
+            "hosts": ["a.sea.corp.test", "b.sea.corp.test", "c.sea.corp.test"],
+            "dns_server": lab.dns_server(),
+        });
+        w.write_all(format!("{op}\n").as_bytes()).await.unwrap();
+        let ack: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(ack["type"], "ack", "{ack}");
+        assert_eq!(ack["cancellable"], true, "{ack}");
+        let asked = std::time::Instant::now();
+        w.write_all(b"{\"operation\":\"cancel\"}\n").await.unwrap();
+        let mut done = Value::Null;
+        while let Ok(Ok(Some(l))) =
+            tokio::time::timeout(Duration::from_secs(10), lines.next_line()).await
+        {
+            let ev: Value = serde_json::from_str(&l).unwrap();
+            if ev["type"] == "done" {
+                done = ev;
+                break;
+            }
+        }
+        assert_eq!(done["cancelled"], true, "{done}");
+        assert!(
+            asked.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            asked.elapsed()
+        );
     }
 
     /// A check given more names than it takes says, in a note its client keeps, how many
