@@ -170,6 +170,13 @@ impl Probe {
     }
 
     async fn once(&self, addr: IpAddr, name: &Name, rtype: RecordType) -> Result<Message, Said> {
+        // Never a cloud metadata address, private addresses allowed or not: a glue
+        // record or a name server's name can point anywhere.
+        if transport::guard::is_metadata(&addr) {
+            return Err(Said::Unreachable(
+                "a cloud metadata address, which is never asked".to_string(),
+            ));
+        }
         let mut query = Message::query();
         query.add_query(Query::query(name.clone(), rtype));
         let id = query.metadata.id;
@@ -473,6 +480,8 @@ pub(crate) mod lab {
         resolver_fails: bool,
         /// A CNAME the resolver gives, whose target is at 127.0.0.1.
         cname: Option<(String, String)>,
+        /// The address the referral gives as glue for every delegated name server.
+        glue: Option<Ipv4Addr>,
     }
 
     pub(crate) struct Lab {
@@ -490,6 +499,19 @@ pub(crate) mod lab {
                 delegated,
                 resolver_fails,
                 cname: None,
+                glue: None,
+            })
+            .await
+        }
+
+        /// The same, with the referral giving `glue` as every name server's address.
+        pub(crate) async fn with_glue(ns: &[&str], glue: Ipv4Addr, delegated: Delegated) -> Lab {
+            Lab::serve(Setup {
+                ns: ns.iter().map(|n| n.to_string()).collect(),
+                delegated,
+                resolver_fails: true,
+                cname: None,
+                glue: Some(glue),
             })
             .await
         }
@@ -501,6 +523,7 @@ pub(crate) mod lab {
                 delegated: Delegated::Serve,
                 resolver_fails: false,
                 cname: Some((from.to_string(), to.to_string())),
+                glue: None,
             })
             .await
         }
@@ -656,6 +679,9 @@ pub(crate) mod lab {
                     300,
                     RData::NS(NS(name(n))),
                 ));
+                if let Some(glue) = setup.glue {
+                    resp.add_additional(Record::from_rdata(name(n), 300, RData::A(A(glue))));
+                }
             }
         } else if qtype == RecordType::SOA && qname == DELEGATED {
             match setup.delegated {
@@ -780,6 +806,38 @@ mod tests {
         let got = find(&lab.resolver(), &probe, HOST).await;
         assert!(got.is_err(), "{got:?}");
         assert!(lab.asked().is_empty(), "{:?}", lab.asked());
+    }
+
+    /// A cloud metadata address is never asked, even with private addresses allowed,
+    /// and even when the referral gives it as glue. The probe goes through a proxy that
+    /// records where it was asked to go and joins it to loopback, so nothing leaves the
+    /// machine either way.
+    #[tokio::test]
+    async fn a_metadata_address_is_never_asked() {
+        use cfx_tunnel::recorder::{Recorder, to_loopback};
+        let metadata = std::net::Ipv4Addr::new(169, 254, 169, 254);
+        let lab = Lab::with_glue(
+            &["ns1.dns.test", "ns2.dns.test"],
+            metadata,
+            Delegated::Answer(ResponseCode::Refused),
+        )
+        .await;
+        let proxy = Recorder::start(to_loopback).await;
+        let probe = Probe::new(
+            lab.port,
+            Duration::from_millis(300),
+            transport::Egress::Proxy(proxy.url()),
+            false,
+        );
+        let d = find(&lab.resolver(), &probe, HOST).await.unwrap();
+        let seen = format!("{:?}", proxy.seen());
+        assert!(!seen.contains("169.254.169.254"), "{seen}");
+        assert!(!d.lame(), "{d:?}");
+        assert!(
+            d.servers[0].said.text().contains("metadata"),
+            "{:?}",
+            d.servers
+        );
     }
 
     #[test]
