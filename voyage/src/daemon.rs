@@ -2375,6 +2375,111 @@ mod egress_tests {
         scratch.done().await;
     }
 
+    /// A capped enumeration keeps on its row how many requests its cap let through: the
+    /// HTTP probes of the names it found.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs PostgreSQL's programs"]
+    async fn a_capped_enumeration_keeps_its_request_count_on_its_row() {
+        use crate::delegation::lab::Lab;
+        use tokio::io::AsyncWriteExt;
+        let lab = Lab::with_cname("shop.corp.test", "gone.herokuapp.com").await;
+        // Counts each request it reads, whatever its method, and answers each.
+        let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = target.local_addr().unwrap().port();
+        let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counting = Arc::clone(&seen);
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            while let Ok((mut s, _)) = target.accept().await {
+                let counting = Arc::clone(&counting);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    while let Ok(n) = s.read(&mut buf).await {
+                        if n == 0 {
+                            return;
+                        }
+                        let got = String::from_utf8_lossy(&buf[..n]).into_owned();
+                        let requests = got.matches(" HTTP/1.1\r\n").count();
+                        counting.fetch_add(requests, std::sync::atomic::Ordering::SeqCst);
+                        let reply = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+                        for _ in 0..requests {
+                            if s.write_all(reply.as_bytes()).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        // The probe's name is the lab's, which only the proxy knows the way to.
+        let proxy = Recorder::start(move |_| Some(([127, 0, 0, 1], port).into())).await;
+        let scratch = cfx_db::testing::Scratch::new(&crate::libs::voyage_db::ENGINE).await;
+        let db = Arc::new(VoyageDb::new(scratch.pool.clone()));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dport = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(handle_connection(
+                    stream,
+                    dguard::Gate::default(),
+                    Arc::clone(&db),
+                ));
+            }
+        });
+        let stream = tokio::net::TcpStream::connect(("127.0.0.1", dport))
+            .await
+            .unwrap();
+        let (r, mut w) = stream.into_split();
+        for line in [
+            wrapped(
+                serde_json::json!({
+                    "operation": "enum", "response": "stream", "domain": "corp.test",
+                    "dns_server": lab.dns_server(), "disable_passive": true,
+                    "wordlist_follows": "words", "http_probing_ports": [port],
+                    "https_probing_ports": [], "scope": ["*.corp.test"], "evasive": false,
+                    "rate_cap": {"per_second": 50, "parallel": 2, "hosts": ["*.corp.test"]},
+                }),
+                &proxy,
+            ),
+            serde_json::json!({"words": ["shop"]}),
+            serde_json::json!({"words": []}),
+        ] {
+            w.write_all(format!("{line}\n").as_bytes()).await.unwrap();
+        }
+        let mut lines = BufReader::new(r).lines();
+        let mut id = String::new();
+        while let Ok(Ok(Some(l))) =
+            tokio::time::timeout(Duration::from_secs(60), lines.next_line()).await
+        {
+            let ev: Value = serde_json::from_str(&l).unwrap_or(Value::Null);
+            if let Some(scan) = ev["scan"].as_str() {
+                id = scan.to_string();
+            }
+            if ev["type"] == "done" || ev["type"] == "error" {
+                break;
+            }
+        }
+        assert!(!id.is_empty(), "the ack named no scan");
+        let mut row = Value::Null;
+        for _ in 0..50 {
+            let scans = exchange(dport, &serde_json::json!({"operation": "scans"})).await;
+            row = scans[0]["scans"]
+                .as_array()
+                .and_then(|a| a.iter().find(|r| r["id"] == id.as_str()))
+                .cloned()
+                .unwrap_or(Value::Null);
+            if row["status"] == "completed" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(row["status"], "completed", "{row}");
+        let sent = seen.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(sent >= 1, "the found name was not probed: {row}");
+        assert_eq!(row["progress"]["requests"], sent, "{row}");
+        scratch.done().await;
+    }
+
     /// A scope entry that does not parse, or a cap that cannot be kept, is answered
     /// with an error before anything is sent.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
