@@ -104,6 +104,11 @@ impl<S: Store> Scanner<S> {
         }
     }
 
+    /// The cap every request of the enumeration is held to, when it was given one.
+    pub fn rate_cap(&self) -> Option<&transport::limit::Cap> {
+        self.config.rate_cap.as_ref()
+    }
+
     /// Emit the results the passive sources gave, which the daemon stored before the scan
     /// started, then run the active workers and stream every event.
     pub async fn run_headless_stream(
