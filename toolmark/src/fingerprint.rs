@@ -345,11 +345,15 @@ async fn next_hop(
         return Err("out_of_scope");
     }
     // An address the fence admits is one the scope file lists, its own permission, and a
-    // pinned name was cleared by whoever pinned it.
-    if bare.parse::<std::net::IpAddr>().is_ok()
-        || pins.iter().any(|(n, _)| n.eq_ignore_ascii_case(&bare))
-    {
+    // pinned name was cleared by whoever pinned it. A pin's port is dialled in place of the
+    // URL's default one, so a hop to a pinned name on another port, http to https say, is
+    // pinned again at the same address on the hop's own port.
+    if bare.parse::<std::net::IpAddr>().is_ok() {
         return Ok((next, None));
+    }
+    if let Some((_, addr)) = pins.iter().find(|(n, _)| n.eq_ignore_ascii_case(&bare)) {
+        let pin = (addr.port() != port).then(|| (bare, std::net::SocketAddr::new(addr.ip(), port)));
+        return Ok((next, pin));
     }
     let found: Vec<std::net::SocketAddr> = tokio::net::lookup_host((bare.as_str(), port))
         .await
@@ -472,7 +476,10 @@ async fn one<O: crate::observe::Observer>(
                     hops.push(json!({"status": status, "location": next.as_str()}));
                     let leaves = origin.as_ref() != Some(&next.origin());
                     if pin.is_some() || (authed && leaves) {
-                        pins.extend(pin);
+                        if let Some((name, addr)) = pin {
+                            pins.retain(|(n, _)| !n.eq_ignore_ascii_case(&name));
+                            pins.push((name, addr));
+                        }
                         authed &= !leaves;
                         let auth = params.auth.as_ref().filter(|_| authed);
                         client = build(pins.clone(), auth).map_err(Missed::Fetch)?;
@@ -1278,6 +1285,75 @@ mod redirect_tests {
         assert_eq!(asked(&b_asked), 1, "{s}");
         assert_eq!(s["title"], "Inside", "{s}");
         assert_eq!(s["redirect_stopped"], Value::Null, "{s}");
+    }
+
+    /// A hop from http to https on a pinned name goes to the https port, not the pinned
+    /// one: the server the name is pinned to here is asked once, in plain HTTP, and is
+    /// never sent a TLS handshake.
+    #[tokio::test]
+    async fn a_hop_to_https_on_a_pinned_name_uses_its_own_port() {
+        let l = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let a = l.local_addr().unwrap().port();
+        let firsts = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let seen = firsts.clone();
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                let Ok(mut s) = s else { return };
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                seen.lock().unwrap().push(buf[0]);
+                if buf[0] == b'G' {
+                    let _ = s.write_all(
+                        b"HTTP/1.1 301 X\r\nLocation: https://pinned.test/\r\n\
+                          Content-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                }
+            }
+        });
+        let pin: std::net::SocketAddr = format!("127.0.0.1:{a}").parse().unwrap();
+        let fence = cfx_scope::parse(&["pinned.test".to_string()]).0;
+        let params: FpParams = serde_json::from_value(json!({
+            "target": "http://pinned.test/",
+            "evasive": false,
+            "favicon": false,
+            "timeout_ms": 3000,
+            "depth_tier": 1,
+            "follow_redirects": true,
+            "block_internal": true,
+            "scope": ["pinned.test"],
+            "resolve": [["pinned.test", pin]],
+        }))
+        .unwrap();
+        let hop = next_hop(
+            &params,
+            &fence,
+            "http://pinned.test/",
+            "https://pinned.test/",
+            &params.resolve,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            hop.1,
+            Some(("pinned.test".to_string(), "127.0.0.1:443".parse().unwrap()))
+        );
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        run(
+            params,
+            tx,
+            std::sync::Arc::new(Seen::default()),
+            crate::knowledge::compiled_for_tests(),
+        )
+        .await;
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev);
+        }
+        assert_eq!(*firsts.lock().unwrap(), vec![b'G'], "{events:?}");
     }
 
     /// A chain is followed for five hops at most.
