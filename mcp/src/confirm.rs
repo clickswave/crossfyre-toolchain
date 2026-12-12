@@ -272,7 +272,7 @@ fn answer_in_file(scope: &LoadedScope) -> String {
         "To answer it in the scope file instead, the person authorised to test these \
          destinations, never a model, adds these two lines to {} by hand and restarts the MCP \
          server: authorised_by = \"<their name>, <YYYY-MM-DD>\" and authorised_list_sha256 = \
-         \"{}\".",
+         \"{}\". `crossfyre mcp scope status` prints the same in a terminal.",
         scope.path.display(),
         scope.list_sha256
     )

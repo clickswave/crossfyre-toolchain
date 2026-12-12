@@ -34,10 +34,10 @@ max_parallel_per_host = 2             # 1..=20, requests open at once to one hos
 # "X-HackerOne-Research" = "your-username"
 
 # Only for a client that does not show you the authorisation question: your answer, by
-# hand, for this list. get_scope shows the list's list_sha256; editing the entries,
-# exclude, allow_writes or allow_private voids it.
+# hand, for this list. `crossfyre mcp scope status` prints the list's list_sha256;
+# editing the entries, exclude, allow_writes or allow_private voids it.
 # authorised_by = "Your Name, 2026-12-12"
-# authorised_list_sha256 = "<list_sha256 from get_scope>"
+# authorised_list_sha256 = "<list_sha256 from crossfyre mcp scope status>"
 "#;
 
 #[derive(Debug, Deserialize)]
