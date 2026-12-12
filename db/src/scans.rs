@@ -651,16 +651,18 @@ impl Listed {
     }
 }
 
-/// How many scans a daemon lists, the latest first.
+/// How many scans a daemon lists, the latest first, beside those of the last hour.
 const LISTED: i64 = 200;
 
-/// What a daemon answers a `scans` request with: its latest scans, each with why it
+/// What a daemon answers a `scans` request with: its latest scans, and every one started
+/// in the last hour or not over yet, however many came after it, which crossfyre mcp
+/// counts toward the scope file's hourly and concurrent scan caps. Each comes with why it
 /// cannot be taken up again when it cannot, as `why_not` tells for the engine.
 pub async fn answer_scans(
     pool: &PgPool,
     why_not: impl Fn(&Listed) -> Option<String>,
 ) -> serde_json::Value {
-    match list(pool, LISTED).await {
+    match listed(pool, LISTED, true).await {
         Ok(scans) => serde_json::json!({
             "status": "completed",
             "scans": scans.iter().map(|s| s.to_json(why_not(s))).collect::<Vec<_>>(),
@@ -674,6 +676,12 @@ pub async fn answer_scans(
 
 /// The latest `limit` scans, the latest first.
 pub async fn list(pool: &PgPool, limit: i64) -> Result<Vec<Listed>, sqlx::Error> {
+    listed(pool, limit, false).await
+}
+
+/// The latest `limit` scans, and with `recent` every one started in the last hour or still
+/// running or queued, the latest first.
+async fn listed(pool: &PgPool, limit: i64, recent: bool) -> Result<Vec<Listed>, sqlx::Error> {
     type Row = (
         String,
         String,
@@ -693,9 +701,14 @@ pub async fn list(pool: &PgPool, limit: i64) -> Result<Vec<Listed>, sqlx::Error>
          (SELECT coalesce(jsonb_object_agg(sev, n), '{}') FROM \
              (SELECT data->>'severity' AS sev, count(*) AS n FROM findings f \
               WHERE f.scan_id = s.id AND data->>'severity' IS NOT NULL GROUP BY 1) bs) \
-         FROM scans s ORDER BY created_at DESC, id LIMIT $1",
+         FROM scans s \
+         WHERE s.id IN (SELECT id FROM scans ORDER BY created_at DESC, id LIMIT $1) \
+            OR ($2 AND (s.created_at > now() - interval '1 hour' \
+                        OR s.status IN ('running', 'queued'))) \
+         ORDER BY created_at DESC, id",
     )
     .bind(limit)
+    .bind(recent)
     .fetch_all(pool)
     .await?;
     Ok(rows
@@ -1451,6 +1464,43 @@ mod tests {
             "{stamp}"
         );
         assert_eq!(listed[0].status, "stopped");
+        db.done().await;
+    }
+
+    /// A daemon's answer holds every scan started in the last hour and every one still
+    /// running, past the latest 200, so crossfyre mcp's scan caps count them all.
+    #[tokio::test]
+    #[ignore = "needs PostgreSQL's programs"]
+    async fn the_scans_of_the_last_hour_are_listed_past_the_latest_200() {
+        let db = database().await;
+        let pool = db.pool.clone();
+        sqlx::query(
+            "INSERT INTO scans (id, target, params, status, created_at) VALUES \
+             ('two-hours', 'two-hours.example', '{}', 'completed', now() - interval '2 hours'), \
+             ('running', 'running.example', '{}', 'running', now() - interval '3 hours'), \
+             ('this-hour', 'this-hour.example', '{}', 'completed', now() - interval '50 minutes')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO scans (id, target, params, status, created_at) \
+             SELECT 'n-' || n, 'n.example', '{}', 'completed', now() - interval '1 second' * n \
+             FROM generate_series(1, 200) n",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let answer = answer_scans(&pool, Listed::why_not).await;
+        let ids: Vec<&str> = answer["scans"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids.len(), 202, "{ids:?}");
+        assert_eq!(ids[200..], ["this-hour", "running"]);
+        assert_eq!(list(&pool, 200).await.unwrap().len(), 200);
         db.done().await;
     }
 
