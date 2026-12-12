@@ -99,7 +99,9 @@ async fn crt_sh_hosts(c: &transport::Client, domain: &str) -> HashSet<String> {
         for e in entries {
             for raw in e.name_value.split(['\n', '\r']) {
                 let h = raw.trim().trim_start_matches("*.").to_lowercase();
-                if !h.is_empty() && (h == domain || h.ends_with(&dot)) {
+                if crate::scanners::passive_scan::is_host_name(&h)
+                    && (h == domain || h.ends_with(&dot))
+                {
                     out.insert(h);
                 }
             }

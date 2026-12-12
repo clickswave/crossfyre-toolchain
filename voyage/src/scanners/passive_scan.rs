@@ -152,8 +152,7 @@ pub async fn execute(
     // request happened to finish first. subdomain.center and anubisdb aggregate
     // the others, so they go first and a name keeps the source that found it
     // originally.
-    let mut results: HashMap<String, String> = HashMap::new();
-    for (prefix, source) in subdomain_center
+    let prefixed = subdomain_center
         .into_iter()
         .map(|p| (p, SUBDOMAIN_CENTER))
         .chain(anubisdb.into_iter().map(|p| (p, ANUBISDB)))
@@ -161,14 +160,87 @@ pub async fn execute(
         .chain(certspotter.into_iter().map(|p| (p, CERTSPOTTER)))
         .chain(hackertarget.into_iter().map(|p| (p, HACKERTARGET)))
         .chain(urlscan.into_iter().map(|p| (p, URLSCAN)))
-    {
         // These return the label prefix; reconstruct the full name.
-        results.insert(format!("{prefix}.{domain}"), source.to_string());
-    }
+        .map(|(prefix, source)| (format!("{prefix}.{domain}"), source));
     // alienvault returns fully-qualified names already.
-    for subdomain in alienvault {
-        results.insert(subdomain, ALIENVAULT.to_string());
+    let named = alienvault.into_iter().map(|n| (n, ALIENVAULT));
+
+    Ok(merge(prefixed.chain(named)))
+}
+
+/// Every passive name enters the scan here. A name is later put in a probe URL
+/// and a DNS query, so only a plain host name is kept: a source that returns
+/// `x@169.254.169.254:80/#.example.com` passes the suffix check, but as a URL
+/// host it sends the probe to an address the scope never named.
+fn merge<'a>(names: impl Iterator<Item = (String, &'a str)>) -> HashMap<String, String> {
+    let mut results = HashMap::new();
+    for (name, source) in names {
+        let name = name.to_ascii_lowercase();
+        if is_host_name(&name) {
+            results.insert(name, source.to_string());
+        }
+    }
+    results
+}
+
+/// Letters, digits and hyphens in labels of 1 to 63 characters, 253 in all.
+pub fn is_host_name(name: &str) -> bool {
+    name.len() <= 253
+        && name.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn kept(names: &[&str]) -> Vec<String> {
+        let mut out: Vec<String> = merge(names.iter().map(|n| (n.to_string(), CRT_SH)))
+            .into_keys()
+            .collect();
+        out.sort();
+        out
     }
 
-    Ok(results)
+    #[test]
+    fn a_name_carrying_url_syntax_is_dropped() {
+        let long = format!("{}.example.com", "a".repeat(64));
+        let bad = [
+            "x@169.254.169.254:80/#.example.com",
+            "a.example.com:8080",
+            "a/b.example.com",
+            "a.example.com#x",
+            "%2e.example.com",
+            "a b.example.com",
+            "a..example.com",
+            "a\\b.example.com",
+            "a?b.example.com",
+            long.as_str(),
+        ];
+        assert_eq!(kept(&bad), Vec::<String>::new());
+    }
+
+    #[test]
+    fn an_ordinary_name_is_kept_lower_cased() {
+        let label = "a".repeat(63);
+        let good = format!("{label}.example.com");
+        assert_eq!(
+            kept(&[
+                "API-2.Example.com",
+                "mail.example.com",
+                "x1-y2.dev.example.com",
+                &good
+            ]),
+            vec![
+                good.clone(),
+                "api-2.example.com".to_string(),
+                "mail.example.com".to_string(),
+                "x1-y2.dev.example.com".to_string(),
+            ]
+        );
+    }
 }
