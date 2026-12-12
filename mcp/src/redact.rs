@@ -546,6 +546,127 @@ pub(crate) fn redact_header(name: &str, value: &str) -> String {
     }
 }
 
+/// What each mask a result can hold stands for, in the order a note lists them.
+const SHOWN_AS: [(&str, &str); 9] = [
+    (
+        MASK,
+        "Hidden for its name, shown beside it, or its place (a cookie, a URL password). It \
+         has no known credential format, so it may be a label or setting as well as a secret.",
+    ),
+    ("Bearer [redacted]", "A bearer token."),
+    ("[redacted private key]", "A private key in PEM form."),
+    ("[redacted:jwt]", "A JSON Web Token."),
+    ("[redacted:aws-access-key]", "An AWS access key ID."),
+    ("[redacted:github-token]", "A GitHub token."),
+    ("[redacted:slack-token]", "A Slack token."),
+    ("[redacted:google-api-key]", "A Google API key."),
+    ("[redacted:stripe-secret-key]", "A Stripe live secret key."),
+];
+
+/// Any of the masks in [`SHOWN_AS`], and text a target wrote to look like one.
+static SHOWN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?P<bearer>Bearer )?\[redacted(?::(?P<kind>[a-z-]{1,40})|(?P<pem> private key))?\]",
+    )
+    .expect("redaction pattern")
+});
+
+/// The most places a note names.
+const NOTE_AT_MAX: usize = 10;
+
+/// What a result had hidden, for the field `redacted` beside it: how many values, of
+/// which kinds, in which fields, and how the person can see them. None when nothing in
+/// it is masked.
+///
+/// It is read off the result as shown, so it is right whichever tool masked what, and
+/// it says nothing of a value beyond its kind. A place is named down to the
+/// `target_data` (or `workspace_text`) that holds it, since names below that were
+/// written by the target.
+pub(crate) fn note(result: &serde_json::Value, redact_on: bool) -> Option<serde_json::Value> {
+    use serde_json::{Value, json};
+
+    fn walk(v: &Value, path: &str, held: bool, counts: &mut [usize], at: &mut Vec<String>) {
+        match v {
+            Value::String(s) => {
+                let mut found = false;
+                for c in SHOWN.captures_iter(s) {
+                    let shown = if c.name("pem").is_some() {
+                        "[redacted private key]".to_string()
+                    } else if let Some(k) = c.name("kind") {
+                        format!("[redacted:{}]", k.as_str())
+                    } else if c.name("bearer").is_some() {
+                        "Bearer [redacted]".to_string()
+                    } else {
+                        MASK.to_string()
+                    };
+                    if let Some(i) = SHOWN_AS.iter().position(|(m, _)| *m == shown) {
+                        counts[i] += 1;
+                        found = true;
+                    }
+                }
+                if found && !at.iter().any(|a| a == path) && at.len() < NOTE_AT_MAX {
+                    at.push(path.to_string());
+                }
+            }
+            Value::Array(a) => {
+                for (i, x) in a.iter().enumerate() {
+                    let p = if held {
+                        path.to_string()
+                    } else {
+                        format!("{path}[{i}]")
+                    };
+                    walk(x, &p, held, counts, at);
+                }
+            }
+            Value::Object(o) => {
+                for (k, x) in o.iter() {
+                    let plain = !k.is_empty()
+                        && k.len() <= 40
+                        && k.bytes()
+                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+                    let (p, h) = if held || !plain {
+                        (path.to_string(), true)
+                    } else {
+                        let p = if path.is_empty() {
+                            k.clone()
+                        } else {
+                            format!("{path}.{k}")
+                        };
+                        (p, k == "target_data" || k == "workspace_text")
+                    };
+                    walk(x, &p, h, counts, at);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut counts = [0usize; SHOWN_AS.len()];
+    let mut at = Vec::new();
+    walk(result, "", false, &mut counts, &mut at);
+    let total: usize = counts.iter().sum();
+    if total == 0 {
+        return None;
+    }
+    let kinds: Vec<Value> = SHOWN_AS
+        .iter()
+        .zip(counts)
+        .filter(|(_, n)| *n > 0)
+        .map(|((shown, what), n)| json!({"shown_as": shown, "count": n, "what": what}))
+        .collect();
+    // Each sentence is kept under 200 characters, as nothing outside `target_data` is
+    // longer.
+    let to_see = if redact_on {
+        "Masked by this server. The person running crossfyre mcp can restart it with \
+         --no-redact to see them. Findings from a Workbench capture and the audit log stay \
+         masked."
+    } else {
+        "The server runs with --no-redact, so these stay masked for another reason: findings \
+         from a Workbench capture are always masked, or the target sent [redacted] itself."
+    };
+    Some(json!({"count": total, "kinds": kinds, "at": at, "to_see": to_see}))
+}
+
 /// Arguments as they are written to the audit log: URLs, headers and body fields
 /// masked, a request body reduced to its size and hash, and the whole thing capped.
 pub(crate) fn audit_args(tool: &str, args: &serde_json::Value) -> serde_json::Value {
@@ -771,6 +892,75 @@ mod unit {
             redact_header("x-api-key", &format!("v1 {aws}")),
             "[redacted]"
         );
+    }
+
+    /// A result says how many values it had hidden, of which kinds, in which fields and
+    /// how to see them, with no value, length or name a target wrote.
+    #[test]
+    fn a_result_says_what_it_hid_and_how_to_see_it() {
+        use serde_json::{Value, json};
+        let body = r#"{"feature_key_name":"[redacted]","k":"[redacted:aws-access-key]","x":"[redacted:not-ours]"}"#;
+        let r = json!({
+            "url": "https://h.test/p?token=[redacted]&q=1",
+            "status": 200,
+            "target_data": {"untrusted": true, "body": {"text": body},
+                            "headers": {"x-odd-name": "Bearer [redacted]"}},
+            "findings": [{"id": "f1", "target_data": {"evidence": "a [redacted:jwt]"}}],
+        });
+        let n = note(&r, true).expect("a note");
+        assert_eq!(n["count"], 5, "{n}");
+        let kinds: Vec<(String, u64)> = n["kinds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|k| {
+                (
+                    k["shown_as"].as_str().unwrap().to_string(),
+                    k["count"].as_u64().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                ("[redacted]".to_string(), 2),
+                ("Bearer [redacted]".to_string(), 1),
+                ("[redacted:jwt]".to_string(), 1),
+                ("[redacted:aws-access-key]".to_string(), 1),
+            ]
+        );
+        let mut at: Vec<&str> = n["at"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a.as_str().unwrap())
+            .collect();
+        at.sort();
+        assert_eq!(at, ["findings[0].target_data", "target_data", "url"]);
+        assert!(n["to_see"].as_str().unwrap().contains("--no-redact"), "{n}");
+        let shown = n.to_string();
+        for target_wrote in ["feature_key_name", "x-odd-name", "not-ours", "evidence"] {
+            assert!(!shown.contains(target_wrote), "{target_wrote}: {shown}");
+        }
+        fn strings(v: &Value, out: &mut Vec<String>) {
+            match v {
+                Value::String(s) => out.push(s.clone()),
+                Value::Array(a) => a.iter().for_each(|x| strings(x, out)),
+                Value::Object(o) => o.values().for_each(|x| strings(x, out)),
+                _ => {}
+            }
+        }
+        let mut all = Vec::new();
+        strings(&n, &mut all);
+        assert!(all.iter().all(|s| s.chars().count() <= 200), "{all:?}");
+        // With --no-redact the note says why these are masked all the same.
+        let off = note(&r, false).expect("a note");
+        assert!(
+            off["to_see"].as_str().unwrap().contains("another reason"),
+            "{off}"
+        );
+        assert!(note(&json!({"url": "https://h.test/", "n": 1}), true).is_none());
+        assert!(note(&json!({"t": "[redacted:not-ours]"}), true).is_none());
     }
 
     #[test]

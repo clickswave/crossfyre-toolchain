@@ -728,7 +728,13 @@ impl Mcp {
         }
 
         match outcome {
-            crate::tools::Dispatched::Done(d) => {
+            crate::tools::Dispatched::Done(mut d) => {
+                if let (Some(n), Some(o)) = (
+                    redact::note(&d.value, self.settings.redact),
+                    d.value.as_object_mut(),
+                ) {
+                    o.insert("redacted".into(), n);
+                }
                 let text = untrusted::mirror(&d.summary, &d.value);
                 CallOutput::Result(ToolResult {
                     structured: Some(d.value),
