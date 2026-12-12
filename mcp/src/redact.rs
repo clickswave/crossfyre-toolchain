@@ -246,7 +246,9 @@ pub(crate) fn redact_text(s: &str) -> String {
         }
         out =
             p.re.replace_all(&out, |c: &regex::Captures| {
-                if p.named && !sensitive_name(c.name("name").map_or("", |m| m.as_str())) {
+                let name = c.name("name").map_or("", |m| m.as_str());
+                // A mask an earlier pattern wrote is no name, though `token` is in some.
+                if (p.named && !sensitive_name(name)) || is_mask(name) {
                     return c[0].to_string();
                 }
                 let mut to = String::new();
@@ -291,6 +293,11 @@ fn mask_nested_members(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut from = 0;
     while let Some(m) = NESTED_MEMBER.find_at(s, from) {
+        if is_mask(m.as_str()[1..].split('"').next().unwrap_or_default()) {
+            out.push_str(&s[from..m.end()]);
+            from = m.end();
+            continue;
+        }
         let open = m.end() - 1;
         let (mut depth, mut in_str, mut esc, mut dollar) = (0usize, None, false, false);
         // For each template literal the scan is inside a `${` of, the depth at which that
@@ -625,6 +632,11 @@ const SHOWN_AS: [(&str, &str); 10] = [
     ("[redacted:google-api-key]", "A Google API key."),
     ("[redacted:stripe-secret-key]", "A Stripe live secret key."),
 ];
+
+/// Whether `s` is one of the masks in [`SHOWN_AS`] as a whole.
+fn is_mask(s: &str) -> bool {
+    SHOWN_AS.iter().any(|(m, _)| *m == s)
+}
 
 /// Any of the masks in [`SHOWN_AS`], and text a target wrote to look like one.
 static SHOWN: LazyLock<Regex> = LazyLock::new(|| {
@@ -1167,6 +1179,22 @@ mod unit {
         let n = note(&serde_json::json!({"target_data": r}), true).expect("a note");
         assert_eq!(n["kinds"][1]["shown_as"], RANDOM, "{n}");
         assert_eq!(n["kinds"][1]["count"], 2, "{n}");
+    }
+
+    /// A credential used as a member name is masked by its format first, and the label it
+    /// is shown with is not then read as a secret name, which would take the text up to
+    /// the next quote as its value and with it what a later pattern needs.
+    #[test]
+    fn a_mask_is_not_read_as_a_secret_name() {
+        let ghp = format!("ghp_{}", "a1B2".repeat(9));
+        let r = redact_text(&format!(
+            "{{\"note\": \"{ghp}\": \"x\r\n--b\r\nContent-Disposition: form-data; \
+             name=\"password\"\r\n\r\nhunter2\r\n--b--"
+        ));
+        assert!(!r.contains("hunter2"), "{r}");
+        assert!(!r.contains(&ghp), "{r}");
+        let r = redact_text(&format!(r#"{{"{ghp}": {{"a": "shown"}}}}"#));
+        assert_eq!(r, r#"{"[redacted:github-token]": {"a": "shown"}}"#);
     }
 
     #[test]
