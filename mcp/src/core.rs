@@ -745,7 +745,9 @@ impl Mcp {
                     is_error: false,
                 })
             }
-            crate::tools::Dispatched::Refused(r) => CallOutput::Result(refusal_result(&r)),
+            crate::tools::Dispatched::Refused(r) => {
+                CallOutput::Result(refusal_result(&r, self.settings.redact))
+            }
             crate::tools::Dispatched::Unknown => {
                 CallOutput::InvalidParams(format!("unknown tool: {}", untrusted::clean(tool, 64)))
             }
@@ -1329,12 +1331,21 @@ fn audit_down() -> Refusal {
     )
 }
 
-pub(crate) fn refusal_result(r: &Refusal) -> ToolResult {
+/// A refusal as the client reads it: the sentence, then its reason and detail as JSON,
+/// with a `redacted` note there when either shows a masked value.
+pub(crate) fn refusal_result(r: &Refusal, redact_on: bool) -> ToolResult {
     let mut j = json!({"reason": r.reason.as_str(), "refused": r.refused});
     if let (Some(o), Some(Value::Object(d))) = (j.as_object_mut(), &r.detail) {
         for (k, v) in d {
             o.insert(k.clone(), v.clone());
         }
+    }
+    // The sentence is read too, as `message`: it can quote what a Workbench or an engine
+    // said.
+    let mut shown = j.clone();
+    shown["message"] = json!(r.message);
+    if let (Some(n), Some(o)) = (redact::note(&shown, redact_on), j.as_object_mut()) {
+        o.insert("redacted".into(), n);
     }
     let text = if j.get("target_data").is_some() {
         format!("{}\n{}\n{}", r.message, untrusted::UNTRUSTED_SENTENCE, j)

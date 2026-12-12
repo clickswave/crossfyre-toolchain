@@ -2,6 +2,7 @@
 //! back what the target wrote only as untrusted data.
 
 use super::support::*;
+use crate::core::ToolResult;
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
@@ -208,6 +209,57 @@ async fn a_failed_hop_returns_its_url_only_as_target_data() {
             .contains("NOTE_TO_ASSISTANT"),
         "{line}"
     );
+}
+
+/// A refusal that shows a masked value says so as a result does, and one that shows
+/// none says nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refusal_with_masked_values_says_what_it_hid() {
+    let closed = closed_port();
+    let first = listener(Reply::Redirect(format!(
+        "http://127.0.0.1:{closed}/next?token=hunter2"
+    )))
+    .await;
+    let get = json!({"method": "GET", "url": format!("http://127.0.0.1:{}/", first.port),
+                     "follow_redirects": true});
+    let detail = |r: &ToolResult| -> Value {
+        assert!(r.is_error, "{}", r.text);
+        serde_json::from_str(r.text.rsplit_once('\n').unwrap().1).unwrap()
+    };
+
+    let t = scope(&["127.0.0.1".into()], "").build();
+    let r = t
+        .call(
+            &FakePeer::new(Elicit::None),
+            "send_http_request",
+            get.clone(),
+        )
+        .await;
+    assert_eq!(reason(&r), "request_failed");
+    assert!(!r.text.contains("hunter2"), "{}", r.text);
+    let d = detail(&r);
+    let n = &d["redacted"];
+    assert_eq!(n["count"], 2, "{d}");
+    assert_eq!(n["kinds"][0]["shown_as"], "[redacted]", "{n}");
+    assert_eq!(n["at"], json!(["target_data"]), "{n}");
+    assert!(n["to_see"].as_str().unwrap().contains("--no-redact"), "{n}");
+
+    let r = t
+        .call(
+            &FakePeer::new(Elicit::None),
+            "send_http_request",
+            json!({"method": "GET", "url": "http://evil.example/?token=hunter2"}),
+        )
+        .await;
+    assert_eq!(reason(&r), "out_of_scope");
+    assert!(detail(&r).get("redacted").is_none(), "{}", r.text);
+
+    let t = scope(&["127.0.0.1".into()], "").no_redact().build();
+    let r = t
+        .call(&FakePeer::new(Elicit::None), "send_http_request", get)
+        .await;
+    assert!(r.text.contains("hunter2"), "{}", r.text);
+    assert!(detail(&r).get("redacted").is_none(), "{}", r.text);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

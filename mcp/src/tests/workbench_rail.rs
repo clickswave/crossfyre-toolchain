@@ -3142,6 +3142,32 @@ mod replay {
         assert!(r.text.contains("no record of it"), "{}", r.text);
     }
 
+    /// A refusal's sentence is counted with the rest when what it quotes shows a mask.
+    #[tokio::test]
+    async fn a_refusal_counts_a_mask_in_the_workbench_words() {
+        let b = bench_with(
+            base(""),
+            get_app().answer(Method::Replay, |_, _| {
+                Err(ErrorBody::new(
+                    ErrorCode::SendFailed,
+                    "No response from /login?token=[redacted] within 30 seconds.",
+                ))
+            }),
+        )
+        .await;
+        let r =
+            b.t.call(
+                &FakePeer::new(Elicit::None),
+                "workbench_replay",
+                json!({"exchange": handle(UID_A, 1)}),
+            )
+            .await;
+        assert_eq!(reason(&r), "request_failed", "{}", r.text);
+        let d: serde_json::Value = serde_json::from_str(r.text.lines().last().unwrap()).unwrap();
+        assert_eq!(d["redacted"]["count"], 1, "{d}");
+        assert_eq!(d["redacted"]["at"], json!(["message"]), "{d}");
+    }
+
     #[tokio::test]
     async fn the_audit_line_masks_what_the_edits_carry() {
         let b = bench_with(base(""), get_app()).await;
