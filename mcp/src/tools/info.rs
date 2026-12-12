@@ -208,6 +208,17 @@ pub(crate) fn get_scope(mcp: &Mcp, args: &Value) -> Result<Done, Refusal> {
         "request_headers": s.request_headers.iter().map(|(k, v)| json!([k, v])).collect::<Vec<_>>(),
         "loaded_at": s.loaded_at,
     });
+    if mcp.budget.is_set() {
+        value["requests_counted"] = match mcp.budget.counted(&s.scope, crate::jobs::now_ms()) {
+            Ok((total, last_hour)) => json!({
+                "total": total,
+                "last_hour": last_hour,
+                "file": mcp.budget.path().display().to_string(),
+                "counts": "requests this server sends or paces itself; not yet the requests an engine sends inside a scan",
+            }),
+            Err(_) => Value::Null,
+        };
+    }
     if s.state != ScopeState::Loaded {
         value["how_to"] = json!(format!(
             "Traffic tools refuse until {} lists the destinations to test. Only the person \

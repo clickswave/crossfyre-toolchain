@@ -8,6 +8,7 @@
 //! send take a `&Clearance`, so a tool that skipped the guard would not compile.
 
 use crate::audit::{Audit, now_rfc3339};
+use crate::budget::{Budget, Spent};
 use crate::confirm::{Confirmations, WriteAsk};
 use crate::engine::{EngineConn, EngineWriter, Support};
 use crate::guard::{self, AddrRefusal, Dest, Resolver};
@@ -51,6 +52,10 @@ pub(crate) enum Reason {
     Declined,
     RateLimited,
     ScanLimit,
+    /// The scope file's request budget is spent, ever or for this hour.
+    BudgetSpent,
+    /// The scope file sets a request budget and its count could not be kept.
+    BudgetUnavailable,
     AuditUnavailable,
     EngineUnavailable,
     EngineError,
@@ -111,6 +116,8 @@ impl Reason {
             Reason::Declined => "declined",
             Reason::RateLimited => "rate_limited",
             Reason::ScanLimit => "scan_limit",
+            Reason::BudgetSpent => "budget_spent",
+            Reason::BudgetUnavailable => "budget_unavailable",
             Reason::AuditUnavailable => "audit_unavailable",
             Reason::EngineUnavailable => "engine_unavailable",
             Reason::EngineError => "engine_error",
@@ -416,6 +423,8 @@ pub(crate) struct Mcp {
     pub audit: Audit,
     pub calls: CallBucket,
     pub pacer: HostPacer,
+    /// The requests counted against the scope file's budget, when it sets one.
+    pub budget: Budget,
     pub confirms: Confirmations,
     pub resolver: Arc<dyn Resolver>,
     pub session: String,
@@ -452,6 +461,7 @@ impl Mcp {
     ) -> Self {
         let guard = scope.guard();
         let pacer = HostPacer::new(scope.requests_per_second_per_host);
+        let budget = Budget::new(&dir, scope.max_requests_total, scope.max_requests_per_hour);
         let calls = CallBucket::new(settings.call_burst, settings.calls_per_minute);
         // With the backend off no Workbench is looked for at all.
         let workbench = crate::workbench::Registry::new(
@@ -471,6 +481,7 @@ impl Mcp {
             audit,
             calls,
             pacer,
+            budget,
             confirms: Confirmations::new(),
             resolver,
             session: jobs::new_id("m"),
@@ -963,6 +974,19 @@ impl Mcp {
                  does not set allow_writes = true. Nothing was sent.",
             ));
         }
+        // A paced request is one request to each destination, and counts against the
+        // budget. Anything else, a scan or a check an engine runs, needs some left.
+        let charge: Vec<(&str, u16)> = if req.pace {
+            cleared
+                .iter()
+                .map(|c| (c.dest.host.as_str(), c.dest.port))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        self.budget
+            .check(&self.scope.scope, charge.len() as u64, jobs::now_ms())
+            .map_err(|s| self.budget_refusal(s))?;
         if req.scan_start {
             self.check_scan_caps().await?;
         }
@@ -975,6 +999,11 @@ impl Mcp {
         }
         if !self.audit.healthy() {
             return Err(audit_down());
+        }
+        if !charge.is_empty() {
+            self.budget
+                .take(&self.scope.scope, &charge, jobs::now_ms())
+                .map_err(|s| self.budget_refusal(s))?;
         }
         Ok((Pending { cleared }, left_out))
     }
@@ -1088,12 +1117,22 @@ impl Mcp {
         )
         .await
         .map_err(|e| self.address_refusal(&dest, e, "redirect_hop"))?;
+        self.budget
+            .check(&self.scope.scope, 1, jobs::now_ms())
+            .map_err(|s| self.budget_refusal(s).with_refused(refused()))?;
         if let Err(retry) = self.pacer.wait(&dest.key()).await {
             return Err(rate_limited_host(&dest, retry));
         }
         if !self.audit.healthy() {
             return Err(audit_down());
         }
+        self.budget
+            .take(
+                &self.scope.scope,
+                &[(&dest.host, dest.port)],
+                jobs::now_ms(),
+            )
+            .map_err(|s| self.budget_refusal(s).with_refused(refused()))?;
         if let Some(w) = write {
             tokio::select! {
                 r = self.confirms.write(peer, w) => r?,
@@ -1104,6 +1143,43 @@ impl Mcp {
             cleared: vec![Cleared { dest, addrs }],
             _seal: (),
         })
+    }
+
+    /// Why the scope file's request budget lets nothing more go.
+    pub(crate) fn budget_refusal(&self, spent: Spent) -> Refusal {
+        match spent {
+            Spent::Total { max, counted } => Refusal::new(
+                Reason::BudgetSpent,
+                format!(
+                    "The request budget is spent: {counted} requests to the scope file's hosts \
+                     are counted in {} and the scope file allows max_requests_total = {max}. \
+                     Nothing was sent. Only the person who wrote the scope file can raise it, \
+                     and the server reads it only when it starts.",
+                    self.budget.path().display()
+                ),
+            ),
+            Spent::Hour {
+                max,
+                counted,
+                retry_after,
+            } => Refusal::new(
+                Reason::BudgetSpent,
+                format!(
+                    "{counted} requests to the scope file's hosts were counted in the last hour \
+                     and the scope file allows max_requests_per_hour = {max}. Nothing was \
+                     sent. Try again in {retry_after} s."
+                ),
+            )
+            .with_detail(json!({"retry_after_seconds": retry_after})),
+            Spent::Unavailable(why) => Refusal::new(
+                Reason::BudgetUnavailable,
+                format!(
+                    "The scope file sets a request budget and the count of requests could not \
+                     be kept ({}), so nothing was sent.",
+                    untrusted::clean(&why, 300)
+                ),
+            ),
+        }
     }
 
     /// Whether one more scan may start: how many this scope file's servers have running,

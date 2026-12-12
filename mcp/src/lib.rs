@@ -14,6 +14,7 @@
 //! protocol on loopback. Nothing here links an engine.
 
 mod audit;
+mod budget;
 mod cloud;
 mod confirm;
 mod core;

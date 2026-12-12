@@ -1,0 +1,158 @@
+//! The scope file's request budget: what this server sends or paces counts against it,
+//! and once it is spent nothing more goes, from any tool, scans included. A file without
+//! one counts nothing.
+
+use super::support::*;
+use crate::core::ToolResult;
+use serde_json::{Value, json};
+
+const FAST: &str = "requests_per_second_per_host = 20\n";
+
+async fn get(t: &TestMcp, peer: &FakePeer, port: u16) -> ToolResult {
+    t.call(
+        peer,
+        "send_http_request",
+        json!({"method": "GET", "url": format!("http://127.0.0.1:{port}/")}),
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hand_requests_stop_at_the_total_and_a_restart_does_not_give_it_back() {
+    let target = listener(Reply::ok("x")).await;
+    let entries = [format!("127.0.0.1:{}", target.port)];
+    let settings = format!("{FAST}max_requests_total = 3\n");
+    let t = scope(&entries, &settings).build();
+    let peer = FakePeer::new(Elicit::None);
+    for _ in 0..3 {
+        ok(&get(&t, &peer, target.port).await);
+    }
+    let r = get(&t, &peer, target.port).await;
+    assert_eq!(reason(&r), "budget_spent", "{}", r.text);
+    assert!(r.text.contains("max_requests_total = 3"), "{}", r.text);
+    assert_eq!(target.conns(), 3, "a request went past the budget");
+    let s = t.call(&peer, "get_scope", json!({})).await;
+    assert_eq!(ok(&s)["max_requests_total"], 3);
+    assert_eq!(ok(&s)["requests_counted"]["total"], 3, "{}", s.text);
+
+    // Another server for the same program reads the count the first one kept.
+    let again = scope(&entries, &settings).build();
+    std::fs::copy(
+        t.dir.path().join("requests.jsonl"),
+        again.dir.path().join("requests.jsonl"),
+    )
+    .unwrap();
+    assert_eq!(
+        reason(&get(&again, &peer, target.port).await),
+        "budget_spent"
+    );
+    assert_eq!(target.conns(), 3);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_redirect_hop_counts_and_is_not_followed_once_the_budget_is_spent() {
+    let second = listener(Reply::ok("second")).await;
+    let first = listener(Reply::Redirect(format!(
+        "http://127.0.0.1:{}/next",
+        second.port
+    )))
+    .await;
+    let entries = [
+        format!("127.0.0.1:{}", first.port),
+        format!("127.0.0.1:{}", second.port),
+    ];
+    let t = scope(&entries, &format!("{FAST}max_requests_total = 1\n")).build();
+    let r = t
+        .call(
+            &FakePeer::new(Elicit::None),
+            "send_http_request",
+            json!({"method": "GET", "url": format!("http://127.0.0.1:{}/", first.port),
+                   "follow_redirects": true}),
+        )
+        .await;
+    let v = ok(&r);
+    assert_eq!(v["status"], 302);
+    assert_eq!(
+        v["redirect_refused"]["reason"], "budget_spent",
+        "{}",
+        r.text
+    );
+    assert_eq!(second.conns(), 0, "the hop went past the budget");
+
+    // With room for both, the hop is followed and counted.
+    let t = scope(&entries, &format!("{FAST}max_requests_total = 2\n")).build();
+    let peer = FakePeer::new(Elicit::None);
+    let r = t
+        .call(
+            &peer,
+            "send_http_request",
+            json!({"method": "GET", "url": format!("http://127.0.0.1:{}/", first.port),
+                   "follow_redirects": true}),
+        )
+        .await;
+    assert_eq!(ok(&r)["status"], 200, "{}", r.text);
+    assert_eq!(second.conns(), 1);
+    let s = t.call(&peer, "get_scope", json!({})).await;
+    assert_eq!(ok(&s)["requests_counted"]["total"], 2, "{}", s.text);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_scan_does_not_start_once_the_budget_is_spent() {
+    let target = listener(Reply::ok("x")).await;
+    let plessor = stub_engine(StubOpts::default()).await;
+    let t = scope(
+        &[format!("127.0.0.1:{}", target.port)],
+        &format!("{FAST}max_requests_total = 1\n"),
+    )
+    .plessor(plessor.port)
+    .build();
+    let peer = FakePeer::new(Elicit::None);
+    let args = json!({"url": format!("http://127.0.0.1:{}/?q=1", target.port), "wait_seconds": 5});
+    // Some left: the scan starts.
+    ok(&t.call(&peer, "test_injection", args.clone()).await);
+    assert_eq!(plessor.ops().len(), 1);
+    ok(&get(&t, &peer, target.port).await);
+    let r = t.call(&peer, "test_injection", args).await;
+    assert_eq!(reason(&r), "budget_spent", "{}", r.text);
+    assert_eq!(plessor.ops().len(), 1, "a scan started on a spent budget");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_hourly_budget_refuses_with_the_wait() {
+    let target = listener(Reply::ok("x")).await;
+    let t = scope(
+        &[format!("127.0.0.1:{}", target.port)],
+        &format!("{FAST}max_requests_per_hour = 2\n"),
+    )
+    .build();
+    let peer = FakePeer::new(Elicit::None);
+    ok(&get(&t, &peer, target.port).await);
+    ok(&get(&t, &peer, target.port).await);
+    let r = get(&t, &peer, target.port).await;
+    assert_eq!(reason(&r), "budget_spent", "{}", r.text);
+    assert!(r.text.contains("max_requests_per_hour = 2"), "{}", r.text);
+    let wait = detail(&r)["retry_after_seconds"].as_u64().unwrap();
+    assert!((3500..=3600).contains(&wait), "{wait}");
+    assert_eq!(target.conns(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn without_a_budget_nothing_is_counted_or_kept() {
+    let target = listener(Reply::ok("x")).await;
+    let t = scope(&[format!("127.0.0.1:{}", target.port)], FAST).build();
+    let peer = FakePeer::new(Elicit::None);
+    for _ in 0..5 {
+        ok(&get(&t, &peer, target.port).await);
+    }
+    assert_eq!(target.conns(), 5);
+    assert!(!t.dir.path().join("requests.jsonl").exists());
+    let s = t.call(&peer, "get_scope", json!({})).await;
+    assert!(ok(&s)["max_requests_total"].is_null());
+    assert!(ok(&s).get("requests_counted").is_none(), "{}", s.text);
+}
+
+/// The JSON a refusal ends with.
+fn detail(r: &ToolResult) -> Value {
+    let last = r.text.lines().last().unwrap_or_default();
+    serde_json::from_str(last).unwrap_or(Value::Null)
+}
