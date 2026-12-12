@@ -137,6 +137,22 @@ async fn the_hourly_budget_refuses_with_the_wait() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_nobody_confirmed_is_not_counted() {
+    let target = listener(Reply::ok("x")).await;
+    let t = scope(
+        &[format!("127.0.0.1:{}", target.port)],
+        &format!("{FAST}max_requests_total = 1\n"),
+    )
+    .build();
+    let declined = get(&t, &FakePeer::new(Elicit::Decline), target.port).await;
+    assert_eq!(reason(&declined), "declined", "{}", declined.text);
+    assert_eq!(target.conns(), 0);
+    let peer = FakePeer::new(Elicit::None);
+    let s = t.call(&peer, "get_scope", json!({})).await;
+    assert_eq!(ok(&s)["requests_counted"]["total"], 0, "{}", s.text);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn without_a_budget_nothing_is_counted_or_kept() {
     let target = listener(Reply::ok("x")).await;
     let t = scope(&[format!("127.0.0.1:{}", target.port)], FAST).build();

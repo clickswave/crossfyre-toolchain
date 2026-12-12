@@ -293,6 +293,8 @@ pub(crate) struct Cleared {
 /// Passed scope, address, intent, limits and audit health; not yet confirmed.
 pub(crate) struct Pending {
     cleared: Vec<Cleared>,
+    /// The requests counted against the budget once the person has confirmed.
+    charge: Vec<(String, u16)>,
 }
 
 impl Pending {
@@ -976,10 +978,10 @@ impl Mcp {
         }
         // A paced request is one request to each destination, and counts against the
         // budget. Anything else, a scan or a check an engine runs, needs some left.
-        let charge: Vec<(&str, u16)> = if req.pace {
+        let charge: Vec<(String, u16)> = if req.pace {
             cleared
                 .iter()
-                .map(|c| (c.dest.host.as_str(), c.dest.port))
+                .map(|c| (c.dest.host.clone(), c.dest.port))
                 .collect()
         } else {
             Vec::new()
@@ -1000,12 +1002,7 @@ impl Mcp {
         if !self.audit.healthy() {
             return Err(audit_down());
         }
-        if !charge.is_empty() {
-            self.budget
-                .take(&self.scope.scope, &charge, jobs::now_ms())
-                .map_err(|s| self.budget_refusal(s))?;
-        }
-        Ok((Pending { cleared }, left_out))
+        Ok((Pending { cleared, charge }, left_out))
     }
 
     /// The addresses each of `dests` may be dialled at, in their order, looked up
@@ -1075,6 +1072,17 @@ impl Mcp {
         };
         note.confirmation = kind;
         answer?;
+        // Counted only now, so a request nobody confirmed does not spend the budget.
+        if !pending.charge.is_empty() {
+            let charge: Vec<(&str, u16)> = pending
+                .charge
+                .iter()
+                .map(|(h, p)| (h.as_str(), *p))
+                .collect();
+            self.budget
+                .take(&self.scope.scope, &charge, jobs::now_ms())
+                .map_err(|s| self.budget_refusal(s))?;
+        }
         Ok(Clearance {
             cleared: pending.cleared,
             _seal: (),
@@ -1126,6 +1134,12 @@ impl Mcp {
         if !self.audit.healthy() {
             return Err(audit_down());
         }
+        if let Some(w) = write {
+            tokio::select! {
+                r = self.confirms.write(peer, w) => r?,
+                _ = ct.cancelled() => return Err(cancelled_before_sending()),
+            }
+        }
         self.budget
             .take(
                 &self.scope.scope,
@@ -1133,12 +1147,6 @@ impl Mcp {
                 jobs::now_ms(),
             )
             .map_err(|s| self.budget_refusal(s).with_refused(refused()))?;
-        if let Some(w) = write {
-            tokio::select! {
-                r = self.confirms.write(peer, w) => r?,
-                _ = ct.cancelled() => return Err(cancelled_before_sending()),
-            }
-        }
         Ok(Clearance {
             cleared: vec![Cleared { dest, addrs }],
             _seal: (),
