@@ -161,7 +161,9 @@ pub(crate) async fn run(
     } else {
         None
     };
-    let intent = if safe(&method) && overridden.is_none() {
+    // So can a GraphQL server, by a mutation in a GET's query string.
+    let in_query = crate::tools::http::graphql_in_query(&method, &sent_url(&stored, &edits));
+    let intent = if safe(&method) && overridden.is_none() && in_query.is_none() {
         Intent::Read
     } else {
         Intent::Write
@@ -299,10 +301,11 @@ pub(crate) async fn run(
             elsewhere.len()
         )));
     }
-    let asked = match &overridden {
-        Some(a) => a.describe(&untrusted::clean(&method, 32)),
-        None => format!("{} request", untrusted::clean(&method, 32)),
-    };
+    let asked = crate::tools::http::described(
+        &untrusted::clean(&method, 32),
+        overridden.as_ref(),
+        in_query,
+    );
     // Every entry is printable ASCII and bounded, so this cap never cuts one.
     let under = untrusted::clean(&elsewhere.join(", "), SHOWN_ENTRIES * (SHOWN_MAX + 2));
     // A yes is remembered for the captured host and the Host values it went out under,
@@ -552,6 +555,24 @@ fn sent_headers(stored: &[(String, String)], edits: &cfx_bridge::Pairs) -> Vec<(
         }
     }
     out
+}
+
+/// The URL as the Workbench will send it: the captured or edited path, with the query
+/// after every edit. A path that cannot be joined to the captured URL is taken as it is.
+fn sent_url(stored: &ExchangeResult, edits: &Edits) -> String {
+    let target = edits.path.as_deref().unwrap_or(&stored.url);
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let path = transport::Url::parse(&stored.url)
+        .and_then(|base| base.join(path))
+        .map_or_else(
+            |_| path.to_string(),
+            |mut u| {
+                u.set_query(None);
+                u.set_fragment(None);
+                u.to_string()
+            },
+        );
+    format!("{path}?{}", sent_query(query, &edits.query))
 }
 
 /// The raw query the sent request will carry, as the Workbench applies query edits: to
