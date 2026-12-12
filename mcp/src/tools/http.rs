@@ -104,10 +104,17 @@ struct Reading {
 impl Reading {
     /// How a write question names the request.
     fn described(&self, method: &str) -> String {
-        match self.graphql_in_query {
-            Some(what) => format!("{method} request whose query string carries {what}"),
-            None => described(method, self.overridden.as_ref()),
-        }
+        described(method, self.overridden.as_ref(), self.graphql_in_query)
+    }
+}
+
+/// What a GET or HEAD of `url` carries in its query string that a GraphQL server could
+/// run as a write (see `graphql::in_query`). Other methods are not looked at here.
+pub(crate) fn graphql_in_query(method: &str, url: &str) -> Option<&'static str> {
+    if matches!(method, "GET" | "HEAD") {
+        graphql::in_query(url)
+    } else {
+        None
     }
 }
 
@@ -116,11 +123,7 @@ impl Reading {
 /// GraphQL write in its query string.
 fn reading(method: &str, url: &str, headers: &[(String, String)], body: Option<&str>) -> Reading {
     let graphql = (method == "POST").then(|| graphql::reads(url, headers, body));
-    let graphql_in_query = if matches!(method, "GET" | "HEAD") {
-        graphql::in_query(url)
-    } else {
-        None
-    };
+    let graphql_in_query = graphql_in_query(method, url);
     let read_method = (safe(method) && graphql_in_query.is_none()) || graphql == Some(Ok(()));
     let overridden = if safe(method) || graphql == Some(Ok(())) {
         overriding_write(url, headers, body)
@@ -156,12 +159,18 @@ fn with_graphql_hint(mut r: Refusal, method: &str, reading: &Reading) -> Refusal
     r
 }
 
-/// How a write question names the request: `DELETE request`, or `GET request that
-/// asks for DELETE through the X-HTTP-Method-Override header`.
-pub(crate) fn described(method: &str, overridden: Option<&Asked>) -> String {
-    match overridden {
-        Some(a) => a.describe(method),
-        None => format!("{method} request"),
+/// How a write question names the request: `DELETE request`, `GET request that asks
+/// for DELETE through the X-HTTP-Method-Override header`, or `GET request whose query
+/// string carries a GraphQL mutation or subscription`.
+pub(crate) fn described(
+    method: &str,
+    overridden: Option<&Asked>,
+    graphql_in_query: Option<&str>,
+) -> String {
+    match (graphql_in_query, overridden) {
+        (Some(what), _) => format!("{method} request whose query string carries {what}"),
+        (None, Some(a)) => a.describe(method),
+        (None, None) => format!("{method} request"),
     }
 }
 
