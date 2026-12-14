@@ -60,7 +60,7 @@ tokio-boring2 = { version = "4.15", optional = true }
 rsa = { version = "0.9", optional = true }
 aes-gcm = { version = "0.10", optional = true }
 sha2 = { version = "0.10", optional = true }
-rand = { version = "0.8", optional = true }
+rand = { version = "0.10", optional = true }
 base64 = { version = "0.22", optional = true }
 regex = { version = "1", optional = true }
 cfx_db = { path = "../db", optional = true }
