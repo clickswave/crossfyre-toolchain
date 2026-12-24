@@ -141,7 +141,10 @@ pub struct ClientConfig {
     pub block_internal: bool,
     /// Refuse a name that resolves to a cloud metadata address, as
     /// [`guard::is_metadata`] names them, where `block_internal` is off. Enforced at the
-    /// resolver, as `block_internal` is, and through a proxy left to the proxy.
+    /// resolver, as `block_internal` is, and through a proxy left to the proxy. A
+    /// redirect to such an address written as one is refused by the redirect policy,
+    /// with a proxy or without. A request the caller itself sends to an address is not
+    /// filtered: that destination is the caller's to check.
     pub block_metadata: bool,
     /// Follow a redirect only while it stays on the origin of the request that
     /// started it (the same host, port and scheme, or the same host moved from
