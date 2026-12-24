@@ -56,7 +56,9 @@ up again. The root [README](../#how-the-engines-run) has the details.
 - `--http-probing-port` / `--https-probing-port` where to probe for a live host
 - `--active-random-user-agent`
 - `--resolve-names` look up each name found and show its answer and its A, AAAA and
-  CNAME records; a name whose CNAMEs end in a name that does not exist is graded low
+  CNAME records; a name whose CNAMEs end in a name that does not exist is graded low.
+  The names the passive sources found are looked up for at most 10 minutes, and any left
+  then are shown without records
 
 `voyage scan --help` has the rest.
 
