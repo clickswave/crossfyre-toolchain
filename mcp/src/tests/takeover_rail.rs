@@ -1,6 +1,6 @@
 //! check_takeover: a domain needs a `*.` entry, each name given has to be listed and not
 //! excluded, voyage is handed the fence with the names, and what it found is read back
-//! with what DNS said under `target_data`.
+//! with what DNS said under `target_data`, and a name it could not settle with them.
 
 use super::support::*;
 use serde_json::{Value, json};
@@ -228,4 +228,64 @@ async fn a_takeover_is_read_back_with_what_dns_said_as_target_data() {
     for shown in ["description", "evidence", "name", "severity", "target"] {
         assert!(extra.get(shown).is_none(), "{shown} twice: {f}");
     }
+}
+
+/// A name voyage could not settle either way is read back with the findings, at `info`,
+/// so a person reading the scan sees it was not shown clean.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_name_not_settled_is_read_back_with_the_findings() {
+    let voyage = stub_engine(StubOpts {
+        events: vec![json!({"type": "finding", "data": {
+            "target": "api.sea.example.test",
+            "type": "takeover",
+            "source": "voyage",
+            "severity": "info",
+            "name": "Takeover check not settled",
+            "matched_at": "api.sea.example.test",
+            "description": "The resolver answered SERVFAIL for api.sea.example.test, and its \
+                            delegation could not be checked: no name server of example.test \
+                            gave a referral.",
+            "evidence": null,
+            "confidence": "tentative",
+            "verdict": "unknown",
+            "service": null,
+            "claimability": null,
+            "cname_chain": [],
+            "delegation": null,
+        }})],
+        ..Default::default()
+    })
+    .await;
+    let t = scope(&["*.example.test".into()], "")
+        .engine("voyage", voyage.port)
+        .build();
+    let peer = FakePeer::new(Elicit::None);
+    let r = t
+        .call(
+            &peer,
+            "check_takeover",
+            json!({"hosts": ["api.sea.example.test"], "wait_seconds": 5}),
+        )
+        .await;
+    let scan_id = ok(&r)["scan_id"].as_str().unwrap().to_string();
+    let r = t
+        .call(&peer, "list_findings", json!({"scan_id": scan_id}))
+        .await;
+    let f = ok(&r)["findings"][0].clone();
+    assert_eq!(f["name"], "Takeover check not settled", "{f}");
+    assert_eq!(f["severity"], "info", "{f}");
+    assert_eq!(f["confidence"], "tentative", "{f}");
+    assert_eq!(f["url"], "api.sea.example.test", "{f}");
+    let id = f["id"].as_str().unwrap();
+    let r = t
+        .call(&peer, "get_finding", json!({"finding_id": id}))
+        .await;
+    let f = ok(&r);
+    assert_eq!(f["target_data"]["extra"]["verdict"], "unknown", "{f}");
+    assert!(
+        f["target_data"]["description"]
+            .as_str()
+            .is_some_and(|d| d.contains("could not be checked")),
+        "{f}"
+    );
 }

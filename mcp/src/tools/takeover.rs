@@ -9,8 +9,9 @@
 //! the name servers its parent zone names for it are asked about it directly, as a
 //! resolver asks them, which goes to those name servers and not to the name's own
 //! hosts. With a domain, voyage asks its passive sources for the names under it first,
-//! so the scope file has to cover them with a `*.` entry; a name given on its own has to
-//! be listed by name or under such an entry, and not excluded.
+//! so the scope file has to cover them with a `*.` entry, and voyage, given the file's
+//! exclusions with its entries, leaves out every name found that one excludes; a name
+//! given on its own has to be listed by name or under such an entry, and not excluded.
 
 use super::engine_scan::{Counting, EngineRun, Plan, Run, start_scan};
 use super::subdomains::domain;

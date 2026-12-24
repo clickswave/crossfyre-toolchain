@@ -39,7 +39,7 @@ mod socks4;
 mod socks5;
 pub mod socks5_server;
 
-pub use addr::is_internal;
+pub use addr::{carried_v4, is_internal};
 
 #[cfg(feature = "recorder")]
 pub mod recorder;

@@ -10,6 +10,7 @@ mod axfr;
 mod client_tui;
 mod daemon;
 mod delegation;
+mod fence;
 mod libs;
 mod records;
 mod scanner;

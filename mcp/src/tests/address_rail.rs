@@ -83,6 +83,27 @@ async fn metadata_is_refused_even_with_allow_private_unless_listed() {
     );
 }
 
+/// A name whose IPv6 address carries a metadata address, behind NAT64, in 6to4 or
+/// written IPv4-compatible, is refused as one, with private addresses allowed.
+#[tokio::test]
+async fn metadata_carried_in_ipv6_is_refused_even_with_allow_private() {
+    for carried in [
+        "64:ff9b::a9fe:a9fe",
+        "64:ff9b:1::a9fe:a9fe",
+        "2002:a9fe:a9fe::",
+        "::a9fe:a9fe",
+    ] {
+        let names = FakeResolver::default().with("meta.test", &[carried]);
+        let d = parse_target("http://meta.test/latest/").unwrap();
+        let (s, _) = cfx_scope::parse(&["meta.test".to_string()]);
+        assert_eq!(
+            resolve_checked(&names, &d, &s, true).await,
+            Err(AddrRefusal::Metadata),
+            "{carried}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_name_with_public_and_private_addresses_is_pinned_to_the_public_one() {
     let names = FakeResolver::default().with("split.test", &["10.0.0.5", "93.184.216.34"]);

@@ -342,7 +342,9 @@ async fn handle_connection(
         // taken up again streams as it did.
         if req.response == "stream" {
             match req.operation.as_str() {
-                "takeover" => handle_stream_takeover(req, writer, Arc::clone(&db)).await?,
+                "takeover" => {
+                    handle_stream_takeover(req, writer, &mut lines, &gate, Arc::clone(&db)).await?
+                }
                 // Zone transfer: when a nameserver answers it, the zone lists
                 // every name it holds and the brute-force phase is redundant.
                 "axfr" => handle_stream_axfr(req, writer).await?,
@@ -880,7 +882,7 @@ async fn prepare_enum(
                     .filter(|w| !w.trim().is_empty())
                     .map(|word| {
                         (
-                            format!("{}.{}", word.trim(), params.domain),
+                            word_name(word, &params.domain),
                             "active".to_string(),
                             String::new(),
                             "queued".to_string(),
@@ -1257,10 +1259,32 @@ fn takeover_client(
             user_agent: Some(ua.to_string()),
             emulate: false,
             block_internal: params.block_internal,
+            // A name that resolves to a cloud metadata address is not fetched, also
+            // where private addresses are allowed.
+            block_metadata: true,
             ..Default::default()
         },
         egress,
     )
+}
+
+/// The name an enum tries for `word` from its wordlist under `domain`.
+pub(crate) fn word_name(word: &str, domain: &str) -> String {
+    format!("{}.{}", word.trim(), domain)
+}
+
+/// Whether `name` is a host name: dot-separated labels of letters, digits, '-' and
+/// '_', none empty or longer than 63 characters. A name a passive source returned is
+/// checked only when it is one, since anything else can read as one host to the scope
+/// and as another to the URL parser.
+fn host_name(name: &str) -> bool {
+    name.len() <= 253
+        && name.split('.').all(|l| {
+            !l.is_empty()
+                && l.len() <= 63
+                && l.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        })
 }
 
 /// Send `event` to the client and keep it with the scan, when the scan is kept.
@@ -1273,9 +1297,34 @@ async fn relay(
     write_json(writer, &event).await
 }
 
+/// Whether `line` asks for the operation on its connection to be stopped.
+fn is_cancel(line: &str, gate: &dguard::Gate) -> bool {
+    let Ok(v) = serde_json::from_str::<Value>(line.trim()) else {
+        return false;
+    };
+    v.get("operation").and_then(|o| o.as_str()) == Some("cancel")
+        && gate.allows(v.get("token").and_then(|t| t.as_str()))
+}
+
+/// Ends when a cancel line comes on the connection. A client that closes it instead
+/// stops the check at its next write.
+async fn cancel_asked(lines: &mut dguard::Lines<BufReader<OwnedReadHalf>>, gate: &dguard::Gate) {
+    loop {
+        match lines.next_line().await {
+            Ok(Some(l)) if is_cancel(&l, gate) => return,
+            Ok(Some(_)) => continue,
+            Ok(None) | Err(_) => std::future::pending::<()>().await,
+        }
+    }
+}
+
+/// A takeover check, streamed. Its `ack` says `"cancellable": true`: a cancel line on
+/// the connection stops it and is answered with `{"type":"done","cancelled":true}`.
 async fn handle_stream_takeover(
     req: DaemonRequest,
     mut writer: OwnedWriteHalf,
+    lines: &mut dguard::Lines<BufReader<OwnedReadHalf>>,
+    gate: &dguard::Gate,
     db: Arc<VoyageDb>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let operation_id = Uuid::new_v4().to_string();
@@ -1401,7 +1450,11 @@ async fn handle_stream_takeover(
     // A client that goes away part way ends the check at the next line it is sent,
     // which is kept as stopped rather than left running.
     let ran = async {
-        let mut ack = serde_json::json!({"type": "ack", "operation_id": operation_id});
+        let mut ack = serde_json::json!({
+            "type": "ack",
+            "operation_id": operation_id,
+            "cancellable": true,
+        });
         if let Some(r) = &running {
             ack["scan"] = serde_json::json!(r.id);
         }
@@ -1409,6 +1462,7 @@ async fn handle_stream_takeover(
 
         // Resolve the host list. An explicit list wins; otherwise enumerate the
         // domain passively, which is what makes "check my whole domain" one call.
+        let mut dropped = 0usize;
         let mut hosts: Vec<String> = if !params.hosts.is_empty() {
             params.hosts.clone()
         } else {
@@ -1422,11 +1476,22 @@ async fn handle_stream_takeover(
                     vec![]
                 }
             };
+            let listed = found.len();
+            found.retain(|n| host_name(n));
+            dropped = listed - found.len();
             // The apex is checked too: a dangling CNAME on the apex is rarer but
             // strictly worse than one on a subdomain.
             found.push(domain);
             found
         };
+
+        // A name the scope excludes is neither looked up nor reported, whether it was
+        // given or found under the domain.
+        let listed = hosts.len();
+        if let Some(s) = &*scope {
+            hosts.retain(|h| s.excluding(h, None).is_none());
+        }
+        let excluded = listed - hosts.len();
 
         hosts.sort();
         hosts.dedup();
@@ -1468,8 +1533,39 @@ async fn handle_stream_takeover(
             .await?;
         }
 
+        if excluded > 0 {
+            relay(
+                &mut writer,
+                &mut keeper,
+                serde_json::json!({
+                    "type": "log",
+                    "operation_id": operation_id,
+                    "log_level": "info",
+                    "message": format!("names the scope excludes, not checked: {excluded}"),
+                }),
+            )
+            .await?;
+        }
+        if dropped > 0 {
+            relay(
+                &mut writer,
+                &mut keeper,
+                serde_json::json!({
+                    "type": "log",
+                    "operation_id": operation_id,
+                    "log_level": "warn",
+                    "message": format!(
+                        "not checked, as they are not host names: {dropped} of the names \
+                         the passive sources gave"
+                    ),
+                }),
+            )
+            .await?;
+        }
+
         let mut processed = 0usize;
         let mut found_count = 0usize;
+        let mut unknown = 0usize;
 
         // Bounded concurrency: `tasks` in flight at a time. DNS dominates the wall
         // clock here and it parallelises well, which is what keeps a 250-host run
@@ -1487,13 +1583,12 @@ async fn handle_stream_takeover(
                         // https first, then http: a host whose TLS is broken is
                         // exactly the kind that has been abandoned, so falling back
                         // is the difference between finding it and missing it.
-                        for (scheme, port) in [("https", 443), ("http", 80)] {
-                            if let Some(s) = &*scope
-                                && !s.admits(&h, Some(port))
-                            {
+                        for scheme in ["https", "http"] {
+                            let Some(url) =
+                                crate::fence::url_to(scheme, &h, None, scope.as_ref().as_ref())
+                            else {
                                 continue;
-                            }
-                            let url = format!("{scheme}://{h}/");
+                            };
                             let cap = transport::limit::admit_url(&url).await;
                             let fetch = transport::limit::carry(client.get(url), &cap);
                             let Ok(resp) = fetch.send().await else {
@@ -1522,8 +1617,14 @@ async fn handle_stream_takeover(
                 processed += 1;
                 let Ok(report) = joined else { continue };
 
+                // A name not settled either way is not a finding, and not clean either,
+                // so it goes with the findings at `info`, where it is read.
                 if report.is_finding() {
                     found_count += 1;
+                } else if report.verdict == crate::takeover::Verdict::Unknown {
+                    unknown += 1;
+                }
+                if report.is_shown() {
                     relay(
                         &mut writer,
                         &mut keeper,
@@ -1581,6 +1682,7 @@ async fn handle_stream_takeover(
                 "type": "done",
                 "operation_id": operation_id,
                 "found": found_count,
+                "unknown": unknown,
                 "processed": processed,
                 "total": total,
                 "truncated": truncated,
@@ -1588,17 +1690,33 @@ async fn handle_stream_takeover(
         )
         .await?;
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
-    }
-    .await;
+    };
+    let ran = tokio::select! {
+        ran = ran => Some(ran),
+        () = cancel_asked(lines, gate) => None,
+    };
     if let Some(r) = running {
-        let status = if ran.is_ok() {
+        let status = if matches!(ran, Some(Ok(()))) {
             cfx_db::scans::Status::Completed
         } else {
             cfx_db::scans::Status::Stopped
         };
         let _ = cfx_db::scans::finish(r, status).await;
     }
-    ran
+    match ran {
+        Some(ran) => ran,
+        None => {
+            write_json(
+                &mut writer,
+                &serde_json::json!({
+                    "type": "done",
+                    "operation_id": operation_id,
+                    "cancelled": true,
+                }),
+            )
+            .await
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1916,6 +2034,81 @@ mod wordlist_tests {
         .expect("enum params")
     }
 
+    /// A word in an operator's wordlist that makes a name such as
+    /// `localhost:<port>\.example.com` is read by the scope as a name under
+    /// `example.com`, and by the URL parser as `localhost` on that port. It is not
+    /// probed there, or anywhere else outside the scope.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_wordlist_name_is_probed_only_where_its_url_goes_in_the_scope() {
+        use cfx_tunnel::recorder::Fixture;
+        let fx = Fixture::http("text/html", "ok".into()).await;
+        let dir = std::env::temp_dir().join(format!(
+            "{}voyage-backslash-{}",
+            dguard::HANDOFF_PREFIX,
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let wl = dir.join("wl.txt");
+        std::fs::write(&wl, format!("localhost:{}\\\nwww\n", fx.port)).expect("write");
+        let params = enum_params(&wl.to_string_lossy(), false);
+        let opened = active_wordlist(&params)
+            .expect("contained")
+            .expect("active");
+        let words = crate::libs::wordlist::read_lines_from(opened)
+            .await
+            .expect("read");
+        let _ = std::fs::remove_dir_all(&dir);
+        let names: Vec<String> = words.iter().map(|w| word_name(w, &params.domain)).collect();
+        let odd = format!("localhost:{}\\.example.com", fx.port);
+        assert_eq!(names, [odd.as_str(), "www.example.com"]);
+
+        let scope = probe_scope(&["*.example.com".to_string()]).unwrap();
+        assert!(scope.as_ref().unwrap().admits(&odd, Some(fx.port)));
+        let config = crate::scanner::EnumConfig {
+            scan_id: "s".into(),
+            tasks: 1,
+            interval_ms: 0,
+            // The lookups go to resolvers, which a test does not reach.
+            exclude_active_techniques: vec![
+                crate::scanners::active_scan::IPV4_LOOKUP.into(),
+                crate::scanners::active_scan::IPV6_LOOKUP.into(),
+            ],
+            http_probing_ports: vec![fx.port],
+            https_probing_ports: vec![fx.port],
+            active_user_agent: "voyage-test".into(),
+            active_random_user_agent: false,
+            dns_server: String::new(),
+            adaptive_rate: false,
+            adaptive_resilience: false,
+            posture: "balanced".into(),
+            evasive: false,
+            identify: None,
+            block_internal: false,
+            scope,
+            follow_redirects: false,
+            egress: transport::Egress::Direct,
+            rate_cap: None,
+            resolve_names: false,
+        };
+        let resolver = crate::libs::dns::create_resolver(Some("127.0.0.1:9")).unwrap();
+        let client = crate::scanner::probe_client(&config, "voyage-test").unwrap();
+        let got =
+            crate::scanners::active_scan::execute(&resolver, &client, &config, &names[0]).await;
+        assert!(!got.found);
+        assert!(
+            got.negatives.iter().any(|n| n
+                .description
+                .contains("not probed: outside the scope given")),
+            "{:?}",
+            got.negatives
+                .iter()
+                .map(|n| &n.description)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(fx.connections(), 0, "probed at a host outside the scope");
+    }
+
     #[test]
     fn a_wordlist_outside_the_permitted_directories_is_refused() {
         // This crate's own manifest: a readable file that is in none of the roots.
@@ -2158,10 +2351,11 @@ mod egress_tests {
             resolve_names: false,
         };
         let client = crate::scanner::probe_client(&config, "voyage-test").unwrap();
+        let url = crate::fence::url_to("http", ONLY_THE_PROXY, Some(fx.port), None).unwrap();
         let got = crate::scanners::techniques::http_probing::execute(
             &client,
-            &ONLY_THE_PROXY.to_string(),
-            &[fx.port],
+            ONLY_THE_PROXY,
+            &[(fx.port, url)],
         )
         .await;
         assert!(got.is_ok(), "the probe did not arrive");
@@ -2369,6 +2563,127 @@ mod egress_tests {
             assert_eq!(events[0]["type"], "error", "{key}: {events:?}");
         }
         assert!(lab.asked().is_empty(), "{:?}", lab.asked());
+    }
+
+    /// A name the scope excludes is not asked about and not reported, and the check
+    /// says how many it left out.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_takeover_leaves_out_the_names_the_scope_excludes() {
+        use crate::delegation::lab::{Delegated, Lab};
+        let lab = Lab::start(
+            &["ns-1.awsdns-01.org", "ns-2.awsdns-02.net"],
+            Delegated::Answer(hickory_resolver::proto::op::ResponseCode::Refused),
+            true,
+        )
+        .await;
+        let dport = daemon().await;
+        let op = serde_json::json!({
+            "operation": "takeover",
+            "response": "stream",
+            "hosts": ["a.sea.corp.test", "b.sea.corp.test"],
+            "dns_server": lab.dns_server(),
+            "timeout_ms": 3000,
+            "scope": ["*.corp.test", "!b.sea.corp.test"],
+        });
+        let events = exchange(dport, &op).await;
+        let found: Vec<&str> = events
+            .iter()
+            .filter(|e| e["type"] == "finding")
+            .filter_map(|e| e["data"]["target"].as_str())
+            .collect();
+        assert_eq!(found, ["a.sea.corp.test"], "{events:?}");
+        assert!(
+            !lab.asked().iter().any(|(n, _)| n == "b.sea.corp.test"),
+            "{:?}",
+            lab.asked()
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| e["message"] == "names the scope excludes, not checked: 1"),
+            "{events:?}"
+        );
+    }
+
+    /// A name whose delegation nobody answered about is shown with the findings at
+    /// `info`, as not settled, and counted apart from them, rather than left to read as
+    /// clean.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_takeover_says_which_names_it_could_not_settle() {
+        use crate::delegation::lab::{Delegated, Lab};
+        let lab = Lab::start(&["ns1.dns.example"], Delegated::Silent, true).await;
+        let dport = daemon().await;
+        let op = serde_json::json!({
+            "operation": "takeover",
+            "response": "stream",
+            "hosts": ["api.sea.corp.test"],
+            "dns_server": lab.dns_server(),
+            "timeout_ms": 1500,
+        });
+        let events = exchange(dport, &op).await;
+        let shown: Vec<&Value> = events.iter().filter(|e| e["type"] == "finding").collect();
+        assert_eq!(shown.len(), 1, "{events:?}");
+        let data = &shown[0]["data"];
+        assert_eq!(data["target"], "api.sea.corp.test", "{data}");
+        assert_eq!(data["verdict"], "unknown", "{data}");
+        assert_eq!(data["severity"], "info", "{data}");
+        assert_eq!(data["confidence"], "tentative", "{data}");
+        assert_eq!(data["name"], "Takeover check not settled", "{data}");
+        assert!(
+            data["description"]
+                .as_str()
+                .is_some_and(|d| d.contains("is not known")),
+            "{data}"
+        );
+        let done = events.iter().find(|e| e["type"] == "done").unwrap();
+        assert_eq!(
+            (done["found"].as_u64(), done["unknown"].as_u64()),
+            (Some(0), Some(1)),
+            "{done}"
+        );
+    }
+
+    /// A check says it can be cancelled, and a cancel line stops it at once and is
+    /// answered with a done that says so.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_takeover_stops_on_a_cancel_line() {
+        use crate::delegation::lab::{Delegated, Lab};
+        // Name servers that never answer hold each name for a second and more.
+        let lab = Lab::start(&["ns1.dns.example"], Delegated::Silent, true).await;
+        let dport = daemon().await;
+        let stream = TcpStream::connect(("127.0.0.1", dport)).await.unwrap();
+        let (r, mut w) = stream.into_split();
+        let mut lines = BufReader::new(r).lines();
+        let op = serde_json::json!({
+            "operation": "takeover",
+            "response": "stream",
+            "tasks": 1,
+            "timeout_ms": 1500,
+            "hosts": ["a.sea.corp.test", "b.sea.corp.test", "c.sea.corp.test"],
+            "dns_server": lab.dns_server(),
+        });
+        w.write_all(format!("{op}\n").as_bytes()).await.unwrap();
+        let ack: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(ack["type"], "ack", "{ack}");
+        assert_eq!(ack["cancellable"], true, "{ack}");
+        let asked = std::time::Instant::now();
+        w.write_all(b"{\"operation\":\"cancel\"}\n").await.unwrap();
+        let mut done = Value::Null;
+        while let Ok(Ok(Some(l))) =
+            tokio::time::timeout(Duration::from_secs(10), lines.next_line()).await
+        {
+            let ev: Value = serde_json::from_str(&l).unwrap();
+            if ev["type"] == "done" {
+                done = ev;
+                break;
+            }
+        }
+        assert_eq!(done["cancelled"], true, "{done}");
+        assert!(
+            asked.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            asked.elapsed()
+        );
     }
 
     /// A check given more names than it takes says, in a note its client keeps, how many
@@ -2648,5 +2963,28 @@ mod flag_tests {
             r#"{"type":"result","subdomain":"a.example.com"}"#,
             &args.log_level
         ));
+    }
+}
+
+#[cfg(test)]
+mod takeover_name_tests {
+    use super::*;
+
+    const ODD: &str = "attacker.net\\.x.example.com";
+
+    /// A name a passive source gave is checked only when it is a host name.
+    #[test]
+    fn a_passive_name_that_is_not_a_host_name_is_not_checked() {
+        for n in [
+            ODD,
+            "attacker.net#.example.com",
+            "attacker.net/.example.com",
+            "x@y.example.com",
+            "a..example.com",
+            "",
+        ] {
+            assert!(!host_name(n), "{n:?}");
+        }
+        assert!(host_name("_dmarc.www-1.example.com"));
     }
 }

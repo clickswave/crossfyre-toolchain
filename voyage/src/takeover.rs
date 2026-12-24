@@ -39,8 +39,9 @@
 
 use std::collections::HashSet;
 
-use crate::delegation::{Delegation, Probe};
+use crate::delegation::{Delegation, Probe, Said, Unfound};
 use hickory_resolver::TokioResolver;
+use hickory_resolver::proto::op::ResponseCode;
 use hickory_resolver::proto::rr::{RData, RecordType};
 
 /// What a fingerprint match means in practice.
@@ -613,9 +614,9 @@ pub struct DnsHost {
     pub service: &'static str,
     /// Domains its name servers are named under.
     pub suffixes: &'static [&'static str],
-    /// The start of a label its name servers' names carry, for a host whose name
-    /// servers are spread over numbered domains, as Route 53's `awsdns-NN` are.
-    pub label_prefixes: &'static [&'static str],
+    /// How its name servers are named, for a host whose name servers are spread over
+    /// numbered domains, as Route 53's are.
+    pub named: Option<fn(&str) -> bool>,
     /// Whether a stranger can create a deleted zone again on its name servers.
     pub status: Status,
 }
@@ -629,7 +630,7 @@ pub const DNS_HOSTS: &[DnsHost] = &[
     DnsHost {
         service: "AWS Route 53",
         suffixes: &[],
-        label_prefixes: &["awsdns-"],
+        named: Some(route53_name_server),
         status: Status::Vulnerable,
     },
     DnsHost {
@@ -640,46 +641,63 @@ pub const DNS_HOSTS: &[DnsHost] = &[
             "azure-dns.org",
             "azure-dns.info",
         ],
-        label_prefixes: &[],
+        named: None,
         status: Status::Unverified,
     },
     DnsHost {
         service: "Google Cloud DNS",
         suffixes: &["googledomains.com"],
-        label_prefixes: &[],
+        named: None,
         status: Status::Unverified,
     },
     DnsHost {
         service: "Cloudflare",
         suffixes: &["ns.cloudflare.com"],
-        label_prefixes: &[],
+        named: None,
         status: Status::Unverified,
     },
     DnsHost {
         service: "DigitalOcean",
         suffixes: &["digitalocean.com"],
-        label_prefixes: &[],
+        named: None,
         status: Status::Unverified,
     },
     DnsHost {
         service: "NS1",
         suffixes: &["nsone.net"],
-        label_prefixes: &[],
+        named: None,
         status: Status::Unverified,
     },
     DnsHost {
         service: "Linode",
         suffixes: &["linode.com"],
-        label_prefixes: &[],
+        named: None,
         status: Status::Unverified,
     },
     DnsHost {
         service: "GoDaddy",
         suffixes: &["domaincontrol.com"],
-        label_prefixes: &[],
+        named: None,
         status: Status::Unverified,
     },
 ];
+
+/// Whether `n`, lowercase and without the root's dot, is named as Route 53 names its
+/// name servers: `ns-<number>.awsdns-<two digits>.` and then `com`, `net`, `org` or
+/// `co.uk`.
+fn route53_name_server(n: &str) -> bool {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let mut labels = n.split('.');
+    let (Some(server), Some(pool)) = (labels.next(), labels.next()) else {
+        return false;
+    };
+    let rest: Vec<&str> = labels.collect();
+    server.strip_prefix("ns-").is_some_and(digits)
+        && pool
+            .strip_prefix("awsdns-")
+            .is_some_and(|d| d.len() == 2 && digits(d))
+        && matches!(rest.as_slice(), ["com"] | ["net"] | ["org"] | ["co", "uk"])
+}
 
 /// The DNS host a name server named `ns` belongs to.
 fn dns_host_for(ns: &str) -> Option<&'static DnsHost> {
@@ -688,8 +706,7 @@ fn dns_host_for(ns: &str) -> Option<&'static DnsHost> {
         h.suffixes
             .iter()
             .any(|s| n == *s || n.ends_with(&format!(".{s}")))
-            || n.split('.')
-                .any(|label| h.label_prefixes.iter().any(|p| label.starts_with(p)))
+            || h.named.is_some_and(|named| named(&n))
     })
 }
 
@@ -714,6 +731,9 @@ pub enum Verdict {
     Claimed,
     /// No CNAME, or a CNAME that resolves and matches nothing interesting.
     Clean,
+    /// The resolver answered SERVFAIL and no name server could be asked, or none that
+    /// was asked answered, so whether the name is left behind is not known.
+    Unknown,
 }
 
 impl Verdict {
@@ -724,6 +744,7 @@ impl Verdict {
             Verdict::LameDelegation => "lame_delegation",
             Verdict::Claimed => "claimed",
             Verdict::Clean => "clean",
+            Verdict::Unknown => "unknown",
         }
     }
 }
@@ -765,11 +786,12 @@ impl Report {
 
     /// How sure the finding is. A dangling CNAME is seen whole. A lame delegation is
     /// seen too, but claiming one at Route 53 still takes being given one of its name
-    /// servers, so it is firm rather than confirmed, and anywhere else it is a lead.
+    /// servers, so it is firm rather than confirmed, and anywhere else it is a lead. A
+    /// name not settled either way is shown no more firmly than that.
     pub fn confidence(&self) -> &'static str {
         match (self.verdict, self.status) {
             (Verdict::LameDelegation, Some(Status::Vulnerable)) => "firm",
-            (Verdict::LameDelegation, _) => "tentative",
+            (Verdict::LameDelegation, _) | (Verdict::Unknown, _) => "tentative",
             _ => "confirmed",
         }
     }
@@ -777,6 +799,7 @@ impl Report {
     /// The finding's name.
     pub fn title(&self) -> String {
         let what = match self.verdict {
+            Verdict::Unknown => return "Takeover check not settled".to_string(),
             Verdict::LameDelegation => "Dangling NS delegation",
             _ => "Dangling CNAME",
         };
@@ -806,6 +829,12 @@ impl Report {
             ));
         }
         Some(lines.join("\n"))
+    }
+
+    /// Whether it is shown with the findings: a finding, or a name the check could not
+    /// settle, which is shown at `info` so that it is not read as clean.
+    pub fn is_shown(&self) -> bool {
+        self.is_finding() || self.verdict == Verdict::Unknown
     }
 
     pub fn is_finding(&self) -> bool {
@@ -1016,10 +1045,20 @@ async fn delegated(resolver: &TokioResolver, probe: &Probe, host: String) -> Rep
         detail,
         delegation,
     };
+    let unknown = |detail: String, delegation: Option<Delegation>| Report {
+        verdict: Verdict::Unknown,
+        ..clean(detail, delegation)
+    };
     let d = match crate::delegation::find(resolver, probe, &host).await {
         Ok(d) => d,
-        Err(why) => {
+        Err(Unfound::NotDelegated(why)) => {
             return clean(
+                format!("The resolver answered SERVFAIL for {host}, but {why}."),
+                None,
+            );
+        }
+        Err(Unfound::Unknown(why)) => {
+            return unknown(
                 format!(
                     "The resolver answered SERVFAIL for {host}, and its delegation could not \
                      be checked: {why}."
@@ -1028,6 +1067,22 @@ async fn delegated(resolver: &TokioResolver, probe: &Probe, host: String) -> Rep
             );
         }
     };
+    // Asking stops at the first server that does not refuse. When that one gave no
+    // answer at all, nothing is shown either way.
+    if let Some(s) = d.servers.last()
+        && !matches!(s.said, Said::Code { .. })
+    {
+        return unknown(
+            format!(
+                "The resolver answered SERVFAIL for {host}, and {} gave {} for {}, so whether \
+                 the delegation is left behind is not known.",
+                s.name,
+                s.said.text(),
+                d.zone
+            ),
+            Some(d),
+        );
+    }
     if !d.lame() {
         let why = match d.servers.last() {
             Some(s) => format!("{} answered {} for {}", s.name, s.said.text(), d.zone),
@@ -1043,7 +1098,22 @@ async fn delegated(resolver: &TokioResolver, probe: &Probe, host: String) -> Rep
     }
 
     let dns_host = dns_host_of_all(d.servers.iter().map(|s| s.name.as_str()));
-    let status = dns_host.map_or(Status::Unverified, |h| h.status);
+    // A host that answers REFUSED for a zone it does not hold says so only with
+    // REFUSED: a SERVFAIL can be a zone it holds and cannot serve, so it is a lead.
+    let refused = d.servers.iter().all(|s| {
+        matches!(
+            s.said,
+            Said::Code {
+                code: ResponseCode::Refused,
+                ..
+            }
+        )
+    });
+    let status = match dns_host {
+        Some(h) if h.status == Status::Vulnerable && !refused => Status::Unverified,
+        Some(h) => h.status,
+        None => Status::Unverified,
+    };
     let n = d.servers.len();
     let said = {
         let mut codes: Vec<String> = d.servers.iter().map(|s| s.said.text()).collect();
@@ -1068,6 +1138,12 @@ async fn delegated(resolver: &TokioResolver, probe: &Probe, host: String) -> Rep
             "{seen} The zone was deleted at {} and the delegation left behind. Anyone can \
              create a hosted zone for {zone} in their own account, and one given any of these \
              name servers answers for {zone} and every name under it, {host} included.",
+            h.service
+        ),
+        (_, Some(h)) if h.status == Status::Vulnerable => format!(
+            "{seen} {} answers REFUSED for a zone it does not hold, and not every one of \
+             these did, so the zone is not shown to be deleted there; check it by hand \
+             before calling it a takeover.",
             h.service
         ),
         (_, Some(h)) => format!(
@@ -1211,6 +1287,27 @@ mod tests {
         );
         assert!(dns_host_for("dns1.evilnsone.net").is_none());
         assert!(dns_host_for("ns1.notawsdns.com").is_none());
+        // Route 53 by its whole pattern, not by a label that starts like its pools.
+        for n in [
+            "ns1.awsdns-cache.example.net",
+            "ns-1.awsdns-01.org.example.net",
+            "ns-1.awsdns-1.org",
+            "ns-x.awsdns-01.org",
+            "awsdns-01.org",
+        ] {
+            assert!(dns_host_for(n).is_none(), "{n}");
+        }
+        for n in [
+            "ns-0.awsdns-00.com",
+            "NS-2047.awsdns-63.net.",
+            "ns-512.awsdns-64.co.uk",
+        ] {
+            assert_eq!(
+                dns_host_for(n).map(|h| h.service),
+                Some("AWS Route 53"),
+                "{n}"
+            );
+        }
         // Every one of them, or none: a delegation split across hosts is graded by
         // nobody's rules.
         assert_eq!(
@@ -1225,7 +1322,7 @@ mod tests {
     fn every_dns_host_is_usable() {
         for h in DNS_HOSTS {
             assert!(
-                !h.suffixes.is_empty() || !h.label_prefixes.is_empty(),
+                !h.suffixes.is_empty() || h.named.is_some(),
                 "{}: nothing to match a name server by",
                 h.service
             );
@@ -1314,6 +1411,25 @@ mod tests {
             }
         }
 
+        /// Route 53 servers that answer SERVFAIL rather than REFUSED are a lead, not a
+        /// zone shown to be deleted.
+        #[tokio::test]
+        async fn route53_servers_that_answer_servfail_are_a_lead() {
+            let lab = Lab::start(
+                &["ns-1.awsdns-01.org", "ns-2.awsdns-02.net"],
+                Delegated::Answer(ResponseCode::ServFail),
+                true,
+            )
+            .await;
+            let r = checked(&lab).await;
+            assert_eq!(r.verdict, Verdict::LameDelegation, "{}", r.detail);
+            assert_eq!(r.service, Some("AWS Route 53"));
+            assert_eq!(r.status, Some(Status::Unverified));
+            assert_eq!((r.severity(), r.confidence()), ("medium", "tentative"));
+            assert!(r.detail.contains("check it by hand"), "{}", r.detail);
+            assert!(!r.detail.contains("Anyone can create"), "{}", r.detail);
+        }
+
         #[tokio::test]
         async fn a_servfail_whose_name_servers_answer_is_not_a_finding() {
             let lab = Lab::start(&["ns-1.awsdns-01.org"], Delegated::Serve, true).await;
@@ -1321,11 +1437,47 @@ mod tests {
             assert_eq!(r.verdict, Verdict::Clean, "{}", r.detail);
             assert!(!r.is_finding());
             assert!(r.detail.contains("NOERROR"), "{}", r.detail);
+        }
 
+        /// A delegation nobody answered about is unknown, never clean: whether the
+        /// parent's name servers could not be asked or the delegated ones were silent.
+        #[tokio::test]
+        async fn a_delegation_nobody_answered_about_is_unknown() {
             let lab = Lab::start(&["ns-1.awsdns-01.org"], Delegated::Silent, true).await;
             let r = checked(&lab).await;
-            assert_eq!(r.verdict, Verdict::Clean, "{}", r.detail);
+            assert_eq!(r.verdict, Verdict::Unknown, "{}", r.detail);
+            assert!(!r.is_finding());
             assert!(r.detail.contains("no answer"), "{}", r.detail);
+
+            let lab = Lab::start(
+                &["ns-1.awsdns-01.org"],
+                Delegated::Answer(ResponseCode::Refused),
+                true,
+            )
+            .await;
+            let refusing_internal = Probe::new(
+                lab.port,
+                std::time::Duration::from_millis(300),
+                transport::Egress::Direct,
+                true,
+            );
+            let r = check(&lab.resolver(), &refusing_internal, HOST, no_fetch).await;
+            assert_eq!(r.verdict, Verdict::Unknown, "{}", r.detail);
+            assert!(r.detail.contains("could not be checked"), "{}", r.detail);
+        }
+
+        /// A parent name server that refuses does not end the check: the next one is
+        /// asked, and the delegation it gives is graded.
+        #[tokio::test]
+        async fn a_parent_that_refuses_does_not_make_a_name_clean() {
+            let lab = Lab::with_refusing_parent(
+                &["ns-1.awsdns-01.org", "ns-2.awsdns-02.net"],
+                Delegated::Answer(ResponseCode::Refused),
+            )
+            .await;
+            let r = checked(&lab).await;
+            assert_eq!(r.verdict, Verdict::LameDelegation, "{}", r.detail);
+            assert_eq!(r.severity(), "high", "{}", r.detail);
         }
 
         /// The name servers are asked only about a name the resolver fails on.
