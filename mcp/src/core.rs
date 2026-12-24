@@ -634,6 +634,18 @@ impl Mcp {
         peer: &dyn ClientPeer,
         ct: CancellationToken,
     ) -> CallOutput {
+        // The masks this server makes are counted as it makes them, so a note on what was
+        // hidden counts none a target wrote itself.
+        redact::counting(self.answer(tool, args, peer, ct)).await
+    }
+
+    async fn answer(
+        &self,
+        tool: &str,
+        args: Value,
+        peer: &dyn ClientPeer,
+        ct: CancellationToken,
+    ) -> CallOutput {
         let started = Instant::now();
         let seq = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
         let client = untrusted::clean(&peer.label(), 64);
