@@ -58,6 +58,11 @@ pub struct EnumConfig {
 /// How many names' records are asked for at once.
 const RESOLVING_AT_ONCE: usize = 16;
 
+/// The longest the names the passive sources found are asked about, all of them
+/// together. Resolvers that answer get through tens of thousands of names in it. Ones
+/// that do not would otherwise hold the enum for 15 seconds every 16 names.
+const PASSIVE_TIMEOUT: Duration = Duration::from_secs(600);
+
 /// Events streamed from the daemon to the enum client over TCP.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct StreamEvent {
@@ -131,7 +136,8 @@ impl<S: Store> Scanner<S> {
         // when they are asked for.
         let passive_results = self.store.passive_results(&self.config.scan_id).await?;
         if self.config.resolve_names {
-            resolve_passive(&self.config, passive_results, &arc_tx).await;
+            let by = Instant::now() + PASSIVE_TIMEOUT;
+            resolve_passive(&self.config, passive_results, &arc_tx, by).await;
         } else {
             for r in passive_results {
                 let _ = arc_tx.send(passive_event(r, None));
@@ -277,11 +283,13 @@ fn result_event(
     }
 }
 
-/// The records of `name`, a name found, when the enum asks for them.
+/// The records of `name`, a name found, when the enum asks for them: those that came in
+/// the time one name has, or by `by` when that is sooner.
 async fn records_of(
     config: &EnumConfig,
     resolver: &hickory_resolver::TokioResolver,
     name: &str,
+    by: Option<Instant>,
 ) -> Option<crate::records::Records> {
     if !config.resolve_names {
         return None;
@@ -290,17 +298,20 @@ async fn records_of(
         scope: config.scope.as_ref(),
         block_internal: config.block_internal,
     };
-    let by = Instant::now() + crate::records::NAME_TIMEOUT;
+    let longest = Instant::now() + crate::records::NAME_TIMEOUT;
+    let by = by.map_or(longest, |by| by.min(longest));
     Some(crate::records::resolve(resolver, name, &fence, by).await)
 }
 
 /// Send each of `found` with its records, asked of the enum's resolvers a few names at a
-/// time. A name is sent as soon as its records are in, so the order is not kept. When no
-/// resolver can be built the names are sent without records, with a line saying why.
+/// time until `by`. A name is sent as soon as its records are in, so the order is not
+/// kept. A name not reached by `by`, and every name when no resolver can be built, is
+/// sent without records, with a line saying why.
 async fn resolve_passive(
     config: &Arc<EnumConfig>,
     found: Vec<crate::store::PassiveResult>,
     tx: &Arc<mpsc::UnboundedSender<StreamEvent>>,
+    by: Instant,
 ) {
     // To a String before any await: the resolver's error is not Send.
     let built = crate::libs::dns::create_resolver(Some(config.dns_server.as_str()))
@@ -323,11 +334,12 @@ async fn resolve_passive(
     let mut asking = tokio::task::JoinSet::new();
     loop {
         while asking.len() < RESOLVING_AT_ONCE
+            && Instant::now() < by
             && let Some(r) = left.next()
         {
             let (config, resolver) = (Arc::clone(config), Arc::clone(&resolver));
             asking.spawn(async move {
-                let dns = records_of(&config, &resolver, &r.full_subdomain).await;
+                let dns = records_of(&config, &resolver, &r.full_subdomain, Some(by)).await;
                 (r, dns)
             });
         }
@@ -340,7 +352,20 @@ async fn resolve_passive(
                 "error",
                 &format!("asking for a name's records failed: {e}"),
             ),
-            None => return,
+            None => break,
+        }
+    }
+    let late = left.len();
+    if late > 0 {
+        emit_log(
+            &Some(Arc::clone(tx)),
+            "warn",
+            &format!(
+                "names listed without being looked up, as the time for lookups ran out: {late}"
+            ),
+        );
+        for r in left {
+            let _ = tx.send(passive_event(r, None));
         }
     }
 }
@@ -442,7 +467,7 @@ async fn task_handle<S: Store>(
         }
 
         let dns = if scan_result.found {
-            records_of(&config, &resolver, &work.full_subdomain).await
+            records_of(&config, &resolver, &work.full_subdomain, None).await
         } else {
             None
         };
@@ -723,7 +748,7 @@ async fn adaptive_task_handle<S: Store>(
             );
         }
         let dns = if scan_result.found {
-            records_of(&config, &resolver, &work.full_subdomain).await
+            records_of(&config, &resolver, &work.full_subdomain, None).await
         } else {
             None
         };
@@ -799,18 +824,78 @@ mod tests {
         }
     }
 
-    /// The results an enum of `names`, all found by the passive sources, sends.
-    async fn results(config: EnumConfig, names: Vec<&'static str>) -> Vec<StreamEvent> {
+    /// What an enum of `names`, all found by the passive sources, sends.
+    async fn events(config: EnumConfig, names: Vec<&'static str>) -> Vec<StreamEvent> {
         let scanner = Scanner::new(config, Arc::new(Passive(names)));
         let (tx, mut rx) = mpsc::unbounded_channel();
         scanner.run_headless_stream(tx).await.unwrap();
-        let mut out = Vec::new();
-        while let Ok(e) = rx.try_recv() {
-            if e.kind == "result" {
-                out.push(e);
-            }
-        }
+        std::iter::from_fn(|| rx.try_recv().ok()).collect()
+    }
+
+    /// The results among them.
+    async fn results(config: EnumConfig, names: Vec<&'static str>) -> Vec<StreamEvent> {
+        let mut out = events(config, names).await;
+        out.retain(|e| e.kind == "result");
         out
+    }
+
+    fn said(events: &[StreamEvent], line: &str) -> bool {
+        events.iter().any(|e| e.message.as_deref() == Some(line))
+    }
+
+    /// Each result's name, sorted, with the answer it came with, if it was looked up.
+    fn answers(events: &[StreamEvent]) -> Vec<(&str, Option<Answer>)> {
+        let mut out: Vec<_> = events
+            .iter()
+            .filter(|e| e.kind == "result")
+            .map(|e| {
+                let answer = e.dns.as_ref().map(|d| d.answer);
+                (e.subdomain.as_deref().unwrap_or_default(), answer)
+            })
+            .collect();
+        out.sort_by_key(|(n, _)| *n);
+        out
+    }
+
+    /// Names whose lookups are never answered hold an enum up only until its time for
+    /// them is over: each is still listed, the ones not reached without records.
+    #[tokio::test]
+    async fn passive_names_are_all_listed_when_the_time_for_lookups_runs_out() {
+        use hickory_resolver::proto::rr::RecordType;
+        let names: Vec<&'static str> = (0..RESOLVING_AT_ONCE + 4)
+            .map(|i| &*format!("n{i:02}.corp.test").leak())
+            .collect();
+        let zone: Vec<(&str, Rec)> = names
+            .iter()
+            .flat_map(|n| {
+                [RecordType::CNAME, RecordType::A, RecordType::AAAA].map(|t| (*n, Rec::Silent(t)))
+            })
+            .collect();
+        let lab = Lab::with_zone(&zone).await;
+        let config = Arc::new(config(lab.dns_server(), true));
+        let found = Passive(names.clone()).passive_results("s").await.unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let by = Instant::now() + Duration::from_millis(500);
+        let ended = tokio::time::timeout(
+            Duration::from_secs(5),
+            resolve_passive(&config, found, &Arc::new(tx), by),
+        )
+        .await;
+        assert!(ended.is_ok(), "still looking names up after their time");
+        let got: Vec<StreamEvent> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        let expected: Vec<_> = names
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (*n, (i < RESOLVING_AT_ONCE).then_some(Answer::Unanswered)))
+            .collect();
+        assert_eq!(answers(&got), expected);
+        assert!(
+            said(
+                &got,
+                "names listed without being looked up, as the time for lookups ran out: 4"
+            ),
+            "{got:?}"
+        );
     }
 
     #[tokio::test]
