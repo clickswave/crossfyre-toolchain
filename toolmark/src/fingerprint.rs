@@ -317,7 +317,8 @@ const HOPS_MAX: usize = 5;
 /// The checks are those crossfyre mcp makes of a hop it follows itself: an http or https
 /// URL with no user in it, a host and port the fence admits, and for a name, an address
 /// the fence lists or, short of that, one that is not cloud metadata nor, unless the op
-/// says `allow_private`, private. When it may not be followed, why.
+/// says `allow_private`, private. A name's pin answers for the port it was pinned for and
+/// no other. When it may not be followed, why.
 async fn next_hop(
     params: &FpParams,
     fence: &cfx_scope::Scope,
@@ -345,20 +346,28 @@ async fn next_hop(
         return Err("out_of_scope");
     }
     // An address the fence admits is one the scope file lists, its own permission, and a
-    // pinned name was cleared by whoever pinned it. A pin's port is dialled in place of the
-    // URL's default one, so a hop to a pinned name on another port, http to https say, is
-    // pinned again at the same address on the hop's own port.
+    // name pinned for this port was cleared for it by whoever pinned it.
     if bare.parse::<std::net::IpAddr>().is_ok() {
         return Ok((next, None));
     }
-    if let Some((_, addr)) = pins.iter().find(|(n, _)| n.eq_ignore_ascii_case(&bare)) {
-        let pin = (addr.port() != port).then(|| (bare, std::net::SocketAddr::new(addr.ip(), port)));
-        return Ok((next, pin));
+    let pinned = pins
+        .iter()
+        .find(|(n, _)| n.eq_ignore_ascii_case(&bare))
+        .map(|(_, addr)| *addr);
+    if pinned.is_some_and(|addr| addr.port() == port) {
+        return Ok((next, None));
     }
-    let found: Vec<std::net::SocketAddr> = tokio::net::lookup_host((bare.as_str(), port))
-        .await
-        .map_err(|_| "unresolvable")?
-        .collect();
+    // A pin's port is dialled in place of the URL's default one, so a hop to a pinned name
+    // on another port, http to https say, is pinned again at the same address on the hop's
+    // own port. Nobody cleared the address for that port, so it is held to the rule an
+    // address looked up here is.
+    let found: Vec<std::net::SocketAddr> = match pinned {
+        Some(addr) => vec![std::net::SocketAddr::new(addr.ip(), port)],
+        None => tokio::net::lookup_host((bare.as_str(), port))
+            .await
+            .map_err(|_| "unresolvable")?
+            .collect(),
+    };
     if found.is_empty() {
         return Err("unresolvable");
     }
@@ -1119,6 +1128,17 @@ mod redirect_tests {
         block_internal: bool,
         allow_private: bool,
     ) -> Vec<Value> {
+        fenced_pinned(target, fence, block_internal, allow_private, json!([])).await
+    }
+
+    /// As `fenced_private`, with names pinned as `resolve` says.
+    async fn fenced_pinned(
+        target: String,
+        fence: Vec<String>,
+        block_internal: bool,
+        allow_private: bool,
+        resolve: Value,
+    ) -> Vec<Value> {
         let params: FpParams = serde_json::from_value(json!({
             "target": target,
             "evasive": false,
@@ -1129,6 +1149,7 @@ mod redirect_tests {
             "block_internal": block_internal,
             "allow_private": allow_private,
             "scope": fence,
+            "resolve": resolve,
         }))
         .unwrap();
         let (tx, mut rx) = mpsc::unbounded_channel();
@@ -1235,8 +1256,8 @@ mod redirect_tests {
     }
 
     /// A hop to a name the fence admits is still dialled only at an address the op allows:
-    /// `localhost` resolves to loopback, which block_internal refuses when the fence does
-    /// not list the address itself.
+    /// `localhost` resolves to loopback, which is refused without allow_private when the
+    /// fence does not list the address itself.
     #[tokio::test]
     async fn a_redirect_to_a_name_at_a_refused_address_is_not_followed() {
         let (b, b_asked) = serve(|_, _| (200, String::new(), "<title>Inside</title>".into()));
@@ -1289,7 +1310,7 @@ mod redirect_tests {
 
     /// A hop from http to https on a pinned name goes to the https port, not the pinned
     /// one: the server the name is pinned to here is asked once, in plain HTTP, and is
-    /// never sent a TLS handshake.
+    /// never sent a TLS handshake. The pin is to loopback, which the op allows on any port.
     #[tokio::test]
     async fn a_hop_to_https_on_a_pinned_name_uses_its_own_port() {
         let l = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
@@ -1322,7 +1343,7 @@ mod redirect_tests {
             "timeout_ms": 3000,
             "depth_tier": 1,
             "follow_redirects": true,
-            "block_internal": true,
+            "allow_private": true,
             "scope": ["pinned.test"],
             "resolve": [["pinned.test", pin]],
         }))
@@ -1354,6 +1375,35 @@ mod redirect_tests {
             events.push(ev);
         }
         assert_eq!(*firsts.lock().unwrap(), vec![b'G'], "{events:?}");
+    }
+
+    /// A pinned name was cleared for its pin's port. A hop to it on another port is dialled
+    /// at the same address, which nobody cleared for that port, so the address is held to
+    /// the rule one looked up here is. Here the name is pinned to loopback, which the fence
+    /// lists on the first port alone.
+    #[tokio::test]
+    async fn a_hop_to_a_pinned_name_on_another_port_is_held_to_the_address_rule() {
+        let (b, b_asked) = serve(|_, _| (200, String::new(), "<title>Inside</title>".into()));
+        let (a, _) = serve(move |_, _| {
+            (
+                302,
+                format!("Location: http://pinned.test:{b}/\r\n"),
+                String::new(),
+            )
+        });
+        let target = format!("http://pinned.test:{a}/");
+        let pins = json!([["pinned.test", format!("127.0.0.1:{a}")]]);
+        let fence = vec!["pinned.test".to_string(), format!("127.0.0.1:{a}")];
+        let events = fenced_pinned(target.clone(), fence.clone(), true, false, pins.clone()).await;
+        let s = service(&events);
+        assert_eq!(asked(&b_asked), 0, "{s}");
+        assert_eq!(s["redirect_stopped"]["reason"], "private_address", "{s}");
+
+        // With allow_private the file allows the address on any port, and the hop is followed.
+        let events = fenced_pinned(target, fence, false, true, pins).await;
+        let s = service(&events);
+        assert_eq!(asked(&b_asked), 1, "{s}");
+        assert_eq!(s["title"], "Inside", "{s}");
     }
 
     /// A chain is followed for five hops at most.
