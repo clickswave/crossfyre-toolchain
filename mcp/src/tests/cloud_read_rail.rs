@@ -13,6 +13,7 @@ use cfx_cloud_wire::{self as wire, IdKind};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 
 /// The key's 32 hex characters, which must appear in no result and no audit line.
 const SECRET: &str = "0123456789abcdef0123456789abcdef";
@@ -850,6 +851,54 @@ async fn the_audit_names_the_platforms_record_and_never_the_key() {
     assert_eq!(s["cloud"]["state"], "ready");
     assert_eq!(s["cloud"]["permission"], "read");
     assert_eq!(s["cloud"]["key_prefix"], "cfm_01234567");
+}
+
+/// What the platform says beside a refusal is masked and counted like the sentence, and
+/// shown with --no-redact.
+#[tokio::test]
+async fn a_refusal_masks_a_secret_the_platform_quoted() {
+    let peer = FakePeer::new(Elicit::None);
+    for redact in [true, false] {
+        let mut w = World::new("read");
+        w.queue(
+            "nodes/list",
+            Resp::envelope(
+                400,
+                "Could not read https://app.example.test/?token=cl-S3cret",
+                vec!["api_key=cl-0ther is not known".into()],
+                json!({"reason": "invalid_arguments"}),
+            ),
+        );
+        let world = Arc::new(Mutex::new(w));
+        let cloud = FakeCloud::start(fake_cloud::platform(world)).await;
+        let s = scope(&[], "");
+        let mut t = if redact { s } else { s.no_redact() }.build();
+        fake_cloud::connect(&mut t, &cloud.url(), None).await;
+
+        let r = t.call(&peer, "list_nodes", json!({})).await;
+        assert_eq!(reason(&r), "invalid_arguments", "{}", r.text);
+        let d: Value = serde_json::from_str(r.text.lines().last().unwrap()).unwrap();
+        if redact {
+            assert_eq!(
+                d["cloud_message"],
+                "Could not read https://app.example.test/?token=[redacted]"
+            );
+            assert_eq!(
+                d["cloud_errors"],
+                json!(["api_key=[redacted] is not known"])
+            );
+            assert_eq!(d["redacted"]["count"], 2, "{d}");
+            assert_eq!(
+                d["redacted"]["at"],
+                json!(["cloud_errors[0]", "cloud_message"]),
+                "{d}"
+            );
+        } else {
+            assert!(r.text.contains("token=cl-S3cret"), "{}", r.text);
+            assert!(r.text.contains("api_key=cl-0ther"), "{}", r.text);
+            assert!(d.get("redacted").is_none(), "{d}");
+        }
+    }
 }
 
 #[tokio::test]

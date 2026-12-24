@@ -1,5 +1,5 @@
 //! A refusal's sentence is masked before the client reads it, since it can quote what a
-//! Workbench, an engine or the Cloud said. None of the server's own words may be masked
+//! Workbench or an engine said. None of the server's own words may be masked
 //! by that, so every string literal a refusal is built from is read here and put through
 //! the same masking.
 

@@ -1337,9 +1337,15 @@ pub(crate) fn refusal_result(r: &Refusal, redact_on: bool) -> ToolResult {
             o.insert(k.clone(), v.clone());
         }
     }
-    // The sentence can quote what a Workbench, an engine or the Cloud said, so it is
-    // masked as the audit line's is, and read for the note as `message`.
+    // The sentence can quote what a Workbench or an engine said, so it is masked as the
+    // audit line's is, and read for the note as `message`. What the Cloud said is beside
+    // it, in these two.
     let message = if redact_on {
+        for said in ["cloud_message", "cloud_errors"] {
+            if let Some(v) = j.get_mut(said) {
+                crate::cloud::shape::mask(v);
+            }
+        }
         redact::redact_text(&r.message)
     } else {
         r.message.clone()
