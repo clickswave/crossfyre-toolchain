@@ -519,6 +519,8 @@ pub(crate) mod lab {
         Cname(&'static str),
         /// A record of another type: the name exists, with no address.
         Other,
+        /// No answer ever comes to a query for the name's records of this type.
+        Silent(RecordType),
     }
 
     pub(crate) struct Lab {
@@ -784,6 +786,13 @@ pub(crate) mod lab {
         let is_ns = qname == PARENT_NS || qname == REFUSING_PARENT_NS || setup.ns.contains(&qname);
         if req.metadata.recursion_desired {
             resp.metadata.recursion_available = true;
+            if setup
+                .zone
+                .iter()
+                .any(|(n, r)| *n == qname && matches!(r, Rec::Silent(t) if *t == qtype))
+            {
+                return None;
+            }
             if !setup.zone.is_empty() && !under(&qname, DELEGATED) {
                 held(&setup.zone, &qname, qtype, &mut resp);
                 return resp.to_vec().ok();

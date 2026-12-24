@@ -19,9 +19,10 @@ use hickory_resolver::TokioResolver;
 use hickory_resolver::net::NetError;
 use hickory_resolver::proto::rr::{RData, Record};
 use serde::{Deserialize, Serialize};
+use tokio::time::{Instant, timeout_at};
 
 /// The longest one name is asked about, all of its queries together.
-const NAME_TIMEOUT: Duration = Duration::from_secs(15);
+pub const NAME_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// What the resolvers said of a name, in a word.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -112,48 +113,41 @@ fn looked(got: Result<Vec<IpAddr>, NetError>) -> Looked {
     }
 }
 
-/// Ask `resolver` for `name`'s records, showing the addresses `fence` lets through.
-pub async fn resolve(resolver: &TokioResolver, name: &str, fence: &Fence<'_>) -> Records {
-    let name = name.trim().trim_end_matches('.').to_ascii_lowercase();
-    tokio::time::timeout(NAME_TIMEOUT, asked(resolver, &name, fence))
-        .await
-        .unwrap_or(Records {
-            answer: Answer::Unanswered,
-            cname: Vec::new(),
-            a: Vec::new(),
-            aaaa: Vec::new(),
-            withheld: 0,
-        })
-}
-
-async fn asked(resolver: &TokioResolver, name: &str, fence: &Fence<'_>) -> Records {
+/// Ask `resolver` for `name`'s records until `by`, showing the addresses `fence` lets
+/// through. The CNAMEs, the A records and the AAAA records are asked for side by side,
+/// so one of them that is never answered costs only itself.
+pub async fn resolve(
+    resolver: &TokioResolver,
+    name: &str,
+    fence: &Fence<'_>,
+    by: Instant,
+) -> Records {
     // Asked as an absolute name: otherwise a name that does not exist is asked again
     // under each domain of the machine's search list, and one of those can answer.
-    let name = format!("{name}.");
+    let name = format!(
+        "{}.",
+        name.trim().trim_end_matches('.').to_ascii_lowercase()
+    );
     let name = name.as_str();
-    let (cname, servfail) = crate::takeover::cname_chain(resolver, name).await;
+    let mut cname = Vec::new();
+    let (walked, v4, v6) = tokio::join!(
+        timeout_at(by, crate::takeover::cname_chain(resolver, name, &mut cname)),
+        timeout_at(by, resolver.ipv4_lookup(name)),
+        timeout_at(by, resolver.ipv6_lookup(name)),
+    );
+    let v4 = v4.map_or(Looked::Failed, |l| {
+        looked(l.map(|l| addresses(l.answers())))
+    });
+    let v6 = v6.map_or(Looked::Failed, |l| {
+        looked(l.map(|l| addresses(l.answers())))
+    });
     let mut records = Records {
-        answer: Answer::Servfail,
+        answer: Answer::Resolves,
         cname,
         a: Vec::new(),
         aaaa: Vec::new(),
         withheld: 0,
     };
-    if servfail {
-        return records;
-    }
-    let v4 = looked(
-        resolver
-            .ipv4_lookup(name)
-            .await
-            .map(|l| addresses(l.answers())),
-    );
-    let v6 = looked(
-        resolver
-            .ipv6_lookup(name)
-            .await
-            .map(|l| addresses(l.answers())),
-    );
     let mut any = false;
     for (got, into) in [(&v4, &mut records.a), (&v6, &mut records.aaaa)] {
         if let Looked::Found(ips) = got {
@@ -167,17 +161,27 @@ async fn asked(resolver: &TokioResolver, name: &str, fence: &Fence<'_>) -> Recor
             }
         }
     }
-    records.answer = if any {
-        Answer::Resolves
-    } else if let Some(last) = records.cname.last()
-        && crate::takeover::is_nxdomain(resolver, last).await
-    {
+    if any {
+        return records;
+    }
+    // A chain not walked to its end is not said to end anywhere.
+    let dangling = match records.cname.last() {
+        Some(last) if walked.is_ok() => {
+            // An A query for the name follows its CNAMEs, so NXDOMAIN is about their end.
+            matches!(v4, Looked::Nxdomain)
+                || timeout_at(by, crate::takeover::is_nxdomain(resolver, last)).await == Ok(true)
+        }
+        _ => false,
+    };
+    records.answer = if dangling {
         Answer::Dangling
     } else {
         match (&v4, &v6) {
-            (Looked::Nxdomain, Looked::Nxdomain) => Answer::Nxdomain,
+            _ if walked == Ok(true) => Answer::Servfail,
             (Looked::Servfail, _) | (_, Looked::Servfail) => Answer::Servfail,
             (Looked::Failed, _) | (_, Looked::Failed) => Answer::Unanswered,
+            (Looked::Nxdomain, Looked::Nxdomain) if walked.is_err() => Answer::Unanswered,
+            (Looked::Nxdomain, Looked::Nxdomain) => Answer::Nxdomain,
             _ => Answer::NoAddress,
         }
     };
@@ -188,6 +192,10 @@ async fn asked(resolver: &TokioResolver, name: &str, fence: &Fence<'_>) -> Recor
 mod tests {
     use super::*;
     use crate::delegation::lab::{Lab, Rec};
+
+    fn by() -> Instant {
+        Instant::now() + NAME_TIMEOUT
+    }
 
     fn open() -> Fence<'static> {
         Fence {
@@ -204,7 +212,7 @@ mod tests {
             ("edge.cdn.test", Rec::Aaaa("2001:db8::7".parse().unwrap())),
         ])
         .await;
-        let r = resolve(&lab.resolver(), "WWW.corp.test.", &open()).await;
+        let r = resolve(&lab.resolver(), "WWW.corp.test.", &open(), by()).await;
         assert_eq!(r.answer, Answer::Resolves, "{r:?}");
         assert_eq!(r.cname, ["edge.cdn.test"]);
         assert_eq!(r.a, ["203.0.113.7"]);
@@ -219,7 +227,7 @@ mod tests {
             ("www.corp.test", Rec::A("203.0.113.7".parse().unwrap())),
         ])
         .await;
-        let r = resolve(&lab.resolver(), "shop.corp.test", &open()).await;
+        let r = resolve(&lab.resolver(), "shop.corp.test", &open(), by()).await;
         assert_eq!(r.answer, Answer::Dangling, "{r:?}");
         assert_eq!(r.cname, ["gone.herokuapp.test"]);
         assert!(r.a.is_empty() && r.aaaa.is_empty());
@@ -233,14 +241,88 @@ mod tests {
         ])
         .await;
         let resolver = lab.resolver();
-        let r = resolve(&resolver, "old.corp.test", &open()).await;
+        let r = resolve(&resolver, "old.corp.test", &open(), by()).await;
         assert_eq!(r.answer, Answer::Nxdomain, "{r:?}");
         assert!(r.cname.is_empty());
-        let r = resolve(&resolver, "txt.corp.test", &open()).await;
+        let r = resolve(&resolver, "txt.corp.test", &open(), by()).await;
         assert_eq!(r.answer, Answer::NoAddress, "{r:?}");
         // Under the delegation whose name servers fail.
-        let r = resolve(&resolver, "api.sea.corp.test", &open()).await;
+        let r = resolve(&resolver, "api.sea.corp.test", &open(), by()).await;
         assert_eq!(r.answer, Answer::Servfail, "{r:?}");
+    }
+
+    /// A query for a name that is never answered costs its own records, and none of the
+    /// name's others.
+    #[tokio::test]
+    async fn a_query_left_unanswered_leaves_the_other_answers_in() {
+        use hickory_resolver::proto::rr::RecordType;
+        let lab = Lab::with_zone(&[
+            ("a.corp.test", Rec::A("203.0.113.7".parse().unwrap())),
+            ("a.corp.test", Rec::Silent(RecordType::AAAA)),
+            ("six.corp.test", Rec::Aaaa("2001:db8::7".parse().unwrap())),
+            ("six.corp.test", Rec::Silent(RecordType::A)),
+            ("both.corp.test", Rec::A("203.0.113.8".parse().unwrap())),
+            ("both.corp.test", Rec::Aaaa("2001:db8::8".parse().unwrap())),
+            ("both.corp.test", Rec::Silent(RecordType::CNAME)),
+            ("hop.corp.test", Rec::Cname("edge.cdn.test")),
+            ("edge.cdn.test", Rec::A("203.0.113.9".parse().unwrap())),
+            ("edge.cdn.test", Rec::Silent(RecordType::CNAME)),
+            ("shop.corp.test", Rec::Cname("gone.cdn.test")),
+            ("shop.corp.test", Rec::Silent(RecordType::AAAA)),
+            ("mute.corp.test", Rec::Silent(RecordType::A)),
+            ("mute.corp.test", Rec::Silent(RecordType::AAAA)),
+        ])
+        .await;
+        let resolver = lab.resolver();
+        // (name, answer, its CNAMEs, its A records, its AAAA records)
+        type Said<'a> = (&'a str, Answer, &'a [&'a str], &'a [&'a str], &'a [&'a str]);
+        let expected: [Said; 6] = [
+            ("a.corp.test", Answer::Resolves, &[], &["203.0.113.7"], &[]),
+            (
+                "six.corp.test",
+                Answer::Resolves,
+                &[],
+                &[],
+                &["2001:db8::7"],
+            ),
+            (
+                "both.corp.test",
+                Answer::Resolves,
+                &[],
+                &["203.0.113.8"],
+                &["2001:db8::8"],
+            ),
+            (
+                "hop.corp.test",
+                Answer::Resolves,
+                &["edge.cdn.test"],
+                &["203.0.113.9"],
+                &[],
+            ),
+            (
+                "shop.corp.test",
+                Answer::Dangling,
+                &["gone.cdn.test"],
+                &[],
+                &[],
+            ),
+            ("mute.corp.test", Answer::Unanswered, &[], &[], &[]),
+        ];
+        let mut wrong = Vec::new();
+        for (name, answer, cname, a, aaaa) in expected {
+            let by = Instant::now() + Duration::from_millis(500);
+            let r = resolve(&resolver, name, &open(), by).await;
+            if (r.answer, &r.cname[..], &r.a[..], &r.aaaa[..])
+                != (answer, &owned(cname)[..], &owned(a)[..], &owned(aaaa)[..])
+            {
+                wrong.push(format!("{name}: {r:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    fn owned(names: &[&str]) -> Vec<String> {
+        names.iter().map(|n| n.to_string()).collect()
     }
 
     /// A name is asked as it is, never under the machine's search domains.
@@ -259,9 +341,9 @@ mod tests {
         ])
         .await;
         let resolver = lab.resolver_searching(&["home.test"]);
-        let r = resolve(&resolver, "old.corp.test", &open()).await;
+        let r = resolve(&resolver, "old.corp.test", &open(), by()).await;
         assert_eq!(r.answer, Answer::Nxdomain, "{r:?}");
-        let r = resolve(&resolver, "shop.corp.test", &open()).await;
+        let r = resolve(&resolver, "shop.corp.test", &open(), by()).await;
         assert_eq!(r.answer, Answer::Dangling, "{r:?}");
     }
 
@@ -276,7 +358,7 @@ mod tests {
         ])
         .await;
         let resolver = lab.resolver_searching(&["home.test"]);
-        let r = resolve(&resolver, "shop.corp.test", &open()).await;
+        let r = resolve(&resolver, "shop.corp.test", &open(), by()).await;
         assert_eq!(r.answer, Answer::Dangling, "{r:?}");
         assert_eq!(r.cname, ["gone.cdn.test"]);
         let report = crate::takeover::check(&resolver, &lab.probe(), "shop.corp.test", |_| async {
@@ -305,20 +387,20 @@ mod tests {
             scope: None,
             block_internal: true,
         };
-        let r = resolve(&resolver, "in.corp.test", &blocked).await;
+        let r = resolve(&resolver, "in.corp.test", &blocked, by()).await;
         assert_eq!(r.answer, Answer::Resolves, "{r:?}");
         assert_eq!(
             (r.a.as_slice(), r.withheld),
             (&["93.184.216.34".to_string()][..], 1)
         );
-        let r = resolve(&resolver, "lo.corp.test", &blocked).await;
+        let r = resolve(&resolver, "lo.corp.test", &blocked, by()).await;
         assert_eq!(r.answer, Answer::Resolves, "{r:?}");
         assert!(r.aaaa.is_empty() && r.withheld == 1, "{r:?}");
 
         // Internal addresses allowed: a private one is shown, a metadata one still not.
-        let r = resolve(&resolver, "in.corp.test", &open()).await;
+        let r = resolve(&resolver, "in.corp.test", &open(), by()).await;
         assert_eq!((r.a.len(), r.withheld), (2, 0), "{r:?}");
-        let r = resolve(&resolver, "meta.corp.test", &open()).await;
+        let r = resolve(&resolver, "meta.corp.test", &open(), by()).await;
         assert!(r.a.is_empty() && r.withheld == 1, "{r:?}");
 
         // An address the scope lists by itself is its own permission.
@@ -328,12 +410,12 @@ mod tests {
             scope: Some(&scope),
             block_internal: true,
         };
-        let r = resolve(&resolver, "meta.corp.test", &listed).await;
+        let r = resolve(&resolver, "meta.corp.test", &listed, by()).await;
         assert_eq!(
             (r.a.as_slice(), r.withheld),
             (&["169.254.169.254".to_string()][..], 0)
         );
-        let r = resolve(&resolver, "in.corp.test", &listed).await;
+        let r = resolve(&resolver, "in.corp.test", &listed, by()).await;
         assert_eq!(
             (r.a.as_slice(), r.withheld),
             (&["93.184.216.34".to_string()][..], 1)

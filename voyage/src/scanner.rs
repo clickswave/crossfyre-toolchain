@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc;
-use tokio::time::sleep;
+use tokio::time::{Instant, sleep};
 
 /// Configuration for a single enumeration run.
 #[derive(Clone)]
@@ -290,7 +290,8 @@ async fn records_of(
         scope: config.scope.as_ref(),
         block_internal: config.block_internal,
     };
-    Some(crate::records::resolve(resolver, name, &fence).await)
+    let by = Instant::now() + crate::records::NAME_TIMEOUT;
+    Some(crate::records::resolve(resolver, name, &fence, by).await)
 }
 
 /// Send each of `found` with its records, asked of the enum's resolvers a few names at a

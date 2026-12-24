@@ -871,22 +871,22 @@ fn absolute(name: &str) -> String {
     }
 }
 
-/// The chain, and whether the resolver answered SERVFAIL for `host` itself, which is
-/// how a name under a lame delegation looks from outside it. Every hop is asked as an
-/// absolute name.
-pub(crate) async fn cname_chain(resolver: &TokioResolver, host: &str) -> (Vec<String>, bool) {
-    let mut chain = Vec::new();
+/// Put `host`'s CNAMEs in `chain`, in order, and say whether the resolver answered
+/// SERVFAIL for `host` itself, which is how a name under a lame delegation looks from
+/// outside it. Every hop is asked as an absolute name, and is in `chain` as soon as it
+/// is known, so a caller that stops waiting has the hops found by then.
+pub(crate) async fn cname_chain(
+    resolver: &TokioResolver,
+    host: &str,
+    chain: &mut Vec<String>,
+) -> bool {
     let mut seen: HashSet<String> = HashSet::new();
     let mut current = host.to_string();
-    let mut servfail = false;
 
     for _ in 0..MAX_HOPS {
         let lookup = match resolver.lookup(absolute(&current), RecordType::CNAME).await {
             Ok(l) => l,
-            Err(e) => {
-                servfail = chain.is_empty() && crate::delegation::is_servfail(&e);
-                break;
-            }
+            Err(e) => return chain.is_empty() && crate::delegation::is_servfail(&e),
         };
         let Some(next) = lookup.answers().iter().find_map(|r| match &r.data {
             RData::CNAME(c) => Some(c.0.to_utf8()),
@@ -901,7 +901,7 @@ pub(crate) async fn cname_chain(resolver: &TokioResolver, host: &str) -> (Vec<St
         chain.push(next.clone());
         current = next;
     }
-    (chain, servfail)
+    false
 }
 
 /// Does `name` resolve to an address at all?
@@ -932,7 +932,8 @@ where
     Fut: std::future::Future<Output = Option<String>>,
 {
     let host = host.trim().trim_end_matches('.').to_lowercase();
-    let (chain, servfail) = cname_chain(resolver, &host).await;
+    let mut chain = Vec::new();
+    let servfail = cname_chain(resolver, &host, &mut chain).await;
 
     let Some(final_target) = chain.last().cloned() else {
         // Signal 3: only a host the resolver cannot answer for is worth asking its
