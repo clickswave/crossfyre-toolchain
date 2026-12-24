@@ -461,10 +461,17 @@ async fn a_looked_up_name_says_whether_it_resolves() {
     assert_eq!(said[1].1, "low");
     assert_eq!(
         said[1].2,
-        "Dangling: its CNAME chain ends in a name that does not exist \
-         (gone.herokuapp.test). A takeover lead: check it with check_takeover."
+        "Dangling: its CNAME chain ends in a name that does not exist (gone.herokuapp.test)."
     );
     assert_eq!(said[2].2, "Does not resolve: the name does not exist.");
+    // The toolchain's own advice is beside what the target wrote, not inside it.
+    assert_eq!(
+        listed[1]["next_step"], "A takeover lead: check the name with check_takeover.",
+        "{}",
+        r.text
+    );
+    assert!(listed[0].get("next_step").is_none(), "{}", r.text);
+    assert!(listed[2].get("next_step").is_none(), "{}", r.text);
 
     let r = t
         .call(

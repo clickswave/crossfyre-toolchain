@@ -276,11 +276,13 @@ pub(crate) fn from_result(engine: &str, data: &Value, st: Stamp<'_>) -> Value {
             .to_string()
     };
     let mut description = String::new();
+    let mut next = None;
     let (class, name, url, evidence) = match engine {
         "voyage" => {
             let host = text("subdomain");
             if let Some(dns) = data.get("dns") {
                 description = resolved(dns);
+                next = next_step(dns);
             }
             ("subdomain", host.clone(), host, String::new())
         }
@@ -319,6 +321,9 @@ pub(crate) fn from_result(engine: &str, data: &Value, st: Stamp<'_>) -> Value {
     o.insert("param".into(), Value::Null);
     o.insert("location".into(), Value::Null);
     o.insert("template".into(), Value::Null);
+    if let Some(n) = next {
+        o.insert("next_step".into(), json!(n));
+    }
     let extra: Map<String, Value> = data
         .as_object()
         .map(|m| {
@@ -334,6 +339,9 @@ pub(crate) fn from_result(engine: &str, data: &Value, st: Stamp<'_>) -> Value {
     );
     Value::Object(o)
 }
+
+/// The most CNAMEs voyage follows from a name. A chain that long may go on past its last.
+const CNAME_HOPS: usize = 8;
 
 /// What voyage's resolvers said of a name, in a line that a list of findings keeps: the
 /// answer first, then the records. The records are what the name's zone says.
@@ -375,18 +383,33 @@ fn resolved(dns: &Value) -> String {
             }
             format!("Resolves{via}: {}.", parts.join("; "))
         }
+        "dangling" if cname.len() >= CNAME_HOPS => format!(
+            "Dangling: its CNAME chain ends in a name that does not exist, at or past the \
+             last of the {} names followed ({}).",
+            cname.len(),
+            cname.join(" > ")
+        ),
         "dangling" => format!(
-            "Dangling: its CNAME chain ends in a name that does not exist ({}). A takeover \
-             lead: check it with check_takeover.",
+            "Dangling: its CNAME chain ends in a name that does not exist ({}).",
             cname.join(" > ")
         ),
         "nxdomain" => "Does not resolve: the name does not exist.".to_string(),
         "no_address" => format!("Does not resolve: the name exists{via} with no A or AAAA record."),
         "servfail" => "Does not resolve: the resolvers answered SERVFAIL, which a lame NS \
-                       delegation gives too; check_takeover checks that."
+                       delegation gives too."
             .to_string(),
         "unanswered" => "Not known: the resolvers did not answer in time.".to_string(),
         _ => String::new(),
+    }
+}
+
+/// What to do next with a name voyage looked up, when there is something: said outside
+/// `target_data`, since it is the toolchain's own advice and not what the target wrote.
+fn next_step(dns: &Value) -> Option<&'static str> {
+    match dns["answer"].as_str()? {
+        "dangling" => Some("A takeover lead: check the name with check_takeover."),
+        "servfail" => Some("check_takeover asks the name servers whether the delegation is lame."),
+        _ => None,
     }
 }
 
@@ -487,4 +510,30 @@ pub(crate) fn shrink_evidence(f: &mut Value) -> bool {
     td.insert("evidence".into(), json!(e));
     td.insert("truncated".into(), json!(true));
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A chain voyage stopped following names the end it reached, which still exists, so
+    /// the text says the name that does not exist is that one or past it.
+    #[test]
+    fn a_dangling_chain_cut_at_the_hop_limit_says_where_it_was_cut() {
+        let chain: Vec<String> = (1..=CNAME_HOPS)
+            .map(|n| format!("c{n}.corp.test"))
+            .collect();
+        let said = resolved(&json!({"answer": "dangling", "cname": chain, "a": [], "aaaa": []}));
+        assert_eq!(
+            said,
+            "Dangling: its CNAME chain ends in a name that does not exist, at or past the last \
+             of the 8 names followed (c1.corp.test > c2.corp.test > c3.corp.test > c4.corp.test \
+             > c5.corp.test > c6.corp.test > c7.corp.test > c8.corp.test)."
+        );
+        let said = resolved(&json!({"answer": "dangling", "cname": ["c1.corp.test"]}));
+        assert_eq!(
+            said,
+            "Dangling: its CNAME chain ends in a name that does not exist (c1.corp.test)."
+        );
+    }
 }
