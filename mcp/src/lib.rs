@@ -210,7 +210,8 @@ pub fn scope_status(scope_file: Option<&Path>, default_dir: &Path) -> Result<Vec
             lines.push(
                 "authorised_by: none written. If your client does not show you the \
                  authorisation question, and you are authorised to test every destination on \
-                 this list, add these two lines to the file by hand and restart the MCP server:"
+                 this list, add these two lines to the file by hand, above every [table] line \
+                 such as [request_headers], and restart the MCP server:"
                     .into(),
             );
             lines.push("authorised_by = \"<your name>, <YYYY-MM-DD>\"".into());

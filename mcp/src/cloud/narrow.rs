@@ -156,6 +156,45 @@ pub(crate) fn judge(scope: &Scope, kind: TargetKind, raw: &str, active: bool) ->
     }
 }
 
+/// Why a launch reaches past what was checked here for a target the scope file admits,
+/// or `None` when the file holds all of it. The platform's start cannot be told the
+/// exclusions, so they hold a launch only as far as this side checked it: the target
+/// itself. A port scan reaches every port of its host, a crawl follows links to any port
+/// of its host, and active recon contacts the names it finds under its domain.
+pub(crate) fn reaches_past(
+    scope: &Scope,
+    t: LaunchType,
+    v: &Verdict,
+    active: bool,
+) -> Option<String> {
+    let raw = v.host.as_deref()?;
+    let host = crate::untrusted::clean(raw, 200);
+    match (t, v.kind) {
+        (LaunchType::PortScan, TargetKind::Host) | (LaunchType::Crawl, TargetKind::Url) => {
+            let what = if t == LaunchType::Crawl {
+                "a crawl follows links to any port of it"
+            } else {
+                "a port scan reaches every port of it"
+            };
+            if scope.matching(raw, None).is_none() {
+                return Some(format!(
+                    "{host} is in the scope file on one port, and {what}"
+                ));
+            }
+            scope
+                .excluding_a_port(raw)
+                .map(|x| format!("{x} keeps a port of {host} out, and {what}"))
+        }
+        (LaunchType::Recon, TargetKind::Zone) if active => scope.excluding_in_zone(raw).map(|x| {
+            format!(
+                "{x} keeps a name under {host} out, and active recon contacts the names it \
+                     finds there"
+            )
+        }),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod unit {
     use super::*;

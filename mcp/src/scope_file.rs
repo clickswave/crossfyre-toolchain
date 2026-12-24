@@ -29,15 +29,16 @@ max_scan_starts_per_hour = 20         # 1..=200
 requests_per_second_per_host = 2      # 1..=20, every tool's requests to one host, scans included
 max_parallel_per_host = 2             # 1..=20, requests open at once to one host, in every scan
 
+# Only for a client that does not show you the authorisation question: your answer, by
+# hand, for this list. `crossfyre mcp scope status` prints the list's list_sha256;
+# editing the entries, exclude, allow_writes or allow_private voids it. These two lines
+# go above every [table] line, such as [request_headers], or that table takes them in.
+# authorised_by = "Your Name, 2026-12-12"
+# authorised_list_sha256 = "<list_sha256 from crossfyre mcp scope status>"
+
 # Only when a program asks for one: headers every request to these hosts carries.
 # [request_headers]
 # "X-HackerOne-Research" = "your-username"
-
-# Only for a client that does not show you the authorisation question: your answer, by
-# hand, for this list. `crossfyre mcp scope status` prints the list's list_sha256;
-# editing the entries, exclude, allow_writes or allow_private voids it.
-# authorised_by = "Your Name, 2026-12-12"
-# authorised_list_sha256 = "<list_sha256 from crossfyre mcp scope status>"
 "#;
 
 #[derive(Debug, Deserialize)]
@@ -260,14 +261,22 @@ fn statement(by: Option<String>, sha: Option<String>, list: &str) -> Result<Stat
                     .into(),
             );
         }
+        // Checked as written, before any trimming, since it is printed as written.
+        (Some(b), _) if b.chars().any(hidden) => {
+            return Err(format!(
+                "authorised_by = {b:?} has a character in it that does not print, such as a \
+                 control, direction or zero-width one; write it as \"<your name>, <YYYY-MM-DD>\" \
+                 in plain text"
+            ));
+        }
         (Some(b), Some(s)) => (b.trim().to_string(), s.trim().to_ascii_lowercase()),
     };
     let written = by.rsplit_once(',').is_some_and(|(name, date)| {
         let name = name.trim();
         !name.is_empty()
             && name.chars().count() <= 100
-            && !name.chars().any(|c| c.is_control() || c == '<' || c == '>')
-            && chrono::NaiveDate::parse_from_str(date.trim(), "%Y-%m-%d").is_ok()
+            && !name.contains(['<', '>'])
+            && plain_date(date.trim())
     });
     if !written {
         return Err(format!(
@@ -284,6 +293,36 @@ fn statement(by: Option<String>, sha: Option<String>, list: &str) -> Result<Stat
     } else {
         Statement::Stale { by }
     })
+}
+
+/// A character that prints nothing yet can change what a terminal shows around it:
+/// controls, the bidi controls and the zero-width ones.
+fn hidden(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{061C}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
+        )
+}
+
+/// `YYYY-MM-DD` and nothing else: four digits, two and two, that make a real date. chrono
+/// on its own also takes a sign, a fifth digit and one-digit months and days.
+fn plain_date(d: &str) -> bool {
+    let b = d.as_bytes();
+    b.len() == 10
+        && b.iter().enumerate().all(|(i, c)| {
+            if i == 4 || i == 7 {
+                *c == b'-'
+            } else {
+                c.is_ascii_digit()
+            }
+        })
+        && chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").is_ok()
 }
 
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
@@ -412,6 +451,19 @@ pub(crate) fn load(path: &Path) -> Result<LoadedScope, String> {
         .into_iter()
         .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
         .collect();
+    // A key written after the `[request_headers]` line belongs to that table, so the
+    // answer's two keys there would be no answer at all, and a header carrying the
+    // person's name to every host.
+    if let Some((k, _)) = out.request_headers.iter().find(|(k, _)| {
+        let k = k.to_ascii_lowercase();
+        k == "authorised_by" || k == "authorised_list_sha256"
+    }) {
+        return Err(format!(
+            "the scope file {shown} has {k:?} under [request_headers], where it would be sent \
+             to every host as a header and answer nothing; move the authorised_by and \
+             authorised_list_sha256 lines above the first [table] line in the file"
+        ));
+    }
     transport::limit::check_headers(&out.request_headers)
         .map_err(|e| format!("the scope file {shown}: request_headers: {e}"))?;
 
@@ -719,6 +771,104 @@ mod unit {
         ] {
             let e = load(&write(&d, &format!("entries = [\"a.test\"]\n{keys}\n"))).unwrap_err();
             assert!(e.contains(named), "{keys}: {e}");
+        }
+    }
+
+    /// TOML puts a key written below `[request_headers]` into that table, where the
+    /// answer would be a header naming the person on every request and no answer at all.
+    #[test]
+    fn the_answer_under_request_headers_stops_the_server_and_the_example_puts_it_above() {
+        let d = TempDir::new();
+        let sha = "0".repeat(64);
+        for key in ["authorised_by", "Authorised_By", "AUTHORISED_LIST_SHA256"] {
+            let text = format!(
+                "entries = [\"a.test\"]\n[request_headers]\n\"X-HackerOne-Research\" = \"me\"\n\
+                 {key} = \"Ann, 2026-12-12\"\n"
+            );
+            let e = load(&write(&d, &text)).unwrap_err();
+            assert!(e.contains("above the first [table] line"), "{key}: {e}");
+        }
+        let both = format!(
+            "entries = [\"a.test\"]\n[request_headers]\n\"X-HackerOne-Research\" = \"me\"\n\
+             authorised_by = \"Ann, 2026-12-12\"\nauthorised_list_sha256 = \"{sha}\"\n"
+        );
+        assert!(load(&write(&d, &both)).is_err());
+
+        // The example with every commented line written in, in the order it gives.
+        let filled: String = EXAMPLE
+            .lines()
+            .map(|l| match l.strip_prefix("# ") {
+                Some(rest)
+                    if rest.starts_with("authorised_")
+                        || rest.starts_with("[request_headers]")
+                        || rest.starts_with("\"X-HackerOne") =>
+                {
+                    rest.replace("<list_sha256 from crossfyre mcp scope status>", &sha)
+                }
+                _ => l.to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let s = load(&write(&d, &filled)).unwrap();
+        assert_eq!(
+            s.statement,
+            Statement::Stale {
+                by: "Your Name, 2026-12-12".into()
+            }
+        );
+        assert_eq!(
+            s.request_headers,
+            [(
+                "X-HackerOne-Research".to_string(),
+                "your-username".to_string()
+            )]
+        );
+    }
+
+    /// `authorised_by` is printed as written, by `crossfyre mcp scope status` and at
+    /// start, so a character that hides or reorders text is refused wherever it is, and
+    /// the date is the one form the instructions give.
+    #[test]
+    fn an_answer_with_a_hidden_character_or_a_loose_date_stops_the_server() {
+        let d = TempDir::new();
+        let sha = "0".repeat(64);
+        let load_by = |by: &str| {
+            load(&write(
+                &d,
+                &format!(
+                    "entries = [\"a.test\"]\nauthorised_by = \"{by}\"\n\
+                     authorised_list_sha256 = \"{sha}\"\n"
+                ),
+            ))
+        };
+        for by in [
+            "Ann\\r, 2026-12-12",
+            "Ann, 2026-12-12\\n",
+            "\\tAnn, 2026-12-12",
+            "Ann\\u061C, 2026-12-12",
+            "Ann\\u200B, 2026-12-12",
+            "Ann\\u200D, 2026-12-12",
+            "Ann\\u200E, 2026-12-12",
+            "Ann\\u200F, 2026-12-12",
+            "Ann\\u202A, 2026-12-12",
+            "Ann\\u202E, 2026-12-12",
+            "\\u2066Ann, 2026-12-12",
+            "Ann\\u2069, 2026-12-12",
+            "Ann\\u2060, 2026-12-12",
+            "\\uFEFFAnn, 2026-12-12",
+            "Ann, +2026-12-12",
+            "Ann, 2026-1-2",
+            "Ann, -0001-01-01",
+            "Ann, 12026-12-12",
+            "Ann, 2026-12-1",
+            "Ann, 2026/12/12",
+        ] {
+            let e = load_by(by).unwrap_err();
+            assert!(e.contains("YYYY-MM-DD"), "{by}: {e}");
+        }
+        for by in [" Ann Example ,  2026-12-12 ", "Zoë Ångström, 2026-02-28"] {
+            let st = load_by(by).unwrap().statement;
+            assert!(matches!(st, Statement::Stale { .. }), "{by}: {st:?}");
         }
     }
 

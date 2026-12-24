@@ -240,10 +240,13 @@ fn ask(tool: &str, args: &Value) -> Result<Ask, Refusal> {
 }
 
 /// Every target read as its type reads it, and, when the scope file has entries,
-/// admitted by it. Nothing is sent when any is not: the refusal names each one.
-fn narrow_locally(mcp: &Mcp, a: &Ask) -> Result<(), Refusal> {
+/// admitted by it. Nothing is sent when any is not: the refusal names each one. When all
+/// are, what the launch can reach past the file's exclusions, if anything, since the
+/// platform is not told them.
+fn narrow_locally(mcp: &Mcp, a: &Ask) -> Result<Option<String>, Refusal> {
     let active = a.options.mode == Some(ReconMode::Active);
     let mut refused = Vec::new();
+    let mut past = Vec::new();
     for t in &a.targets {
         let kind = narrow::launch_kind(a.kind, t);
         let v = narrow::judge(&mcp.scope.scope, kind, t, active);
@@ -254,16 +257,21 @@ fn narrow_locally(mcp: &Mcp, a: &Ask) -> Result<(), Refusal> {
                 untrusted::clean(e, 200)
             )));
         }
-        if mcp.scope.has_entries() && !v.admitted() {
+        if !mcp.scope.has_entries() {
+            continue;
+        }
+        if !v.admitted() {
             refused.push(RefusedDest {
                 host: untrusted::clean(v.host.as_deref().unwrap_or(t), 200),
                 port: v.port.unwrap_or(0),
                 at: "local_scope",
             });
+        } else if let Some(why) = narrow::reaches_past(&mcp.scope.scope, a.kind, &v, active) {
+            past.push(why);
         }
     }
     if refused.is_empty() {
-        return Ok(());
+        return Ok((!past.is_empty()).then(|| past.join("; ")));
     }
     let list: Vec<String> = refused
         .iter()
@@ -316,7 +324,7 @@ pub(super) async fn run(
         ));
     }
     let a = ask(tool, args)?;
-    narrow_locally(mcp, &a)?;
+    let past = narrow_locally(mcp, &a)?;
     if !mcp.audit.healthy() {
         return Err(Refusal::new(
             Reason::AuditUnavailable,
@@ -331,7 +339,11 @@ pub(super) async fn run(
         .whoami()
         .is_some_and(|w| w.approval.policy == wire::ApprovalMode::Always);
     if !always {
-        note.confirmation = Some(cloud.confirm_launch(mcp, peer, ct, note).await?);
+        note.confirmation = Some(
+            cloud
+                .confirm_launch(mcp, peer, ct, note, past.as_deref())
+                .await?,
+        );
     }
     if ct.is_cancelled() {
         return Err(Refusal::new(
