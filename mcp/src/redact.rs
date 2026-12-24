@@ -53,15 +53,13 @@ pub(crate) fn hidden(value: &str) -> String {
 }
 
 /// As [`hidden`], and with `shape` false never `[redacted:random]`: a bearer token is a
-/// credential whatever it looks like. A value that is one of these masks already is kept
-/// as it is and not counted again; any other is counted as made, `lead` written before it.
+/// credential whatever it looks like. A value that is one of the masks in [`SHOWN_AS`]
+/// already, or one after `Bearer`, written by an earlier pattern or by the target, hides
+/// nothing: it is kept as it is and not counted. Any other is counted as made, `lead`
+/// written before it.
 fn hidden_as(value: &str, shape: bool, lead: &str) -> String {
     let v = value.trim();
-    if let Some(kind) = v
-        .strip_prefix("[redacted:")
-        .and_then(|k| k.strip_suffix(']'))
-        && (FORMATS.iter().any(|(f, _)| *f == kind) || (shape && v == RANDOM))
-    {
+    if is_mask(v) || v.strip_prefix("Bearer ").is_some_and(is_mask) {
         return v.to_string();
     }
     let out = match WHOLE.iter().find(|(_, re)| re.is_match(v)) {
@@ -144,7 +142,8 @@ struct Pattern {
     post: &'static str,
     /// The mask, or None for [`hidden`] of the `val` group.
     mask: Option<String>,
-    /// With `mask` None, whether a value that looks generated is said to.
+    /// With `mask` None, whether a value that looks generated is said to. False for a
+    /// bearer token alone, whose `pre` is counted as part of its mask.
     shape: bool,
     /// Replace only when the `name` group passes [`sensitive_name`].
     named: bool,
@@ -253,18 +252,14 @@ pub(crate) fn redact_text(s: &str) -> String {
                 }
                 let mut to = String::new();
                 c.expand(p.pre, &mut to);
-                // What is written before a mask and is not the target's counts with it.
-                let lead = if p.pre.contains('$') { "" } else { p.pre };
+                let val = c.name("val").map_or("", |m| m.as_str());
                 match &p.mask {
                     Some(m) => {
-                        made(&format!("{lead}{m}"));
+                        made(m);
                         to.push_str(m)
                     }
-                    None => to.push_str(&hidden_as(
-                        c.name("val").map_or("", |m| m.as_str()),
-                        p.shape,
-                        lead,
-                    )),
+                    None if p.shape => to.push_str(&hidden(val)),
+                    None => to.push_str(&hidden_as(val, false, p.pre)),
                 }
                 c.expand(p.post, &mut to);
                 to
@@ -582,6 +577,8 @@ fn mask_cookies(value: &str, set: bool) -> String {
             part.to_string()
         } else if let Some(v) = v.filter(|_| !k.is_empty()) {
             format!("{k}={}", hidden(v))
+        } else if is_mask(part) {
+            part.to_string()
         } else {
             made(MASK);
             MASK.to_string()
@@ -1150,6 +1147,43 @@ mod unit {
                 note(&serde_json::json!({"target_data": {"body": shown}}), true).expect("a note");
             assert_eq!(n["count"], 1, "{n}");
             assert_eq!(n["kinds"][0]["shown_as"], "[redacted]", "{n}");
+        });
+    }
+
+    /// A mask a target wrote as a value under a secret name hides nothing, wherever the
+    /// value stands, so there is nothing for a note to say `--no-redact` would show.
+    #[test]
+    fn a_mask_a_target_wrote_under_a_secret_name_is_not_counted() {
+        let shown = |f: fn() -> String| in_call(|| note(&serde_json::json!({"t": f()}), true));
+        let cases: [fn() -> String; 8] = [
+            || redact_text(r#"{"password":"[redacted]"}"#),
+            || redact_text("X-Auth-Token: [redacted]\r\n"),
+            || redact_text("api_key=[redacted]&q=1"),
+            || redact_text(r#"{"access_token":"Bearer [redacted]"}"#),
+            || redact_header("x-api-key", "Bearer [redacted:jwt]"),
+            || redact_text(r#"{"private_key":"[redacted private key]"}"#),
+            || redact_url("http://h.test/p;sid=[redacted]?token=[redacted]"),
+            || redact_header("cookie", "sid=[redacted]; [redacted]"),
+        ];
+        for (i, f) in cases.into_iter().enumerate() {
+            let n = shown(f);
+            assert!(n.is_none(), "case {i}: {n:?}");
+        }
+        // A value this server hides beside one is counted alone.
+        let n = shown(|| redact_text(r#"{"password":"[redacted]","token":"abc"} q=[redacted]"#));
+        assert_eq!(n.expect("a note")["count"], 1);
+    }
+
+    /// The audit line is masked while the call is answered, and what it hides is not in the
+    /// result, so it is not counted for the note on one.
+    #[test]
+    fn a_mask_made_for_the_audit_line_is_not_counted_for_the_result() {
+        in_call(|| {
+            let args = serde_json::json!({"url": "http://h.test/?token=abc"});
+            let line = audit_args("send_http_request", &args);
+            assert_eq!(line["url"], "http://h.test/?token=[redacted]");
+            let n = note(&serde_json::json!({"target_data": "[redacted]"}), true);
+            assert!(n.is_none(), "{n:?}");
         });
     }
 
