@@ -758,7 +758,8 @@ fn answered_with(entries: &[&str], exclude: &[&str]) -> String {
 /// launch question is asked, and a client that cannot ask is refused.
 #[tokio::test]
 async fn the_files_answer_does_not_stand_for_a_launch_that_reaches_past_it() {
-    let cases: [(&[&str], &[&str], &str, serde_json::Value); 5] = [
+    let authz = json!({"url": "https://app.example.com/", "identities": ["admin"]});
+    let cases: [(&[&str], &[&str], &str, serde_json::Value); 9] = [
         (
             &["app.example.com"],
             &["app.example.com:22"],
@@ -789,6 +790,25 @@ async fn the_files_answer_does_not_stand_for_a_launch_that_reaches_past_it() {
             "start_recon",
             json!({"domain": "admin.example.org", "mode": "active"}),
         ),
+        (
+            &["app.example.com"],
+            &["app.example.com:8443"],
+            "start_authz_scan",
+            authz.clone(),
+        ),
+        (&["app.example.com:443"], &[], "start_authz_scan", authz),
+        (
+            &["app.example.com"],
+            &["app.example.com:443"],
+            "start_vuln_scan",
+            json!({"urls": ["http://app.example.com/"]}),
+        ),
+        (
+            &["app.example.com:80"],
+            &[],
+            "start_vuln_scan",
+            json!({"urls": ["http://app.example.com/"]}),
+        ),
     ];
     for (entries, exclude, tool, args) in cases {
         let file = answered_with(entries, exclude);
@@ -810,6 +830,50 @@ async fn the_files_answer_does_not_stand_for_a_launch_that_reaches_past_it() {
         assert_eq!(peer.asked(), 1, "{tool} {args}");
         assert_eq!(starts(&cloud).len(), 1);
         assert_eq!(t.audit_lines().pop().unwrap()["confirmation"], "form");
+    }
+}
+
+/// A launch that cannot reach what the file keeps out starts on its answer: content
+/// discovery and a vulnerability scan keep to their URL's port, passive recon contacts
+/// nothing, and an authz scan is held whole by an entry with no port kept out.
+#[tokio::test]
+async fn the_files_answer_stands_for_a_launch_that_keeps_to_its_target() {
+    let entries = ["app.example.com", "*.example.org", "example.org"];
+    let port_out: &[&str] = &["app.example.com:8443", "10.0.0.5"];
+    let cases: [(&[&str], &str, serde_json::Value); 5] = [
+        (
+            port_out,
+            "start_content_discovery",
+            json!({"url": "https://app.example.com/", "recurse": true}),
+        ),
+        (
+            port_out,
+            "start_vuln_scan",
+            json!({"urls": ["https://app.example.com/"]}),
+        ),
+        (
+            port_out,
+            "start_vuln_scan",
+            json!({"urls": ["http://app.example.com/"]}),
+        ),
+        (port_out, "start_recon", json!({"domain": "example.org"})),
+        (
+            &["admin.example.org"],
+            "start_authz_scan",
+            json!({"url": "https://app.example.com/", "identities": ["admin"]}),
+        ),
+    ];
+    for (exclude, tool, args) in cases {
+        let file = answered_with(&entries, exclude);
+        let (t, cloud, _) = fake_cloud::server_with(&entries, &file, World::new("launch")).await;
+        let peer = FakePeer::new(Elicit::None);
+        ok(&t.call(&peer, tool, args.clone()).await);
+        assert_eq!(starts(&cloud).len(), 1, "{tool} {args}");
+        assert_eq!(
+            t.audit_lines().pop().unwrap()["confirmation"],
+            "authorised_by",
+            "{tool} {args}"
+        );
     }
 }
 

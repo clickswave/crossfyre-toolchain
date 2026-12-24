@@ -160,7 +160,10 @@ pub(crate) fn judge(scope: &Scope, kind: TargetKind, raw: &str, active: bool) ->
 /// or `None` when the file holds all of it. The platform's start cannot be told the
 /// exclusions, so they hold a launch only as far as this side checked it: the target
 /// itself. A port scan reaches every port of its host, a crawl follows links to any port
-/// of its host, and active recon contacts the names it finds under its domain.
+/// of its host, and an authz scan replays the requests recorded on any port of its host. A
+/// vulnerability scan keeps to its URL's port, but for a redirect from http to https on the
+/// default ports. Active recon contacts the names it finds under its domain. Content
+/// discovery follows no redirect and keeps to its URL's port.
 pub(crate) fn reaches_past(
     scope: &Scope,
     t: LaunchType,
@@ -170,11 +173,14 @@ pub(crate) fn reaches_past(
     let raw = v.host.as_deref()?;
     let host = crate::untrusted::clean(raw, 200);
     match (t, v.kind) {
-        (LaunchType::PortScan, TargetKind::Host) | (LaunchType::Crawl, TargetKind::Url) => {
-            let what = if t == LaunchType::Crawl {
-                "a crawl follows links to any port of it"
-            } else {
-                "a port scan reaches every port of it"
+        (LaunchType::PortScan, TargetKind::Host)
+        | (LaunchType::Crawl | LaunchType::AuthzScan, TargetKind::Url) => {
+            let what = match t {
+                LaunchType::Crawl => "a crawl follows links to any port of it",
+                LaunchType::AuthzScan => {
+                    "an authz scan replays the requests recorded on any port of it"
+                }
+                _ => "a port scan reaches every port of it",
             };
             if scope.matching(raw, None).is_none() {
                 return Some(format!(
@@ -184,6 +190,14 @@ pub(crate) fn reaches_past(
             scope
                 .excluding_a_port(raw)
                 .map(|x| format!("{x} keeps a port of {host} out, and {what}"))
+        }
+        (LaunchType::VulnScan, TargetKind::Url)
+            if v.port == Some(80) && !scope.admits(raw, Some(443)) =>
+        {
+            Some(format!(
+                "the scope file does not admit {host}:443, and a vulnerability scan follows a \
+                 redirect there from port 80"
+            ))
         }
         (LaunchType::Recon, TargetKind::Zone) if active => scope.excluding_in_zone(raw).map(|x| {
             format!(
