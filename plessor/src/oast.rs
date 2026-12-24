@@ -13,6 +13,7 @@ use aes_gcm::aead::Aead;
 use aes_gcm::{Aes256Gcm, Key, KeyInit, Nonce};
 use base64::Engine as _;
 use rsa::pkcs1::{DecodeRsaPrivateKey, EncodeRsaPrivateKey, EncodeRsaPublicKey};
+use rsa::rand_core::TryCryptoRng;
 use rsa::sha2::Sha256;
 use rsa::{PrivateKey, PublicKey};
 use serde_json::{Value, json};
@@ -245,6 +246,19 @@ impl OastClient {
 
     /// Decrypt a sealed interaction blob {k,n,c} with our private key.
     fn decrypt(&self, enc: &str) -> Option<Vec<u8>> {
+        // Blinded with the system RNG, so the time the private-key operation takes does
+        // not follow the ciphertext.
+        self.decrypt_blinded_by(&mut getrandom::SysRng, enc)
+    }
+
+    /// [`OastClient::decrypt`] with the RNG that blinds the private-key operation handed
+    /// in. A test hands in one that counts its draws, to tell whether a seal cost that
+    /// operation.
+    fn decrypt_blinded_by<R: TryCryptoRng + ?Sized>(
+        &self,
+        rng: &mut R,
+        enc: &str,
+    ) -> Option<Vec<u8>> {
         let blob: Value = serde_json::from_str(enc).ok()?;
         let k = b64d(blob["k"].as_str()?)?;
         let n = b64d(blob["n"].as_str()?)?;
@@ -254,11 +268,9 @@ impl OastClient {
         if n.len() != 12 {
             return None;
         }
-        // Blinded with the system RNG, so the time the private-key operation takes does
-        // not follow the ciphertext.
         let aes_key = self
             .priv_key
-            .oaep_decrypt_with_rng::<Sha256, _>(&mut getrandom::SysRng, &k)
+            .oaep_decrypt_with_rng::<Sha256, _>(rng, &k)
             .ok()?;
         if aes_key.len() != 32 {
             return None;
@@ -283,6 +295,7 @@ pub const CORR_LEN: usize = 20;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rsa::rand_core::TryRng;
     use std::io::{Read, Write};
     use std::sync::{Arc, Mutex};
 
@@ -399,6 +412,47 @@ mod tests {
             .unwrap();
         let sealed = json!({ "k": b64(&short_key), "n": N_09, "c": C_09 }).to_string();
         assert!(oc.decrypt(&sealed).is_none());
+    }
+
+    /// The system RNG, counting the times it is drawn from. rsa blinds a private-key
+    /// operation with what it draws, so a count that has not moved means none ran.
+    struct Counted(usize);
+
+    impl TryRng for Counted {
+        type Error = getrandom::Error;
+
+        fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+            self.0 += 1;
+            getrandom::SysRng.try_next_u32()
+        }
+
+        fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+            self.0 += 1;
+            getrandom::SysRng.try_next_u64()
+        }
+
+        fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
+            self.0 += 1;
+            getrandom::SysRng.try_fill_bytes(dst)
+        }
+    }
+
+    impl TryCryptoRng for Counted {}
+
+    /// A seal with a nonce of the wrong length is dropped before the private-key
+    /// operation, which a seal of the right shape pays for.
+    #[test]
+    fn a_nonce_of_the_wrong_length_costs_no_private_key_operation() {
+        let oc = OastClient::with_key(vec!["oast.example".into()], "https://oast.example", KEY_09)
+            .expect("the kept key loads");
+        let mut rng = Counted(0);
+        let short_nonce = json!({ "k": K_09, "n": b64(&[0u8; 8]), "c": C_09 }).to_string();
+        assert!(oc.decrypt_blinded_by(&mut rng, &short_nonce).is_none());
+        assert_eq!(rng.0, 0, "the private-key operation ran");
+
+        let sealed = json!({ "k": K_09, "n": N_09, "c": C_09 }).to_string();
+        assert!(oc.decrypt_blinded_by(&mut rng, &sealed).is_some());
+        assert!(rng.0 > 0, "nothing was drawn for a seal that opened");
     }
 
     /// The secret that authorises a poll travels in the request body, never in the URL,
