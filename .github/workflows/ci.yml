@@ -616,6 +616,46 @@ jobs:
         working-directory: mobile/rust
         run: cargo ndk -t arm64-v8a -t x86_64 build --locked
 
+  ignore-guards:
+    name: ignored advisories stay out of the build
+    runs-on: ubuntu-26.04
+    # Blocking. The audit job below ignores two advisories because nothing here
+    # compiles the crate they name, and these steps keep that true. They read
+    # only the commit, never the advisory database, so unlike the audit they
+    # cannot turn red overnight. release.yml runs the same steps before it
+    # builds a tag.
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      # The audit job's ignore of RUSTSEC-2026-0459 holds only while no build
+      # compiles libsqlite3-sys. cargo tree prints nothing for a crate that is in
+      # the lock file and outside the build graph, here with every feature on
+      # every target.
+      - name: libsqlite3-sys stays out of every build
+        run: |
+          set -eu
+          tree=$(cargo tree --locked --workspace --all-features --target all \
+            -e normal,build -i libsqlite3-sys)
+          if [ -n "$tree" ]; then
+            echo "$tree"
+            echo "::error::libsqlite3-sys is now compiled; upgrade it and drop the ignore of RUSTSEC-2026-0459"
+            exit 1
+          fi
+      # The same for the ignore of RUSTSEC-2023-0071, which covers every rsa
+      # before 0.10, not only 0.9. So this lists every package compiled, tests
+      # included, and fails on any rsa 0.x below 0.10. The ignore, and this
+      # step, can go once rsa 0.9 leaves the lock file.
+      - name: rsa before 0.10 stays out of every build
+        run: |
+          set -eu
+          pkgs=$(cargo tree --locked --workspace --all-features --target all \
+            -e normal,build,dev --prefix none -f '{p}')
+          old=$(printf '%s\n' "$pkgs" | grep -E '^rsa v0\.[0-9]\.' | sed 's/ (\*)$//' | sort -u || true)
+          if [ -n "$old" ]; then
+            echo "$old"
+            echo "::error::rsa before 0.10 is now compiled; move what builds it to 0.10 rather than keep ignoring RUSTSEC-2023-0071"
+            exit 1
+          fi
+
   audit:
     name: dependency advisories
     runs-on: ubuntu-26.04
@@ -633,32 +673,6 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Install cargo-audit
         run: cargo install cargo-audit --locked
-      # The ignore of RUSTSEC-2026-0459 below holds only while no build compiles
-      # libsqlite3-sys. cargo tree prints nothing for a crate that is in the lock
-      # file and outside the build graph, here with every feature on every target.
-      - name: libsqlite3-sys stays out of every build
-        run: |
-          set -eu
-          tree=$(cargo tree --locked --workspace --all-features --target all \
-            -e normal,build -i libsqlite3-sys)
-          if [ -n "$tree" ]; then
-            echo "$tree"
-            echo "::error::libsqlite3-sys is now compiled; upgrade it and drop the ignore of RUSTSEC-2026-0459"
-            exit 1
-          fi
-      # The same for the ignore of RUSTSEC-2023-0071 and rsa 0.9, tests included.
-      # Once rsa 0.9 leaves the lock file, cargo tree finds no such package and
-      # this step fails: drop it then, with the ignore.
-      - name: rsa 0.9 stays out of every build
-        run: |
-          set -eu
-          tree=$(cargo tree --locked --workspace --all-features --target all \
-            -e normal,build,dev -i rsa@0.9)
-          if [ -n "$tree" ]; then
-            echo "$tree"
-            echo "::error::rsa 0.9 is now compiled; move what builds it to 0.10 rather than keep ignoring RUSTSEC-2023-0071"
-            exit 1
-          fi
       # Ignored by ID, with the reasoning recorded so it can be re-checked
       # rather than inherited on faith. Re-examine each whenever
       # rustls-pemfile, sqlx or ed25519-dalek move.
@@ -669,7 +683,7 @@ jobs:
       #     0.10. 0.9.10 stays in Cargo.lock for sqlx-mysql 0.8.6, which sqlx 0.8
       #     names in weak features the way it names sqlx-sqlite (see
       #     RUSTSEC-2026-0459 below), and which nothing builds: no crate here
-      #     turns on sqlx's mysql feature. The rsa 0.9 step above fails if that
+      #     turns on sqlx's mysql feature. The ignore-guards job fails if that
       #     changes. sqlx-mysql 0.9 takes rsa 0.10, so this goes with the move
       #     to sqlx 0.9.
       #
@@ -689,7 +703,7 @@ jobs:
       #     and Cargo writes an optional dependency named that way into the lock
       #     file even when nothing enables it. ambulo, voyage and doorward turn on
       #     sqlx's postgres feature and not sqlite, so libsqlite3-sys is never
-      #     compiled; the libsqlite3-sys step above fails if that changes. No
+      #     compiled; the ignore-guards job fails if that changes. No
       #     sqlx release can take the fix (0.8.6 asks for ^0.30.1, 0.9.0 for
       #     below 0.38), and cargo update cannot remove it. Drop this once an
       #     sqlx release allows 0.39 and we move to it, and upgrade rather than

@@ -194,12 +194,14 @@ impl OastClient {
         (format!("{}{}.{}", reg.corr_id, marker, domain), marker)
     }
 
-    /// Poll once and return the hostnames that were actually called back.
+    /// Poll once and return the hostnames the OAST server reports were called back.
     ///
     /// The sealed plaintext carries `full_host`, so a batched scan can match a
-    /// callback to the payload that caused it. Only interactions we can decrypt
-    /// count, which is what makes a callback proof: nobody else can produce one
-    /// sealed to this scan's key.
+    /// callback to the payload that caused it. Only interactions that open with this
+    /// scan's private key count. A seal keeps an interaction confidential on its way
+    /// from the server to this client, and proves no more than that: the server holds
+    /// the public key and can seal anything, so a seal is not proof that the callback
+    /// really happened.
     pub async fn poll_hosts(&self, http: &Client, reg: &OastReg) -> Vec<String> {
         self.poll(http, reg)
             .await
@@ -247,14 +249,18 @@ impl OastClient {
         let k = b64d(blob["k"].as_str()?)?;
         let n = b64d(blob["n"].as_str()?)?;
         let c = b64d(blob["c"].as_str()?)?;
+        // from_slice panics on a wrong length, and the server decides both lengths. The
+        // nonce is checked first, so a malformed seal costs no private-key operation.
+        if n.len() != 12 {
+            return None;
+        }
         // Blinded with the system RNG, so the time the private-key operation takes does
         // not follow the ciphertext.
         let aes_key = self
             .priv_key
             .oaep_decrypt_with_rng::<Sha256, _>(&mut getrandom::SysRng, &k)
             .ok()?;
-        // from_slice panics on a wrong length, and the server decides these lengths.
-        if aes_key.len() != 32 || n.len() != 12 {
+        if aes_key.len() != 32 {
             return None;
         }
         let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&aes_key));

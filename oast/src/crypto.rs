@@ -4,8 +4,10 @@
 //! random AES-256-GCM data key encrypts the interaction, and that data key is
 //! wrapped with RSA-OAEP(SHA-256) to the client's public key. The server stores
 //! only ciphertext it cannot read; only the poller, holding the private key, can
-//! decrypt. This is the same construction interactsh uses, and it is what makes a
-//! shared managed OAST domain safe for sensitive out-of-band data.
+//! decrypt. That is what makes a shared managed OAST domain safe for sensitive
+//! out-of-band data. Only the RSA-OAEP(SHA-256) wrap matches interactsh: it encrypts
+//! the interaction with AES-CFB where this uses AES-256-GCM, so the format is not
+//! interactsh's.
 //!
 //! Wire format of a sealed interaction is a JSON object `{"k","n","c"}`:
 //!   k = base64(RSA-OAEP(aes_key))   n = base64(nonce[12])   c = base64(AES-GCM ct)

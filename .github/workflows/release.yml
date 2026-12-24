@@ -63,9 +63,47 @@ jobs:
           test -e plessor/src/authz/baseline.rs
           echo "open baseline present; plessor compiles it"
 
+  # ci.yml's audit job ignores two advisories because nothing here compiles the
+  # crate they name. These are the steps that keep that true, run on the tag for
+  # the reason the boundary job is: a release must not depend on CI having run.
+  ignore-guards:
+    name: ignored advisories stay out of the build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      # The audit job's ignore of RUSTSEC-2026-0459 holds only while no build
+      # compiles libsqlite3-sys. cargo tree prints nothing for a crate that is in
+      # the lock file and outside the build graph, here with every feature on
+      # every target.
+      - name: libsqlite3-sys stays out of every build
+        run: |
+          set -eu
+          tree=$(cargo tree --locked --workspace --all-features --target all \
+            -e normal,build -i libsqlite3-sys)
+          if [ -n "$tree" ]; then
+            echo "$tree"
+            echo "::error::libsqlite3-sys is now compiled; upgrade it and drop the ignore of RUSTSEC-2026-0459"
+            exit 1
+          fi
+      # The same for the ignore of RUSTSEC-2023-0071, which covers every rsa
+      # before 0.10, not only 0.9. So this lists every package compiled, tests
+      # included, and fails on any rsa 0.x below 0.10. The ignore, and this
+      # step, can go once rsa 0.9 leaves the lock file.
+      - name: rsa before 0.10 stays out of every build
+        run: |
+          set -eu
+          pkgs=$(cargo tree --locked --workspace --all-features --target all \
+            -e normal,build,dev --prefix none -f '{p}')
+          old=$(printf '%s\n' "$pkgs" | grep -E '^rsa v0\.[0-9]\.' | sed 's/ (\*)$//' | sort -u || true)
+          if [ -n "$old" ]; then
+            echo "$old"
+            echo "::error::rsa before 0.10 is now compiled; move what builds it to 0.10 rather than keep ignoring RUSTSEC-2023-0071"
+            exit 1
+          fi
+
   build:
     name: build ${{ matrix.target }}
-    needs: boundary
+    needs: [boundary, ignore-guards]
     runs-on: ${{ matrix.runner }}
     # Built in bookworm so the binaries link against the same glibc the
     # distributed ones do. Building on the runner's own image would produce
@@ -258,7 +296,7 @@ jobs:
   # than cross-compiled on Apple silicon for the same reason.
   build-native:
     name: build ${{ matrix.target }}
-    needs: boundary
+    needs: [boundary, ignore-guards]
     runs-on: ${{ matrix.runner }}
     defaults:
       run:
