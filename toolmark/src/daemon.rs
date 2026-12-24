@@ -235,7 +235,7 @@ async fn handle_connection(
                     &mut writer,
                     &serde_json::json!({
                         "type": "capabilities",
-                        "fingerprint": ["resolve", "block_internal", "rate_cap", "targets", "scope"],
+                        "fingerprint": ["resolve", "block_internal", "rate_cap", "targets", "scope", "allow_private"],
                         // The version of the egress wrapper this daemon reads.
                         "egress": transport::WIRE_VERSION,
                         // Which pacing this daemon runs: `module <version>`, or `baseline (<why>)`.

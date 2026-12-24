@@ -341,6 +341,9 @@ impl FindingsCursor {
     }
 }
 
+/// The most findings an engine answers one `findings` request with, as `cfx_db` caps it.
+const ENGINE_FINDINGS_AT_MOST: usize = 500;
+
 /// The findings of scan `scan`, or of every scan in scope, oldest first, after `after`, at
 /// most `limit`, each as this server shows it, with where the list stands after them and
 /// whether there are more.
@@ -362,9 +365,10 @@ pub(crate) async fn findings(
     let mut more = false;
     for (engine, own) in engines {
         let mut from = after.0.get(engine).copied().unwrap_or(0);
-        // How many to ask for at once: fewer when an answer was too long to read, as one
-        // of findings this large can be.
-        let mut batch = limit + 1;
+        // How many to ask for at once: no more than an engine answers one request with, so
+        // an answer shorter than asked for is the end, and fewer when an answer was too long
+        // to read, as one of findings this large can be.
+        let mut batch = (limit + 1).min(ENGINE_FINDINGS_AT_MOST);
         // Read on past findings out of scope until enough are in.
         loop {
             let mut op = json!({"operation": "findings", "response": "instant",

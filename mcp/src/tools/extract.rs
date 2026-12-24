@@ -14,6 +14,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::collections::HashSet;
 use std::sync::LazyLock;
+use std::time::{Duration, Instant};
 
 /// What can be asked for, in the order it is returned.
 const KINDS: [&str; 4] = ["urls", "paths", "graphql", "keys"];
@@ -21,6 +22,23 @@ const KINDS: [&str; 4] = ["urls", "paths", "graphql", "keys"];
 /// The most characters of one match returned.
 const MATCH_CAP: usize = 500;
 const PATTERN_MAX: usize = 300;
+
+/// How far a caller's pattern is run over a save. Its time can grow with the square of the
+/// text, as `a+b|a` over a run of `a` does, and a search cannot be stopped once it has
+/// begun, so each search is given at most `window` bytes past where the last match ended,
+/// and the run stops between searches after `time` or `matches` matches. A match is
+/// looked for within `window` bytes, so one longer than that is cut at its end.
+struct Bounds {
+    time: Duration,
+    matches: usize,
+    window: usize,
+}
+
+const PATTERN_BOUNDS: Bounds = Bounds {
+    time: Duration::from_secs(5),
+    matches: 100_000,
+    window: 64 << 10,
+};
 
 static URL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?i)\b(?:https?|wss?)://[^\s"'`<>\\^{}|]{1,2000}"#).expect("url pattern")
@@ -84,7 +102,53 @@ impl Found {
     }
 }
 
-fn extract(text: &str, kinds: &[&str], pattern: Option<&Regex>) -> Vec<(&'static str, Found)> {
+/// Each match of `re` in `text` within `bounds`, its first group when that took part, and
+/// why it stopped before the end of the text, if it did.
+fn run_pattern(re: &Regex, text: &str, bounds: &Bounds, f: &mut Found) -> Option<&'static str> {
+    let started = Instant::now();
+    let (mut at, mut matches) = (0, 0);
+    while at <= text.len() {
+        if matches >= bounds.matches {
+            return Some("matches");
+        }
+        if started.elapsed() >= bounds.time {
+            return Some("time");
+        }
+        let mut end = (at + bounds.window).min(text.len());
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        let Some(c) = re.captures_at(&text[..end], at) else {
+            if end == text.len() {
+                return None;
+            }
+            // Nothing in this window: on by half of it, so a match that began in its second
+            // half and ran past it is looked for again whole.
+            at += bounds.window / 2;
+            while !text.is_char_boundary(at) {
+                at += 1;
+            }
+            continue;
+        };
+        matches += 1;
+        let whole = c.get(0).expect("a match");
+        f.add(c.get(1).unwrap_or(whole).as_str());
+        at = whole.end();
+        if whole.is_empty() {
+            at += text[at..].chars().next().map_or(1, char::len_utf8);
+        }
+    }
+    None
+}
+
+/// What `text` holds of each of `kinds` and of `pattern`, with why the pattern stopped
+/// before the end of the text, if it did.
+fn extract(
+    text: &str,
+    kinds: &[&str],
+    pattern: Option<&Regex>,
+    bounds: &Bounds,
+) -> (Vec<(&'static str, Found)>, Option<&'static str>) {
     let mut out: Vec<(&'static str, Found)> = Vec::new();
     for kind in KINDS.iter().filter(|k| kinds.contains(k)) {
         let mut f = Found::default();
@@ -102,16 +166,13 @@ fn extract(text: &str, kinds: &[&str], pattern: Option<&Regex>) -> Vec<(&'static
         }
         out.push((kind, f));
     }
+    let mut stopped = None;
     if let Some(re) = pattern {
         let mut f = Found::default();
-        for c in re.captures_iter(text) {
-            if let Some(m) = c.get(1).or_else(|| c.get(0)) {
-                f.add(m.as_str());
-            }
-        }
+        stopped = run_pattern(re, text, bounds, &mut f);
         out.push(("pattern", f));
     }
-    out
+    (out, stopped)
 }
 
 pub(crate) async fn extract_saved(mcp: &Mcp, args: &Value) -> Result<Done, Refusal> {
@@ -188,13 +249,24 @@ pub(crate) async fn extract_saved(mcp: &Mcp, args: &Value) -> Result<Done, Refus
         return Err(not_found());
     }
     let bytes = body.len();
-    let found = tokio::task::spawn_blocking(move || {
+    let (found, stopped) = tokio::task::spawn_blocking(move || {
         let text = String::from_utf8_lossy(&body);
-        extract(&text, &kinds, pattern.as_ref())
+        extract(&text, &kinds, pattern.as_ref(), &PATTERN_BOUNDS)
     })
     .await
     .map_err(|_| Refusal::new(Reason::NotFound, "the saved body could not be read"))?;
 
+    let stopped = stopped.map(|why| match why {
+        "time" => format!(
+            "the pattern was stopped after {} seconds, before the end of the save; its \
+             matches are those found until then",
+            PATTERN_BOUNDS.time.as_secs()
+        ),
+        _ => format!(
+            "the pattern was stopped at {} matches, before the end of the save",
+            PATTERN_BOUNDS.matches
+        ),
+    });
     let redact = mcp.settings.redact;
     let shown: Vec<(&str, usize, Vec<String>)> = found
         .into_iter()
@@ -229,25 +301,32 @@ pub(crate) async fn extract_saved(mcp: &Mcp, args: &Value) -> Result<Done, Refus
             td.insert((*kind).into(), json!(page));
             totals.insert((*kind).into(), json!(total));
         }
-        let value = json!({
+        let mut value = json!({
             "saved_id": a.saved_id,
             "bytes": bytes,
             "totals": totals,
             "more": more,
             "target_data": td,
         });
+        if let Some(why) = &stopped {
+            value["pattern_stopped"] = json!(why);
+        }
         let counts: Vec<String> = shown
             .iter()
             .map(|(kind, total, _)| format!("{total} {kind}"))
             .collect();
         let summary = format!(
-            "{}, {bytes} bytes: {} distinct; up to {k} of each from offset {offset} shown{}.",
+            "{}, {bytes} bytes: {} distinct; up to {k} of each from offset {offset} shown{}{}.",
             a.saved_id,
             counts.join(", "),
             if more {
                 "; pass offset, or narrow with kinds or pattern, for the rest"
             } else {
                 ""
+            },
+            match &stopped {
+                Some(why) => format!("; {why}"),
+                None => String::new(),
             }
         );
         (summary, value)
@@ -268,7 +347,11 @@ mod unit {
     use super::*;
 
     fn of(text: &str, kind: &str) -> Vec<String> {
-        extract(text, &[kind], None).remove(0).1.list
+        extract(text, &[kind], None, &PATTERN_BOUNDS)
+            .0
+            .remove(0)
+            .1
+            .list
     }
 
     #[test]
@@ -307,10 +390,66 @@ var cfg={"apiKey":"k","sentry.dsn":1,'x-client':2},t="query string is long",u="s
     fn a_pattern_gives_its_first_group_or_the_whole_match() {
         let text = "AIzaSyA1 AIzaSyB2 AIzaSyA1 token=abc token=def";
         let re = Regex::new(r"AIza\w+").unwrap();
-        let got = extract(text, &[], Some(&re));
+        let (got, stopped) = extract(text, &[], Some(&re), &PATTERN_BOUNDS);
         assert_eq!(got[0].0, "pattern");
         assert_eq!(got[0].1.list, ["AIzaSyA1", "AIzaSyB2"]);
+        assert_eq!(stopped, None);
         let re = Regex::new(r"token=(\w+)").unwrap();
-        assert_eq!(extract(text, &[], Some(&re))[0].1.list, ["abc", "def"]);
+        assert_eq!(
+            extract(text, &[], Some(&re), &PATTERN_BOUNDS).0[0].1.list,
+            ["abc", "def"]
+        );
+    }
+
+    /// The pattern's matches are found across windows: one that runs past a window's end
+    /// is found whole in the next, and an empty one moves the search on.
+    #[test]
+    fn a_pattern_finds_matches_across_its_windows() {
+        let small = Bounds {
+            window: 16,
+            ..PATTERN_BOUNDS
+        };
+        let text = format!(
+            "{}key=abcdefgh;é{}key=ijklmnop;",
+            "x".repeat(10),
+            "y".repeat(40)
+        );
+        let re = Regex::new(r"key=(\w+);").unwrap();
+        let (got, stopped) = extract(&text, &[], Some(&re), &small);
+        assert_eq!(got[0].1.list, ["abcdefgh", "ijklmnop"]);
+        assert_eq!(stopped, None);
+        let re = Regex::new(r"z*").unwrap();
+        let (_, stopped) = extract("ééé", &[], Some(&re), &small);
+        assert_eq!(stopped, None);
+    }
+
+    /// A pattern whose time grows with the square of the text is stopped, with the
+    /// matches found until then and why it stopped. Without a bound, `a+b|a` over 256 KiB
+    /// of `a` runs for about a minute.
+    #[test]
+    fn a_slow_pattern_is_stopped_with_what_it_found() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let text = "a".repeat(256 << 10);
+            let re = Regex::new("a+b|a").unwrap();
+            let bounds = Bounds {
+                time: Duration::from_millis(300),
+                ..PATTERN_BOUNDS
+            };
+            let _ = tx.send(extract(&text, &[], Some(&re), &bounds));
+        });
+        let (got, stopped) = rx
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the pattern was not stopped");
+        assert_eq!(stopped, Some("time"));
+        assert_eq!(got[0].1.list, ["a"]);
+
+        let bounds = Bounds {
+            matches: 3,
+            ..PATTERN_BOUNDS
+        };
+        let re = Regex::new("a").unwrap();
+        let (_, stopped) = extract("aaaa", &[], Some(&re), &bounds);
+        assert_eq!(stopped, Some("matches"));
     }
 }

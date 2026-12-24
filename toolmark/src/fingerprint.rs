@@ -61,6 +61,12 @@ pub struct FpParams {
     /// `transport::ClientConfig::block_internal`.
     #[serde(default)]
     pub block_internal: bool,
+    /// Whether a landing redirect followed under `scope` may go to a name at a private,
+    /// loopback or link-local address the scope does not list, as the scope file's
+    /// `allow_private` says. Only this decides it: `block_internal` is off for a whole
+    /// op when any of its targets is an internal address the file lists.
+    #[serde(default)]
+    pub allow_private: bool,
     /// Where the op's connections go. Never read from the request's own fields: the
     /// daemon sets it from the egress wrapper, and a request without one gets
     /// `Inherit`.
@@ -310,8 +316,8 @@ const HOPS_MAX: usize = 5;
 /// `fence`, with the address to pin its host to when that is a name not pinned already.
 /// The checks are those crossfyre mcp makes of a hop it follows itself: an http or https
 /// URL with no user in it, a host and port the fence admits, and for a name, an address
-/// the fence lists or, short of that, one that is not cloud metadata nor, with
-/// `block_internal`, private. When it may not be followed, why.
+/// the fence lists or, short of that, one that is not cloud metadata nor, unless the op
+/// says `allow_private`, private. When it may not be followed, why.
 async fn next_hop(
     params: &FpParams,
     fence: &cfx_scope::Scope,
@@ -339,11 +345,15 @@ async fn next_hop(
         return Err("out_of_scope");
     }
     // An address the fence admits is one the scope file lists, its own permission, and a
-    // pinned name was cleared by whoever pinned it.
-    if bare.parse::<std::net::IpAddr>().is_ok()
-        || pins.iter().any(|(n, _)| n.eq_ignore_ascii_case(&bare))
-    {
+    // pinned name was cleared by whoever pinned it. A pin's port is dialled in place of the
+    // URL's default one, so a hop to a pinned name on another port, http to https say, is
+    // pinned again at the same address on the hop's own port.
+    if bare.parse::<std::net::IpAddr>().is_ok() {
         return Ok((next, None));
+    }
+    if let Some((_, addr)) = pins.iter().find(|(n, _)| n.eq_ignore_ascii_case(&bare)) {
+        let pin = (addr.port() != port).then(|| (bare, std::net::SocketAddr::new(addr.ip(), port)));
+        return Ok((next, pin));
     }
     let found: Vec<std::net::SocketAddr> = tokio::net::lookup_host((bare.as_str(), port))
         .await
@@ -362,7 +372,7 @@ async fn next_hop(
             metadata = true;
             return false;
         }
-        !(params.block_internal && transport::guard::is_internal(&ip))
+        params.allow_private || !transport::guard::is_internal(&ip)
     });
     match kept {
         Some(addr) => Ok((next, Some((bare, addr)))),
@@ -466,7 +476,10 @@ async fn one<O: crate::observe::Observer>(
                     hops.push(json!({"status": status, "location": next.as_str()}));
                     let leaves = origin.as_ref() != Some(&next.origin());
                     if pin.is_some() || (authed && leaves) {
-                        pins.extend(pin);
+                        if let Some((name, addr)) = pin {
+                            pins.retain(|(n, _)| !n.eq_ignore_ascii_case(&name));
+                            pins.push((name, addr));
+                        }
                         authed &= !leaves;
                         let auth = params.auth.as_ref().filter(|_| authed);
                         client = build(pins.clone(), auth).map_err(Missed::Fetch)?;
@@ -1096,6 +1109,16 @@ mod redirect_tests {
     /// What a quiet fingerprint under `fence` of `target` sends, every event in order. Quiet,
     /// so each page is asked for once and nothing else is.
     async fn fenced(target: String, fence: Vec<String>, block_internal: bool) -> Vec<Value> {
+        fenced_private(target, fence, block_internal, false).await
+    }
+
+    /// As `fenced`, with the scope file's `allow_private` as `allow_private`.
+    async fn fenced_private(
+        target: String,
+        fence: Vec<String>,
+        block_internal: bool,
+        allow_private: bool,
+    ) -> Vec<Value> {
         let params: FpParams = serde_json::from_value(json!({
             "target": target,
             "evasive": false,
@@ -1104,6 +1127,7 @@ mod redirect_tests {
             "depth_tier": 1,
             "follow_redirects": true,
             "block_internal": block_internal,
+            "allow_private": allow_private,
             "scope": fence,
         }))
         .unwrap();
@@ -1233,6 +1257,103 @@ mod redirect_tests {
         assert_eq!(asked(&b_asked), 0, "{s}");
         assert_eq!(s["status_code"], 302, "{s}");
         assert_eq!(s["redirect_stopped"]["reason"], "private_address", "{s}");
+    }
+
+    /// The hop's address is held to the scope file's allow_private, not to block_internal,
+    /// which crossfyre mcp turns off for a whole op when any of its targets is an internal
+    /// address the file lists. Here the first target is such an address and the hop's
+    /// name is at loopback, which the file does not list.
+    #[tokio::test]
+    async fn a_hop_at_a_private_address_is_refused_with_block_internal_off() {
+        let (b, b_asked) = serve(|_, _| (200, String::new(), "<title>Inside</title>".into()));
+        let (a, _) = serve(move |_, _| {
+            (
+                302,
+                format!("Location: http://localhost:{b}/\r\n"),
+                String::new(),
+            )
+        });
+        let fence = vec![format!("127.0.0.1:{a}"), "localhost".into()];
+        let events = fenced(format!("http://127.0.0.1:{a}/"), fence.clone(), false).await;
+        let s = service(&events);
+        assert_eq!(asked(&b_asked), 0, "{s}");
+        assert_eq!(s["redirect_stopped"]["reason"], "private_address", "{s}");
+
+        // With allow_private the file allows it, and the hop is followed.
+        let events = fenced_private(format!("http://127.0.0.1:{a}/"), fence, false, true).await;
+        let s = service(&events);
+        assert_eq!(asked(&b_asked), 1, "{s}");
+        assert_eq!(s["title"], "Inside", "{s}");
+        assert_eq!(s["redirect_stopped"], Value::Null, "{s}");
+    }
+
+    /// A hop from http to https on a pinned name goes to the https port, not the pinned
+    /// one: the server the name is pinned to here is asked once, in plain HTTP, and is
+    /// never sent a TLS handshake.
+    #[tokio::test]
+    async fn a_hop_to_https_on_a_pinned_name_uses_its_own_port() {
+        let l = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let a = l.local_addr().unwrap().port();
+        let firsts = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let seen = firsts.clone();
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                let Ok(mut s) = s else { return };
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                seen.lock().unwrap().push(buf[0]);
+                if buf[0] == b'G' {
+                    let _ = s.write_all(
+                        b"HTTP/1.1 301 X\r\nLocation: https://pinned.test/\r\n\
+                          Content-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                }
+            }
+        });
+        let pin: std::net::SocketAddr = format!("127.0.0.1:{a}").parse().unwrap();
+        let fence = cfx_scope::parse(&["pinned.test".to_string()]).0;
+        let params: FpParams = serde_json::from_value(json!({
+            "target": "http://pinned.test/",
+            "evasive": false,
+            "favicon": false,
+            "timeout_ms": 3000,
+            "depth_tier": 1,
+            "follow_redirects": true,
+            "block_internal": true,
+            "scope": ["pinned.test"],
+            "resolve": [["pinned.test", pin]],
+        }))
+        .unwrap();
+        let hop = next_hop(
+            &params,
+            &fence,
+            "http://pinned.test/",
+            "https://pinned.test/",
+            &params.resolve,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            hop.1,
+            Some(("pinned.test".to_string(), "127.0.0.1:443".parse().unwrap()))
+        );
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        run(
+            params,
+            tx,
+            std::sync::Arc::new(Seen::default()),
+            crate::knowledge::compiled_for_tests(),
+        )
+        .await;
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev);
+        }
+        assert_eq!(*firsts.lock().unwrap(), vec![b'G'], "{events:?}");
     }
 
     /// A chain is followed for five hops at most.

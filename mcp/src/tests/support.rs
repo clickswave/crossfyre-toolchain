@@ -290,7 +290,8 @@ impl FakeKept {
             },
             "findings" => {
                 let after = op["after"].as_i64().unwrap_or(0);
-                let limit = op["limit"].as_u64().unwrap_or(200) as usize;
+                // At most 500, as an engine's store answers.
+                let limit = (op["limit"].as_u64().unwrap_or(200) as usize).min(500);
                 let rows: Vec<Value> = self
                     .findings
                     .iter()
@@ -389,19 +390,24 @@ pub(crate) async fn stub_engine(opts: StubOpts) -> Stub {
                     } else if opts.no_verify_certs {
                         json!({"type": "capabilities", "cancel": true,
                                "inject": ["follow_redirects", "resolve", "rate_cap"],
-                               "fingerprint": ["resolve", "block_internal", "rate_cap", "targets", "scope"]})
+                               "fingerprint": ["resolve", "block_internal", "rate_cap", "targets", "scope", "allow_private"]})
                     } else {
                         json!({"type": "capabilities", "cancel": true,
                                "inject": ["follow_redirects", "resolve", "verify_certs", "rate_cap"],
-                               "fingerprint": ["resolve", "block_internal", "rate_cap", "targets", "scope"]})
+                               "fingerprint": ["resolve", "block_internal", "rate_cap", "targets", "scope", "allow_private"]})
                     };
                     if !opts.old {
                         answer["pacing"] = json!("module stub 1");
                     }
                     if !opts.old && !opts.no_scan_pins {
                         // What plessor, doorward and ambulo each list under `scan`, together.
-                        answer["scan"] =
-                            json!(["follow_redirects", "resolve", "block_internal", "rate_cap"]);
+                        answer["scan"] = json!([
+                            "follow_redirects",
+                            "resolve",
+                            "block_internal",
+                            "rate_cap",
+                            "challenge_solver"
+                        ]);
                         answer["verify"] = json!(["follow_redirects", "resolve", "rate_cap"]);
                         answer["enum"] =
                             json!(["scope", "follow_redirects", "block_internal", "rate_cap"]);

@@ -419,7 +419,7 @@
       "properties": {
         "saved_id": {"type": "string", "pattern": "^[a-z0-9-]{1,40}-[0-9a-f]{8}$", "description": "The id send_http_request returned under saved."},
         "kinds": {"type": "array", "items": {"type": "string", "enum": ["urls", "paths", "graphql", "keys"]}, "maxItems": 4, "description": "What to extract. Default all four, or none when pattern is given."},
-        "pattern": {"type": "string", "minLength": 1, "maxLength": 300, "description": "A regular expression in Rust regex syntax, which has no look-around or backreferences."},
+        "pattern": {"type": "string", "minLength": 1, "maxLength": 300, "description": "A regular expression in Rust regex syntax, which has no look-around or backreferences. It runs for 5 seconds and 100000 matches at most, each looked for within 64 KiB, and when it stops before the end of the body, pattern_stopped says so and the matches are those found until then."},
         "offset": {"type": "integer", "minimum": 0, "maximum": 1000000, "default": 0},
         "limit": {"type": "integer", "minimum": 1, "maximum": 1000, "default": 200, "description": "The most of each kind returned."}
       },
@@ -433,6 +433,7 @@
         "bytes": {"type": "integer"},
         "totals": {"type": "object"},
         "more": {"type": "boolean"},
+        "pattern_stopped": {"type": "string"},
         "target_data": {"type": "object"}
       },
       "required": ["saved_id", "bytes", "totals", "more", "target_data"]

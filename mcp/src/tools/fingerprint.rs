@@ -107,7 +107,13 @@ async fn one(
             "toolmark",
             port,
             "fingerprint",
-            &["resolve", "block_internal", "rate_cap", "scope"],
+            &[
+                "resolve",
+                "block_internal",
+                "rate_cap",
+                "scope",
+                "allow_private",
+            ],
         )
         .await?;
     let clearance = mcp.confirm(pending, peer, None, note, ct).await?;
@@ -120,8 +126,9 @@ async fn one(
     // toolmark follows the landing page's redirects only while each hop is inside the
     // scope file, which it is sent, and checks a hop's address as this server would. A
     // name is pinned to the address the guard cleared, so toolmark does not look it up
-    // again and get another one. What this server says of the scan, which toolmark keeps
-    // with it.
+    // again and get another one. A hop's address is held to the file's allow_private, as
+    // this server's own guard holds it, whatever block_internal says for the targets. What
+    // this server says of the scan, which toolmark keeps with it.
     let op = json!({
         "operation": "fingerprint",
         "response": "stream",
@@ -130,6 +137,7 @@ async fn one(
         "scope": mcp.scope.fence(),
         "resolve": clearance.pins(),
         "block_internal": clearance.block_internal(mcp.scope.allow_private),
+        "allow_private": mcp.scope.allow_private,
         "timeout_ms": timeout * 1000,
         "rate_cap": mcp.scope.rate_cap(),
         "mcp": {"tool": "fingerprint", "process": mcp.session, "pid": std::process::id(),
@@ -494,7 +502,14 @@ async fn list(
         run: Run::Engine(EngineRun {
             engine: "toolmark",
             operation: "fingerprint",
-            options: &["resolve", "block_internal", "rate_cap", "targets", "scope"],
+            options: &[
+                "resolve",
+                "block_internal",
+                "rate_cap",
+                "targets",
+                "scope",
+                "allow_private",
+            ],
             fields,
             words: Vec::new(),
             ack_wait: Duration::from_secs(5),
