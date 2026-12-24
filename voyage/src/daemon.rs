@@ -3069,6 +3069,7 @@ mod flag_tests {
             "--passive-user-agent",
             "ua-passive",
             "--active-random-user-agent",
+            "--resolve-names",
             "--log-level",
             "warn",
         ])
@@ -3097,6 +3098,7 @@ mod flag_tests {
         assert_eq!(params.active_user_agent, "ua-active");
         assert_eq!(params.passive_user_agent, "ua-passive");
         assert!(params.active_random_user_agent);
+        assert!(params.resolve_names);
         let line = |level: &str| format!(r#"{{"type":"log","log_level":"{level}","message":"m"}}"#);
         assert!(!crate::shown(&line("info"), &args.log_level));
         assert!(crate::shown(&line("warn"), &args.log_level));
