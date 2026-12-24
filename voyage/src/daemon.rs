@@ -1580,6 +1580,13 @@ async fn handle_stream_takeover(
                 let scope = Arc::clone(&scope);
                 set.spawn(async move {
                     crate::takeover::check(&resolver, &probe, &host, |h| async move {
+                        // The client's resolver is never asked about an address
+                        // written into a URL, and its redirect policy sees only the
+                        // hops after the first. A name to check that is itself a cloud
+                        // metadata address is refused here, before the first request.
+                        if transport::guard::is_metadata_literal(&h) {
+                            return None;
+                        }
                         // https first, then http: a host whose TLS is broken is
                         // exactly the kind that has been abandoned, so falling back
                         // is the difference between finding it and missing it.
@@ -2530,6 +2537,47 @@ mod egress_tests {
             "{}",
             heads[0]
         );
+    }
+
+    /// What a check of `address`, given as the name to check, makes of it: its events,
+    /// and where the proxy was asked to go. The resolver gives the address a CNAME to a
+    /// service with an unclaimed page, which is what makes a check fetch at all, and the
+    /// proxy joins every destination to a server on loopback that serves that page.
+    async fn checked_as_a_name(address: &str) -> (Vec<Value>, String) {
+        use crate::delegation::lab::Lab;
+        let lab = Lab::with_cname(address, "gone.herokuapp.com").await;
+        let (port, _) = heads("No such app").await;
+        let proxy = Recorder::start(move |_| Some(([127, 0, 0, 1], port).into())).await;
+        let op = serde_json::json!({
+            "operation": "takeover",
+            "response": "stream",
+            "hosts": [address],
+            "dns_server": lab.dns_server(),
+            "timeout_ms": 3000,
+        });
+        let events = exchange(daemon().await, &wrapped(op, &proxy)).await;
+        (events, format!("{:?}", proxy.seen()))
+    }
+
+    /// A name to check that is itself a cloud metadata address is never fetched. A
+    /// private address given the same way is, private addresses being allowed, which
+    /// also shows that a check of an address gets as far as its fetch.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_takeover_never_fetches_a_metadata_address_given_as_a_name() {
+        for address in ["169.254.169.254", "100.100.100.200"] {
+            let (events, seen) = checked_as_a_name(address).await;
+            assert_eq!(seen, "[]", "{address}: {events:?}");
+            assert!(events.iter().any(|e| e["type"] == "done"), "{events:?}");
+            assert!(!events.iter().any(|e| e["type"] == "finding"), "{events:?}");
+        }
+        let (events, seen) = checked_as_a_name("10.0.0.5").await;
+        let found: Vec<&Value> = events.iter().filter(|e| e["type"] == "finding").collect();
+        assert_eq!(found.len(), 1, "{events:?}");
+        assert_eq!(
+            found[0]["data"]["verdict"], "unclaimed_service",
+            "{events:?}"
+        );
+        assert!(seen.contains("10.0.0.5"), "{seen}");
     }
 
     /// A scope entry that does not parse, or a cap that cannot be kept, is answered
