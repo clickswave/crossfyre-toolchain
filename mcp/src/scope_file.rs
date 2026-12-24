@@ -262,7 +262,7 @@ fn statement(by: Option<String>, sha: Option<String>, list: &str) -> Result<Stat
             );
         }
         // Checked as written, before any trimming, since it is printed as written.
-        (Some(b), _) if b.chars().any(hidden) => {
+        (Some(b), _) if b.chars().any(cfx_untrusted::hidden) => {
             return Err(format!(
                 "authorised_by = {b:?} has a character in it that does not print, such as a \
                  control, direction or zero-width one; write it as \"<your name>, <YYYY-MM-DD>\" \
@@ -293,21 +293,6 @@ fn statement(by: Option<String>, sha: Option<String>, list: &str) -> Result<Stat
     } else {
         Statement::Stale { by }
     })
-}
-
-/// A character that prints nothing yet can change what a terminal shows around it:
-/// controls, the bidi controls and the zero-width ones.
-fn hidden(c: char) -> bool {
-    c.is_control()
-        || matches!(
-            c,
-            '\u{061C}'
-                | '\u{200B}'..='\u{200F}'
-                | '\u{202A}'..='\u{202E}'
-                | '\u{2060}'
-                | '\u{2066}'..='\u{2069}'
-                | '\u{FEFF}'
-        )
 }
 
 /// `YYYY-MM-DD` and nothing else: four digits, two and two, that make a real date. chrono
@@ -856,6 +841,11 @@ mod unit {
             "Ann\\u2069, 2026-12-12",
             "Ann\\u2060, 2026-12-12",
             "\\uFEFFAnn, 2026-12-12",
+            "Ann\\u2028, 2026-12-12",
+            "Ann\\u2029, 2026-12-12",
+            "An\\u00ADn, 2026-12-12",
+            "Ann\\U000E0041, 2026-12-12",
+            "Ann\\U000E007F, 2026-12-12",
             "Ann, +2026-12-12",
             "Ann, 2026-1-2",
             "Ann, -0001-01-01",

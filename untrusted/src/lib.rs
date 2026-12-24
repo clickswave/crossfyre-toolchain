@@ -54,13 +54,19 @@ fn invisible(c: char) -> bool {
     )
 }
 
+/// Does `c` print nothing, or change what is shown around it: a control character, or
+/// one of the invisible and reordering code points above.
+pub fn hidden(c: char) -> bool {
+    c.is_control() || invisible(c)
+}
+
 /// `s` without escape sequences, control characters other than `\n` and `\t`,
 /// and the invisible and reordering code points above. A `\r` goes with the
 /// other control characters, which turns a CRLF into a plain newline.
 pub fn strip(s: &str) -> String {
     ANSI.replace_all(s, "")
         .chars()
-        .filter(|&c| !((c.is_control() && c != '\n' && c != '\t') || invisible(c)))
+        .filter(|&c| matches!(c, '\n' | '\t') || !hidden(c))
         .collect()
 }
 
