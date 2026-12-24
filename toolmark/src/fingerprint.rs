@@ -276,11 +276,7 @@ async fn list<O: crate::observe::Observer>(
 /// When not, why, as a reason and the error.
 async fn reachable(params: &FpParams, host: &str, port: u16) -> Result<(), (&'static str, String)> {
     let bare = host.trim_start_matches('[').trim_end_matches(']');
-    let pin = params
-        .resolve
-        .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case(bare))
-        .map(|(_, a)| std::net::SocketAddr::new(a.ip(), port));
+    let pin = pinned_on(&params.resolve, bare, port).map(|(addr, _)| addr);
     // The client the request goes out on filters only the names it looks up itself.
     let filter =
         params.block_internal && pin.is_none() && bare.parse::<std::net::IpAddr>().is_err();
@@ -301,6 +297,44 @@ async fn reachable(params: &FpParams, host: &str, port: u16) -> Result<(), (&'st
     }
 }
 
+/// Where `name` is dialled on `port` when it is pinned, and whether that is its pin for
+/// that port, which whoever pinned it cleared, or the address of its first pin moved to
+/// the port. A list pins a name once for each port it is asked on, http and https say.
+fn pinned_on(
+    pins: &[(String, std::net::SocketAddr)],
+    name: &str,
+    port: u16,
+) -> Option<(std::net::SocketAddr, bool)> {
+    let mut of_name = pins
+        .iter()
+        .filter(|(n, _)| n.eq_ignore_ascii_case(name))
+        .map(|(_, addr)| *addr)
+        .peekable();
+    let first = *of_name.peek()?;
+    Some(match of_name.find(|addr| addr.port() == port) {
+        Some(addr) => (addr, true),
+        None => (std::net::SocketAddr::new(first.ip(), port), false),
+    })
+}
+
+/// Leave `name` the one pin `addr` in `pins`. A client keeps one address a name, the last
+/// it is given, and dials that pin's port in place of a URL's default one, so a name with
+/// a pin for each of two ports would be dialled on the port of the last. Whether `pins`
+/// changed.
+fn hold(
+    pins: &mut Vec<(String, std::net::SocketAddr)>,
+    name: &str,
+    addr: std::net::SocketAddr,
+) -> bool {
+    let mut held = pins.iter().filter(|(n, _)| n.eq_ignore_ascii_case(name));
+    if held.next().is_some_and(|(_, a)| *a == addr) && held.next().is_none() {
+        return false;
+    }
+    pins.retain(|(n, _)| !n.eq_ignore_ascii_case(name));
+    pins.push((name.to_string(), addr));
+    true
+}
+
 /// Why a target was not fingerprinted.
 enum Missed {
     /// Nothing was sent: the target is not one, or no client could be built for it.
@@ -313,7 +347,7 @@ enum Missed {
 const HOPS_MAX: usize = 5;
 
 /// Where landing redirect `location`, read at `from`, goes when it may be followed under
-/// `fence`, with the address to pin its host to when that is a name not pinned already.
+/// `fence`, with the address its host is to be pinned to when that is a name.
 /// The checks are those crossfyre mcp makes of a hop it follows itself: an http or https
 /// URL with no user in it, a host and port the fence admits, and for a name, an address
 /// the fence lists or, short of that, one that is not cloud metadata nor, unless the op
@@ -350,19 +384,16 @@ async fn next_hop(
     if bare.parse::<std::net::IpAddr>().is_ok() {
         return Ok((next, None));
     }
-    let pinned = pins
-        .iter()
-        .find(|(n, _)| n.eq_ignore_ascii_case(&bare))
-        .map(|(_, addr)| *addr);
-    if pinned.is_some_and(|addr| addr.port() == port) {
-        return Ok((next, None));
+    let pinned = pinned_on(pins, &bare, port);
+    if let Some((addr, true)) = pinned {
+        return Ok((next, Some((bare, addr))));
     }
     // A pin's port is dialled in place of the URL's default one, so a hop to a pinned name
     // on another port, http to https say, is pinned again at the same address on the hop's
     // own port. Nobody cleared the address for that port, so it is held to the rule an
     // address looked up here is.
     let found: Vec<std::net::SocketAddr> = match pinned {
-        Some(addr) => vec![std::net::SocketAddr::new(addr.ip(), port)],
+        Some((addr, _)) => vec![addr],
         None => tokio::net::lookup_host((bare.as_str(), port))
             .await
             .map_err(|_| "unresolvable")?
@@ -448,7 +479,12 @@ async fn one<O: crate::observe::Observer>(
         )
         .map_err(|e| format!("client build failed: {e}"))
     };
+    // Of the pins the target's name has, the one for the target's port is the one dialled.
     let mut pins = params.resolve.clone();
+    let name = host.trim_start_matches('[').trim_end_matches(']');
+    if let Some((addr, true)) = pinned_on(&pins, name, port) {
+        hold(&mut pins, name, addr);
+    }
     let mut client = build(pins.clone(), params.auth.as_ref()).map_err(Missed::Before)?;
 
     if ack {
@@ -484,11 +520,8 @@ async fn one<O: crate::observe::Observer>(
                     drop(place);
                     hops.push(json!({"status": status, "location": next.as_str()}));
                     let leaves = origin.as_ref() != Some(&next.origin());
-                    if pin.is_some() || (authed && leaves) {
-                        if let Some((name, addr)) = pin {
-                            pins.retain(|(n, _)| !n.eq_ignore_ascii_case(&name));
-                            pins.push((name, addr));
-                        }
+                    let repinned = pin.is_some_and(|(name, addr)| hold(&mut pins, &name, addr));
+                    if repinned || (authed && leaves) {
                         authed &= !leaves;
                         let auth = params.auth.as_ref().filter(|_| authed);
                         client = build(pins.clone(), auth).map_err(Missed::Fetch)?;
@@ -1404,6 +1437,79 @@ mod redirect_tests {
         let s = service(&events);
         assert_eq!(asked(&b_asked), 1, "{s}");
         assert_eq!(s["title"], "Inside", "{s}");
+    }
+
+    /// A list can pin one name once for each of its ports, http and https say, and a client
+    /// keeps one address a name, the last it is given, whose port it dials in place of a
+    /// URL's default one. A name is dialled on the port of the URL asked, as a target and
+    /// as a hop: the server its other pin points at is sent nothing.
+    #[tokio::test]
+    async fn a_name_pinned_for_two_ports_is_dialled_on_the_port_asked() {
+        let (other, other_asked) =
+            serve(|_, _| (200, String::new(), "<title>Other</title>".into()));
+        let pins = json!([
+            ["pinned.test", "127.0.0.1:80"],
+            ["pinned.test", format!("127.0.0.1:{other}")]
+        ]);
+        let events = fenced_pinned(
+            "http://pinned.test/".into(),
+            vec!["pinned.test".into()],
+            false,
+            true,
+            pins.clone(),
+        )
+        .await;
+        assert_eq!(asked(&other_asked), 0, "{events:?}");
+
+        let (a, _) = serve(|_, _| {
+            (
+                302,
+                "Location: http://pinned.test/\r\n".to_string(),
+                String::new(),
+            )
+        });
+        let events = fenced_pinned(
+            format!("http://127.0.0.1:{a}/"),
+            vec![format!("127.0.0.1:{a}"), "pinned.test".into()],
+            false,
+            true,
+            pins,
+        )
+        .await;
+        assert_eq!(asked(&other_asked), 0, "{events:?}");
+    }
+
+    /// The connect check of a list dials a target as its request will: at the name's pin
+    /// for the target's port, not at the first pin the name has. Here the first is for
+    /// another port, at an address where nothing listens on this one.
+    #[tokio::test]
+    async fn a_lists_connect_check_dials_the_pin_for_the_targets_port() {
+        let (b, b_asked) = serve(|_, _| (200, String::new(), "<title>Here</title>".into()));
+        let params: FpParams = serde_json::from_value(json!({
+            "targets": [format!("http://pinned.test:{b}/")],
+            "evasive": false,
+            "favicon": false,
+            "timeout_ms": 3000,
+            "connect_timeout_ms": 1000,
+            "depth_tier": 1,
+            "resolve": [["pinned.test", "127.0.0.2:9"], ["pinned.test", format!("127.0.0.1:{b}")]],
+        }))
+        .unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        run(
+            params,
+            tx,
+            std::sync::Arc::new(Seen::default()),
+            crate::knowledge::compiled_for_tests(),
+        )
+        .await;
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev);
+        }
+        assert_eq!(service(&events)["title"], "Here", "{events:?}");
+        // The connect check and the landing request.
+        assert_eq!(asked(&b_asked), 2, "{events:?}");
     }
 
     /// A chain is followed for five hops at most.
