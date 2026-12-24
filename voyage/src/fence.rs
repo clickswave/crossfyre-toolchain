@@ -1,4 +1,5 @@
-//! The URL a request for a name goes to, checked where it goes.
+//! Which names are left alone, and the URL a request for a name goes to, checked where
+//! it goes.
 //!
 //! A name is checked against a scope as a string, and the request goes wherever the URL
 //! built from it parses to. The two can differ: `evil.test\.x.example.com` reads to the
@@ -28,6 +29,13 @@ pub fn url_to(
         return None;
     }
     Some(url)
+}
+
+/// Whether `scope` excludes `name` itself, on every port. Such a name is not looked up.
+/// One the scope says nothing of is not excluded.
+pub fn excluded(name: &str, scope: Option<&cfx_scope::Scope>) -> bool {
+    let name = name.trim().trim_end_matches('.');
+    scope.is_some_and(|s| s.excluding(name, None).is_some())
 }
 
 #[cfg(test)]

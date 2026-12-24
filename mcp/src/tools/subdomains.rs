@@ -12,7 +12,7 @@
 //! AAAA and CNAME records of each name found, which goes to the resolvers and not the
 //! target, and sends them with the name. It shows an address only
 //! where the file would let a send reach it, by the same rule the guard keeps, and
-//! counts the rest.
+//! counts the rest. A name the file excludes is not looked up, with words or without.
 
 use super::engine_scan::{Counting, EngineRun, Plan, Run, start_scan};
 use super::{in_range, parse_args};

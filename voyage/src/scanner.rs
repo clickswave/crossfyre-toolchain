@@ -38,10 +38,13 @@ pub struct EnumConfig {
     /// who registers a domain with records pointing inward can otherwise aim
     /// those probes at our own network.
     pub block_internal: bool,
-    /// The names and ports an HTTP or HTTPS probe may go to. A name outside it is still
-    /// looked up, as that goes to the resolvers, and is not probed. None probes every
-    /// name, as an enum always has.
+    /// The names and ports an HTTP or HTTPS probe may go to. A name it does not list is
+    /// still looked up, as that goes to the resolvers, and is not probed; one it excludes
+    /// is neither. None probes every name, as an enum always has.
     pub scope: Option<cfx_scope::Scope>,
+    /// How many words were left out of the names to try, as the scope excludes the names
+    /// they make, for the scan's log.
+    pub words_excluded: usize,
     /// Follow a probe's redirects. A caller that checks each destination itself sets it
     /// false, as a hop followed here is one that caller never sees.
     pub follow_redirects: bool,
@@ -135,6 +138,16 @@ impl<S: Store> Scanner<S> {
         // The passive results first, which prepare_enum stored, each with its records
         // when they are asked for.
         let passive_results = self.store.passive_results(&self.config.scan_id).await?;
+        if self.config.words_excluded > 0 {
+            emit_log(
+                &Some(Arc::clone(&arc_tx)),
+                "info",
+                &format!(
+                    "words not tried, as the scope excludes their names: {}",
+                    self.config.words_excluded
+                ),
+            );
+        }
         if self.config.resolve_names {
             let by = Instant::now() + PASSIVE_TIMEOUT;
             resolve_passive(&self.config, passive_results, &arc_tx, by).await;
@@ -305,14 +318,30 @@ async fn records_of(
 
 /// Send each of `found` with its records, asked of the enum's resolvers a few names at a
 /// time until `by`. A name is sent as soon as its records are in, so the order is not
-/// kept. A name not reached by `by`, and every name when no resolver can be built, is
-/// sent without records, with a line saying why.
+/// kept. A name the scope excludes, one not reached by `by`, and every name when no
+/// resolver can be built, is sent without records, with a line saying why.
 async fn resolve_passive(
     config: &Arc<EnumConfig>,
     found: Vec<crate::store::PassiveResult>,
     tx: &Arc<mpsc::UnboundedSender<StreamEvent>>,
     by: Instant,
 ) {
+    let (left_alone, found): (Vec<_>, Vec<_>) = found
+        .into_iter()
+        .partition(|r| crate::fence::excluded(&r.full_subdomain, config.scope.as_ref()));
+    if !left_alone.is_empty() {
+        emit_log(
+            &Some(Arc::clone(tx)),
+            "info",
+            &format!(
+                "names the scope excludes, listed without being looked up: {}",
+                left_alone.len()
+            ),
+        );
+        for r in left_alone {
+            let _ = tx.send(passive_event(r, None));
+        }
+    }
     // To a String before any await: the resolver's error is not Send.
     let built = crate::libs::dns::create_resolver(Some(config.dns_server.as_str()))
         .map_err(|e| e.to_string());
@@ -817,6 +846,7 @@ mod tests {
             identify: None,
             block_internal: true,
             scope: None,
+            words_excluded: 0,
             follow_redirects: false,
             egress: transport::Egress::Direct,
             rate_cap: None,
@@ -855,6 +885,45 @@ mod tests {
             .collect();
         out.sort_by_key(|(n, _)| *n);
         out
+    }
+
+    /// A name the scope excludes is listed and not looked up. One the scope does not
+    /// list is looked up, as that goes to the resolvers.
+    #[tokio::test]
+    async fn a_passive_name_the_scope_excludes_is_not_looked_up() {
+        let at = || Rec::A("93.184.216.34".parse().unwrap());
+        let lab = Lab::with_zone(&[
+            ("www.corp.test", at()),
+            ("admin.corp.test", at()),
+            ("a.dev.corp.test", at()),
+        ])
+        .await;
+        let mut config = config(lab.dns_server(), true);
+        config.scope = Some(
+            cfx_scope::parse(&[
+                "app.corp.test".to_string(),
+                "!admin.corp.test".to_string(),
+                "!*.dev.corp.test".to_string(),
+            ])
+            .0,
+        );
+        let names = vec!["www.corp.test", "Admin.corp.test.", "a.dev.corp.test"];
+        let got = events(config, names).await;
+        assert_eq!(
+            answers(&got),
+            [
+                ("Admin.corp.test.", None),
+                ("a.dev.corp.test", None),
+                ("www.corp.test", Some(Answer::Resolves)),
+            ]
+        );
+        assert!(
+            said(
+                &got,
+                "names the scope excludes, listed without being looked up: 2"
+            ),
+            "{got:?}"
+        );
     }
 
     /// Names whose lookups are never answered hold an enum up only until its time for

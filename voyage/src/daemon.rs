@@ -116,7 +116,8 @@ struct EnumParams {
     #[serde(default)]
     block_internal: bool,
     /// Scope entries, in cfx_scope's syntax, that an HTTP or HTTPS probe of a name found
-    /// has to be admitted by. Empty probes every name.
+    /// has to be admitted by. Empty probes every name. A name they exclude is not looked
+    /// up either.
     #[serde(default)]
     scope: Vec<String>,
     /// Follow a probe's redirects. Absent = true, as an enum always has.
@@ -803,7 +804,7 @@ async fn prepare_enum(
     let scope = probe_scope(&params.scope)?;
     // Before anything is queued or sent, so a cap that cannot be kept stops the enum.
     let rate_cap = transport::limit::Cap::from_request(params.rate_cap.as_ref())?;
-    let words = match following {
+    let mut words = match following {
         Some(mut chunks) => {
             if !params.wordlist.is_empty() || params.disable_active {
                 return Err(
@@ -830,6 +831,17 @@ async fn prepare_enum(
             ),
             None => None,
         },
+    };
+    // Before the scan is keyed by its words, so that one stopped with other exclusions,
+    // whose queued names were let through by those, is not taken up again for this one.
+    let words_excluded = match &mut words {
+        Some(words) => {
+            let given = words.len();
+            words
+                .retain(|w| !crate::fence::excluded(&word_name(w, &params.domain), scope.as_ref()));
+            given - words.len()
+        }
+        None => 0,
     };
     let running = match taken {
         Some(running) => running,
@@ -911,6 +923,7 @@ async fn prepare_enum(
             exclude_active_techniques: params.exclude_active_techniques.clone(),
             block_internal: params.block_internal,
             scope,
+            words_excluded,
             follow_redirects: params.follow_redirects,
             http_probing_ports: params.http_probing_ports.clone(),
             https_probing_ports: params.https_probing_ports.clone(),
@@ -1488,9 +1501,7 @@ async fn handle_stream_takeover(
         // A name the scope excludes is neither looked up nor reported, whether it was
         // given or found under the domain.
         let listed = hosts.len();
-        if let Some(s) = &*scope {
-            hosts.retain(|h| s.excluding(h, None).is_none());
-        }
+        hosts.retain(|h| !crate::fence::excluded(h, scope.as_ref().as_ref()));
         let excluded = listed - hosts.len();
 
         hosts.sort();
@@ -1889,6 +1900,65 @@ mod kept_tests {
         scratch.done().await;
     }
 
+    /// A word whose name the scope excludes is neither queued nor tried, also when a
+    /// stopped scan of the same words, whose scope let the name through, still has it
+    /// queued.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs PostgreSQL's programs"]
+    async fn a_word_the_scope_excludes_is_not_tried() {
+        use crate::delegation::lab::{Lab, Rec};
+        let at = || Rec::A("93.184.216.34".parse().unwrap());
+        let lab = Lab::with_zone(&[("www.corp.test", at()), ("admin.corp.test", at())]).await;
+        let scratch = cfx_db::testing::Scratch::new(&crate::libs::voyage_db::ENGINE).await;
+        let db = Arc::new(VoyageDb::new(scratch.pool.clone()));
+        let dir = std::env::temp_dir().join(format!(
+            "{}voyage-excluded-{}",
+            dguard::HANDOFF_PREFIX,
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wl = dir.join("wl.txt");
+        std::fs::write(&wl, "www\nadmin\n").unwrap();
+        let params = |scope: &[&str]| -> EnumParams {
+            serde_json::from_value(serde_json::json!({
+                "domain": "corp.test",
+                "wordlist": wl,
+                "disable_passive": true,
+                "exclude_active_techniques": ["http_probing", "https_probing"],
+                "dns_server": lab.dns_server(),
+                "scope": scope,
+            }))
+            .unwrap()
+        };
+        // Queued with nothing excluded, and stopped before a name was tried.
+        let (_, total, running) = prepare_enum(&params(&["*.corp.test"]), &db, None, None)
+            .await
+            .unwrap();
+        assert_eq!(total, 2);
+        db.end_scan(running, false).await.unwrap();
+
+        let fenced = params(&["*.corp.test", "!admin.corp.test"]);
+        let (scanner, total, running) = prepare_enum(&fenced, &db, None, None).await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(total, 1, "an excluded name was queued");
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        scanner.run_headless_stream(tx).await.unwrap();
+        db.end_scan(running, false).await.unwrap();
+        let events: Vec<StreamEvent> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        let tried: Vec<&str> = events
+            .iter()
+            .filter(|e| e.kind == "result")
+            .filter_map(|e| e.subdomain.as_deref())
+            .collect();
+        assert_eq!(tried, ["www.corp.test"]);
+        let line = "words not tried, as the scope excludes their names: 1";
+        assert!(
+            events.iter().any(|e| e.message.as_deref() == Some(line)),
+            "{events:?}"
+        );
+        scratch.done().await;
+    }
+
     /// A takeover check whose client goes away part way, as crossfyre mcp's does when its
     /// scan is cancelled, is kept as stopped, and not left running until the daemon next
     /// starts.
@@ -2097,6 +2167,7 @@ mod wordlist_tests {
             identify: None,
             block_internal: false,
             scope,
+            words_excluded: 0,
             follow_redirects: false,
             egress: transport::Egress::Direct,
             rate_cap: None,
@@ -2356,6 +2427,7 @@ mod egress_tests {
             identify: None,
             block_internal: false,
             scope: None,
+            words_excluded: 0,
             follow_redirects: true,
             egress: proxied(&proxy),
             rate_cap: None,
@@ -2650,7 +2722,7 @@ mod egress_tests {
         let op = serde_json::json!({
             "operation": "takeover",
             "response": "stream",
-            "hosts": ["a.sea.corp.test", "b.sea.corp.test"],
+            "hosts": ["a.sea.corp.test", "b.sea.corp.test", "B.sea.corp.test."],
             "dns_server": lab.dns_server(),
             "timeout_ms": 3000,
             "scope": ["*.corp.test", "!b.sea.corp.test"],
@@ -2670,7 +2742,7 @@ mod egress_tests {
         assert!(
             events
                 .iter()
-                .any(|e| e["message"] == "names the scope excludes, not checked: 1"),
+                .any(|e| e["message"] == "names the scope excludes, not checked: 2"),
             "{events:?}"
         );
     }

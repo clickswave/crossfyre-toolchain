@@ -174,6 +174,7 @@ mod tests {
             block_internal: false,
             scope: scope
                 .map(|s| cfx_scope::parse(&s.iter().map(|e| e.to_string()).collect::<Vec<_>>()).0),
+            words_excluded: 0,
             follow_redirects,
             egress: transport::Egress::Direct,
             rate_cap: None,
