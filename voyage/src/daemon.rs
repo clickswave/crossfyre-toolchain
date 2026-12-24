@@ -1578,13 +1578,17 @@ async fn handle_stream_takeover(
                 let probe = Arc::clone(&probe);
                 let client = client.clone();
                 let scope = Arc::clone(&scope);
+                let block_internal = params.block_internal;
                 set.spawn(async move {
                     crate::takeover::check(&resolver, &probe, &host, |h| async move {
                         // The client's resolver is never asked about an address
                         // written into a URL, and its redirect policy sees only the
                         // hops after the first. A name to check that is itself a cloud
-                        // metadata address is refused here, before the first request.
-                        if transport::guard::is_metadata_literal(&h) {
+                        // metadata address, or with `block_internal` a private or
+                        // reserved one, is refused here, before the first request.
+                        if transport::guard::is_metadata_literal(&h)
+                            || block_internal && transport::guard::is_internal_literal(&h)
+                        {
                             return None;
                         }
                         // https first, then http: a host whose TLS is broken is
@@ -2543,7 +2547,7 @@ mod egress_tests {
     /// and where the proxy was asked to go. The resolver gives the address a CNAME to a
     /// service with an unclaimed page, which is what makes a check fetch at all, and the
     /// proxy joins every destination to a server on loopback that serves that page.
-    async fn checked_as_a_name(address: &str) -> (Vec<Value>, String) {
+    async fn checked_as_a_name(address: &str, block_internal: bool) -> (Vec<Value>, String) {
         use crate::delegation::lab::Lab;
         let lab = Lab::with_cname(address, "gone.herokuapp.com").await;
         let (port, _) = heads("No such app").await;
@@ -2554,6 +2558,7 @@ mod egress_tests {
             "hosts": [address],
             "dns_server": lab.dns_server(),
             "timeout_ms": 3000,
+            "block_internal": block_internal,
         });
         let events = exchange(daemon().await, &wrapped(op, &proxy)).await;
         (events, format!("{:?}", proxy.seen()))
@@ -2565,12 +2570,12 @@ mod egress_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_takeover_never_fetches_a_metadata_address_given_as_a_name() {
         for address in ["169.254.169.254", "100.100.100.200"] {
-            let (events, seen) = checked_as_a_name(address).await;
+            let (events, seen) = checked_as_a_name(address, false).await;
             assert_eq!(seen, "[]", "{address}: {events:?}");
             assert!(events.iter().any(|e| e["type"] == "done"), "{events:?}");
             assert!(!events.iter().any(|e| e["type"] == "finding"), "{events:?}");
         }
-        let (events, seen) = checked_as_a_name("10.0.0.5").await;
+        let (events, seen) = checked_as_a_name("10.0.0.5", false).await;
         let found: Vec<&Value> = events.iter().filter(|e| e["type"] == "finding").collect();
         assert_eq!(found.len(), 1, "{events:?}");
         assert_eq!(
@@ -2578,6 +2583,23 @@ mod egress_tests {
             "{events:?}"
         );
         assert!(seen.contains("10.0.0.5"), "{seen}");
+    }
+
+    /// With `block_internal`, a name to check that is itself a private, loopback or
+    /// link-local address is not fetched either. A public address given the same way
+    /// is, which the proxy joins to loopback like every other destination here.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_takeover_refusing_internal_addresses_fetches_none_given_as_a_name() {
+        for address in ["10.0.0.5", "127.0.0.1", "192.168.1.1", "169.254.1.1"] {
+            let (events, seen) = checked_as_a_name(address, true).await;
+            assert_eq!(seen, "[]", "{address}: {events:?}");
+            assert!(events.iter().any(|e| e["type"] == "done"), "{events:?}");
+            assert!(!events.iter().any(|e| e["type"] == "finding"), "{events:?}");
+        }
+        let (events, seen) = checked_as_a_name("93.184.216.34", true).await;
+        let found: Vec<&Value> = events.iter().filter(|e| e["type"] == "finding").collect();
+        assert_eq!(found.len(), 1, "{events:?}");
+        assert!(seen.contains("93.184.216.34"), "{seen}");
     }
 
     /// A scope entry that does not parse, or a cap that cannot be kept, is answered
