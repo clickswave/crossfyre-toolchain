@@ -635,10 +635,11 @@ fn is_mask(s: &str) -> bool {
     SHOWN_AS.iter().any(|(m, _)| *m == s)
 }
 
-/// Any of the masks in [`SHOWN_AS`], and text a target wrote to look like one.
+/// Any of the masks in [`SHOWN_AS`], and text a target wrote to look like one. A mask in
+/// a query value that is shown encoded has `%20` for its space.
 static SHOWN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?P<bearer>Bearer )?\[redacted(?::(?P<kind>[a-z-]{1,40})|(?P<pem> private key))?\]",
+        r"(?P<bearer>Bearer(?: |%20))?\[redacted(?::(?P<kind>[a-z-]{1,40})|(?P<pem>(?: |%20)private(?: |%20)key))?\]",
     )
     .expect("redaction pattern")
 });
@@ -1184,6 +1185,18 @@ mod unit {
             assert_eq!(line["url"], "http://h.test/?token=[redacted]");
             let n = note(&serde_json::json!({"target_data": "[redacted]"}), true);
             assert!(n.is_none(), "{n:?}");
+        });
+    }
+
+    /// A bearer token in a query value shown encoded is counted as one.
+    #[test]
+    fn a_bearer_token_in_an_encoded_query_value_is_counted() {
+        in_call(|| {
+            let shown = redact_url("http://h.test/p?h=Bearer%20abc.def");
+            assert_eq!(shown, "http://h.test/p?h=Bearer%20[redacted]");
+            let n = note(&serde_json::json!({"url": shown}), true).expect("a note");
+            assert_eq!(n["kinds"][0]["shown_as"], "Bearer [redacted]", "{n}");
+            assert_eq!(n["count"], 1, "{n}");
         });
     }
 
