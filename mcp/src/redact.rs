@@ -796,6 +796,16 @@ pub(crate) fn note(result: &serde_json::Value, redact_on: bool) -> Option<serde_
     Some(n)
 }
 
+/// Put [`note`]'s account of `result` in its field `redacted`. A tool that wrote masked
+/// values to a file has said so there already, and keeps what it said.
+pub(crate) fn add_note(result: &mut serde_json::Value, redact_on: bool) {
+    if result.get("redacted").is_none()
+        && let (Some(n), Some(o)) = (note(result, redact_on), result.as_object_mut())
+    {
+        o.insert("redacted".into(), n);
+    }
+}
+
 /// Arguments as they are written to the audit log: URLs, headers and body fields
 /// masked, a request body reduced to its size and hash, and the whole thing capped.
 pub(crate) fn audit_args(tool: &str, args: &serde_json::Value) -> serde_json::Value {

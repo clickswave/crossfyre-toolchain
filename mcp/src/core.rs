@@ -741,15 +741,7 @@ impl Mcp {
 
         match outcome {
             crate::tools::Dispatched::Done(mut d) => {
-                // A tool that wrote masked values to a file has said so already.
-                if d.value.get("redacted").is_none()
-                    && let (Some(n), Some(o)) = (
-                        redact::note(&d.value, self.settings.redact),
-                        d.value.as_object_mut(),
-                    )
-                {
-                    o.insert("redacted".into(), n);
-                }
+                redact::add_note(&mut d.value, self.settings.redact);
                 let text = untrusted::mirror(&d.summary, &d.value);
                 CallOutput::Result(ToolResult {
                     structured: Some(d.value),

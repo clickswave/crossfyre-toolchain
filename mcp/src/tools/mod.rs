@@ -208,9 +208,13 @@ pub(crate) fn in_range(name: &str, v: u64, lo: u64, hi: u64) -> Result<u64, Refu
 pub(crate) struct NoArgs {}
 
 /// The size a result reaches a model at. A client hands the model either the text
-/// block or the structured value, so the larger of the two is what has to fit.
+/// block or the structured value, so the larger of the two is what has to fit. The note
+/// on what was masked is added after a result is made to fit, so its size is counted
+/// here, in the longer of its two forms, which is the one said with masking on.
 pub(crate) fn result_size(summary: &str, value: &Value) -> usize {
-    untrusted::mirror(summary, value)
+    let mut value = value.clone();
+    crate::redact::add_note(&mut value, true);
+    untrusted::mirror(summary, &value)
         .chars()
         .count()
         .max(value.to_string().chars().count())

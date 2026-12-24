@@ -2,6 +2,7 @@
 //! back what the target wrote only as untrusted data.
 
 use super::support::*;
+use crate::untrusted::RESULT_CAP;
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
@@ -195,6 +196,38 @@ async fn labels_a_target_wrote_are_not_counted_as_hidden() {
     for kind in ["github-token", "stripe-secret-key", "GitHub", "Stripe"] {
         assert!(!note.contains(kind), "{kind}: {note}");
     }
+}
+
+/// The note on what was masked is part of the result, so a body that fits the result cap
+/// only without it is shortened, and one that fits with it is not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_result_fits_its_cap_with_the_note_in_it() {
+    let peer = FakePeer::new(Elicit::None);
+    let (mut whole, mut cut) = (0, 0);
+    // A quote is two characters as JSON, so these bodies go from under the cap to over it
+    // in steps shorter than the note.
+    for quotes in (28_800..=29_900).step_by(100) {
+        let body = format!("token=abc123&{}", "\"".repeat(quotes));
+        let target = listener(Reply::ok(&body)).await;
+        let t = scope(&[format!("127.0.0.1:{}", target.port)], "").build();
+        let r = t
+            .call(
+                &peer,
+                "send_http_request",
+                json!({"method": "GET", "url": format!("http://127.0.0.1:{}/", target.port),
+                       "max_body_bytes": 32768}),
+            )
+            .await;
+        let v = ok(&r);
+        assert_eq!(v["redacted"]["count"], 1, "{}", v["redacted"]);
+        let size = r.text.chars().count().max(v.to_string().chars().count());
+        assert!(size <= RESULT_CAP, "{quotes} quotes: {size}");
+        match v["target_data"]["truncated"].as_bool() {
+            Some(true) => cut += 1,
+            _ => whole += 1,
+        }
+    }
+    assert!(whole > 0 && cut > 0, "{whole} whole, {cut} cut");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
