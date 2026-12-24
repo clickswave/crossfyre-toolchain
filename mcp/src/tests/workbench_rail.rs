@@ -3142,6 +3142,45 @@ mod replay {
         assert!(r.text.contains("no record of it"), "{}", r.text);
     }
 
+    /// A refusal's sentence is masked as the audit line's is when the Workbench's words
+    /// quote a secret, and the note counts it; with --no-redact it is shown.
+    #[tokio::test]
+    async fn a_refusal_masks_and_counts_a_secret_the_workbench_quoted() {
+        let failing = || {
+            get_app().answer(Method::Replay, |_, _| {
+                Err(ErrorBody::new(
+                    ErrorCode::SendFailed,
+                    "No response from https://app.example.test/login?token=wb-S3cret within \
+                     30 seconds.",
+                ))
+            })
+        };
+        let replay = json!({"exchange": handle(UID_A, 1)});
+
+        let b = bench_with(base(""), failing()).await;
+        let r =
+            b.t.call(
+                &FakePeer::new(Elicit::None),
+                "workbench_replay",
+                replay.clone(),
+            )
+            .await;
+        assert_eq!(reason(&r), "request_failed", "{}", r.text);
+        assert!(!r.text.contains("wb-S3cret"), "{}", r.text);
+        assert!(r.text.contains("token=[redacted]"), "{}", r.text);
+        let d: serde_json::Value = serde_json::from_str(r.text.lines().last().unwrap()).unwrap();
+        assert_eq!(d["redacted"]["count"], 1, "{d}");
+        assert_eq!(d["redacted"]["at"], json!(["message"]), "{d}");
+
+        let b = bench_with(base("").no_redact(), failing()).await;
+        let r =
+            b.t.call(&FakePeer::new(Elicit::None), "workbench_replay", replay)
+                .await;
+        assert!(r.text.contains("token=wb-S3cret"), "{}", r.text);
+        let d: serde_json::Value = serde_json::from_str(r.text.lines().last().unwrap()).unwrap();
+        assert!(d.get("redacted").is_none(), "{d}");
+    }
+
     #[tokio::test]
     async fn the_audit_line_masks_what_the_edits_carry() {
         let b = bench_with(base(""), get_app()).await;

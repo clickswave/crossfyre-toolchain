@@ -25,6 +25,7 @@ mod limits_rail;
 mod oast_rail;
 mod rate_cap_rail;
 mod redirect_rail;
+mod refusal_text;
 mod scope_rail;
 pub(crate) mod support;
 mod takeover_rail;
