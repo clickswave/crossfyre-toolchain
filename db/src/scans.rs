@@ -662,7 +662,7 @@ pub async fn answer_scans(
     pool: &PgPool,
     why_not: impl Fn(&Listed) -> Option<String>,
 ) -> serde_json::Value {
-    match listed(pool, LISTED, true).await {
+    match list(pool, LISTED).await {
         Ok(scans) => serde_json::json!({
             "status": "completed",
             "scans": scans.iter().map(|s| s.to_json(why_not(s))).collect::<Vec<_>>(),
@@ -674,14 +674,9 @@ pub async fn answer_scans(
     }
 }
 
-/// The latest `limit` scans, the latest first.
-pub async fn list(pool: &PgPool, limit: i64) -> Result<Vec<Listed>, sqlx::Error> {
-    listed(pool, limit, false).await
-}
-
-/// The latest `limit` scans, and with `recent` every one started in the last hour or still
-/// running or queued, the latest first.
-async fn listed(pool: &PgPool, limit: i64, recent: bool) -> Result<Vec<Listed>, sqlx::Error> {
+/// The latest `limit` scans, and every one started in the last hour or still running or
+/// queued, the latest first.
+pub(crate) async fn list(pool: &PgPool, limit: i64) -> Result<Vec<Listed>, sqlx::Error> {
     type Row = (
         String,
         String,
@@ -703,12 +698,11 @@ async fn listed(pool: &PgPool, limit: i64, recent: bool) -> Result<Vec<Listed>, 
               WHERE f.scan_id = s.id AND data->>'severity' IS NOT NULL GROUP BY 1) bs) \
          FROM scans s \
          WHERE s.id IN (SELECT id FROM scans ORDER BY created_at DESC, id LIMIT $1) \
-            OR ($2 AND (s.created_at > now() - interval '1 hour' \
-                        OR s.status IN ('running', 'queued'))) \
+            OR s.created_at > now() - interval '1 hour' \
+            OR s.status IN ('running', 'queued') \
          ORDER BY created_at DESC, id",
     )
     .bind(limit)
-    .bind(recent)
     .fetch_all(pool)
     .await?;
     Ok(rows
@@ -1453,6 +1447,14 @@ mod tests {
             .unwrap();
             finish(scan, Status::Stopped).await.unwrap();
         }
+        // The first is over an hour old and past the latest two.
+        sqlx::query(
+            "UPDATE scans SET created_at = now() - interval '2 hours' \
+             WHERE target = 'first.example'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
         let listed = list(&pool, 2).await.unwrap();
         assert_eq!(
             listed.iter().map(|s| s.target.as_str()).collect::<Vec<_>>(),
@@ -1500,7 +1502,6 @@ mod tests {
             .collect();
         assert_eq!(ids.len(), 202, "{ids:?}");
         assert_eq!(ids[200..], ["this-hour", "running"]);
-        assert_eq!(list(&pool, 200).await.unwrap().len(), 200);
         db.done().await;
     }
 
