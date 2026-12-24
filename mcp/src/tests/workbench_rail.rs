@@ -3181,6 +3181,36 @@ mod replay {
         assert!(d.get("redacted").is_none(), "{d}");
     }
 
+    /// The audit line masks the sentence too, and what it hides there is not counted for
+    /// the client: a mask the Workbench's words held already is not said to be hidden.
+    #[tokio::test]
+    async fn a_mask_in_the_workbenchs_words_is_not_counted_in_a_refusal() {
+        let failing = || {
+            get_app().answer(Method::Replay, |_, _| {
+                Err(ErrorBody::new(
+                    ErrorCode::SendFailed,
+                    "No response from https://app.example.test/login?token=wb-S3cret after \
+                     sending [redacted] as its body.",
+                ))
+            })
+        };
+        let replay = json!({"exchange": handle(UID_A, 1)});
+        for (settings, count) in [(base(""), json!(1)), (base("").no_redact(), json!(null))] {
+            let b = bench_with(settings, failing()).await;
+            let r =
+                b.t.call(
+                    &FakePeer::new(Elicit::None),
+                    "workbench_replay",
+                    replay.clone(),
+                )
+                .await;
+            assert_eq!(reason(&r), "request_failed", "{}", r.text);
+            let d: serde_json::Value =
+                serde_json::from_str(r.text.lines().last().unwrap()).unwrap();
+            assert_eq!(d["redacted"]["count"], count, "{d}");
+        }
+    }
+
     #[tokio::test]
     async fn the_audit_line_masks_what_the_edits_carry() {
         let b = bench_with(base(""), get_app()).await;

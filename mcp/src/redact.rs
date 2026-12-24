@@ -839,10 +839,19 @@ pub(crate) fn add_note(result: &mut serde_json::Value, redact_on: bool) {
 /// Arguments as they are written to the audit log: URLs, headers and body fields
 /// masked, a request body reduced to its size and hash, and the whole thing capped.
 pub(crate) fn audit_args(tool: &str, args: &serde_json::Value) -> serde_json::Value {
-    // Masks made for the log are not in a result, so they are not counted for a note.
-    MADE.sync_scope(std::cell::RefCell::new([0; SHOWN_AS.len()]), || {
-        audit_masked(tool, args)
-    })
+    uncounted(|| audit_masked(tool, args))
+}
+
+/// A refusal's sentence as it is written to the audit log: masked, whatever the client
+/// is shown.
+pub(crate) fn audit_text(s: &str) -> String {
+    uncounted(|| redact_text(s))
+}
+
+/// `f`, with the masks made while it runs left out of the count for [`note`]: masks made
+/// for the log are not in a result.
+fn uncounted<T>(f: impl FnOnce() -> T) -> T {
+    MADE.sync_scope(std::cell::RefCell::new([0; SHOWN_AS.len()]), f)
 }
 
 fn audit_masked(tool: &str, args: &serde_json::Value) -> serde_json::Value {

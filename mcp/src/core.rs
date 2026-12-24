@@ -696,7 +696,7 @@ impl Mcp {
             crate::tools::Dispatched::Refused(r) => (
                 r.reason.decision(),
                 Some(r.reason.as_str()),
-                Some(redact::redact_text(&r.message)),
+                Some(redact::audit_text(&r.message)),
                 r.refused.clone(),
             ),
             crate::tools::Dispatched::Unknown => (
