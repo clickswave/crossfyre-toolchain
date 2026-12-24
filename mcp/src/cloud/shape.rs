@@ -215,7 +215,7 @@ pub(crate) fn mask(v: &mut Value) {
         Value::Object(o) => {
             for (k, x) in o.iter_mut() {
                 match x.as_str() {
-                    Some(s) if redact::sensitive_name(k) => *x = json!(redact::hidden(s)),
+                    Some(s) if redact::sensitive_name(k) => *x = json!(redact::hidden_under(k, s)),
                     _ => mask(x),
                 }
             }

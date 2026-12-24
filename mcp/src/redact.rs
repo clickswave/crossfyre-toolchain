@@ -52,6 +52,38 @@ pub(crate) fn hidden(value: &str) -> String {
     hidden_as(value, true, "")
 }
 
+/// The schemes kept when an `Authorization` value is masked. Any other first word may be
+/// the credential itself, so it is masked with the rest.
+const AUTH_SCHEMES: [&str; 11] = [
+    "Basic",
+    "Bearer",
+    "Digest",
+    "DPoP",
+    "Negotiate",
+    "NTLM",
+    "OAuth",
+    "Token",
+    "ApiKey",
+    "Hawk",
+    "AWS4-HMAC-SHA256",
+];
+
+/// As [`hidden`], for a value found under `name`: an `Authorization` value keeps its
+/// scheme, `Basic [redacted]`, which says how a request signs in and nothing of what with.
+pub(crate) fn hidden_under(name: &str, value: &str) -> String {
+    let name = name.trim();
+    if ["authorization", "proxy-authorization"]
+        .iter()
+        .any(|n| name.eq_ignore_ascii_case(n))
+        && let Some((first, rest)) = value.trim().split_once([' ', '\t'])
+        && let Some(scheme) = AUTH_SCHEMES.iter().find(|s| s.eq_ignore_ascii_case(first))
+    {
+        let lead = format!("{scheme} ");
+        return format!("{lead}{}", hidden_as(rest, *scheme != "Bearer", &lead));
+    }
+    hidden(value)
+}
+
 /// As [`hidden`], and with `shape` false never `[redacted:random]`: a bearer token is a
 /// credential whatever it looks like. A value that is one of the masks in [`SHOWN_AS`]
 /// already, or one after `Bearer`, written by an earlier pattern or by the target, hides
@@ -140,7 +172,7 @@ struct Pattern {
     /// `Captures::expand` templates for what is written before and after the mask.
     pre: &'static str,
     post: &'static str,
-    /// The mask, or None for [`hidden`] of the `val` group.
+    /// The mask, or None for [`hidden_under`] of the `name` and `val` groups.
     mask: Option<String>,
     /// With `mask` None, whether a value that looks generated is said to. False for a
     /// bearer token alone, whose `pre` is counted as part of its mask.
@@ -167,7 +199,7 @@ static PATTERNS: LazyLock<Vec<Pattern>> = LazyLock::new(|| {
         // header `sensitive_name` would mask is masked here too: `X-Auth-Token:` and
         // `Api-Key:` as well as `Authorization:`.
         p(
-            &format!(r"(?im)^(?P<head>[ \t]*{header}[ \t]*:)(?P<val>[^\r\n]*)"),
+            &format!(r"(?im)^(?P<head>[ \t]*(?P<name>{header})[ \t]*:)(?P<val>[^\r\n]*)"),
             "${head} ",
             None,
             "",
@@ -258,7 +290,7 @@ pub(crate) fn redact_text(s: &str) -> String {
                         made(m);
                         to.push_str(m)
                     }
-                    None if p.shape => to.push_str(&hidden(val)),
+                    None if p.shape => to.push_str(&hidden_under(name, val)),
                     None => to.push_str(&hidden_as(val, false, p.pre)),
                 }
                 c.expand(p.post, &mut to);
@@ -599,7 +631,7 @@ pub(crate) fn redact_header(name: &str, value: &str) -> String {
     } else if n.eq_ignore_ascii_case("set-cookie") {
         mask_cookies(value, true)
     } else if sensitive_name(name) {
-        hidden(value)
+        hidden_under(name, value)
     } else if name.eq_ignore_ascii_case("location") || name.eq_ignore_ascii_case("content-location")
     {
         redact_url(value)
@@ -1017,7 +1049,7 @@ mod unit {
         ));
         assert_eq!(
             r,
-            "X-Api-Key: [redacted:google-api-key]\r\nAuthorization: [redacted]\r\n\r\n\
+            "X-Api-Key: [redacted:google-api-key]\r\nAuthorization: Bearer [redacted:jwt]\r\n\r\n\
              api_key=[redacted:aws-access-key]&q=1"
         );
         assert_eq!(
@@ -1156,7 +1188,7 @@ mod unit {
     #[test]
     fn a_mask_a_target_wrote_under_a_secret_name_is_not_counted() {
         let shown = |f: fn() -> String| in_call(|| note(&serde_json::json!({"t": f()}), true));
-        let cases: [fn() -> String; 8] = [
+        let cases: [fn() -> String; 9] = [
             || redact_text(r#"{"password":"[redacted]"}"#),
             || redact_text("X-Auth-Token: [redacted]\r\n"),
             || redact_text("api_key=[redacted]&q=1"),
@@ -1165,6 +1197,7 @@ mod unit {
             || redact_text(r#"{"private_key":"[redacted private key]"}"#),
             || redact_url("http://h.test/p;sid=[redacted]?token=[redacted]"),
             || redact_header("cookie", "sid=[redacted]; [redacted]"),
+            || redact_header("authorization", "Basic [redacted]"),
         ];
         for (i, f) in cases.into_iter().enumerate() {
             let n = shown(f);
@@ -1186,6 +1219,54 @@ mod unit {
             let n = note(&serde_json::json!({"target_data": "[redacted]"}), true);
             assert!(n.is_none(), "{n:?}");
         });
+    }
+
+    /// An `Authorization` value keeps a scheme known by name, and a first word that is not
+    /// one is hidden with the rest, since it can be the credential.
+    #[test]
+    fn an_authorization_value_keeps_its_scheme() {
+        for (sent, shown) in [
+            ("Basic dXNlcjpwYXNz", "Basic [redacted]"),
+            ("bearer abc.def", "Bearer [redacted]"),
+            ("Bearer eyJhbGciOi.eyJzdWIiOi.sig", "Bearer [redacted:jwt]"),
+            (
+                "Digest username=\"u\", response=\"r1\"",
+                "Digest [redacted]",
+            ),
+            ("Token k3J9xQ2mP7vR4tW8zL1n", "Token [redacted:random]"),
+            ("hunter2 again", "[redacted]"),
+            ("Basic", "[redacted]"),
+        ] {
+            assert_eq!(redact_header("Authorization", sent), shown, "{sent}");
+            assert_eq!(
+                redact_text(&format!("proxy-authorization: {sent}\r\nA: b")),
+                format!("proxy-authorization: {shown}\r\nA: b"),
+                "{sent}"
+            );
+        }
+        assert_eq!(
+            redact_text(r#"{"Authorization":"Basic dXNlcjpwYXNz"}"#),
+            r#"{"Authorization":"Basic [redacted]"}"#
+        );
+        // The scheme is kept under this name only.
+        assert_eq!(redact_header("x-api-key", "Basic abc"), "[redacted]");
+    }
+
+    /// A finding's fields and what the Cloud sends are masked by member name, and an
+    /// `Authorization` member keeps its scheme there too.
+    #[test]
+    fn an_authorization_member_of_a_finding_or_a_cloud_answer_keeps_its_scheme() {
+        let mut finding = serde_json::json!({"target_data": {"Authorization": "Basic YTpi"}});
+        crate::findings::redact_finding(&mut finding);
+        let mut cloud = serde_json::json!({"Authorization": "Basic YTpi"});
+        crate::cloud::shape::mask(&mut cloud);
+        assert_eq!(
+            [
+                &finding["target_data"]["Authorization"],
+                &cloud["Authorization"]
+            ],
+            ["Basic [redacted]"; 2]
+        );
     }
 
     /// A bearer token in a query value shown encoded is counted as one.
