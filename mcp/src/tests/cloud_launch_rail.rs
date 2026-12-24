@@ -759,7 +759,8 @@ fn answered_with(entries: &[&str], exclude: &[&str]) -> String {
 #[tokio::test]
 async fn the_files_answer_does_not_stand_for_a_launch_that_reaches_past_it() {
     let authz = json!({"url": "https://app.example.com/", "identities": ["admin"]});
-    let cases: [(&[&str], &[&str], &str, serde_json::Value); 9] = [
+    let active = json!({"domain": "example.org", "mode": "active"});
+    let cases: [(&[&str], &[&str], &str, serde_json::Value); 12] = [
         (
             &["app.example.com"],
             &["app.example.com:22"],
@@ -790,6 +791,19 @@ async fn the_files_answer_does_not_stand_for_a_launch_that_reaches_past_it() {
             "start_recon",
             json!({"domain": "admin.example.org", "mode": "active"}),
         ),
+        (
+            &["*.example.org"],
+            &["10.0.0.5"],
+            "start_recon",
+            active.clone(),
+        ),
+        (
+            &["*.example.org"],
+            &["10.0.0.0/24"],
+            "start_recon",
+            active.clone(),
+        ),
+        (&["*.example.org"], &["10.0.0.5:443"], "start_recon", active),
         (
             &["app.example.com"],
             &["app.example.com:8443"],

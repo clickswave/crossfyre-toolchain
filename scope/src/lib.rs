@@ -300,6 +300,21 @@ impl Scope {
             .map(|r| format!("!{r}"))
     }
 
+    /// The first exclusion written as an address or a range, on every port or on one, with
+    /// its `!`, or `None`. A name can resolve to that address, which no question asked
+    /// about the name alone shows, so whatever contacts names nobody has looked up has to
+    /// ask this as well.
+    pub fn excluding_an_address(&self) -> Option<String> {
+        self.excluded
+            .iter()
+            .find(|r| match r {
+                Rule::Host(n) | Rule::HostPort(n, _) => n.parse::<IpAddr>().is_ok(),
+                Rule::Net(..) => true,
+                Rule::Suffix(_) => false,
+            })
+            .map(|r| format!("!{r}"))
+    }
+
     /// Is this destination one the operator listed?
     ///
     /// `host` is the bare hostname or address with no port and no brackets;
@@ -781,6 +796,22 @@ mod tests {
         );
         assert_eq!(s.excluding_in_zone("www.example.org"), None);
         assert_eq!(s.excluding_in_zone("xadmin.example.org"), None);
+    }
+
+    #[test]
+    fn an_exclusion_written_as_an_address_is_named() {
+        for x in ["!10.0.0.5", "!10.0.0.5:22", "!10.0.0.0/24", "![::1]:8080"] {
+            let s = scope(&["*.example.org", "!admin.example.org", x]);
+            assert_eq!(s.excluding_an_address().as_deref(), Some(x));
+        }
+        let names = scope(&[
+            "*.example.org",
+            "10.0.0.5",
+            "!admin.example.org",
+            "!www.example.org:22",
+            "!*.corp.example.org",
+        ]);
+        assert_eq!(names.excluding_an_address(), None);
     }
 
     #[test]

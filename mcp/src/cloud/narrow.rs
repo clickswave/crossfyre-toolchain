@@ -162,8 +162,8 @@ pub(crate) fn judge(scope: &Scope, kind: TargetKind, raw: &str, active: bool) ->
 /// itself. A port scan reaches every port of its host, a crawl follows links to any port
 /// of its host, and an authz scan replays the requests recorded on any port of its host. A
 /// vulnerability scan keeps to its URL's port, but for a redirect from http to https on the
-/// default ports. Active recon contacts the names it finds under its domain. Content
-/// discovery follows no redirect and keeps to its URL's port.
+/// default ports. Active recon contacts the names it finds under its domain, at whatever
+/// address they have. Content discovery follows no redirect and keeps to its URL's port.
 pub(crate) fn reaches_past(
     scope: &Scope,
     t: LaunchType,
@@ -199,12 +199,22 @@ pub(crate) fn reaches_past(
                  redirect there from port 80"
             ))
         }
-        (LaunchType::Recon, TargetKind::Zone) if active => scope.excluding_in_zone(raw).map(|x| {
-            format!(
-                "{x} keeps a name under {host} out, and active recon contacts the names it \
+        (LaunchType::Recon, TargetKind::Zone) if active => scope
+            .excluding_in_zone(raw)
+            .map(|x| {
+                format!(
+                    "{x} keeps a name under {host} out, and active recon contacts the names it \
                      finds there"
-            )
-        }),
+                )
+            })
+            .or_else(|| {
+                scope.excluding_an_address().map(|x| {
+                    format!(
+                        "{x} keeps an address out, and active recon contacts the names it finds \
+                         under {host} at whatever address they have"
+                    )
+                })
+            }),
         _ => None,
     }
 }
