@@ -107,6 +107,14 @@ impl Found {
 fn run_pattern(re: &Regex, text: &str, bounds: &Bounds, f: &mut Found) -> Option<&'static str> {
     let started = Instant::now();
     let (mut at, mut matches) = (0, 0);
+    // Half a window on from `at`, for a window that ends before the text does.
+    let half_on = |at: usize| {
+        let mut on = at + bounds.window / 2;
+        while !text.is_char_boundary(on) {
+            on += 1;
+        }
+        on
+    };
     while at <= text.len() {
         if matches >= bounds.matches {
             return Some("matches");
@@ -124,14 +132,19 @@ fn run_pattern(re: &Regex, text: &str, bounds: &Bounds, f: &mut Found) -> Option
             }
             // Nothing in this window: on by half of it, so a match that began in its second
             // half and ran past it is looked for again whole.
-            at += bounds.window / 2;
-            while !text.is_char_boundary(at) {
-                at += 1;
-            }
+            at = half_on(at);
             continue;
         };
-        matches += 1;
         let whole = c.get(0).expect("a match");
+        // A match that reaches the window's end may run on past it, and would be given cut
+        // where the window happened to end. It is looked for again in a window that begins
+        // where it does, or half a window on when that comes first, so only one that fills
+        // a window from its beginning is given cut.
+        if whole.end() == end && end < text.len() && whole.start() > at {
+            at = whole.start().min(half_on(at));
+            continue;
+        }
+        matches += 1;
         f.add(c.get(1).unwrap_or(whole).as_str());
         at = whole.end();
         if whole.is_empty() {
@@ -421,6 +434,25 @@ var cfg={"apiKey":"k","sentry.dsn":1,'x-client':2},t="query string is long",u="s
         let re = Regex::new(r"z*").unwrap();
         let (_, stopped) = extract("ééé", &[], Some(&re), &small);
         assert_eq!(stopped, None);
+    }
+
+    /// A match that reaches a window's end may run on past it. It is looked for again from
+    /// where it begins and given whole, not cut where the window happened to end. Only one
+    /// longer than a window is cut.
+    #[test]
+    fn a_match_that_reaches_a_windows_end_is_given_whole() {
+        let small = Bounds {
+            window: 16,
+            ..PATTERN_BOUNDS
+        };
+        let re = Regex::new(r"key=(\w+)").unwrap();
+        let text = format!("{}key=abcdefgh {}", "x".repeat(10), "y".repeat(40));
+        let (got, stopped) = extract(&text, &[], Some(&re), &small);
+        assert_eq!(got[0].1.list, ["abcdefgh"]);
+        assert_eq!(stopped, None);
+        let text = format!("{}key={} ", "x".repeat(10), "a".repeat(40));
+        let (got, _) = extract(&text, &[], Some(&re), &small);
+        assert_eq!(got[0].1.list, ["a".repeat(12)]);
     }
 
     /// A pattern whose time grows with the square of the text is stopped, with the
