@@ -293,7 +293,7 @@ pub(crate) async fn list_findings(mcp: &Mcp, args: &Value) -> Result<Done, Refus
 
 /// The fields `export_findings` gives, one string a finding.
 const FIELDS: [&str; 6] = ["name", "url", "host", "vuln_class", "param", "template"];
-/// Findings asked of an engine at once, and the most one export reads.
+/// Findings one read of the scan's list gives, and the most one export reads.
 const EXPORT_PAGE: usize = 1000;
 const EXPORT_MAX: usize = 100_000;
 
