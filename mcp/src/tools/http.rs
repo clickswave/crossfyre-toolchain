@@ -97,14 +97,37 @@ struct Reading {
     overridden: Option<Asked>,
     /// Why a POST is not a GraphQL read, when it is a POST and is not one.
     not_graphql: Option<&'static str>,
+    /// What a GET, HEAD or OPTIONS carries in its query string that makes it a GraphQL
+    /// write.
+    graphql_in_query: Option<&'static str>,
+}
+
+impl Reading {
+    /// How a write question names the request.
+    fn described(&self, method: &str) -> String {
+        described(method, self.overridden.as_ref(), self.graphql_in_query)
+    }
+}
+
+/// What a request of `url` by a method `safe` counts as a read carries in its query
+/// string that a GraphQL server could run as a write (see `graphql::in_query`). Other
+/// methods are writes already, so they are not looked at here.
+pub(crate) fn graphql_in_query(method: &str, url: &str) -> Option<&'static str> {
+    if safe(method) {
+        graphql::in_query(url)
+    } else {
+        None
+    }
 }
 
 /// GET, HEAD and OPTIONS read, and so does a POST of GraphQL queries (see `graphql`),
-/// unless the request asks for a write method by override.
+/// unless the request asks for a write method by override, or a GET, HEAD or OPTIONS
+/// carries a GraphQL write in its query string.
 fn reading(method: &str, url: &str, headers: &[(String, String)], body: Option<&str>) -> Reading {
     let graphql = (method == "POST").then(|| graphql::reads(url, headers, body));
-    let read_method = safe(method) || graphql == Some(Ok(()));
-    let overridden = if read_method {
+    let graphql_in_query = graphql_in_query(method, url);
+    let read_method = (safe(method) && graphql_in_query.is_none()) || graphql == Some(Ok(()));
+    let overridden = if safe(method) || graphql == Some(Ok(())) {
         overriding_write(url, headers, body)
     } else {
         None
@@ -113,28 +136,43 @@ fn reading(method: &str, url: &str, headers: &[(String, String)], body: Option<&
         reads: read_method && overridden.is_none(),
         overridden,
         not_graphql: graphql.and_then(Result::err),
+        graphql_in_query,
     }
 }
 
-/// A POST refused as a write says what would have made it a GraphQL read.
-fn with_graphql_hint(mut r: Refusal, not_graphql: Option<&str>) -> Refusal {
-    if let (Reason::WritesNotAllowed, Some(why)) = (r.reason, not_graphql) {
+/// A request refused as a write says what about GraphQL made it one: for a POST, what
+/// would have made it a read, and for a GET or HEAD, what its query string carries.
+fn with_graphql_hint(mut r: Refusal, method: &str, reading: &Reading) -> Refusal {
+    if r.reason != Reason::WritesNotAllowed {
+        return r;
+    }
+    if let Some(why) = reading.not_graphql {
         r.message.push_str(&format!(
             " A POST is a read when it sends only GraphQL queries: to a path ending in \
              /graphql, /graphql.json or /gql with no query string, as application/json, with \
              a body of query, operationName and variables, or a list of them. This one is \
              not: {why}."
         ));
+    } else if let Some(what) = reading.graphql_in_query {
+        r.message.push_str(&format!(
+            " This {method} is a write: its query string carries {what}."
+        ));
     }
     r
 }
 
-/// How a write question names the request: `DELETE request`, or `GET request that
-/// asks for DELETE through the X-HTTP-Method-Override header`.
-pub(crate) fn described(method: &str, overridden: Option<&Asked>) -> String {
-    match overridden {
-        Some(a) => a.describe(method),
-        None => format!("{method} request"),
+/// How a write question names the request: `DELETE request`, `GET request that asks
+/// for DELETE through the X-HTTP-Method-Override header`, or `GET request whose query
+/// string carries a GraphQL mutation or subscription`.
+pub(crate) fn described(
+    method: &str,
+    overridden: Option<&Asked>,
+    graphql_in_query: Option<&str>,
+) -> String {
+    match (graphql_in_query, overridden) {
+        (Some(what), _) => format!("{method} request whose query string carries {what}"),
+        (None, Some(a)) => a.describe(method),
+        (None, None) => format!("{method} request"),
     }
 }
 
@@ -358,7 +396,7 @@ pub(crate) async fn run(
             scan_start: false,
         })
         .await
-        .map_err(|r| with_graphql_hint(r, first.not_graphql))?;
+        .map_err(|r| with_graphql_hint(r, &method, &first))?;
     // A Host header names a destination too. A virtual host the file does not list is
     // somebody else's site on a shared address.
     if let Some(h) = &host_header {
@@ -391,7 +429,7 @@ pub(crate) async fn run(
         message: format!(
             "send_http_request will send a {} to {}. Methods other than GET, HEAD and \
              OPTIONS can change or destroy data. Allow them to {} for the rest of this session?",
-            described(&method, first.overridden.as_ref()),
+            first.described(&method),
             untrusted::clean(&dest.origin(), 200),
             untrusted::clean(&dest.key(), 200)
         ),
@@ -504,7 +542,7 @@ pub(crate) async fn run(
             message: format!(
                 "A redirect asks to send the {} on to {}. Allow write methods to {} for the \
                  rest of this session?",
-                described(&method, hop.overridden.as_ref()),
+                hop.described(&method),
                 untrusted::clean(&next.origin(), 200),
                 untrusted::clean(&next.key(), 200)
             ),

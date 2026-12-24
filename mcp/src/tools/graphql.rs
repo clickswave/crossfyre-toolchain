@@ -15,7 +15,12 @@
 //!   of them, with no member given twice;
 //! - every `query` parses as GraphQL with no error, and holds only operations and
 //!   fragments, every operation a query.
+//!
+//! A GET or HEAD is read the other way round: it is a read unless its query string
+//! carries a GraphQL document a server could run as a write, since many servers run
+//! `?query=mutation{...}` sent on a GET. See `in_query`.
 
+use super::overrides;
 use apollo_parser::{Parser, cst};
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -106,15 +111,23 @@ fn is_json(content_type: &str) -> bool {
         })
 }
 
+fn parse(doc: &str) -> apollo_parser::SyntaxTree {
+    Parser::new(doc)
+        .recursion_limit(RECURSION_LIMIT)
+        .token_limit(TOKEN_LIMIT)
+        .parse()
+}
+
+fn past_limits(tree: &apollo_parser::SyntaxTree) -> bool {
+    let over = |l: apollo_parser::LimitTracker| l.high > l.limit;
+    over(tree.recursion_limit()) || over(tree.token_limit())
+}
+
 /// Ok when `doc` parses, holds at least one operation, and holds nothing but query
 /// operations and fragments. The `{ ... }` shorthand is a query.
 fn only_queries(doc: &str) -> Result<(), &'static str> {
-    let tree = Parser::new(doc)
-        .recursion_limit(RECURSION_LIMIT)
-        .token_limit(TOKEN_LIMIT)
-        .parse();
-    let over = |l: apollo_parser::LimitTracker| l.high > l.limit;
-    if tree.errors().len() > 0 || over(tree.recursion_limit()) || over(tree.token_limit()) {
+    let tree = parse(doc);
+    if tree.errors().len() > 0 || past_limits(&tree) {
         return Err("a query does not parse as GraphQL");
     }
     let mut operations = 0;
@@ -139,6 +152,110 @@ fn only_queries(doc: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Why a GET or HEAD of `url` is a write for what its query string asks a GraphQL server
+/// to run, to end a sentence that starts "its query string carries", or None when it
+/// carries nothing a server could run as a write.
+///
+/// - On any path, a value that holds a mutation or a subscription with a selection set,
+///   whether or not the rest of it parses, or a value too deep or long to parse whole.
+///   A value that is JSON is read for such a document in its strings, as a batch would
+///   carry one. A search for `shoes` or `subscription plans` holds neither.
+/// - On a GraphQL endpoint, a path whose last segment is `graphql` or `gql` with any
+///   extension or a query string with a `graphql` key as WordPress takes it, every
+///   `query` or `queries` value must also parse as queries only, and a persisted query
+///   (`extensions`, `documentId`, `queryId`, `doc_id` or `id`) is a write, since it
+///   names a stored document that cannot be read here.
+///
+/// Keys are read as PHP and Rails read them. Values are taken split on `&` alone and on
+/// `&` and `;`, since servers differ.
+pub(crate) fn in_query(url: &str) -> Option<&'static str> {
+    let query = overrides::query_of(url);
+    if query.is_empty() {
+        return None;
+    }
+    let amp = overrides::split_pairs(query, &['&']);
+    let both = overrides::pairs(query);
+    if amp.iter().chain(&both).any(|(_, v)| value_writes(v)) {
+        return Some(MUTATION);
+    }
+    let keys: Vec<String> = amp
+        .iter()
+        .chain(&both)
+        .map(|(k, _)| overrides::key_name(k))
+        .collect();
+    if !(graphql_path(url) || keys.iter().any(|k| k == "graphql")) {
+        return None;
+    }
+    let persisted = ["extensions", "documentid", "queryid", "doc_id", "id"];
+    if keys.iter().any(|k| persisted.contains(&k.as_str())) {
+        return Some(PERSISTED);
+    }
+    let documents = amp
+        .iter()
+        .filter(|(k, _)| matches!(overrides::key_name(k).as_str(), "query" | "queries"));
+    for (_, v) in documents {
+        if only_queries(v).is_err() {
+            return Some(NOT_QUERIES);
+        }
+    }
+    None
+}
+
+const MUTATION: &str = "a GraphQL mutation or subscription";
+const PERSISTED: &str = "a persisted GraphQL query, which names a stored document that cannot \
+                         be checked";
+const NOT_QUERIES: &str = "a GraphQL document, sent to a GraphQL endpoint, that does not parse \
+                           as queries only";
+
+/// Whether a query string value holds a mutation or a subscription a server could run.
+fn value_writes(v: &str) -> bool {
+    if writes(v) {
+        return true;
+    }
+    let t = v.trim_start();
+    if !t.starts_with(['[', '{', '"']) {
+        return false;
+    }
+    fn strings_write(j: &Value) -> bool {
+        match j {
+            Value::String(s) => writes(s),
+            Value::Array(a) => a.iter().any(strings_write),
+            Value::Object(o) => o.values().any(strings_write),
+            _ => false,
+        }
+    }
+    serde_json::from_str::<Value>(t).is_ok_and(|j| strings_write(&j))
+}
+
+/// Whether `doc` holds a mutation or a subscription with a selection set, parsed or not,
+/// or is past the limits, where what follows cannot be seen.
+fn writes(doc: &str) -> bool {
+    let tree = parse(doc);
+    if past_limits(&tree) {
+        return true;
+    }
+    tree.document().definitions().any(|d| match d {
+        cst::Definition::OperationDefinition(op) => {
+            op.operation_type()
+                .is_some_and(|t| t.query_token().is_none())
+                && op.selection_set().is_some()
+        }
+        _ => false,
+    })
+}
+
+/// Whether the last segment of the path, decoded, is `graphql` or `gql`, with any
+/// extension or `;` parameters after it.
+fn graphql_path(url: &str) -> bool {
+    let Ok(u) = transport::Url::parse(url) else {
+        return false;
+    };
+    let path = overrides::decode(&u.path().replace('+', "%2B"));
+    let last = path.split('/').rev().find(|s| !s.is_empty()).unwrap_or("");
+    let stem = last.split([';', '.']).next().unwrap_or("");
+    stem.eq_ignore_ascii_case("graphql") || stem.eq_ignore_ascii_case("gql")
+}
+
 #[cfg(test)]
 mod unit {
     use super::*;
@@ -151,6 +268,92 @@ mod unit {
 
     fn body(query: &str) -> String {
         serde_json::json!({"query": query}).to_string()
+    }
+
+    fn get(path_and_query: &str) -> Option<&'static str> {
+        in_query(&format!("https://a.test{path_and_query}"))
+    }
+
+    #[test]
+    fn a_get_that_carries_a_mutation_is_a_write_on_any_path() {
+        for q in [
+            "/graphql?query=mutation%7BdeleteUser(id:1)%7D",
+            "/graphql?query=mutation{deleteUser(id:1)}",
+            "/graphql?query=mutation+D+%7B+deleteUser(id%3A+1)+%7D",
+            "/api?query=mutation{deleteUser(id:1)}",
+            "/?graphql&query=subscription{events}",
+            "/v1/data?q=query+A{a}+mutation+B{b}",
+            "/x?query[]=%7Ba%7D&query[]=mutation%7Bb%7D",
+            "/x?Query=mutation{b}",
+            "/graphql?query=%7Ba%7D&query=mutation%7Bb%7D",
+            // Split on ';' by some servers, on '&' only by others.
+            "/x?a=1;query=mutation{b}",
+            "/x?query=mutation{b(note:\"a;b\")}",
+            // Broken past the operation, or past the parser's limits.
+            "/x?query=mutation{deleteUser(id:1)}}",
+            "/x?query=mutation{deleteUser(id:1)",
+            // A batch or a JSON wrapper carries the document in a string.
+            "/x?queries=[%22%7Ba%7D%22,%22mutation%7Bb%7D%22]",
+            "/x?batch=[{%22query%22:%22mutation{b}%22}]",
+        ] {
+            assert_eq!(get(q), Some(MUTATION), "{q}");
+        }
+        let deep = format!("/x?q=query{}{}", "{a".repeat(100), "}".repeat(100));
+        assert_eq!(get(&deep), Some(MUTATION));
+    }
+
+    #[test]
+    fn a_plain_search_stays_a_read() {
+        for q in [
+            "/search?query=shoes",
+            "/search?query=red+shoes&page=2",
+            "/search?query=subscription+plans",
+            "/search?query=mutation+testing",
+            "/search?query=query",
+            "/search?query=%7Bshoes%7D",
+            "/search?query=[%22a%22]",
+            "/search?id=42&extensions=pdf",
+            "/docs/graphql/intro?query=pagination",
+            "/graphql",
+            "/graphql?",
+            "/graphql#query=mutation{b}",
+            "/users/42",
+        ] {
+            assert_eq!(get(q), None, "{q}");
+        }
+    }
+
+    #[test]
+    fn on_a_graphql_endpoint_only_queries_are_read() {
+        for q in [
+            "/graphql?query=%7Bme%7Bid%7D%7D",
+            "/api/GraphQL/?query=query+Q($id:ID!){node(id:$id){id}}&variables=%7B%22id%22:1%7D",
+            "/graphql.php?query={a}&operationName=A",
+            "/gql?query={a(x:\"1;2\")}",
+            "/?graphql&query={a}",
+        ] {
+            assert_eq!(get(q), None, "{q}");
+        }
+        for q in [
+            "/graphql?query=shoes",
+            "/graphql?query=",
+            "/graphql?query=fragment+F+on+Q{a}",
+            "/graphql?queries=[%22{a}%22]",
+            "/v1/graphql;x=1?query={a",
+            "/index.php?graphql&query=type+Mutation{a:Int}",
+        ] {
+            assert_eq!(get(q), Some(NOT_QUERIES), "{q}");
+        }
+        for q in [
+            "/graphql?extensions=%7B%22persistedQuery%22:%7B%22version%22:1,%22sha256Hash%22:%22ab%22%7D%7D",
+            "/graphql?query={a}&extensions={}",
+            "/graphql?documentId=abc",
+            "/gql?queryId=abc",
+            "/graphql?doc_id=1",
+            "/graphql?id=deleteAll",
+        ] {
+            assert_eq!(get(q), Some(PERSISTED), "{q}");
+        }
     }
 
     #[test]

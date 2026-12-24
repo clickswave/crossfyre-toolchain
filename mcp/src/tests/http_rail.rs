@@ -816,6 +816,104 @@ async fn a_graphql_read_stays_one_only_while_it_goes_to_a_graphql_endpoint() {
     assert_eq!(end.conns(), 1, "the POST went on to /api/users");
 }
 
+/// Many GraphQL servers run a document sent in a GET's query string, mutations too, and
+/// some on any method. With writes off, a GET, HEAD or OPTIONS carrying one is refused,
+/// while a search for a word and a GET of queries go out as reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_get_that_carries_a_graphql_mutation_is_a_write() {
+    let target = listener(Reply::ok("{\"data\":{}}")).await;
+    let t = scope(&[format!("127.0.0.1:{}", target.port)], "").build();
+    let peer = FakePeer::new(Elicit::Accept);
+    let base = format!("http://127.0.0.1:{}", target.port);
+    let mutation = format!("{base}/graphql?query=mutation%7BdeleteUser(id:1)%7D");
+    for args in [
+        json!({"method": "GET", "url": mutation}),
+        json!({"method": "HEAD", "url": mutation}),
+        json!({"method": "OPTIONS", "url": mutation}),
+        json!({"method": "GET", "url": format!("{base}/api?query=subscription%7Bevents%7D")}),
+        json!({"method": "GET", "url": format!("{base}/graphql?query=%7Bme")}),
+        json!({"method": "GET", "url": format!("{base}/graphql?documentId=abc")}),
+    ] {
+        let r = t.call(&peer, "send_http_request", args.clone()).await;
+        assert_eq!(reason(&r), "writes_not_allowed", "{args}: {}", r.text);
+        assert!(r.text.contains("its query string carries"), "{}", r.text);
+    }
+    assert_eq!(target.conns(), 0, "a write was sent");
+
+    for url in [
+        format!("{base}/search?query=shoes"),
+        format!("{base}/search?query=subscription+plans"),
+        format!("{base}/graphql?query=%7Bme%7Bid%7D%7D"),
+    ] {
+        ok(&t
+            .call(
+                &peer,
+                "send_http_request",
+                json!({"method": "GET", "url": url}),
+            )
+            .await);
+    }
+    assert_eq!(target.conns(), 3);
+    assert_eq!(peer.asked(), 1, "only the scope was asked about");
+
+    let t = scope(
+        &[format!("127.0.0.1:{}", target.port)],
+        "allow_writes = true",
+    )
+    .build();
+    let peer = FakePeer::new(Elicit::Accept);
+    ok(&t
+        .call(
+            &peer,
+            "send_http_request",
+            json!({"method": "GET", "url": mutation}),
+        )
+        .await);
+    assert_eq!(peer.asked(), 2, "the scope, then the write");
+    let q = peer.questions.lock().unwrap()[1].clone();
+    assert!(
+        q.contains("GET request whose query string carries a GraphQL mutation"),
+        "{q}"
+    );
+}
+
+/// A 302 turns a request into a GET of the Location, so a Location that carries a
+/// mutation is a write, after a GET or after a POST of queries alike.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_redirect_to_a_get_that_carries_a_mutation_is_a_write() {
+    let end = listener(Reply::ok("{\"data\":{}}")).await;
+    let first = listener(Reply::Redirect(format!(
+        "http://127.0.0.1:{}/graphql?query=mutation%7BdeleteAll%7D",
+        end.port
+    )))
+    .await;
+    let t = scope(
+        &[
+            format!("127.0.0.1:{}", first.port),
+            format!("127.0.0.1:{}", end.port),
+        ],
+        "",
+    )
+    .build();
+    let peer = FakePeer::new(Elicit::Accept);
+    let url = format!("http://127.0.0.1:{}/graphql", first.port);
+    for args in [
+        json!({"method": "GET", "url": url, "follow_redirects": true}),
+        json!({"method": "POST", "url": url, "follow_redirects": true,
+               "headers": {"Content-Type": "application/json"},
+               "body": json!({"query": "{ me { id } }"}).to_string()}),
+    ] {
+        let r = t.call(&peer, "send_http_request", args.clone()).await;
+        assert_eq!(
+            ok(&r)["redirect_refused"]["reason"],
+            "writes_not_allowed",
+            "{args}: {}",
+            r.text
+        );
+    }
+    assert_eq!((first.conns(), end.conns()), (2, 0));
+}
+
 /// A bundle too large for a result is saved whole under a name this server makes, and
 /// only where it went, its size and its hash come back.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -2773,6 +2773,9 @@ mod replay {
             json!({"query": {".method": "DELETE"}}),
             json!({"path": "/api/items?a=1;_method=DELETE"}),
             json!({"body": "id=2&%5Fmethod=DELETE"}),
+            // A GraphQL server can run a mutation sent in a GET's query string.
+            json!({"query": {"query": "mutation { deleteAll }"}}),
+            json!({"path": "/graphql?query=mutation%7BdeleteAll%7D"}),
         ] {
             let r =
                 b.t.call(
