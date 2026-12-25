@@ -176,10 +176,12 @@ fn parse(file: &str, text: &str, tables: &super::StampTables) -> Result<Signatur
         .map(|v| {
             let (kind, value) = one_key(v)?;
             let tag = leaf(&kind, value, true, tables)?;
-            match tag.range {
-                Some(_) => Err("a distro leaf reads a tag, and gives no since or until".into()),
-                None => Ok(tag),
+            if tag.range.is_some() || tag.stamp.is_some() {
+                return Err(
+                    "a distro leaf reads a tag, and gives no since, until or stamp".to_string(),
+                );
             }
+            Ok(tag)
         })
         .collect::<Result<_, String>>()?;
     Ok(Signature {
@@ -752,6 +754,14 @@ mod tests {
                 ),
             ),
             (
+                "distro-stamp.yaml".into(),
+                format!(
+                    "id: distro-stamp\n{}",
+                    x("detect: { html: { regex: 'x' } }\n\
+                       distro: [ { path: { path: /x.gz, stamp: netscaler } } ]\n")
+                ),
+            ),
+            (
                 "stamp-on-html.yaml".into(),
                 format!(
                     "id: stamp-on-html\n{}",
@@ -871,6 +881,7 @@ mod tests {
             ),
             ("rendered-name.yaml", "this rendered leaf has no name"),
             ("distro-range.yaml", "a distro leaf reads a tag"),
+            ("distro-stamp.yaml", "a distro leaf reads a tag"),
             ("loop-a.yaml", "comes back round to it"),
             ("loop-b.yaml", "comes back round to it"),
         ];

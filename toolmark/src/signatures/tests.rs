@@ -1060,8 +1060,8 @@ fn named(name: &str, found: &[Named]) -> Option<(Option<String>, Option<String>)
 /// X-Powered-By and in Server: Debian's and Ubuntu's, deb.sury.org's, an RPM release. The
 /// version stays the upstream release the CVE data is filed under, and the revision is
 /// its distro. A version with nothing after it, PHP's own -dev, or a tag on another
-/// product in Server names no distribution, and what Server says of Apache and nginx is
-/// read as before.
+/// product in Server names no distribution, nor does a revision beside another version
+/// than the one read. What Server says of Apache and nginx is read as before.
 #[test]
 fn php_names_the_package_revision_a_distribution_built() {
     let found = |headers: &[(&str, &str)]| shipped(headers, &["PHPSESSID=1"]);
@@ -1094,6 +1094,28 @@ fn php_names_the_package_revision_a_distribution_built() {
         ),
         (powered("PHP/7.4.3"), "7.4.3", None),
         (powered("PHP/8.4.0-dev"), "8.4.0", None),
+        (powered("PHP/7.4.3, PHP/5.5.9-1ubuntu4.14"), "7.4.3", None),
+        (
+            powered("PHP/5.5.9-1ubuntu4.14, PHP/7.4.3"),
+            "5.5.9",
+            Some("1ubuntu4.14"),
+        ),
+        (
+            [
+                ("server", "Apache/2.4.41 (Unix) PHP/5.4.16"),
+                ("x-powered-by", "PHP/8.1.2-1ubuntu2.14"),
+            ],
+            "5.4.16",
+            None,
+        ),
+        (
+            [
+                ("server", "Apache/2.4.6 (CentOS) PHP/5.4.16"),
+                ("x-powered-by", "PHP/5.4.16-46.el7"),
+            ],
+            "5.4.16",
+            Some("46.el7"),
+        ),
         (
             [
                 (

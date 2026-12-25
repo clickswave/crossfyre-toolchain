@@ -297,7 +297,8 @@ struct Signature {
     detect: Option<Node>,
     /// The first of these that reads a version gives it.
     version: Vec<Leaf>,
-    /// The first of these that reads a tag gives the distribution that built it.
+    /// The first of these that reads a tag beside the version gives the distribution that
+    /// built it.
     distro: Vec<Leaf>,
 }
 
@@ -337,6 +338,20 @@ impl Signature {
             .iter()
             .map(|p| cfx_cve::Cpe::new(&spec.part, &spec.vendor, p))
             .collect()
+    }
+
+    /// Whether a version pattern reads `version` in `text` from a match that shares some of
+    /// the text at `at`.
+    fn reads(&self, version: &str, text: &str, at: &std::ops::Range<usize>) -> bool {
+        self.version
+            .iter()
+            .filter_map(|leaf| leaf.regex.as_ref())
+            .flat_map(|regex| regex.captures_iter(text))
+            .any(|c| {
+                c.get(0)
+                    .is_some_and(|m| m.start() < at.end && at.start < m.end())
+                    && first_group(&c).is_some_and(|(_, read)| read == version)
+            })
     }
 }
 
@@ -1043,8 +1058,8 @@ impl<'a> Host<'a> {
         }
     }
 
-    /// The group of `leaf`'s pattern that reads a version here, and what it reads: the
-    /// first group that takes part in the first match.
+    /// The group of `leaf`'s pattern that reads a version here, and what it reads, from
+    /// the first match.
     fn version_of(&self, leaf: &Leaf) -> Option<(usize, String)> {
         if let Some(table) = &leaf.stamp {
             let stamp = self.answered(leaf)?.gzip_stamp?;
@@ -1052,8 +1067,8 @@ impl<'a> Host<'a> {
         }
         let regex = leaf.regex.as_ref()?;
         self.texts(leaf).into_iter().find_map(|text| {
-            let captures = regex.captures(text)?;
-            (1..captures.len()).find_map(|i| captures.get(i).map(|m| (i, m.as_str().to_string())))
+            let (group, read) = first_group(&regex.captures(text)?)?;
+            Some((group, read.to_string()))
         })
     }
 
@@ -1067,13 +1082,23 @@ impl<'a> Host<'a> {
             .find_map(|leaf| self.version_of(leaf).map(|(_, v)| v))
     }
 
-    /// The distribution `signature` was built by here: from the first of its distro leaves
-    /// that reads a tag.
-    fn distro(&self, signature: &Signature) -> Option<String> {
-        signature
-            .distro
-            .iter()
-            .find_map(|leaf| self.version_of(leaf).map(|(_, tag)| tag))
+    /// The distribution that built the `signature` found here at `version`: the first tag
+    /// its distro leaves read beside that version. A tag beside another version is another
+    /// copy's, as when Server names one PHP and X-Powered-By a second. With no version
+    /// read, it is the first tag.
+    fn distro(&self, signature: &Signature, version: Option<&str>) -> Option<String> {
+        signature.distro.iter().find_map(|leaf| {
+            let regex = leaf.regex.as_ref()?;
+            self.texts(leaf).into_iter().find_map(|text| {
+                regex.captures_iter(text).find_map(|tag| {
+                    let at = tag.get(0)?.range();
+                    if version.is_some_and(|v| !signature.reads(v, text, &at)) {
+                        return None;
+                    }
+                    first_group(&tag).map(|(_, tag)| tag.to_string())
+                })
+            })
+        })
     }
 
     /// Where `signature`'s version lies here, from its range leaves that are present, all
@@ -1169,12 +1194,12 @@ impl<'a> Host<'a> {
                     category: signature.category.clone(),
                     cpe: signature.cpe(version.as_deref()),
                     cpe_names: self.cpe_names(signature, &outcomes),
-                    version,
                     confidence: outcome.confidence.min(100) as u8,
                     evidence: outcome.evidence.clone(),
                     candidates: self.candidates(signature, &outcomes),
                     version_range,
-                    distro: self.distro(signature),
+                    distro: self.distro(signature, version.as_deref()),
+                    version,
                 },
             ));
         }
@@ -1395,6 +1420,11 @@ pub fn header_val(headers: &[(String, String)], name: &str) -> Option<String> {
         .iter()
         .find(|(k, _)| *k == name)
         .map(|(_, v)| v.clone())
+}
+
+/// The first group that takes part in a match, and what it reads.
+fn first_group<'t>(captures: &regex::Captures<'t>) -> Option<(usize, &'t str)> {
+    (1..captures.len()).find_map(|i| captures.get(i).map(|m| (i, m.as_str())))
 }
 
 fn truncate(s: &str, max: usize) -> String {

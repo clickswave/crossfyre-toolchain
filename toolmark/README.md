@@ -118,7 +118,8 @@ is present the version lies from `since` on and before `until`, the ranges of al
 leaves that are present hold together, and an exact version, when one is read, wins. A
 `distro` list, the same shape as `version`, reads the tag of the distribution that built
 the product, as OpenSSH's banner gives it after the version, which says the build may
-carry fixes its version does not.
+carry fixes its version does not. A tag counts only beside the version reported: one
+beside another version is another copy's.
 
 A `path`, a `script` or a `not_found` is a request the landing page did not need, so it
 is sent from the standard depth tier up, and only when its answer could still change
