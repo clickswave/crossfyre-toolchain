@@ -258,12 +258,25 @@ async fn a_proof_that_writes_needs_test_writes_allow_writes_and_a_yes() {
             )]),
         ),
     );
+    let mut in_body = proof(&[("GET", "http://app.test/api", json!([]))]);
+    in_body["requests"][0]["body"] = json!("{\"query\":\"mutation{deleteAll}\"}");
+    let body_mutation = seeded(
+        &plessor,
+        "http://app.test/",
+        template_finding("http://app.test/api", in_body),
+    );
     let t = scope(&["app.test".into()], "")
         .resolver(names())
         .plessor(plessor.port)
         .build();
     let peer = FakePeer::new(Elicit::Accept);
-    for id in [&deletes, &overridden, &mutation, &options_mutation] {
+    for id in [
+        &deletes,
+        &overridden,
+        &mutation,
+        &options_mutation,
+        &body_mutation,
+    ] {
         let r = t
             .call(&peer, "verify_finding", json!({"finding_id": id}))
             .await;

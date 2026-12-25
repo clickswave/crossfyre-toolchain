@@ -877,6 +877,88 @@ async fn a_get_that_carries_a_graphql_mutation_is_a_write() {
     );
 }
 
+/// Some GraphQL servers read a body on any method, so with writes off a GET, HEAD or
+/// OPTIONS whose body carries a mutation is refused, first or after a redirect, while a
+/// search body goes out as a read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_get_whose_body_carries_a_graphql_mutation_is_a_write() {
+    let end = listener(Reply::ok("{\"data\":{}}")).await;
+    let first = listener(Reply::Redirect(format!(
+        "http://127.0.0.1:{}/graphql",
+        end.port
+    )))
+    .await;
+    let entries = [
+        format!("127.0.0.1:{}", first.port),
+        format!("127.0.0.1:{}", end.port),
+    ];
+    let t = scope(&entries, "").build();
+    let peer = FakePeer::new(Elicit::Accept);
+    let url = format!("http://127.0.0.1:{}/api", end.port);
+    let headers = json!({"Content-Type": "application/json"});
+    let mutation = json!({"query": "mutation { deleteUser(id: 1) }"}).to_string();
+    for method in ["GET", "HEAD", "OPTIONS"] {
+        let r = t
+            .call(
+                &peer,
+                "send_http_request",
+                json!({"method": method, "url": url, "headers": headers, "body": mutation}),
+            )
+            .await;
+        assert_eq!(reason(&r), "writes_not_allowed", "{method}: {}", r.text);
+        assert!(
+            r.text
+                .contains("its body carries a GraphQL mutation or subscription"),
+            "{}",
+            r.text
+        );
+    }
+    assert_eq!(end.conns(), 0, "a write was sent");
+
+    // A form of queries is a read anywhere but on a GraphQL endpoint, where it is not
+    // the JSON that can be checked.
+    let r = t
+        .call(
+            &peer,
+            "send_http_request",
+            json!({"method": "GET", "url": format!("http://127.0.0.1:{}/a", first.port),
+                   "body": "id=1", "follow_redirects": true}),
+        )
+        .await;
+    assert_eq!(
+        ok(&r)["redirect_refused"]["reason"],
+        "writes_not_allowed",
+        "{}",
+        r.text
+    );
+    assert_eq!((first.conns(), end.conns()), (1, 0));
+
+    ok(&t
+        .call(
+            &peer,
+            "send_http_request",
+            json!({"method": "GET", "url": url, "headers": headers,
+                   "body": json!({"query": {"match": {"title": "mutation"}}}).to_string()}),
+        )
+        .await);
+    assert_eq!(end.conns(), 1);
+
+    let t = scope(&entries, "allow_writes = true").build();
+    let peer = FakePeer::new(Elicit::Accept);
+    ok(&t
+        .call(
+            &peer,
+            "send_http_request",
+            json!({"method": "GET", "url": url, "headers": headers, "body": mutation}),
+        )
+        .await);
+    let q = peer.questions.lock().unwrap().last().unwrap().clone();
+    assert!(
+        q.contains("GET request whose body carries a GraphQL mutation"),
+        "{q}"
+    );
+}
+
 /// A 302 turns a request into a GET of the Location, so a Location that carries a
 /// mutation is a write, after a GET or after a POST of queries alike.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

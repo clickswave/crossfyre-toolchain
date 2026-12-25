@@ -13,16 +13,18 @@ use super::{
 use crate::confirm::{AskKind, WriteAsk};
 use crate::core::{CallNote, Done, Intent, Mcp, Reason, Refusal, RefusedDest, TrafficRequest};
 use crate::peer::ClientPeer;
+use crate::tools::graphql::Carried;
+use crate::tools::http::{graphql_write, with_carried};
 use crate::tools::overrides::{self, Asked, Via};
 use crate::tools::parse_args;
 use crate::{guard, untrusted};
 use cfx_bridge::{
-    Call, EDIT_ENTRIES_MAX, Edits, ErrorCode, ExchangeResult, McpRef, Origin, PINS_MAX, Part,
-    ReplayParams, ReplayResult,
+    BODY_BYTES_MAX, Call, EDIT_ENTRIES_MAX, Edits, ErrorCode, ExchangeResult, McpRef, Origin,
+    PINS_MAX, Part, ReplayParams, ReplayResult,
 };
 use cfx_scope::Point;
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
@@ -48,8 +50,8 @@ fn safe(method: &str) -> bool {
 }
 
 /// What the request as it will be sent asks for by override, when that is not a read:
-/// a GET carrying `X-HTTP-Method-Override: DELETE` or `_method=DELETE`. Only a replaced
-/// body is read, since the captured one is not fetched for this.
+/// a GET carrying `X-HTTP-Method-Override: DELETE` or `_method=DELETE`. Of the body,
+/// only what the edits set is read.
 ///
 /// The headers and query are taken as the Workbench will send them, each edit applied
 /// the way it applies one, and then read however a target may spell or split them.
@@ -161,9 +163,17 @@ pub(crate) async fn run(
     } else {
         None
     };
-    // So can a GraphQL server, by a mutation in a GET's query string.
-    let in_query = crate::tools::http::graphql_in_query(&method, &sent_url(&stored, &edits));
-    let intent = if safe(&method) && overridden.is_none() && in_query.is_none() {
+    // So can a GraphQL server, by a mutation in a GET's query string or body.
+    let carried = if safe(&method) {
+        let url = sent_url(&stored, &edits);
+        match sent_body(&o, &stored, &edits, ct).await? {
+            SentBody::Text(b) => graphql_write(&method, &url, &sent, Some(&b)),
+            SentBody::Unread => Some(Carried::UNREAD),
+        }
+    } else {
+        None
+    };
+    let intent = if safe(&method) && overridden.is_none() && carried.is_none() {
         Intent::Read
     } else {
         Intent::Write
@@ -177,7 +187,8 @@ pub(crate) async fn run(
             pace: true,
             scan_start: false,
         })
-        .await?;
+        .await
+        .map_err(|r| with_carried(r, &method, carried))?;
     // A Host header names a destination too. A virtual host the file does not list is
     // somebody else's site on a shared address. Every one the request will carry is
     // checked: a project with no scope admits whatever the Workbench is asked about, so
@@ -301,11 +312,8 @@ pub(crate) async fn run(
             elsewhere.len()
         )));
     }
-    let asked = crate::tools::http::described(
-        &untrusted::clean(&method, 32),
-        overridden.as_ref(),
-        in_query,
-    );
+    let asked =
+        crate::tools::http::described(&untrusted::clean(&method, 32), overridden.as_ref(), carried);
     // Every entry is printable ASCII and bounded, so this cap never cuts one.
     let under = untrusted::clean(&elsewhere.join(", "), SHOWN_ENTRIES * (SHOWN_MAX + 2));
     // A yes is remembered for the captured host and the Host values it went out under,
@@ -573,6 +581,45 @@ fn sent_url(stored: &ExchangeResult, edits: &Edits) -> String {
             },
         );
     format!("{path}?{}", sent_query(query, &edits.query))
+}
+
+/// The body a replay will send, as far as it can be read here.
+enum SentBody {
+    /// All of it, empty when there is none.
+    Text(String),
+    /// Longer than the Workbench gives out, or not text.
+    Unread,
+}
+
+/// The body as the Workbench will send it: the edits' own, or the captured one with the
+/// form or JSON edits applied. The captured body is asked for only when there is one.
+async fn sent_body(
+    o: &Open,
+    stored: &ExchangeResult,
+    edits: &Edits,
+    ct: &CancellationToken,
+) -> Result<SentBody, Refusal> {
+    if let Some(b) = &edits.body {
+        return Ok(SentBody::Text(b.clone()));
+    }
+    let captured = if stored.req_body.as_ref().is_some_and(|b| b.len > 0) {
+        let x = read_exchange(o, stored.id, vec![Part::Request], BODY_BYTES_MAX, ct).await?;
+        match x.req_body {
+            Some(b) if !b.truncated && b.text.is_some() => b.text.unwrap_or_default(),
+            _ => return Ok(SentBody::Unread),
+        }
+    } else {
+        String::new()
+    };
+    Ok(SentBody::Text(if !edits.form.is_empty() {
+        sent_query(&captured, &edits.form)
+    } else if let Some(j) = &edits.json {
+        let mut members: Map<String, Value> = serde_json::from_str(&captured).unwrap_or_default();
+        members.extend(j.clone());
+        Value::Object(members).to_string()
+    } else {
+        captured
+    }))
 }
 
 /// The raw query the sent request will carry, as the Workbench applies query edits: to

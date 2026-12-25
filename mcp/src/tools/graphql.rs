@@ -16,9 +16,10 @@
 //! - every `query` parses as GraphQL with no error, and holds only operations and
 //!   fragments, every operation a query.
 //!
-//! A GET or HEAD is read the other way round: it is a read unless its query string
-//! carries a GraphQL document a server could run as a write, since many servers run
-//! `?query=mutation{...}` sent on a GET. See `in_query`.
+//! A GET, HEAD or OPTIONS is read the other way round: it is a read unless its query
+//! string or its body carries a GraphQL document a server could run as a write, since
+//! many servers run `?query=mutation{...}` sent on a GET, and some read a body on any
+//! method. See `carried`.
 
 use super::overrides;
 use apollo_parser::{Parser, cst};
@@ -55,16 +56,16 @@ pub(crate) fn reads(
     body: Option<&str>,
 ) -> Result<(), &'static str> {
     endpoint(url)?;
-    let json = headers
-        .iter()
-        .find(|(k, _)| k == "content-type")
-        .is_some_and(|(_, v)| is_json(v));
-    if !json {
+    body_reads(headers, body.unwrap_or(""))
+}
+
+/// Ok when `body`, sent with `headers`, is JSON of GraphQL queries only.
+fn body_reads(headers: &[(String, String)], body: &str) -> Result<(), &'static str> {
+    let mut types = content_types(headers).peekable();
+    if types.peek().is_none() || !types.all(is_json) {
         return Err("Content-Type is not application/json");
     }
-    let body = body
-        .unwrap_or("")
-        .trim_start_matches([' ', '\t', '\n', '\r']);
+    let body = body.trim_start_matches([' ', '\t', '\n', '\r']);
     let requests: Vec<Request> = if body.starts_with('[') {
         serde_json::from_str(body).map_err(|_| NOT_A_REQUEST)?
     } else {
@@ -95,6 +96,13 @@ fn endpoint(url: &str) -> Result<(), &'static str> {
         Some(l) if plain && ENDPOINTS.iter().any(|e| l.eq_ignore_ascii_case(e)) => Ok(()),
         _ => Err(NOT_AN_ENDPOINT),
     }
+}
+
+fn content_types(headers: &[(String, String)]) -> impl Iterator<Item = &str> {
+    headers
+        .iter()
+        .filter(|(k, _)| k.trim().eq_ignore_ascii_case("content-type"))
+        .map(|(_, v)| v.as_str())
 }
 
 /// `application/json`, alone or with `charset=utf-8`. A server that honours another
@@ -152,9 +160,43 @@ fn only_queries(doc: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Why a GET or HEAD of `url` is a write for what its query string asks a GraphQL server
-/// to run, to end a sentence that starts "its query string carries", or None when it
-/// carries nothing a server could run as a write.
+/// What a GET, HEAD or OPTIONS carries that a GraphQL server could run as a write.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Carried {
+    /// Where it is: `query string` or `body`.
+    pub(crate) place: &'static str,
+    /// What it is, to end a sentence that starts "its body carries".
+    pub(crate) what: &'static str,
+}
+
+impl Carried {
+    /// A body that could not be read whole, so nothing says it carries no write.
+    pub(crate) const UNREAD: Carried = Carried {
+        place: "body",
+        what: "data too long, or not text, to be checked for a GraphQL write",
+    };
+}
+
+/// What a GET, HEAD or OPTIONS of `url` carries that makes it a write, in its query
+/// string or in its body, or None when it carries nothing a server could run as one.
+pub(crate) fn carried(
+    url: &str,
+    headers: &[(String, String)],
+    body: Option<&str>,
+) -> Option<Carried> {
+    let query = in_query(url).map(|what| Carried {
+        place: "query string",
+        what,
+    });
+    query.or_else(|| {
+        in_body(url, headers, body?).map(|what| Carried {
+            place: "body",
+            what,
+        })
+    })
+}
+
+/// What the query string of `url` carries that a server could run as a write.
 ///
 /// - On any path, a value that holds a mutation or a subscription with a selection set,
 ///   whether or not the rest of it parses, or a value too deep or long to parse whole.
@@ -168,7 +210,7 @@ fn only_queries(doc: &str) -> Result<(), &'static str> {
 ///
 /// Keys are read as PHP and Rails read them. Values are taken split on `&` alone and on
 /// `&` and `;`, since servers differ.
-pub(crate) fn in_query(url: &str) -> Option<&'static str> {
+fn in_query(url: &str) -> Option<&'static str> {
     let query = overrides::query_of(url);
     if query.is_empty() {
         return None;
@@ -183,7 +225,7 @@ pub(crate) fn in_query(url: &str) -> Option<&'static str> {
         .chain(&both)
         .map(|(k, _)| overrides::key_name(k))
         .collect();
-    if !(graphql_path(url) || keys.iter().any(|k| k == "graphql")) {
+    if !on_endpoint(url) {
         return None;
     }
     let persisted = ["extensions", "documentid", "queryid", "doc_id", "id"];
@@ -201,14 +243,65 @@ pub(crate) fn in_query(url: &str) -> Option<&'static str> {
     None
 }
 
+/// What a GET, HEAD or OPTIONS body carries that a server could run as a write.
+///
+/// - On a GraphQL endpoint, as `in_query` has it, anything but the JSON of queries only
+///   that a POST may send as a read. An empty body carries nothing.
+/// - On any other path, a mutation or a subscription with a selection set: as the body
+///   itself, in a string of a JSON body, or in a field of a form or multipart body.
+///   Outside multipart the Content-Type is not asked, since servers differ on what they
+///   read without the right one. A search body holds none and stays a read.
+fn in_body(url: &str, headers: &[(String, String)], body: &str) -> Option<&'static str> {
+    let endpoint = on_endpoint(url);
+    if body.trim().is_empty() || (endpoint && body_reads(headers, body).is_ok()) {
+        return None;
+    }
+    let form = overrides::split_pairs(body, &['&'])
+        .into_iter()
+        .chain(overrides::pairs(body));
+    if value_writes(body)
+        || form.into_iter().any(|(_, v)| value_writes(&v))
+        || content_types(headers).any(|t| parts(t, body).any(value_writes))
+    {
+        return Some(MUTATION);
+    }
+    endpoint.then_some(NOT_A_QUERY_BODY)
+}
+
+/// The contents of the parts of a multipart body, by the boundary its Content-Type gives.
+fn parts<'a>(content_type: &str, body: &'a str) -> impl Iterator<Item = &'a str> {
+    let lower = content_type.to_ascii_lowercase();
+    let boundary = lower
+        .trim_start()
+        .starts_with("multipart/")
+        .then(|| lower.find("boundary="))
+        .flatten()
+        .map(|i| content_type[i + "boundary=".len()..].trim_start())
+        .and_then(|b| match b.strip_prefix('"') {
+            Some(quoted) => quoted.split('"').next(),
+            None => b.split(';').next().map(str::trim_end),
+        });
+    let pieces: Vec<&str> = match boundary {
+        Some(b) => body.split(&format!("--{b}")).skip(1).collect(),
+        None => Vec::new(),
+    };
+    pieces.into_iter().filter_map(|p| {
+        p.split_once("\r\n\r\n")
+            .or_else(|| p.split_once("\n\n"))
+            .map(|(_, content)| content)
+    })
+}
+
 const MUTATION: &str = "a GraphQL mutation or subscription";
 const PERSISTED: &str = "a persisted GraphQL query, which names a stored document that cannot \
                          be checked";
 const NOT_QUERIES: &str = "a GraphQL document, sent to a GraphQL endpoint, that does not parse \
                            as queries only";
+const NOT_A_QUERY_BODY: &str = "something other than JSON of GraphQL queries only, sent to a \
+                                GraphQL endpoint";
 
-/// Whether a query string value holds a mutation or a subscription a server could run,
-/// as itself or in a string of the JSON it is.
+/// Whether a query string value, a body or a field of one holds a mutation or a
+/// subscription a server could run, as itself or in a string of the JSON it is.
 fn value_writes(v: &str) -> bool {
     let v = v.trim_start_matches('\u{feff}').trim_start();
     if writes(v) {
@@ -274,6 +367,17 @@ fn writes(doc: &str) -> bool {
     })
 }
 
+/// Whether `url` is a GraphQL endpoint: by its path, or by a `graphql` key in its query
+/// string, as WordPress takes it.
+fn on_endpoint(url: &str) -> bool {
+    let query = overrides::query_of(url);
+    graphql_path(url)
+        || overrides::split_pairs(query, &['&'])
+            .iter()
+            .chain(&overrides::pairs(query))
+            .any(|(k, _)| overrides::key_name(k) == "graphql")
+}
+
 /// Whether the last segment of the path, decoded, is `graphql` or `gql`, with any
 /// extension or `;` parameters after it.
 fn graphql_path(url: &str) -> bool {
@@ -330,6 +434,108 @@ mod unit {
         }
         let deep = format!("/x?q=query{}{}", "{a".repeat(100), "}".repeat(100));
         assert_eq!(get(&deep), Some(MUTATION));
+    }
+
+    fn sent(path: &str, content_type: &str, body: &str) -> Option<&'static str> {
+        let headers = [("Content-Type".to_string(), content_type.to_string())];
+        let c = carried(&format!("https://a.test{path}"), &headers, Some(body))?;
+        assert_eq!(c.place, "body");
+        Some(c.what)
+    }
+
+    #[test]
+    fn a_get_body_that_carries_a_mutation_is_a_write_on_any_path() {
+        let json = "application/json";
+        let form = "application/x-www-form-urlencoded";
+        let deep = format!(
+            "{{\"variables\":{}1{},\"query\":\"mutation{{b}}\"}}",
+            "[".repeat(200),
+            "]".repeat(200)
+        );
+        for path in ["/graphql", "/api", "/?graphql"] {
+            for (t, b) in [
+                (json, "{\"query\":\"mutation{deleteUser(id:1)}\"}"),
+                (
+                    json,
+                    "[{\"query\":\"{a}\"},{\"query\":\"subscription{b}\"}]",
+                ),
+                // Whichever of two members a server takes, past an escape, a parser's
+                // depth limit, a byte order mark or a line of JSON before it.
+                (json, "{\"query\":\"mutation{b}\",\"query\":\"{a}\"}"),
+                (json, "{\"query\":\"\\u006dutation{b(x:\\\"\\ud800\\\")}\"}"),
+                (json, deep.as_str()),
+                (json, "\u{feff}{\"query\":\"mutation{b}\"}"),
+                (json, "{\"query\":\"{a}\"}\n{\"query\":\"mutation{b}\"}"),
+                ("application/graphql", "query A{a} mutation B{b}"),
+                (form, "a=1&query=mutation+B%7Bb%7D"),
+                (form, "a=1;query=mutation{b}"),
+                (form, "query=mutation{b(note:\"a;b\")}"),
+                // The type a server reads it as need not be the one it is sent with.
+                ("text/plain", "{\"query\":\"mutation{b}\"}"),
+                (
+                    "multipart/form-data; boundary=xy",
+                    "--xy\r\nContent-Disposition: form-data; name=\"operations\"\r\n\r\n\
+                     {\"query\":\"mutation{b}\"}\r\n--xy--\r\n",
+                ),
+                (
+                    "Multipart/Form-Data; Boundary=\"x;y\"",
+                    "--x;y\nContent-Disposition: form-data; name=query\n\nmutation{b}\n--x;y--",
+                ),
+            ] {
+                assert_eq!(sent(path, t, b), Some(MUTATION), "{path} {t} {b}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_get_body_with_no_write_stays_a_read() {
+        let json = "application/json";
+        let deep = format!(
+            "{}{{\"term\":\"x\"}}{}",
+            "{\"bool\":".repeat(100),
+            "}".repeat(100)
+        );
+        for (t, b) in [
+            (
+                json,
+                "{\"query\":{\"match\":{\"title\":\"mutation testing\"}}}",
+            ),
+            (json, "{\"query\":\"subscription plans\"}"),
+            (json, deep.as_str()),
+            (json, "{\"index\":\"a\"}\n{\"query\":{\"match_all\":{}}}\n"),
+            // An argument that quotes a mutation is text.
+            ("application/graphql", "{search(text:\"mutation{b}\")}"),
+            ("application/x-www-form-urlencoded", "query=mutation&page=2"),
+            ("text/plain", "mutation"),
+            (json, ""),
+        ] {
+            assert_eq!(sent("/search", t, b), None, "{b}");
+        }
+        for b in [
+            body("{ me { id } }"),
+            body("{ search(text: \"mutation{b}\") { id } }"),
+            " \r\n".to_string(),
+        ] {
+            assert_eq!(sent("/graphql", json, &b), None, "{b}");
+        }
+        assert_eq!(carried("https://a.test/graphql", &[], None), None);
+    }
+
+    #[test]
+    fn on_a_graphql_endpoint_a_get_body_is_a_read_only_as_json_queries() {
+        for (t, b) in [
+            (
+                "application/json",
+                "{\"extensions\":{\"persistedQuery\":{}}}",
+            ),
+            ("application/json", "{\"query\":\"{a\"}"),
+            ("application/json; charset=utf-7", "{\"query\":\"{a}\"}"),
+            ("text/plain", "{\"query\":\"{a}\"}"),
+            ("application/x-www-form-urlencoded", "id=deleteAll"),
+        ] {
+            assert_eq!(sent("/graphql", t, b), Some(NOT_A_QUERY_BODY), "{t} {b}");
+            assert_eq!(sent("/api", t, b), None, "{t} {b}");
+        }
     }
 
     #[test]

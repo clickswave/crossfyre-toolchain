@@ -5,8 +5,9 @@
 //! followed only when asked, by this code rather than the client, so every hop goes
 //! through the guard before anything is sent to it.
 
+use super::graphql::{self, Carried};
 use super::overrides::{self, Asked, Via};
-use super::{graphql, in_range, parse_args, result_size};
+use super::{in_range, parse_args, result_size};
 use crate::confirm::{AskKind, WriteAsk};
 use crate::core::{CallNote, Clearance, Done, Intent, Mcp, Reason, Refusal, TrafficRequest};
 use crate::guard;
@@ -97,24 +98,28 @@ struct Reading {
     overridden: Option<Asked>,
     /// Why a POST is not a GraphQL read, when it is a POST and is not one.
     not_graphql: Option<&'static str>,
-    /// What a GET, HEAD or OPTIONS carries in its query string that makes it a GraphQL
-    /// write.
-    graphql_in_query: Option<&'static str>,
+    /// What a GET, HEAD or OPTIONS carries that makes it a GraphQL write.
+    carried: Option<Carried>,
 }
 
 impl Reading {
     /// How a write question names the request.
     fn described(&self, method: &str) -> String {
-        described(method, self.overridden.as_ref(), self.graphql_in_query)
+        described(method, self.overridden.as_ref(), self.carried)
     }
 }
 
-/// What a request of `url` by a method `safe` counts as a read carries in its query
-/// string that a GraphQL server could run as a write (see `graphql::in_query`). Other
+/// What a request by a method `safe` counts as a read carries, in its query string or
+/// its body, that a GraphQL server could run as a write (see `graphql::carried`). Other
 /// methods are writes already, so they are not looked at here.
-pub(crate) fn graphql_in_query(method: &str, url: &str) -> Option<&'static str> {
+pub(crate) fn graphql_write(
+    method: &str,
+    url: &str,
+    headers: &[(String, String)],
+    body: Option<&str>,
+) -> Option<Carried> {
     if safe(method) {
-        graphql::in_query(url)
+        graphql::carried(url, headers, body)
     } else {
         None
     }
@@ -122,11 +127,11 @@ pub(crate) fn graphql_in_query(method: &str, url: &str) -> Option<&'static str> 
 
 /// GET, HEAD and OPTIONS read, and so does a POST of GraphQL queries (see `graphql`),
 /// unless the request asks for a write method by override, or a GET, HEAD or OPTIONS
-/// carries a GraphQL write in its query string.
+/// carries a GraphQL write in its query string or its body.
 fn reading(method: &str, url: &str, headers: &[(String, String)], body: Option<&str>) -> Reading {
     let graphql = (method == "POST").then(|| graphql::reads(url, headers, body));
-    let graphql_in_query = graphql_in_query(method, url);
-    let read_method = (safe(method) && graphql_in_query.is_none()) || graphql == Some(Ok(()));
+    let carried = graphql_write(method, url, headers, body);
+    let read_method = (safe(method) && carried.is_none()) || graphql == Some(Ok(()));
     let overridden = if safe(method) || graphql == Some(Ok(())) {
         overriding_write(url, headers, body)
     } else {
@@ -136,12 +141,12 @@ fn reading(method: &str, url: &str, headers: &[(String, String)], body: Option<&
         reads: read_method && overridden.is_none(),
         overridden,
         not_graphql: graphql.and_then(Result::err),
-        graphql_in_query,
+        carried,
     }
 }
 
 /// A request refused as a write says what about GraphQL made it one: for a POST, what
-/// would have made it a read, and for a GET or HEAD, what its query string carries.
+/// would have made it a read, and for a GET, HEAD or OPTIONS, what it carries.
 fn with_graphql_hint(mut r: Refusal, method: &str, reading: &Reading) -> Refusal {
     if r.reason != Reason::WritesNotAllowed {
         return r;
@@ -153,9 +158,15 @@ fn with_graphql_hint(mut r: Refusal, method: &str, reading: &Reading) -> Refusal
              a body of query, operationName and variables, or a list of them. This one is \
              not: {why}."
         ));
-    } else if let Some(what) = reading.graphql_in_query {
+    }
+    with_carried(r, method, reading.carried)
+}
+
+/// A read method refused as a write says what it carries that made it one.
+pub(crate) fn with_carried(mut r: Refusal, method: &str, carried: Option<Carried>) -> Refusal {
+    if let (Reason::WritesNotAllowed, Some(Carried { place, what })) = (r.reason, carried) {
         r.message.push_str(&format!(
-            " This {method} is a write: its query string carries {what}."
+            " This {method} is a write: its {place} carries {what}."
         ));
     }
     r
@@ -167,10 +178,12 @@ fn with_graphql_hint(mut r: Refusal, method: &str, reading: &Reading) -> Refusal
 pub(crate) fn described(
     method: &str,
     overridden: Option<&Asked>,
-    graphql_in_query: Option<&str>,
+    carried: Option<Carried>,
 ) -> String {
-    match (graphql_in_query, overridden) {
-        (Some(what), _) => format!("{method} request whose query string carries {what}"),
+    match (carried, overridden) {
+        (Some(Carried { place, what }), _) => {
+            format!("{method} request whose {place} carries {what}")
+        }
         (None, Some(a)) => a.describe(method),
         (None, None) => format!("{method} request"),
     }

@@ -2754,6 +2754,97 @@ mod replay {
         assert_eq!(b.fake.count(Method::Replay), 2);
     }
 
+    /// A captured GET's own body is read before the replay, since a GraphQL server may
+    /// run a mutation in it: with the edits applied, and as a write when it cannot be
+    /// read whole.
+    #[tokio::test]
+    async fn a_captured_get_whose_body_carries_a_mutation_is_a_write() {
+        // As the Workbench answers: no text until bytes of the body are asked for.
+        let with_body = |path: &'static str, body: Body| {
+            WbOpts::default().answer(Method::Exchange, move |c, _| {
+                let Call::Exchange(p) = c else { unreachable!() };
+                let mut x = default_exchange(p.id);
+                x.url = format!("http://app.example.test{path}");
+                x.req_headers = Some(vec![
+                    ("Host".into(), "app.example.test".into()),
+                    ("Content-Type".into(), "application/json".into()),
+                ]);
+                x.req_body = Some(match p.max_body_bytes {
+                    0 => Body::text(String::new(), body.len, true),
+                    _ => body.clone(),
+                });
+                Ok(serde_json::to_value(x).unwrap())
+            })
+        };
+        let text = |t: &str| Body::text(t.into(), t.len() as u64, false);
+        let mutation = "{\"query\":\"mutation{deleteAll}\",\"variables\":{}}";
+        let query = "{\"query\":\"{ me { id } }\"}";
+        let write = "its body carries a GraphQL mutation";
+        for (path, body, edits, says) in [
+            ("/api", text(mutation), json!({}), Some(write)),
+            (
+                "/api",
+                text(mutation),
+                json!({"json": {"variables": {"a": 1}}}),
+                Some(write),
+            ),
+            (
+                "/api",
+                text("a=1&query=mutation{deleteAll}"),
+                json!({"form": {"a": "2"}}),
+                Some(write),
+            ),
+            (
+                "/api",
+                Body::text("{".into(), 40_000, true),
+                json!({}),
+                Some("its body carries data too long, or not text"),
+            ),
+            (
+                "/api",
+                Body::binary(&[0, 1, 2], 3),
+                json!({}),
+                Some("its body carries data too long, or not text"),
+            ),
+            // The edit takes the mutation out, or there was none.
+            (
+                "/graphql",
+                text(mutation),
+                json!({"json": {"query": "{ me { id } }"}}),
+                None,
+            ),
+            ("/graphql", text(mutation), json!({"body": query}), None),
+            ("/graphql", text(query), json!({}), None),
+            (
+                "/search",
+                text("{\"query\":{\"match_all\":{}}}"),
+                json!({}),
+                None,
+            ),
+        ] {
+            let b = bench_with(base(""), with_body(path, body)).await;
+            let peer = FakePeer::new(Elicit::None);
+            let r =
+                b.t.call(
+                    &peer,
+                    "workbench_replay",
+                    json!({"exchange": handle(UID_A, 1), "edits": edits.clone()}),
+                )
+                .await;
+            match says {
+                Some(says) => {
+                    assert_eq!(reason(&r), "writes_not_allowed", "{edits}: {}", r.text);
+                    assert!(r.text.contains(says), "{edits}: {}", r.text);
+                    assert_eq!(b.fake.count(Method::Replay), 0);
+                }
+                None => {
+                    ok(&r);
+                    assert_eq!(b.fake.count(Method::Replay), 1, "{edits}");
+                }
+            }
+        }
+    }
+
     /// The method cannot be edited, but many frameworks take it from a header or a
     /// `_method` field instead. A GET that asks for DELETE that way is a write.
     #[tokio::test]
@@ -2776,6 +2867,10 @@ mod replay {
             // A GraphQL server can run a mutation sent in a GET's query string.
             json!({"query": {"query": "mutation { deleteAll }"}}),
             json!({"path": "/graphql?query=mutation%7BdeleteAll%7D"}),
+            // Some read a body on a GET as well.
+            json!({"body": "{\"query\":\"mutation{deleteAll}\"}"}),
+            json!({"form": {"query": "mutation { deleteAll }"}}),
+            json!({"json": {"query": "mutation { deleteAll }"}}),
         ] {
             let r =
                 b.t.call(

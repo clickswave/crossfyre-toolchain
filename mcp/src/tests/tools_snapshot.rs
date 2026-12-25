@@ -11,10 +11,10 @@ use crate::tools::{
 use serde_json::Value;
 
 /// sha256 of `tools.json` with CRLF read as LF, so a Windows checkout agrees.
-const PINNED: &str = "119fbbcd8c19919fb92b2819d08ffde929fcda521ad18042974a57fee171bd0e";
+const PINNED: &str = "7d2f40155149aa46b92344fb1f09afe47c29c1082edd113a2c3621ae6e2c39dd";
 
 /// The same for `tools_workbench.json`.
-const PINNED_WORKBENCH: &str = "ee94f06fe0ae72f9c549b53782503e9b7cad21865b2406cf1d484ce2c29ba073";
+const PINNED_WORKBENCH: &str = "e47b45bdf66ddf9efd73a82e623f3b7ed0bc24ccb666dbb57a5f456cbe609a93";
 
 #[test]
 fn the_definitions_are_pinned() {
