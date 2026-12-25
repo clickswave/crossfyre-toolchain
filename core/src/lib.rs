@@ -1138,12 +1138,49 @@ pub fn spawn_node_daemon(
     }
 }
 
+/// The status a node daemon exits with once the dashboard's update replaced a binary it
+/// runs from. The supervisor is the same binary, so it answers by starting itself again
+/// (see [`run_boot`]) and not the one daemon.
+const UPDATED_EXIT: i32 = 7;
+
+/// Why the supervisor's loop ended.
+#[derive(Debug, PartialEq, Eq)]
+enum Ended {
+    /// It was asked to stop.
+    Asked,
+    /// A node was updated, and everything here is to run the new version.
+    Updated,
+}
+
+/// Start this supervisor again from `exe`, which an update replaced. On Unix the new one
+/// takes this process's place, so it goes on under a service manager and in a terminal
+/// alike, and this returns only when it could not. On Windows it returns the error this
+/// process ends with, on which the service manager starts the service again.
+fn start_again(exe: &std::path::Path) -> Box<dyn std::error::Error> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let err = std::process::Command::new(exe)
+            .args(std::env::args_os().skip(1))
+            .exec();
+        format!("could not start {} again: {err}", exe.display()).into()
+    }
+    #[cfg(not(unix))]
+    format!(
+        "{} was updated and has to be started again (in a console, with `crossfyre node up`)",
+        exe.display()
+    )
+    .into()
+}
+
 /// Validate the crossfyre config layout, then keep every registered node
 /// online. `up` re-scans `nodes.d` every couple of seconds, so a node
 /// registered in another terminal (`crossfyre node init`) is picked up
 /// and started without restarting the supervisor - and a node whose `.toml`
 /// is removed is stopped. A SIGINT/SIGTERM to the supervisor is forwarded to
 /// every child so the whole fleet tears down (tunnels and isolation) together.
+/// A node that the dashboard updated stops them all too, and the supervisor and
+/// every node start again as the new version.
 pub async fn run_boot(
     force: bool,
     base: &std::path::Path,
@@ -1191,16 +1228,10 @@ pub async fn run_boot(
     // node-id -> running daemon child.
     let mut children: std::collections::HashMap<String, std::process::Child> =
         std::collections::HashMap::new();
-    // Nodes whose daemon exited on its own (crashed / evicted / duplicate
-    // already running). We hold these back from an immediate respawn so a
-    // node that fails to start doesn't hot-loop. The hold is cleared once the
-    // node's `.toml` disappears, so removing+re-adding it (or restarting boot)
-    // gives it a fresh attempt.
-    let mut dead: std::collections::HashSet<String> = std::collections::HashSet::new();
 
     // An offline machine runs no node: the supervisor waits, and starts them once the
     // machine leaves offline.
-    let mut offline = offline_stops_nodes(base);
+    let offline = offline_stops_nodes(base);
     if let Some(why) = &offline {
         println!("[boot] {why}");
     } else {
@@ -1215,6 +1246,31 @@ pub async fn run_boot(
     }
 
     let mut engines = toolchain::node_engines::NodeEngines::start();
+    let ended = supervise(&exe, base, force, children, offline, || engines.tend()).await;
+    engines.stop();
+    match ended {
+        Ended::Asked => Ok(()),
+        Ended::Updated => Err(start_again(&exe)),
+    }
+}
+
+/// Keep `children`, the daemons of `exe` running by node id, in step with `nodes.d`
+/// until a stop is asked for or one of them was updated, and then stop them all.
+/// `offline` is why none runs now, and `tend` looks after the engines on every tick.
+async fn supervise(
+    exe: &std::path::Path,
+    base: &std::path::Path,
+    force: bool,
+    mut children: std::collections::HashMap<String, std::process::Child>,
+    mut offline: Option<String>,
+    mut tend: impl FnMut(),
+) -> Ended {
+    // Nodes whose daemon exited on its own (crashed / evicted / duplicate
+    // already running). We hold these back from an immediate respawn so a
+    // node that fails to start doesn't hot-loop. The hold is cleared once the
+    // node's `.toml` disappears, so removing+re-adding it (or restarting boot)
+    // gives it a fresh attempt.
+    let mut dead: std::collections::HashSet<String> = std::collections::HashSet::new();
 
     let mut sigterm = os::StopSignal::new().expect("failed to install SIGTERM handler");
     let mut rescan = tokio::time::interval(BOOT_RESCAN_INTERVAL);
@@ -1228,15 +1284,15 @@ pub async fn run_boot(
 
     // Supervise loop: reconcile running children against nodes.d on every
     // tick until a shutdown signal arrives.
-    loop {
+    let ended = loop {
         tokio::select! {
             // A stop first: the Ctrl+C that ends this ends the engines it runs as well,
             // which are not to be started again.
             biased;
-            _ = tokio::signal::ctrl_c() => { println!("\n[boot] Ctrl+C received - stopping all nodes..."); break; }
-            _ = sigterm.recv() => { println!("\n[boot] {} received - stopping all nodes...", os::STOP_SIGNAL_NAME); break; }
+            _ = tokio::signal::ctrl_c() => { println!("\n[boot] Ctrl+C received - stopping all nodes..."); break Ended::Asked; }
+            _ = sigterm.recv() => { println!("\n[boot] {} received - stopping all nodes...", os::STOP_SIGNAL_NAME); break Ended::Asked; }
             _ = rescan.tick() => {
-                engines.tend();
+                tend();
 
                 // 0. Offline: every node stops, and none starts until the machine
                 //    leaves offline, when each gets a fresh start.
@@ -1259,8 +1315,14 @@ pub async fn run_boot(
 
                 // 1. Reap children that exited on their own; park them in
                 //    `dead` so we don't respawn a flapping node every tick.
+                let mut updated = false;
                 let exited: Vec<String> = children.iter_mut()
                     .filter_map(|(id, child)| match child.try_wait() {
+                        Ok(Some(status)) if status.code() == Some(UPDATED_EXIT) => {
+                            println!("[boot] Node {id} was updated. Starting everything here again as the new version...");
+                            updated = true;
+                            Some(id.clone())
+                        }
                         Ok(Some(status)) => {
                             println!("[boot] Node {id} exited ({status}). Holding until its config changes.");
                             Some(id.clone())
@@ -1271,6 +1333,9 @@ pub async fn run_boot(
                 for id in exited {
                     children.remove(&id);
                     dead.insert(id);
+                }
+                if updated {
+                    break Ended::Updated;
                 }
 
                 // 2. Re-scan nodes.d. A read error (e.g. nodes.d briefly gone)
@@ -1285,7 +1350,7 @@ pub async fn run_boot(
                 for id in &current {
                     if !children.contains_key(id) && !dead.contains(id) {
                         println!("[boot] New node detected: {id}");
-                        if let Some(child) = spawn_node_daemon(&exe, base, id, force) {
+                        if let Some(child) = spawn_node_daemon(exe, base, id, force) {
                             children.insert(id.clone(), child);
                         }
                     }
@@ -1309,7 +1374,7 @@ pub async fn run_boot(
                 dead.retain(|id| current_set.contains(id));
             }
         }
-    }
+    };
 
     // Shutdown: forward SIGTERM to every child so their egress teardown
     // (Drop guards) runs, give the fleet a moment, then hard-reap. On Windows the
@@ -1329,9 +1394,7 @@ pub async fn run_boot(
         let _ = child.wait();
         println!("[boot] Node {id} stopped.");
     }
-    engines.stop();
-
-    Ok(())
+    ended
 }
 
 /// Prompt the operator to paste their node API key (created in the dashboard).
@@ -3026,6 +3089,9 @@ pub async fn run_daemon(
     let mut consecutive_401 = 0u32;
     const EVICT_AFTER_401: u32 = 4; // ~20s of sustained auth failure at the 5s interval
 
+    // Set when the dashboard's update replaced what this daemon runs from.
+    let mut run_new_version = false;
+
     // Whether each running engine sends a wrapped op through the proxy it names, by
     // engine name. Asked once an engine is seen running, again after it is installed,
     // restarted or stopped, and every half minute besides, so the heartbeat can say
@@ -3561,10 +3627,9 @@ pub async fn run_daemon(
                             }
                             Some("update_node") => {
                                 // Dashboard-triggered self-update from the release
-                                // manifest. On success the new binary is on disk;
-                                // exit non-zero so the node service's
-                                // Restart=on-failure brings us back up as the new
-                                // version (a clean exit would stay down).
+                                // manifest. With a new binary on disk this daemon
+                                // ends with UPDATED_EXIT, and the supervisor starts
+                                // itself and every node again as the new version.
                                 println!("\n[update] Updating crossfyre from the release manifest...");
                                 let updated = toolchain::install::update_for_dashboard().await;
                                 // An update can replace the engines without this node
@@ -3576,35 +3641,20 @@ pub async fn run_daemon(
                                         data_status.lock().unwrap_or_else(|e| e.into_inner());
                                     *held = Some(u.data.clone().after(held.as_ref()));
                                 }
-                                let (success, restarting, managed_by) = match &updated {
-                                    Ok(u) => (true, u.restart, u.cli_managed_by),
-                                    Err(e) => {
-                                        eprintln!("[update] FAIL {e}");
-                                        (false, false, None)
-                                    }
-                                };
-
-                                let mut msg = serde_json::json!({
-                                    "type": "node_updated",
-                                    "success": success,
-                                    "restarting": restarting,
-                                    "node_id": &node_id
-                                });
-                                // A package manager keeps the CLI here, so "already up to
-                                // date" would not be the whole story: say which one.
-                                if let Some(m) = managed_by {
-                                    msg["managed_by"] = serde_json::json!(m.name());
-                                    msg["message"] = serde_json::json!(
-                                        toolchain::packaging::update_note(m)
-                                    );
+                                let restarting = updated.as_ref().is_ok_and(|u| u.restart);
+                                if let Err(e) = &updated {
+                                    eprintln!("[update] FAIL {e}");
                                 }
-                                let _ = publisher.publish(status_subject.clone(), msg.to_string().into()).await;
+                                for msg in node_updated_events(updated.as_ref().ok(), &node_id) {
+                                    let _ = publisher.publish(status_subject.clone(), msg.to_string().into()).await;
+                                }
 
                                 if restarting {
                                     println!("[update] Restarting to run the new version...");
                                     // Give the publish a moment to flush.
                                     tokio::time::sleep(tokio::time::Duration::from_millis(300)).await;
-                                    std::process::exit(7);
+                                    run_new_version = true;
+                                    break;
                                 }
                             }
                             Some("remove_extension") => {
@@ -3731,7 +3781,45 @@ pub async fn run_daemon(
     }
 
     println!("Node daemon stopped.");
+    if run_new_version {
+        // An exit runs no drop, so the egress and the PID file are let go of first.
+        drop(_egress_guard);
+        drop(_pid_guard);
+        std::process::exit(UPDATED_EXIT);
+    }
     Ok(())
+}
+
+/// What a node publishes once the dashboard's update has run: `update` is what it did, or
+/// none when it failed. A node about to restart also says it is ending, as every other
+/// stop does. Without that the platform still has it as online and refuses the
+/// authorization the new version starts with, as one already running elsewhere.
+fn node_updated_events(
+    update: Option<&toolchain::install::DashboardUpdate>,
+    node_id: &str,
+) -> Vec<serde_json::Value> {
+    let restarting = update.is_some_and(|u| u.restart);
+    let mut updated = serde_json::json!({
+        "type": "node_updated",
+        "success": update.is_some(),
+        "restarting": restarting,
+        "node_id": node_id
+    });
+    // A package manager keeps the CLI here, so "already up to date" would not be the
+    // whole story: say which one.
+    if let Some(m) = update.and_then(|u| u.cli_managed_by) {
+        updated["managed_by"] = serde_json::json!(m.name());
+        updated["message"] = serde_json::json!(toolchain::packaging::update_note(m));
+    }
+    let mut events = vec![updated];
+    if restarting {
+        events.push(serde_json::json!({
+            "type": "terminated",
+            "reason": "updated",
+            "node_id": node_id
+        }));
+    }
+    events
 }
 
 /// Run a .cfx script locally without NATS.  For development / testing.
@@ -5955,6 +6043,136 @@ mod credential_scope_tests {
             engine_request("web-crawl-1", "ambulo", "op-cs-crawl-anon", data, json!([])).await;
         assert_eq!(req["follow_external"], true);
         assert_eq!(req["scope_hosts"], json!(["m.attacker.test"]));
+    }
+}
+
+#[cfg(test)]
+mod node_update_tests {
+    use super::*;
+    use crate::toolchain::{install::DashboardUpdate, packaging::Manager};
+
+    fn did(restart: bool, cli_managed_by: Option<Manager>) -> DashboardUpdate {
+        DashboardUpdate {
+            restart,
+            cli_managed_by,
+            data: Default::default(),
+        }
+    }
+
+    /// The platform refuses to authorize a node it has as online, so one that restarts
+    /// says it is ending, after it has said what the update did.
+    #[test]
+    fn a_node_that_restarts_after_an_update_says_it_is_ending() {
+        let events = node_updated_events(Some(&did(true, None)), "alpha");
+        assert_eq!(
+            events,
+            [
+                serde_json::json!({"type": "node_updated", "success": true,
+                    "restarting": true, "node_id": "alpha"}),
+                serde_json::json!({"type": "terminated", "reason": "updated",
+                    "node_id": "alpha"}),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_node_that_stays_up_after_an_update_does_not_say_it_is_ending() {
+        assert_eq!(
+            node_updated_events(Some(&did(false, Some(Manager::Apt))), "alpha"),
+            [serde_json::json!({"type": "node_updated", "success": true,
+                "restarting": false, "node_id": "alpha", "managed_by": "apt",
+                "message": "installed by apt; update it with apt"})]
+        );
+        assert_eq!(
+            node_updated_events(None, "alpha"),
+            [serde_json::json!({"type": "node_updated", "success": false,
+                "restarting": false, "node_id": "alpha"})]
+        );
+    }
+
+    /// An executable shell script at `path`.
+    #[cfg(unix)]
+    fn script(path: &std::path::Path, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// A daemon that ends because it was updated ends the supervisor's loop, which stops
+    /// the other nodes, so all of them start again as the new version. It was held as a
+    /// node that had crashed, and stayed offline until someone restarted the service.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_updated_node_ends_the_supervisor_and_the_nodes_beside_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        fs::create_dir_all(nodes_dir(base)).unwrap();
+        for id in ["alpha", "beta"] {
+            fs::write(
+                nodes_dir(base).join(format!("{id}.toml")),
+                format!("api_key = \"k\"\nnode_id = \"{id}\"\napi_url = \"http://127.0.0.1:1\"\n"),
+            )
+            .unwrap();
+        }
+        assert_eq!(discover_nodes(base).unwrap(), ["alpha", "beta"]);
+        // Run as `node daemon <id> --data-dir <base>`.
+        let exe = base.join("node");
+        script(
+            &exe,
+            &format!(
+                "[ \"$2\" = alpha ] && exit {UPDATED_EXIT}\n\
+                 trap 'echo stopped >\"$4/beta\"; exit 0' TERM\n\
+                 while :; do sleep 0.1; done"
+            ),
+        );
+        let children = ["alpha", "beta"]
+            .into_iter()
+            .map(|id| {
+                let child = spawn_node_daemon(&exe, base, id, false).expect("starts");
+                (id.to_string(), child)
+            })
+            .collect();
+        let ended = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            supervise(&exe, base, false, children, None, || ()),
+        )
+        .await
+        .expect("the supervisor goes on with the updated node held");
+        assert_eq!(ended, Ended::Updated);
+        assert_eq!(
+            fs::read_to_string(base.join("beta")).unwrap().trim(),
+            "stopped"
+        );
+    }
+
+    /// The new supervisor has the process id and the arguments of the one it replaces, so
+    /// a service manager and a terminal see one that never stopped.
+    #[cfg(unix)]
+    #[test]
+    fn a_supervisor_started_again_keeps_its_process_id_and_arguments() {
+        const NEW: &str = "CFX_TEST_START_AGAIN";
+        const NAME: &str =
+            "node_update_tests::a_supervisor_started_again_keeps_its_process_id_and_arguments";
+        // This test again, in a process of its own, is the supervisor that is replaced.
+        if let Some(new) = std::env::var_os(NEW) {
+            panic!("{}", start_again(std::path::Path::new(&new)));
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let new = dir.path().join("node");
+        script(&new, "echo \"$$ $*\" >\"$0.ran\"");
+        let mut old = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--nocapture"])
+            .env(NEW, &new)
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        assert!(old.wait().unwrap().success());
+        assert_eq!(
+            fs::read_to_string(dir.path().join("node.ran"))
+                .unwrap()
+                .trim(),
+            format!("{} --exact {NAME} --nocapture", old.id())
+        );
     }
 }
 
