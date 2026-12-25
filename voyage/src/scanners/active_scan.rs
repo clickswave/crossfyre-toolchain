@@ -1,4 +1,5 @@
 use crate::scanners::techniques;
+use crate::scanners::wildcard::{Family, Wildcards};
 use hickory_resolver::TokioResolver;
 use transport::Client;
 
@@ -23,6 +24,9 @@ pub struct ActiveScanResult {
     pub found: bool,
     pub source: String,
     pub negatives: Vec<NegativeResult>,
+    /// The name whose wildcard record answered in its place, for one that is not found
+    /// because of that.
+    pub wildcard: Option<String>,
 }
 
 /// Whether the operator asked for `technique` to be skipped.
@@ -61,11 +65,14 @@ fn admitted(
 }
 
 /// Try `full_subdomain` with each technique `config` does not exclude, in order, until
-/// one finds it. A probe goes only to a name and port the scope admits.
+/// one finds it. A probe goes only to a name and port the scope admits. A name that gets
+/// only what a wildcard in `wildcards` gives every name beside it is not found, and not
+/// probed, as whatever answers for the wildcard would answer.
 pub async fn execute(
     resolver: &TokioResolver,
     reqwest_client: &Client,
     config: &crate::scanner::EnumConfig,
+    wildcards: &Wildcards,
     full_subdomain: &str,
 ) -> ActiveScanResult {
     let exclude_techniques = &config.exclude_active_techniques;
@@ -74,16 +81,22 @@ pub async fn execute(
         found: false,
         source: String::new(),
         negatives: vec![],
+        wildcard: None,
     };
 
     // ipv4 lookup
     if !excluded(exclude_techniques, IPV4_LOOKUP) {
         let ipv4_lookup = techniques::ipv4_lookup::execute(resolver, &domain).await;
         match ipv4_lookup {
-            Ok(_) => {
-                scan_result.found = true;
-                scan_result.source = IPV4_LOOKUP.to_string();
-                return scan_result;
+            Ok(lookup) => {
+                scan_result.wildcard = wildcards
+                    .behind(resolver, &domain, Family::V4, &lookup)
+                    .await;
+                if scan_result.wildcard.is_none() {
+                    scan_result.found = true;
+                    scan_result.source = IPV4_LOOKUP.to_string();
+                    return scan_result;
+                }
             }
             Err(e) => scan_result.negatives.push(e),
         }
@@ -93,13 +106,22 @@ pub async fn execute(
     if !excluded(exclude_techniques, IPV6_LOOKUP) {
         let ipv6_lookup = techniques::ipv6_lookup::execute(resolver, &domain).await;
         match ipv6_lookup {
-            Ok(_) => {
-                scan_result.found = true;
-                scan_result.source = IPV6_LOOKUP.to_string();
-                return scan_result;
+            Ok(lookup) => {
+                scan_result.wildcard = wildcards
+                    .behind(resolver, &domain, Family::V6, &lookup)
+                    .await;
+                if scan_result.wildcard.is_none() {
+                    scan_result.found = true;
+                    scan_result.source = IPV6_LOOKUP.to_string();
+                    return scan_result;
+                }
             }
             Err(e) => scan_result.negatives.push(e),
         }
+    }
+
+    if scan_result.wildcard.is_some() {
+        return scan_result;
     }
 
     // http probing
@@ -115,8 +137,11 @@ pub async fn execute(
             techniques::http_probing::execute(reqwest_client, &domain, &http_probing_ports).await;
         match http_probing {
             Ok(_) => {
-                scan_result.found = true;
-                scan_result.source = HTTP_PROBING.to_string();
+                scan_result.wildcard = probed_wildcard(resolver, wildcards, &domain).await;
+                if scan_result.wildcard.is_none() {
+                    scan_result.found = true;
+                    scan_result.source = HTTP_PROBING.to_string();
+                }
                 return scan_result;
             }
             Err(e) => scan_result.negatives.extend(e),
@@ -136,8 +161,11 @@ pub async fn execute(
             techniques::https_probing::execute(reqwest_client, &domain, &https_probing_ports).await;
         match https_probing {
             Ok(_) => {
-                scan_result.found = true;
-                scan_result.source = HTTPS_PROBING.to_string();
+                scan_result.wildcard = probed_wildcard(resolver, wildcards, &domain).await;
+                if scan_result.wildcard.is_none() {
+                    scan_result.found = true;
+                    scan_result.source = HTTPS_PROBING.to_string();
+                }
                 return scan_result;
             }
             Err(e) => scan_result.negatives.extend(e),
@@ -145,6 +173,26 @@ pub async fn execute(
     }
 
     scan_result
+}
+
+/// The name whose wildcard a probe of `name` reached, when `name` has no answer of its own.
+/// A probe comes after the lookups, so the ones here are of a name whose lookups were
+/// excluded or failed. A name they do not answer for has nothing to be compared by.
+async fn probed_wildcard(
+    resolver: &TokioResolver,
+    wildcards: &Wildcards,
+    name: &str,
+) -> Option<String> {
+    if name.parse::<std::net::IpAddr>().is_ok() {
+        return None;
+    }
+    let mut wildcard = None;
+    for family in [Family::V4, Family::V6] {
+        if let Ok(lookup) = family.lookup(resolver, name).await {
+            wildcard = Some(wildcards.behind(resolver, name, family, &lookup).await?);
+        }
+    }
+    wildcard
 }
 
 #[cfg(test)]
@@ -201,7 +249,8 @@ mod tests {
         let client = crate::scanner::probe_client(&config, "voyage-test").unwrap();
         let mut got = Vec::new();
         for name in ["my_app.corp.test", "my_six.corp.test", "no_app.corp.test"] {
-            let r = execute(&lab.resolver(), &client, &config, name).await;
+            let wildcards = Wildcards::default();
+            let r = execute(&lab.resolver(), &client, &config, &wildcards, name).await;
             let levels: Vec<String> = r.negatives.into_iter().map(|n| n.level).collect();
             got.push((r.source, levels));
         }
@@ -264,10 +313,44 @@ mod tests {
         spaced(&at, std::time::Duration::from_millis(200));
     }
 
+    /// With the lookups excluded, a name that answers a probe is found only when what
+    /// answered is not there for every name beside it. The proxy takes every name to the
+    /// same listener.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_probe_of_a_name_a_wildcard_answers_for_finds_nothing() {
+        use crate::delegation::lab::{Lab, Rec};
+        use cfx_tunnel::recorder::{Recorder, to_loopback};
+        let lab = Lab::with_zone(&[
+            ("*.corp.test", Rec::A("203.0.113.5".parse().unwrap())),
+            ("www.corp.test", Rec::A("203.0.113.9".parse().unwrap())),
+            ("only.plain.test", Rec::A("203.0.113.5".parse().unwrap())),
+        ])
+        .await;
+        let fx = Fixture::http("text/html", "ok".into()).await;
+        let proxy = Recorder::start(to_loopback).await;
+        let mut config = config(fx.port, None, false);
+        config.egress = transport::Egress::Proxy(proxy.url());
+        let client = crate::scanner::probe_client(&config, "voyage-test").unwrap();
+        let (resolver, wildcards) = (lab.resolver(), Wildcards::default());
+        for (name, wildcard) in [
+            ("word.corp.test", Some("corp.test")),
+            ("www.corp.test", None),
+            ("only.plain.test", None),
+            // Known to the proxy alone, so nothing says a wildcard answered.
+            ("inside.plain.test", None),
+        ] {
+            let before = fx.connections();
+            let got = execute(&resolver, &client, &config, &wildcards, name).await;
+            assert_eq!(fx.connections(), before + 1, "{name} was not probed");
+            assert_eq!(got.wildcard.as_deref(), wildcard, "{name}");
+            assert_eq!(got.found, wildcard.is_none(), "{name}");
+        }
+    }
+
     async fn probed(config: &EnumConfig, name: &str) -> ActiveScanResult {
         let resolver = crate::libs::dns::create_resolver(Some("127.0.0.1:9")).unwrap();
         let client = crate::scanner::probe_client(config, "voyage-test").unwrap();
-        execute(&resolver, &client, config, name).await
+        execute(&resolver, &client, config, &Wildcards::default(), name).await
     }
 
     /// Arrival times, sorted, of requests a cap let go `every` apart. The cap spaces

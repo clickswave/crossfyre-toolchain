@@ -64,5 +64,11 @@ up again. The root [README](../#how-the-engines-run) has the details.
 
 ## Notes
 
+Where a zone has a wildcard record, every word of a list resolves. voyage asks for a few
+made-up names beside a word that resolves, and leaves the word out when it gets the same
+answer as they do; the log says which wildcard it was and how many names it left out. A
+real name whose records say exactly what the wildcard's do is left out with them, unless a
+passive source lists it.
+
 Passive sources vary in quality and rate limits, so results differ run to run. Keep
 your scope to domains you own or are authorized to test.

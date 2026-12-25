@@ -1,4 +1,5 @@
 use crate::scanners::active_scan;
+use crate::scanners::wildcard::Wildcards;
 use crate::store::{Store, Work};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -164,6 +165,7 @@ impl<S: Store> Scanner<S> {
             }
         }
         let all_looked_up = left_out.names_late == 0 || !arc_tx.is_closed();
+        let wildcards = Arc::new(Wildcards::default());
 
         // Spawn active worker tasks. When adaptive is on, a controller ticker sizes
         // concurrency/delay from live DNS health and the workers gate + retry; else
@@ -207,6 +209,7 @@ impl<S: Store> Scanner<S> {
                     Arc::clone(&self.store),
                     Arc::clone(&arc_tx),
                     Arc::clone(&shared),
+                    Arc::clone(&wildcards),
                     i,
                 ));
             }
@@ -228,6 +231,7 @@ impl<S: Store> Scanner<S> {
                     Arc::clone(&self.config),
                     Arc::clone(&self.store),
                     Arc::clone(&arc_tx),
+                    Arc::clone(&wildcards),
                 ));
             }
             None
@@ -248,6 +252,7 @@ impl<S: Store> Scanner<S> {
             ticker.abort();
         }
 
+        left_out.wildcards = wildcards.counts();
         for (level, line) in left_out.lines() {
             emit_log(&Some(Arc::clone(&arc_tx)), level, &line);
         }
@@ -286,12 +291,24 @@ struct LeftOut {
     names_dropped: usize,
     names_excluded: usize,
     names_late: usize,
+    /// Names not listed for each wildcard, by the name it is under, the most first.
+    wildcards: Vec<(String, usize)>,
 }
+
+/// How many wildcards have a line of their own at an enum's end.
+const WILDCARDS_NAMED: usize = 5;
 
 impl LeftOut {
     /// A log line, with its level, for each count that is not zero.
     fn lines(&self) -> Vec<(&'static str, String)> {
-        [
+        let named = self.wildcards.len().min(WILDCARDS_NAMED);
+        let (named, others) = self.wildcards.split_at(named);
+        let others: usize = others.iter().map(|(_, n)| n).sum();
+        let named = named.iter().map(|(under, n)| {
+            let what = format!("names not listed, as *.{under} gives every name their answer");
+            ("warn", what, *n)
+        });
+        let counts = [
             (
                 "info",
                 "words not tried, as the scope excludes their names",
@@ -312,11 +329,18 @@ impl LeftOut {
                 "names listed without being looked up, as the time for lookups ran out",
                 self.names_late,
             ),
+            (
+                "warn",
+                "names not listed, as other wildcards give every name their answer",
+                others,
+            ),
         ]
-        .into_iter()
-        .filter(|(_, _, n)| *n > 0)
-        .map(|(level, what, n)| (level, format!("{what}: {n}")))
-        .collect()
+        .map(|(level, what, n)| (level, what.to_string(), n));
+        named
+            .chain(counts)
+            .filter(|(_, _, n)| *n > 0)
+            .map(|(level, what, n)| (level, format!("{what}: {n}")))
+            .collect()
     }
 }
 
@@ -442,6 +466,7 @@ async fn task_handle<S: Store>(
     config: Arc<EnumConfig>,
     store: Arc<S>,
     event_tx: Arc<mpsc::UnboundedSender<StreamEvent>>,
+    wildcards: Arc<Wildcards>,
 ) {
     let resolver = match crate::libs::dns::create_resolver(Some(config.dns_server.as_str())) {
         Ok(r) => r,
@@ -505,13 +530,14 @@ async fn task_handle<S: Store>(
             }
         };
 
-        let scan_result =
-            active_scan::execute(&resolver, &client, &config, &work.full_subdomain).await;
+        let name = &work.full_subdomain;
+        let scan_result = active_scan::execute(&resolver, &client, &config, &wildcards, name).await;
 
         // Log negative results (debug/info level only)
         for neg in &scan_result.negatives {
             emit_log(&Some(event_tx.clone()), &neg.level, &neg.description);
         }
+        leave_out(&scan_result, &work.full_subdomain, &wildcards, &event_tx);
 
         let status = if scan_result.found {
             "found"
@@ -549,6 +575,23 @@ async fn task_handle<S: Store>(
             source.clone(),
             dns,
         ));
+    }
+}
+
+/// Say and count that `name` is not listed, when what answered for it is a wildcard.
+fn leave_out(
+    result: &active_scan::ActiveScanResult,
+    name: &str,
+    wildcards: &Wildcards,
+    event_tx: &Arc<mpsc::UnboundedSender<StreamEvent>>,
+) {
+    if let Some(under) = &result.wildcard {
+        wildcards.left_out(under);
+        emit_log(
+            &Some(Arc::clone(event_tx)),
+            "info",
+            &format!("{name} gets the answer *.{under} gives every name"),
+        );
     }
 }
 
@@ -613,7 +656,7 @@ fn emit_log(event_tx: &Option<Arc<mpsc::UnboundedSender<StreamEvent>>>, level: &
 /// vs an "info"-level NXDOMAIN which is a healthy definitive "not found".
 fn classify(res: &active_scan::ActiveScanResult) -> adaptive::ProbeClass {
     use adaptive::ProbeClass;
-    if res.found {
+    if res.found || res.wildcard.is_some() {
         return ProbeClass::Success;
     }
     if res.negatives.iter().any(|n| n.level == "error") {
@@ -691,6 +734,7 @@ async fn adaptive_task_handle<S: Store>(
     store: Arc<S>,
     event_tx: Arc<mpsc::UnboundedSender<StreamEvent>>,
     shared: Arc<AdaptiveShared>,
+    wildcards: Arc<Wildcards>,
     worker_index: u64,
 ) {
     let resolver = match crate::libs::dns::create_resolver(Some(config.dns_server.as_str())) {
@@ -770,7 +814,8 @@ async fn adaptive_task_handle<S: Store>(
         // subdomain (lossy UDP) is retried instead of being lost.
         let mut attempt = 0u32;
         let scan_result = loop {
-            let res = active_scan::execute(&resolver, &client, &config, &work.full_subdomain).await;
+            let name = &work.full_subdomain;
+            let res = active_scan::execute(&resolver, &client, &config, &wildcards, name).await;
             let class = classify(&res);
             {
                 shared.window.lock().unwrap().record(class, 0);
@@ -802,6 +847,7 @@ async fn adaptive_task_handle<S: Store>(
         for neg in &scan_result.negatives {
             emit_log(&Some(event_tx.clone()), &neg.level, &neg.description);
         }
+        leave_out(&scan_result, &work.full_subdomain, &wildcards, &event_tx);
         let status = if scan_result.found {
             "found"
         } else {
@@ -1226,6 +1272,96 @@ mod tests {
             .unwrap();
         assert_eq!(nope.status.as_deref(), Some("not_found"));
         assert!(nope.dns.is_none());
+    }
+
+    /// What an enum of `words` sends, each word's name with whether it was found, sorted,
+    /// and the log.
+    async fn tried(
+        config: EnumConfig,
+        words: &[&'static str],
+    ) -> (Vec<(String, bool)>, Vec<String>) {
+        let words = Words {
+            passive: Vec::new(),
+            words: Mutex::new(words.to_vec()),
+        };
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        Scanner::new(config, Arc::new(words))
+            .run_headless_stream(tx)
+            .await
+            .unwrap();
+        let (mut names, mut log) = (Vec::new(), Vec::new());
+        while let Ok(e) = rx.try_recv() {
+            log.extend(e.message);
+            if let (Some(name), Some(status)) = (e.subdomain, e.status) {
+                names.push((name, status == "found"));
+            }
+        }
+        names.sort();
+        (names, log)
+    }
+
+    /// In a zone with a wildcard a word is found only when its answer is not the one every
+    /// name gets, with the controller or without, and the log says which wildcard it was
+    /// and how many names it left out.
+    #[tokio::test]
+    async fn a_word_a_wildcard_answers_for_is_not_found() {
+        let any = Rec::A("203.0.113.5".parse().unwrap());
+        let lab = Lab::with_zone(&[
+            ("*.corp.test", any.clone()),
+            ("www.corp.test", Rec::A("203.0.113.9".parse().unwrap())),
+            // The wildcard's address, and one of its own that the wildcard does not have.
+            ("six.corp.test", any),
+            ("six.corp.test", Rec::Aaaa("2001:db8::9".parse().unwrap())),
+        ])
+        .await;
+        let words = [
+            "www.corp.test",
+            "six.corp.test",
+            "zzqx1.corp.test",
+            "zzqx2.corp.test",
+        ];
+        for adaptive_rate in [false, true] {
+            let mut config = config(lab.dns_server(), false);
+            config.adaptive_rate = adaptive_rate;
+            let (names, log) = tried(config, &words).await;
+            let found = |name: &str| (name.to_string(), !name.starts_with("zzqx"));
+            let mut expected = words.map(found).to_vec();
+            expected.sort();
+            assert_eq!(names, expected, "{log:?}");
+            assert_eq!(
+                log.last().unwrap(),
+                "names not listed, as *.corp.test gives every name their answer: 2"
+            );
+        }
+    }
+
+    /// Without a wildcard, names that share an address are each found, and nothing is said
+    /// of one.
+    #[tokio::test]
+    async fn words_with_one_address_are_found_where_there_is_no_wildcard() {
+        let at = || Rec::A("203.0.113.5".parse().unwrap());
+        let lab = Lab::with_zone(&[("www.corp.test", at()), ("api.corp.test", at())]).await;
+        let words = ["www.corp.test", "api.corp.test", "nope.corp.test"];
+        let (names, log) = tried(config(lab.dns_server(), false), &words).await;
+        let expected = [("api", true), ("nope", false), ("www", true)];
+        assert_eq!(names, expected.map(|(n, f)| (format!("{n}.corp.test"), f)));
+        assert!(!log.iter().any(|l| l.contains("*.")), "{log:?}");
+    }
+
+    /// The wildcards with the most names have a line each, and the rest one between them.
+    #[test]
+    fn the_wildcards_with_the_most_names_are_named() {
+        let wildcards = (0..7).map(|i| (format!("z{i}.test"), 9 - i)).collect();
+        let left_out = LeftOut {
+            wildcards,
+            ..Default::default()
+        };
+        let lines = left_out.lines();
+        assert_eq!(lines.len(), WILDCARDS_NAMED + 1);
+        let first = "names not listed, as *.z0.test gives every name their answer: 9";
+        let last = "names not listed, as other wildcards give every name their answer: 7";
+        assert_eq!(lines[0], ("warn", first.to_string()));
+        assert_eq!(lines[WILDCARDS_NAMED], ("warn", last.to_string()));
     }
 
     #[tokio::test]

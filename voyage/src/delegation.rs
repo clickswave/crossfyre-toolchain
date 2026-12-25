@@ -629,7 +629,8 @@ pub(crate) mod lab {
         }
 
         /// A resolver that holds `zone`'s records and answers as a recursive one does,
-        /// following a name's CNAMEs, with NXDOMAIN for a name it holds nothing for and
+        /// following a name's CNAMEs, with NXDOMAIN for a name it holds nothing for, unless a
+        /// `*.` name it holds covers it, and
         /// SERVFAIL for the names under `sea.corp.test`.
         pub(crate) async fn with_zone(zone: &[(&str, Rec)]) -> Lab {
             Lab::serve(Setup {
@@ -779,11 +780,23 @@ pub(crate) mod lab {
     fn held(zone: &[(String, Rec)], qname: &str, qtype: RecordType, resp: &mut Message) {
         let mut current = qname.to_string();
         for _ in 0..8 {
-            let recs: Vec<&Rec> = zone
-                .iter()
-                .filter(|(n, _)| *n == current)
-                .map(|(_, r)| r)
-                .collect();
+            let at = |name: &str| -> Vec<&Rec> {
+                let of = zone.iter().filter(|(n, _)| n == name);
+                of.map(|(_, r)| r).collect()
+            };
+            let mut recs = at(&current);
+            // A name that is not there gets the wildcard under the nearest one above it
+            // that is, if that has one.
+            let mut above = current.as_str();
+            while recs.is_empty()
+                && let Some((_, parent)) = above.split_once('.')
+            {
+                above = parent;
+                if zone.iter().any(|(n, _)| under(n, parent)) {
+                    recs = at(&format!("*.{parent}"));
+                    break;
+                }
+            }
             if recs.is_empty() {
                 resp.metadata.response_code = ResponseCode::NXDomain;
                 return;

@@ -2383,8 +2383,11 @@ mod wordlist_tests {
         };
         let resolver = crate::libs::dns::create_resolver(Some("127.0.0.1:9")).unwrap();
         let client = crate::scanner::probe_client(&config, "voyage-test").unwrap();
-        let got =
-            crate::scanners::active_scan::execute(&resolver, &client, &config, &names[0]).await;
+        let wildcards = crate::scanners::wildcard::Wildcards::default();
+        let got = crate::scanners::active_scan::execute(
+            &resolver, &client, &config, &wildcards, &names[0],
+        )
+        .await;
         assert!(!got.found);
         assert!(
             got.negatives.iter().any(|n| n
