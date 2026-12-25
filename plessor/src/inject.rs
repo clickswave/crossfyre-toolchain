@@ -183,6 +183,17 @@ pub struct InjEndpoint {
     pub path_params: Vec<Value>,
 }
 
+impl InjEndpoint {
+    /// The method of a request that carries the endpoint's body, if it has one. A GET with a
+    /// body, which is also what one given with a body and no method is, goes out as a POST.
+    fn method_with_body(&self) -> String {
+        match self.method.to_uppercase().as_str() {
+            "GET" if !self.body.is_empty() => "POST".to_string(),
+            method => method.to_string(),
+        }
+    }
+}
+
 /// How many endpoints get a race burst in one scan. Small on purpose: see
 /// `race`, where every probe is a state change that cannot be undone.
 const MAX_RACE_ENDPOINTS: usize = 3;
@@ -886,7 +897,8 @@ pub async fn run(mut params: InjectParams, tx: mpsc::UnboundedSender<Value>) {
     // Said once a pass, since it is true of every POST in the list.
     if (classes.is_empty() || classes.iter().any(|c| c == "sqli" || c == "cmdi"))
         && params.endpoints.iter().any(|ep| {
-            reads_only(&ep.method) && !may_reach_more_rows(&ep.method, params.test_writes)
+            let method = ep.method_with_body();
+            reads_only(&method) && !may_reach_more_rows(&method, params.test_writes)
         })
     {
         let _ = tx.send(json!({
@@ -1575,7 +1587,6 @@ async fn run_endpoint(mut ep: InjEndpoint, ctx: EndpointCtx) -> EndpointOutcome 
         tx,
     } = ctx;
     let want = |c: &str| classes.is_empty() || classes.iter().any(|x| x == c);
-    let more_rows = may_reach_more_rows(&ep.method, test_writes);
     let oast = oast.as_deref();
     let mut found = 0i64;
     // Before anything is sent. The first version of this check sat further down,
@@ -1703,6 +1714,8 @@ async fn run_endpoint(mut ep: InjEndpoint, ctx: EndpointCtx) -> EndpointOutcome 
         }
     }
     for site in sites_for(&ep, &varying) {
+        // Of the site and not of the endpoint, whose body may go out with another method.
+        let more_rows = may_reach_more_rows(&site.method, test_writes);
         // Every oracle on this site compares against the baseline, so losing it
         // loses the site - silently, which is the problem. One timed-out
         // request was enough to drop a whole endpoint, and on a target being
@@ -2397,11 +2410,7 @@ fn sites_for(ep: &InjEndpoint, varying: &VaryingPaths) -> Vec<Site> {
                 (f.name.clone(), base, f.ty.clone())
             })
             .collect();
-        let bmethod = if method == "GET" {
-            "POST".to_string()
-        } else {
-            method.clone()
-        };
+        let bmethod = ep.method_with_body();
         for f in &ep.body {
             let base = body
                 .iter()

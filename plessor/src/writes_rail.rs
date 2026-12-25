@@ -264,19 +264,23 @@ async fn form_target() -> (String, Arc<Mutex<Vec<String>>>) {
     (format!("http://{addr}"), seen)
 }
 
-/// Every form body the injection pass sent to a POST that removes the rows `name` gives.
-async fn bodies_sent(name: &str, value: &str, writes: bool) -> Vec<String> {
+/// Every form body the injection pass sent to a POST that removes the rows `name` gives, for
+/// an endpoint recorded with `method`, if any.
+async fn bodies_sent(method: Option<&str>, name: &str, value: &str, writes: bool) -> Vec<String> {
     let (base, seen) = form_target().await;
     let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut endpoint = json!({
+        "url": format!("{base}/cart/remove"),
+        "body": [{"name": name, "value": value}],
+        "body_type": "form",
+    });
+    if let Some(method) = method {
+        endpoint["method"] = json!(method);
+    }
     let params = serde_json::from_value(json!({
         "target": base, "evasive": false, "timeout_ms": 2000, "tasks": 1,
         "test_writes": writes, "classes": ["sqli", "cmdi"],
-        "endpoints": [{
-            "method": "POST",
-            "url": format!("{base}/cart/remove"),
-            "body": [{"name": name, "value": value}],
-            "body_type": "form",
-        }],
+        "endpoints": [endpoint],
     }))
     .expect("inject params");
     crate::inject::run(params, tx).await;
@@ -289,28 +293,34 @@ async fn bodies_sent(name: &str, value: &str, writes: bool) -> Vec<String> {
 }
 
 /// `id` may sit in `DELETE FROM items WHERE id=5 AND owner=3`. With writes off, nothing
-/// sent there adds rows to the condition or cuts the rest of the statement off.
+/// sent there adds rows to the condition or cuts the rest of the statement off. The body of
+/// an endpoint recorded as a GET, or with no method, is sent there too.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_post_is_not_sent_a_payload_that_reaches_other_rows_by_default() {
     let widens = |b: &&String| {
         let b = b.to_ascii_uppercase();
         b.contains(" OR ") || b.contains("-- ") || b.contains('#') || b.contains(';')
     };
-    let sent = bodies_sent("id", "5", false).await;
-    let wide: Vec<&String> = sent.iter().filter(widens).collect();
-    assert!(wide.is_empty(), "{wide:#?}");
-    // The parameter is still tested: with conditions that narrow, delays and commands.
-    for payload in [
-        "id=5 AND 1=2",
-        "id=5' AND '1'='2",
-        "id=5 AND SLEEP(5)",
-        "id=5' AND SLEEP(5) AND '1'='1",
-        "id=5|sleep 5",
-    ] {
-        assert!(sent.iter().any(|b| b == payload), "{payload}: {sent:#?}");
+    for method in [Some("POST"), Some("GET"), Some("get"), None] {
+        let sent = bodies_sent(method, "id", "5", false).await;
+        let wide: Vec<&String> = sent.iter().filter(widens).collect();
+        assert!(wide.is_empty(), "{method:?}: {wide:#?}");
+        // The parameter is still tested: with conditions that narrow, delays and commands.
+        for payload in [
+            "id=5 AND 1=2",
+            "id=5' AND '1'='2",
+            "id=5 AND SLEEP(5)",
+            "id=5' AND SLEEP(5) AND '1'='1",
+            "id=5|sleep 5",
+        ] {
+            assert!(
+                sent.iter().any(|b| b == payload),
+                "{method:?} {payload}: {sent:#?}"
+            );
+        }
     }
 
-    let sent = bodies_sent("id", "5", true).await;
+    let sent = bodies_sent(Some("POST"), "id", "5", true).await;
     for payload in ["id=5 OR 1=1-- -", "id=5 AND 1=1-- -", "id=5;sleep 5"] {
         assert!(sent.iter().any(|b| b == payload), "{payload}: {sent:#?}");
     }
@@ -322,7 +332,7 @@ async fn a_post_is_not_sent_a_payload_that_reaches_other_rows_by_default() {
 async fn a_list_of_ids_in_a_post_is_sent_no_condition_by_default() {
     let selects = |b: &&String| b.to_ascii_uppercase().contains("AND");
     for (name, value) in [("ids", "5"), ("id[]", "5"), ("remove", "5,6")] {
-        let sent = bodies_sent(name, value, false).await;
+        let sent = bodies_sent(Some("POST"), name, value, false).await;
         let wide: Vec<&String> = sent.iter().filter(selects).collect();
         assert!(wide.is_empty(), "{wide:#?}");
         // Still tested for the errors a quote gives, and for commands.
@@ -331,6 +341,6 @@ async fn a_list_of_ids_in_a_post_is_sent_no_condition_by_default() {
             assert!(sent.contains(&body), "{body}: {sent:#?}");
         }
     }
-    let sent = bodies_sent("ids", "5", true).await;
+    let sent = bodies_sent(Some("POST"), "ids", "5", true).await;
     assert!(sent.iter().any(|b| b == "ids=5 AND 1=1"), "{sent:#?}");
 }
