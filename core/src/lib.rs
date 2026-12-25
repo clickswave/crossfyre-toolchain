@@ -2231,12 +2231,16 @@ const BENCH_REPLY_MAX: usize = 1_000_000;
 
 /// Answer one Bench request in a task of its own: the server it goes to decides how long
 /// that takes, and the node's heartbeat and commands do not wait for it.
+///
+/// `within` counts from here, so fetching the node's proxy settings first, when it knows
+/// they are behind, takes from the time the send has. With none left nothing is sent.
 fn spawn_bench(
     cmd: serde_json::Value,
     ctx: OpCtx,
     client: reqwest::Client,
     within: std::time::Duration,
 ) {
+    let asked = std::time::Instant::now();
     tokio::spawn(async move {
         let command_id = cmd["command_id"].as_str().unwrap_or("");
         let fetch = egress::state::Fetch {
@@ -2245,8 +2249,16 @@ fn spawn_bench(
             api_key: &ctx.api_key,
         };
         // Through the proxy the node is set to use, or not at all.
-        let resp = match ctx.egress.for_bench(&cmd, &fetch).await {
-            Ok(lease) => bench_send(&client, &cmd, lease.as_ref(), within).await,
+        let lease = ctx.egress.for_bench(&cmd, &fetch).await;
+        let left = within.saturating_sub(asked.elapsed());
+        let lease = match lease {
+            Ok(_) if left.is_zero() => {
+                Err("this node's proxy settings took too long to fetch".to_string())
+            }
+            lease => lease,
+        };
+        let resp = match lease {
+            Ok(lease) => bench_send(&client, &cmd, lease.as_ref(), left).await,
             Err(why) => {
                 eprintln!("[bench] {command_id} not sent: {why}");
                 let now = ctx.egress.current();
@@ -5003,6 +5015,53 @@ mod bench_tests {
         assert_eq!(resp["command_id"], "c1", "{resp}");
         assert_eq!(resp["node_id"], "n1", "{resp}");
         assert_eq!(resp["ok"], false, "{resp}");
+    }
+
+    /// A send by a node that fetches its proxy settings first, which takes a second, to a
+    /// server that never answers: the answer, how long it took, and whether the server was
+    /// connected to.
+    async fn send_after_settings(within: Duration) -> (serde_json::Value, Duration, bool) {
+        use egress::testkit::{FakePlatform, direct_settings, ok};
+        let nats = egress::testkit::FakeNats::start().await;
+        let platform = FakePlatform::start(|_, _| {
+            std::thread::sleep(Duration::from_secs(1));
+            ok(direct_settings(2))
+        })
+        .await;
+        let mut ctx = ctx(&nats).await;
+        ctx.api_url = platform.url.clone();
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cmd = serde_json::json!({
+            "type": "repeater", "command_id": "c1",
+            "url": format!("http://{}/", server.local_addr().unwrap()),
+            "egress_expect": {"mode": "direct", "rev": 2},
+        });
+        let asked = std::time::Instant::now();
+        spawn_bench(cmd, ctx.clone(), bench_client(), within);
+        let resp = nats.wait_for("repeater_result").await.expect("no answer");
+        let took = asked.elapsed();
+        assert_eq!(platform.requests().len(), 1);
+        assert_eq!(resp["ok"], false, "{resp}");
+        let sent = tokio::time::timeout(Duration::from_millis(300), server.accept()).await;
+        (resp, took, sent.is_ok())
+    }
+
+    /// The time the settings took is part of the send's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_bench_send_has_the_time_its_settings_left() {
+        let (resp, took, sent) = send_after_settings(Duration::from_secs(3)).await;
+        let error = resp["error"].as_str().unwrap();
+        assert!(error.contains("did not answer in time"), "{resp}");
+        assert!(sent, "the request was not sent");
+        assert!(took < Duration::from_millis(3700), "took {took:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_bench_send_whose_settings_took_all_its_time_is_not_made() {
+        let (resp, _, sent) = send_after_settings(Duration::from_millis(500)).await;
+        let error = resp["error"].as_str().unwrap();
+        assert!(error.contains("took too long to fetch"), "{resp}");
+        assert!(!sent, "the request was sent");
     }
 
     /// An answer over the broker's limit was dropped without a word.
