@@ -661,9 +661,8 @@ pub async fn send_with(
     // baseline request", which skipped the site and read as a detection
     // failure. Hand-testing never reproduced it, because a hand test opens a
     // fresh connection every time.
-    let t0 = Instant::now();
     let mut attempt = 0;
-    let outcome = loop {
+    let (outcome, t0) = loop {
         // Any method, not a list of five. This was a match on POST/PUT/DELETE/
         // PATCH with `_ => client.get(url)`, so every other method was silently
         // sent as a GET: the caller's body went out attached to a GET, the
@@ -688,7 +687,14 @@ pub async fn send_with(
             rb = rb.header("content-type", ctype).body(b.to_string());
         }
         let cap = transport::limit::admit_url(url).await;
+        // The clock starts once the rate cap has let the request go. The wait for that is
+        // the scan's own, and the time-based checks read `elapsed_ms` as the target's.
+        let t0 = Instant::now();
         let r = transport::limit::carry(rb, &cap).send().await;
+        meter::WAIT_MS.fetch_add(
+            t0.elapsed().as_millis() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         let retryable = r
             .as_ref()
             .err()
@@ -698,13 +704,9 @@ pub async fn send_with(
             attempt += 1;
             continue;
         }
-        break r;
+        break (r, t0);
     };
     meter::REQUESTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    meter::WAIT_MS.fetch_add(
-        t0.elapsed().as_millis() as u64,
-        std::sync::atomic::Ordering::Relaxed,
-    );
     match outcome {
         Ok(r) => {
             pacer.ok();
@@ -999,6 +1001,47 @@ mod timing_tests {
         p.touch_for_test(pace::idle_reset_ms_for_test() + 1_000);
         assert_eq!(p.delay(), 0, "an idle host should not inherit a brake");
         assert!(!p.serialising());
+    }
+}
+
+#[cfg(test)]
+mod clock_tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    /// What a request waits for the scan's own rate cap is not time the target took, or a
+    /// time-based check would read the cap as a delay.
+    #[tokio::test]
+    async fn the_wait_for_the_rate_cap_is_not_the_targets_time() {
+        let l = std::net::TcpListener::bind("127.0.0.8:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                let Ok(mut s) = s else { return };
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf);
+                let _ = s.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                );
+            }
+        });
+        // A loopback address of its own: a cap holds a host for the whole process.
+        let cap = transport::limit::Cap::new(1, 4, &["127.0.0.8".to_string()]).unwrap();
+        let _held = transport::limit::hold(cap);
+        let client = transport::build_client(Default::default(), &transport::Egress::Direct)
+            .expect("a client");
+        let url = format!("http://127.0.0.8:{port}/");
+        let started = Instant::now();
+        let (a, b, c) = tokio::join!(
+            send(&client, "GET", &url, None),
+            send(&client, "GET", &url, None),
+            send(&client, "GET", &url, None),
+        );
+        assert!(started.elapsed().as_millis() >= 1900, "the cap held");
+        for r in [a, b, c] {
+            let ms = r.expect("an answer").elapsed_ms;
+            assert!(ms < 900, "{ms}ms counted for an answer given at once");
+        }
     }
 }
 
