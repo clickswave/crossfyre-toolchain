@@ -136,11 +136,16 @@ fn run_pattern(re: &Regex, text: &str, bounds: &Bounds, f: &mut Found) -> Option
             continue;
         };
         let whole = c.get(0).expect("a match");
-        // A match that reaches the window's end may run on past it, and would be given cut
-        // where the window happened to end. It is looked for again in a window that begins
-        // where it does, or half a window on when that comes first, so only one that fills
-        // a window from its beginning is given cut.
-        if whole.end() == end && end < text.len() && whole.start() > at {
+        // A match that reaches the window's end may run on past it, and one that ends before
+        // it may be the short form of one that does, its optional tail or longer alternative
+        // not fitting in the window. So one that reaches the end, or begins in the window's
+        // second half, is looked for again in a window that begins where it does, or half a
+        // window on when that comes first. Only one longer than half a window can be given
+        // short.
+        if end < text.len()
+            && whole.start() > at
+            && (whole.end() == end || whole.start() >= half_on(at))
+        {
             at = whole.start().min(half_on(at));
             continue;
         }
@@ -453,6 +458,26 @@ var cfg={"apiKey":"k","sentry.dsn":1,'x-client':2},t="query string is long",u="s
         let text = format!("{}key={} ", "x".repeat(10), "a".repeat(40));
         let (got, _) = extract(&text, &[], Some(&re), &small);
         assert_eq!(got[0].1.list, ["a".repeat(12)]);
+    }
+
+    /// A match whose optional tail, or longer alternative, runs past a window's end is given
+    /// with it, not in the short form that fits the window.
+    #[test]
+    fn a_match_whose_longer_form_crosses_a_windows_end_is_given_in_it() {
+        let small = Bounds {
+            window: 32,
+            ..PATTERN_BOUNDS
+        };
+        let text = format!("{}/a/orgs?page=12 {}", " ".repeat(20), "y".repeat(60));
+        for pattern in [
+            r"/a/[a-z]+(?:\?[a-z]+=[0-9]+)?",
+            r"/a/[a-z]+\?page=[0-9]+|/a/[a-z]+",
+        ] {
+            let re = Regex::new(pattern).unwrap();
+            let (got, stopped) = extract(&text, &[], Some(&re), &small);
+            assert_eq!(got[0].1.list, ["/a/orgs?page=12"], "{pattern}");
+            assert_eq!(stopped, None);
+        }
     }
 
     /// A pattern whose time grows with the square of the text is stopped, with the
