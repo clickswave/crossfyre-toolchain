@@ -207,24 +207,54 @@ const PERSISTED: &str = "a persisted GraphQL query, which names a stored documen
 const NOT_QUERIES: &str = "a GraphQL document, sent to a GraphQL endpoint, that does not parse \
                            as queries only";
 
-/// Whether a query string value holds a mutation or a subscription a server could run.
+/// Whether a query string value holds a mutation or a subscription a server could run,
+/// as itself or in a string of the JSON it is.
 fn value_writes(v: &str) -> bool {
+    let v = v.trim_start_matches('\u{feff}').trim_start();
     if writes(v) {
         return true;
     }
-    let t = v.trim_start();
-    if !t.starts_with(['[', '{', '"']) {
-        return false;
-    }
-    fn strings_write(j: &Value) -> bool {
-        match j {
-            Value::String(s) => writes(s),
-            Value::Array(a) => a.iter().any(strings_write),
-            Value::Object(o) => o.values().any(strings_write),
-            _ => false,
+    // A query that parses is GraphQL and not JSON, and its strings are only arguments.
+    v.starts_with(['[', '{', '"'])
+        && parse(v).errors().len() > 0
+        && json_strings(v).iter().any(|s| writes(s))
+}
+
+/// Every string in JSON text, names included, with its escapes decoded. The text is not
+/// parsed as JSON, so a member given twice, nesting past a parser's limit or a line of
+/// JSON after another hides none of them.
+fn json_strings(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut chars = text.chars();
+    while chars.any(|c| c == '"') {
+        let mut s = String::new();
+        loop {
+            match chars.next() {
+                None => return out,
+                Some('"') => break,
+                Some('\\') => s.push(match chars.next() {
+                    None => return out,
+                    Some('n') => '\n',
+                    Some('r') => '\r',
+                    Some('t') => '\t',
+                    Some('b') => '\u{8}',
+                    Some('f') => '\u{c}',
+                    // Half of a surrogate pair is no character of its own.
+                    Some('u') => {
+                        let hex: String = chars.by_ref().take(4).collect();
+                        u32::from_str_radix(&hex, 16)
+                            .ok()
+                            .and_then(char::from_u32)
+                            .unwrap_or('\u{fffd}')
+                    }
+                    Some(c) => c,
+                }),
+                Some(c) => s.push(c),
+            }
         }
+        out.push(s);
     }
-    serde_json::from_str::<Value>(t).is_ok_and(|j| strings_write(&j))
+    out
 }
 
 /// Whether `doc` holds a mutation or a subscription with a selection set, parsed or not,
@@ -300,6 +330,20 @@ mod unit {
         }
         let deep = format!("/x?q=query{}{}", "{a".repeat(100), "}".repeat(100));
         assert_eq!(get(&deep), Some(MUTATION));
+    }
+
+    #[test]
+    fn json_in_a_query_string_hides_no_mutation() {
+        for q in [
+            "/x?batch={%22query%22:%22mutation{b}%22,%22query%22:%22{a}%22}".to_string(),
+            format!(
+                "/x?batch={{%22v%22:{}1{},%22query%22:%22mutation{{b}}%22}}",
+                "[".repeat(200),
+                "]".repeat(200)
+            ),
+        ] {
+            assert_eq!(get(&q), Some(MUTATION), "{q}");
+        }
     }
 
     #[test]
