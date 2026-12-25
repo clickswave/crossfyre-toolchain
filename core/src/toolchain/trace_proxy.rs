@@ -47,10 +47,15 @@ fn empty() -> Body {
 /// keeps only the DESKTOP-specific persistence + browser-trust plumbing around it.
 use super::capture::{self, SessionCa};
 
-/// On-disk home for the persistent CA: `~/.config/crossfyre/web-tracer/` (honors SUDO_USER, same
-/// base as the node configs). Returns (cert path, key path).
+/// On-disk home for the persistent CA: `web-tracer` in the toolchain directory (honors SUDO_USER,
+/// same base as the node configs).
+fn ca_dir() -> std::path::PathBuf {
+    crate::toolchain::config::get_toolchain_dir().join("web-tracer")
+}
+
+/// The persistent CA in [`ca_dir`]: (cert path, key path).
 fn ca_paths() -> (std::path::PathBuf, std::path::PathBuf) {
-    let dir = crate::toolchain::config::get_toolchain_dir().join("web-tracer");
+    let dir = ca_dir();
     (dir.join("ca-cert.pem"), dir.join("ca-key.pem"))
 }
 
@@ -347,8 +352,18 @@ fn portal_response(path: &str, ca_pem: &str) -> Response<Body> {
         .status(200)
         .header("content-type", "text/html; charset=utf-8")
         .header("cache-control", "no-store")
-        .body(full(Bytes::from(PORTAL_HTML)))
+        .body(full(Bytes::from(portal_html(&ca_dir()))))
         .unwrap_or_else(|_| Response::new(empty()))
+}
+
+/// The install-instructions page, with `ca_dir` as the place the CA and its key are in.
+fn portal_html(ca_dir: &std::path::Path) -> String {
+    let dir = ca_dir
+        .to_string_lossy()
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    PORTAL_HTML.replace("{{CA_DIR}}", &dir)
 }
 
 /// Forward one request to its origin, relay the response back, and emit a shape. `base` is empty for
@@ -1011,7 +1026,7 @@ sudo update-ca-trust</pre>
     </div>
   </details>
 
-  <p class="note">Plain <b>HTTP</b> targets capture without any of this - the CA is only for decrypting HTTPS. The CA and its key stay in the <code>web-tracer</code> folder of Crossfyre's config directory (<code>~/.config/crossfyre</code> unless you moved it) after the capture ends. Remove the CA from your trust store when you are done tracing.</p>
+  <p class="note">Plain <b>HTTP</b> targets capture without any of this - the CA is only for decrypting HTTPS. The CA and its key stay in <code>{{CA_DIR}}</code> after the capture ends. Remove the CA from your trust store when you are done tracing.</p>
 </div>
 </body>
 </html>"#;
@@ -1301,5 +1316,23 @@ mod saved_ca_tests {
         assert!(!PORTAL_HTML.contains("minted for this capture only"));
         assert!(!PORTAL_HTML.contains("the CA is gone"));
         assert!(PORTAL_HTML.contains("up to 30 days"));
+    }
+
+    /// The page names the directory the key is in on this system, not the one it has on
+    /// another.
+    #[tokio::test]
+    async fn the_certificate_page_names_the_directory_the_key_is_in() {
+        let toolchain = crate::toolchain::config::TestToolchainDir::new();
+        let page = portal_response("/", "").into_body().collect().await;
+        let page = String::from_utf8(page.expect("a body").to_bytes().to_vec()).unwrap();
+        let (_, key) = ca_paths();
+        let dir = key.parent().unwrap();
+        assert!(dir.starts_with(toolchain.path()), "{}", dir.display());
+        assert!(page.contains(&format!("<code>{}</code>", dir.display())));
+        assert!(!page.contains("~/.config"));
+
+        let page = portal_html(std::path::Path::new("/home/a&b/<c>/web-tracer"));
+        assert!(page.contains("<code>/home/a&amp;b/&lt;c&gt;/web-tracer</code>"));
+        assert!(!page.contains("{{"), "a placeholder was left");
     }
 }
