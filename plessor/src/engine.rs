@@ -467,6 +467,9 @@ pub async fn run<L: crate::ledger::Ledger>(
         }
         true
     } else {
+        let _ = tx.send(json!({"type": "log", "message": format!(
+            "{base} did not answer, so nothing on it was checked"
+        )}));
         false
     };
 
@@ -646,6 +649,9 @@ pub async fn run<L: crate::ledger::Ledger>(
         // Templates held back because their method changes the target. Named
         // rather than dropped, so a shorter run is not mistaken for a clean one.
         let mut write_templates: Vec<String> = Vec::new();
+        // Templates that found nothing and had a request with no answer, named for the
+        // same reason.
+        let mut unanswered: Vec<String> = Vec::new();
 
         for tmpl in template::BUILTIN
             .iter()
@@ -707,7 +713,7 @@ pub async fn run<L: crate::ledger::Ledger>(
                     "a templates folder"
                 };
                 let fence = template::Fence::to(&base);
-                for m in template::eval_template(
+                let ran = template::eval_template(
                     &client,
                     &base,
                     &fence,
@@ -720,8 +726,8 @@ pub async fn run<L: crate::ledger::Ledger>(
                     &proof_ctx,
                     origin,
                 )
-                .await
-                {
+                .await;
+                for m in ran.matches {
                     found += 1;
                     confirmed = true;
                     let mut event =
@@ -746,10 +752,16 @@ pub async fn run<L: crate::ledger::Ledger>(
                     State::Matched
                 } else if fence.refused().is_some() {
                     State::Skipped
+                } else if ran.unanswered {
+                    // Left for a scan taken up again to run.
+                    State::Queued
                 } else {
                     State::Sent
                 };
                 ledger.state(&tmpl.id, state).await;
+                if !confirmed && fence.refused().is_none() && ran.unanswered {
+                    unanswered.push(tmpl.id.clone());
+                }
                 // One waiting on a callback ran; the callbacks say at the end if it found.
                 leads.record(
                     tmpl,
@@ -827,10 +839,19 @@ pub async fn run<L: crate::ledger::Ledger>(
                     ledger.state(&id, state).await;
                     if called_back {
                         leads.update(&id, crate::leads::Outcome::Found);
+                        unanswered.retain(|t| *t != id);
                     }
                 }
             }
             oc.deregister(http, reg).await;
+        }
+        if !unanswered.is_empty() {
+            let _ = tx.send(json!({"type": "log", "message": format!(
+                "{} template(s) found nothing and had a request the target did not answer, so \
+                 what they check is not settled: {}",
+                unanswered.len(),
+                unanswered.join(", ")
+            )}));
         }
     }
 
@@ -1322,6 +1343,74 @@ mod ledger_tests {
             }
         });
         (port, hits)
+    }
+
+    /// A target that answers 404 to its root and hangs up on every other path.
+    async fn target_that_goes_quiet() -> u16 {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    while let Ok(n) = s.read(&mut buf).await {
+                        if !buf[..n].starts_with(b"GET / ") {
+                            return;
+                        }
+                        let _ = s
+                            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                            .await;
+                    }
+                });
+            }
+        });
+        port
+    }
+
+    /// The `log` lines of what a scan said.
+    fn logged(said: &[Value]) -> Vec<&str> {
+        said.iter()
+            .filter(|e| e["type"] == "log")
+            .filter_map(|e| e["message"].as_str())
+            .collect()
+    }
+
+    /// A scan whose target never answers says so before it is done, so that finding
+    /// nothing is not read as a clean target.
+    #[tokio::test]
+    async fn a_target_that_never_answers_is_said() {
+        let (port, _held) = cfx_db::testing::closed_port();
+        for asked in [json!({ "only": ASKED }), json!({ "passive_only": true })] {
+            let said = scan_with(port, asked, Arc::default()).await;
+            assert_eq!(
+                logged(&said),
+                [format!(
+                    "http://127.0.0.1:{port} did not answer, so nothing on it was checked"
+                )]
+            );
+            assert_eq!(said.last(), Some(&json!({"type": "done", "found": 0})));
+        }
+    }
+
+    /// A template whose request got no answer is left for the scan to run when it is taken
+    /// up again, and is named as not settled.
+    #[tokio::test]
+    async fn a_template_that_got_no_answer_is_not_kept_as_run() {
+        let port = target_that_goes_quiet().await;
+        let kept = Arc::new(Kept::default());
+        let said = scan(port, kept.clone()).await;
+        assert_eq!(
+            *kept.states.lock().unwrap(),
+            ASKED.map(|id| (id.to_string(), State::Queued))
+        );
+        assert_eq!(
+            logged(&said),
+            [
+                "2 template(s) found nothing and had a request the target did not answer, so what \
+              they check is not settled: git-config-exposure, dotenv-exposure"
+            ]
+        );
     }
 
     /// A scan of the target on `port` for the templates [`ASKED`], and what it said.

@@ -256,8 +256,16 @@ impl Fence {
     }
 }
 
+/// What a template came to when it ran.
+#[derive(Default)]
+pub struct Ran {
+    pub matches: Vec<Match>,
+    /// A request of it got no answer, so finding nothing says nothing of the target.
+    pub unanswered: bool,
+}
+
 /// Execute a template against `base` (e.g. "https://example.com"), which `fence` holds its
-/// requests to, returning confirmed matches. Response-based matchers are re-requested once
+/// requests to, returning its confirmed matches. Response-based matchers are re-requested once
 /// (reproduce); out-of-band (interactsh) requests are confirmed by an actual OAST callback.
 /// `unsafe` requests go out over raw sockets by `raw`, the op's egress. Each match, and
 /// each finding waiting on a callback, carries its proof, of a template from `pack`.
@@ -274,8 +282,8 @@ pub async fn eval_template(
     raw: &crate::rawhttp::Route,
     proof: &crate::proof::Ctx,
     pack: &str,
-) -> Vec<Match> {
-    let mut out = Vec::new();
+) -> Ran {
+    let mut ran = Ran::default();
     for req in &tmpl.http {
         let method = req.method.to_uppercase();
 
@@ -298,7 +306,7 @@ pub async fn eval_template(
                     if !fence.admits(&v.url) {
                         continue;
                     }
-                    let _ = fetch(client, fence, &method, &v).await;
+                    ran.unanswered |= fetch(client, fence, &method, &v).await.is_none();
                     sent.push(sent_as(&method, &kept, false));
                 }
             }
@@ -368,9 +376,10 @@ pub async fn eval_template(
                 // GENERATE + DETECT: issue the request. `unsafe` templates go over
                 // the raw sender (verbatim request-target); everything else via
                 // reqwest.
-                let r1 = match send_variant(client, raw, fence, &method, req.unsafe_raw, &v).await {
-                    Some(r) => r,
-                    None => continue,
+                let Some(r1) = send_variant(client, raw, fence, &method, req.unsafe_raw, &v).await
+                else {
+                    ran.unanswered = true;
+                    continue;
                 };
 
                 // Pick the request that reproduces the finding. Normally that is
@@ -407,11 +416,11 @@ pub async fn eval_template(
                 };
 
                 // CONFIRM: re-issue the winning variant once; must match again.
-                let r2 = match send_variant(client, raw, fence, &method, req.unsafe_raw, &winner)
-                    .await
-                {
-                    Some(r) => r,
-                    None => continue,
+                let Some(r2) =
+                    send_variant(client, raw, fence, &method, req.unsafe_raw, &winner).await
+                else {
+                    ran.unanswered = true;
+                    continue;
                 };
                 let Some(fired) = fired(req, &r2) else {
                     continue;
@@ -421,7 +430,7 @@ pub async fn eval_template(
                 if evaded {
                     description.push_str(" (confirmed via WAF-evasion payload encoding)");
                 }
-                out.push(Match {
+                ran.matches.push(Match {
                     template_id: tmpl.id.clone(),
                     class: class_from_tags(&tmpl.info.tags, &tmpl.id, &tmpl.info.metadata.category),
                     name: if tmpl.info.name.is_empty() {
@@ -452,7 +461,7 @@ pub async fn eval_template(
             }
         }
     }
-    out
+    ran
 }
 
 /// What a proof's requests came to when they were sent again.
