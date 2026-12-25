@@ -1,13 +1,15 @@
 //! The captured requests of a `crossfyre trace` on their way to the control plane.
 //!
-//! What the server has not taken stays in a queue and goes in capture order. An upload that
-//! fails is made again at the next flush. The server reads no upload over 8 MiB, so a batch is
+//! What the server has not taken stays in a queue and goes in capture order, one upload at a
+//! time, while more is captured. An upload that fails is made again a while later. The server reads no upload over 8 MiB, so a batch is
 //! bounded by its size, one it still finds too large goes in halves, and a request too large
 //! on its own goes without its bodies. What cannot be delivered is said.
 
 use super::trace::{TraceConfig, TraceEvent};
 use crate::api::SendApi;
 use std::collections::VecDeque;
+use std::future::Future;
+use std::pin::{Pin, pin};
 use std::time::Duration;
 
 /// Most bytes in one upload, unless a single request is larger, and most requests.
@@ -87,6 +89,16 @@ struct Upload<'a> {
     ended: bool,
 }
 
+/// The server's answer to an upload under way: how many requests it took.
+type Answer = Pin<Box<dyn Future<Output = Result<usize, Refusal>> + Send>>;
+
+/// An upload under way, of the first `events` requests of the queue. They stay there, as they
+/// are, until the server answers.
+struct Sending {
+    events: usize,
+    answer: Answer,
+}
+
 pub struct Outbox {
     client: reqwest::Client,
     url: String,
@@ -94,10 +106,15 @@ pub struct Outbox {
     token: String,
     /// How many waiting requests are sent without waiting for the timer.
     batch: usize,
+    /// How often the timer sends what waits.
+    every: Duration,
     held_max: usize,
     queue: VecDeque<Held>,
     /// The size of all of `queue`.
     bytes: usize,
+    sending: Option<Sending>,
+    /// Most requests in the next upload: fewer after one that was too large.
+    most: usize,
     /// The last upload failed. Until one gets through, only the timer tries again.
     waiting: bool,
     /// The server no longer takes this session. Nothing more is sent.
@@ -122,9 +139,12 @@ impl Outbox {
             workflow_id: cfg.workflow_id.clone(),
             token: cfg.token.clone(),
             batch: cfg.batch_size.max(1),
+            every: Duration::from_secs(cfg.flush_secs.max(1)),
             held_max: HELD_BYTES,
             queue: VecDeque::new(),
             bytes: 0,
+            sending: None,
+            most: BATCH_EVENTS,
             waiting: false,
             over: false,
             sent: 0,
@@ -133,8 +153,48 @@ impl Outbox {
         }
     }
 
-    /// Take a captured request, and send what waits when there is enough of it.
-    pub async fn push(&mut self, event: TraceEvent) {
+    /// Queue each request `next` gives, until it gives none or `stop` is done, and send them
+    /// meanwhile: neither waits for an upload. One still under way at the end goes on in
+    /// [`Outbox::finish`]. `next` is dropped and called again, so it must lose nothing by it.
+    pub async fn run(
+        &mut self,
+        mut next: impl AsyncFnMut() -> Option<TraceEvent>,
+        stop: impl Future,
+    ) {
+        let mut ticker = tokio::time::interval(self.every);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut stop = pin!(stop);
+        let mut due = false;
+        loop {
+            if self.sending.is_none() && (due || self.enough()) {
+                due = false;
+                self.start();
+            }
+            tokio::select! {
+                biased;
+                _ = &mut stop => {
+                    println!("\n  stopping…");
+                    return;
+                }
+                _ = ticker.tick() => due = true,
+                (n, answer) = answered(&mut self.sending) => self.settle(n, answer),
+                event = next() => match event {
+                    Some(event) => self.push(event),
+                    None => return,
+                },
+            }
+        }
+    }
+
+    /// Whether an upload is made without waiting for the timer: a batch waits, or what the
+    /// server found too large is still to go in smaller ones.
+    fn enough(&self) -> bool {
+        let batch = self.queue.len() >= self.batch || self.bytes >= BATCH_BYTES;
+        !self.waiting && (batch || self.most < BATCH_EVENTS)
+    }
+
+    /// Queue a captured request.
+    pub fn push(&mut self, event: TraceEvent) {
         if self.over {
             self.lost += 1;
             return;
@@ -146,16 +206,13 @@ impl Outbox {
         self.bytes += held.size;
         self.queue.push_back(held);
         self.make_room();
-        let enough = self.queue.len() >= self.batch || self.bytes >= BATCH_BYTES;
-        if enough && !self.waiting {
-            self.flush().await;
-        }
     }
 
     /// Keep what waits within its limit: the bodies of the oldest requests go first, then the
-    /// oldest requests.
+    /// oldest requests. Those of an upload under way are left alone.
     fn make_room(&mut self) {
-        for held in &mut self.queue {
+        let sending = self.sending.as_ref().map_or(0, |s| s.events);
+        for held in self.queue.iter_mut().skip(sending) {
             if self.bytes <= self.held_max {
                 return;
             }
@@ -166,7 +223,10 @@ impl Outbox {
             self.bytes += held.size;
         }
         while self.bytes > self.held_max {
-            self.pop(1);
+            let Some(held) = self.queue.remove(sending) else {
+                return;
+            };
+            self.bytes -= held.size;
             self.lost += 1;
         }
     }
@@ -177,69 +237,88 @@ impl Outbox {
         }
     }
 
-    /// Send everything that waits, unless an upload fails: then the rest stays for the next
-    /// flush.
-    pub async fn flush(&mut self) {
-        let mut most = BATCH_EVENTS;
-        while !self.queue.is_empty() {
-            let mut size = 0;
-            let batch: Vec<&TraceEvent> = self
-                .queue
-                .iter()
-                .take(most)
-                .take_while(|held| {
-                    size += held.size;
-                    size <= BATCH_BYTES || size == held.size
-                })
-                .map(|held| &held.event)
-                .collect();
-            let n = batch.len();
-            let answer = self.post(&batch, false).await;
-            let failed = matches!(answer, Err(Refusal::Failed(_)));
-            match answer {
-                Ok(taken) => {
-                    self.pop(n);
-                    self.sent += taken;
-                    most = BATCH_EVENTS;
-                    print!("\r  captured {} endpoints", self.sent);
-                    let _ = std::io::Write::flush(&mut std::io::stdout());
-                }
-                Err(Refusal::TooLarge) if n > 1 => most = n / 2,
-                Err(Refusal::TooLarge) => {
-                    let first = &mut self.queue[0];
-                    self.bytes -= first.size;
-                    let cut = first.cut("over the upload limit");
-                    self.bytes += first.size;
-                    if cut {
-                        self.cut += 1;
-                    } else {
-                        self.pop(1);
-                        self.lost += 1;
-                    }
-                }
-                Err(Refusal::Denied(why)) => {
-                    eprintln!("\n  Crossfyre refused {n} captured requests: {why}");
-                    self.pop(n);
-                    self.lost += n;
-                }
-                Err(Refusal::Ended(why)) => {
-                    eprintln!(
-                        "\n  Crossfyre no longer takes this session: {why}. Nothing captured from here on is sent."
-                    );
-                    self.over = true;
-                    self.lost += self.queue.len();
-                    self.pop(self.queue.len());
-                }
-                Err(Refusal::Failed(why)) => {
-                    if !self.waiting {
-                        eprintln!(
-                            "\n  could not send the captured requests to Crossfyre: {why}. They are kept and sent again."
-                        );
-                    }
+    /// Begin the next upload, if anything waits.
+    fn start(&mut self) {
+        let mut size = 0;
+        let batch: Vec<&TraceEvent> = self
+            .queue
+            .iter()
+            .take(self.most)
+            .take_while(|held| {
+                size += held.size;
+                size <= BATCH_BYTES || size == held.size
+            })
+            .map(|held| &held.event)
+            .collect();
+        if !batch.is_empty() {
+            self.sending = Some(Sending {
+                events: batch.len(),
+                answer: self.post(&batch, false),
+            });
+        }
+    }
+
+    /// Act on the `answer` to the upload of the first `n` requests.
+    fn settle(&mut self, n: usize, answer: Result<usize, Refusal>) {
+        self.sending = None;
+        let failed = matches!(answer, Err(Refusal::Failed(_)));
+        match answer {
+            Ok(taken) => {
+                self.pop(n);
+                self.sent += taken;
+                self.most = BATCH_EVENTS;
+                print!("\r  captured {} endpoints", self.sent);
+                let _ = std::io::Write::flush(&mut std::io::stdout());
+            }
+            Err(Refusal::TooLarge) if n > 1 => self.most = n / 2,
+            Err(Refusal::TooLarge) => {
+                let first = &mut self.queue[0];
+                self.bytes -= first.size;
+                let cut = first.cut("over the upload limit");
+                self.bytes += first.size;
+                if cut {
+                    self.cut += 1;
+                } else {
+                    self.pop(1);
+                    self.lost += 1;
                 }
             }
-            self.waiting = failed;
-            if failed {
+            Err(Refusal::Denied(why)) => {
+                eprintln!("\n  Crossfyre refused {n} captured requests: {why}");
+                self.pop(n);
+                self.lost += n;
+            }
+            Err(Refusal::Ended(why)) => {
+                eprintln!(
+                    "\n  Crossfyre no longer takes this session: {why}. Nothing captured from here on is sent."
+                );
+                self.over = true;
+                self.lost += self.queue.len();
+                self.pop(self.queue.len());
+            }
+            Err(Refusal::Failed(why)) => {
+                if !self.waiting {
+                    eprintln!(
+                        "\n  could not send the captured requests to Crossfyre: {why}. They are kept and sent again."
+                    );
+                }
+            }
+        }
+        self.waiting = failed;
+    }
+
+    /// Send everything that waits, unless an upload fails: then the rest stays.
+    async fn flush(&mut self) {
+        loop {
+            if self.sending.is_none() {
+                self.start();
+            }
+            if self.sending.is_none() {
+                return;
+            }
+            let (n, answer) = answered(&mut self.sending).await;
+            self.settle(n, answer);
+            if self.waiting {
                 return;
             }
         }
@@ -248,6 +327,12 @@ impl Outbox {
     /// Send what is left and close the session, trying a few times and until a Ctrl-C, and say
     /// what did not arrive. Gives how many requests the server took.
     pub async fn finish(mut self) -> usize {
+        if self.bytes > BATCH_BYTES {
+            println!(
+                "\n  sending the last {} captured requests; Ctrl-C ends the trace without them",
+                self.queue.len()
+            );
+        }
         tokio::select! {
             _ = self.send_the_last() => {}
             _ = tokio::signal::ctrl_c() => {}
@@ -290,38 +375,50 @@ impl Outbox {
         }
     }
 
-    /// One upload to the ingest endpoint. Gives how many requests the server took.
-    async fn post(&self, events: &[&TraceEvent], ended: bool) -> Result<usize, Refusal> {
+    /// One upload to the ingest endpoint.
+    fn post(&self, events: &[&TraceEvent], ended: bool) -> Answer {
         let upload = Upload {
             workflow_id: &self.workflow_id,
             token: &self.token,
             events,
             ended,
         };
-        let res = self
+        let request = self
             .client
             .post(&self.url)
             .timeout(if ended { CLOSE_WITHIN } else { UPLOAD_WITHIN })
-            .json(&upload)
-            .send_api()
-            .await
-            .map_err(|e| Refusal::Failed(e.to_string()))?;
-        let status = res.status();
-        let body: serde_json::Value = res.json().await.unwrap_or_default();
-        if status.is_success() {
-            return Ok(body["data"]["accepted"].as_u64().unwrap_or(0) as usize);
-        }
-        let why = match body["message"].as_str() {
-            Some(message) => message.to_string(),
-            None => format!("it answered {status}"),
-        };
-        Err(match status.as_u16() {
-            413 => Refusal::TooLarge,
-            401 => Refusal::Ended(why),
-            408 | 429 => Refusal::Failed(why),
-            400..=499 => Refusal::Denied(why),
-            _ => Refusal::Failed(why),
+            .json(&upload);
+        Box::pin(async move {
+            let res = request
+                .send_api()
+                .await
+                .map_err(|e| Refusal::Failed(e.to_string()))?;
+            let status = res.status();
+            let body: serde_json::Value = res.json().await.unwrap_or_default();
+            if status.is_success() {
+                return Ok(body["data"]["accepted"].as_u64().unwrap_or(0) as usize);
+            }
+            let why = match body["message"].as_str() {
+                Some(message) => message.to_string(),
+                None => format!("it answered {status}"),
+            };
+            Err(match status.as_u16() {
+                413 => Refusal::TooLarge,
+                401 => Refusal::Ended(why),
+                408 | 429 => Refusal::Failed(why),
+                400..=499 => Refusal::Denied(why),
+                _ => Refusal::Failed(why),
+            })
         })
+    }
+}
+
+/// Wait for the answer to the upload under way: how many requests it was of, and the answer.
+/// With none under way there is nothing to wait for, and this never ends.
+async fn answered(sending: &mut Option<Sending>) -> (usize, Result<usize, Refusal>) {
+    match sending {
+        Some(sending) => (sending.events, sending.answer.as_mut().await),
+        None => std::future::pending().await,
     }
 }
 
@@ -343,6 +440,14 @@ mod tests {
     /// An ingest that answers each upload with the status `answer` gives for its number, from
     /// 0, and its size, and takes the events of those it answers with 200.
     async fn ingest(
+        answer: impl Fn(usize, usize) -> u16 + Send + 'static,
+    ) -> (String, Arc<Mutex<Seen>>) {
+        slow_ingest(Duration::ZERO, answer).await
+    }
+
+    /// An [`ingest`] that takes `within` to answer.
+    async fn slow_ingest(
+        within: Duration,
         answer: impl Fn(usize, usize) -> u16 + Send + 'static,
     ) -> (String, Arc<Mutex<Seen>>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -393,6 +498,7 @@ mod tests {
                         body.len()
                     )
                 };
+                tokio::time::sleep(within).await;
                 let _ = stream.write_all(reply.as_bytes()).await;
             }
         });
@@ -444,6 +550,19 @@ mod tests {
         n.map(|n| n.to_string()).collect()
     }
 
+    /// Capture `events` a few milliseconds apart, and then nothing for a moment. The timer is
+    /// left out: it goes off as a run begins, and then not for an hour.
+    async fn capture(outbox: &mut Outbox, events: impl IntoIterator<Item = TraceEvent>) {
+        outbox.every = Duration::from_secs(3600);
+        let mut events = events.into_iter().peekable();
+        let next = async || {
+            let apart = if events.peek().is_some() { 5 } else { 500 };
+            tokio::time::sleep(Duration::from_millis(apart)).await;
+            events.next()
+        };
+        outbox.run(next, std::future::pending::<()>()).await;
+    }
+
     /// Ten large pages are fewer than a batch and more than the server reads at once. They
     /// go in uploads it reads, and one too large for any goes without its bodies.
     #[tokio::test]
@@ -451,12 +570,11 @@ mod tests {
         const READS: usize = 8 * 1024 * 1024;
         let (url, seen) = ingest(|_, size| if size > READS { 413 } else { 200 }).await;
         let mut outbox = outbox(url);
-        outbox.waiting = true; // Nothing goes before the timer.
         for n in 0..10 {
-            outbox.push(event(n, 1024 * 1024)).await;
+            outbox.push(event(n, 1024 * 1024));
         }
-        outbox.push(event(10, 9 * 1024 * 1024)).await;
-        outbox.push(event(11, 10)).await;
+        outbox.push(event(10, 9 * 1024 * 1024));
+        outbox.push(event(11, 10));
         outbox.flush().await;
         assert_eq!(urls(&seen), numbers(0..12), "each arrives once, in order");
         let seen = seen.lock().unwrap();
@@ -482,13 +600,18 @@ mod tests {
     async fn an_upload_refused_as_too_large_goes_in_halves() {
         let (url, seen) = ingest(|_, size| if size > 64 * 1024 { 413 } else { 200 }).await;
         let mut outbox = outbox(url);
-        for n in 0..24 {
-            outbox.push(event(n, 4 * 1024)).await;
+        for n in 0..10 {
+            outbox.push(event(n, 10 * 1024));
         }
-        outbox.push(event(24, 200 * 1024)).await;
+        capture(&mut outbox, []).await;
+        assert_eq!(outbox.sent, 5, "a half does not wait for the timer");
+        for n in 10..24 {
+            outbox.push(event(n, 4 * 1024));
+        }
+        outbox.push(event(24, 200 * 1024));
         let mut wide = event(25, 10);
         wide.url = "x".repeat(100 * 1024);
-        outbox.push(wide).await;
+        outbox.push(wide);
         outbox.flush().await;
         assert_eq!((outbox.lost, outbox.cut), (1, 1));
         assert_eq!(outbox.finish().await, 25);
@@ -503,9 +626,7 @@ mod tests {
         for status in [502, 429] {
             let (url, seen) = ingest(move |n, _| if n == 0 { status } else { 200 }).await;
             let mut outbox = outbox(url);
-            for n in 0..60 {
-                outbox.push(event(n, 10)).await;
-            }
+            capture(&mut outbox, (0..60).map(|n| event(n, 10))).await;
             assert_eq!(seen.lock().unwrap().uploads.len(), 1);
             assert_eq!(outbox.queue.len(), 60);
             outbox.flush().await;
@@ -513,7 +634,7 @@ mod tests {
             assert_eq!(outbox.finish().await, 60);
         }
         let mut outbox = outbox("http://127.0.0.1:1".into());
-        outbox.push(event(0, 10)).await;
+        outbox.push(event(0, 10));
         outbox.flush().await;
         assert_eq!((outbox.queue.len(), outbox.lost), (1, 0));
     }
@@ -523,7 +644,7 @@ mod tests {
     async fn the_last_requests_wait_out_a_short_failure() {
         let (url, seen) = ingest(|n, _| if n == 0 { 502 } else { 200 }).await;
         let mut outbox = outbox(url);
-        outbox.push(event(0, 10)).await;
+        outbox.push(event(0, 10));
         assert_eq!(outbox.finish().await, 1);
         assert_eq!(urls(&seen), numbers(0..1));
         assert_eq!(seen.lock().unwrap().ended, 1);
@@ -535,18 +656,14 @@ mod tests {
     async fn an_upload_refused_for_good_is_not_made_again() {
         let (url, seen) = ingest(|n, _| if n == 0 { 400 } else { 200 }).await;
         let mut refused = outbox(url);
-        for n in 0..26 {
-            refused.push(event(n, 10)).await;
-        }
+        capture(&mut refused, (0..26).map(|n| event(n, 10))).await;
         refused.flush().await;
         assert_eq!(urls(&seen), numbers(25..26));
         assert_eq!((refused.sent, refused.lost), (1, 25));
 
         let (url, seen) = ingest(|_, _| 401).await;
         let mut ended = outbox(url);
-        for n in 0..60 {
-            ended.push(event(n, 10)).await;
-        }
+        capture(&mut ended, (0..60).map(|n| event(n, 10))).await;
         ended.flush().await;
         assert_eq!(ended.lost, 60);
         assert_eq!(ended.finish().await, 0);
@@ -557,10 +674,9 @@ mod tests {
     #[tokio::test]
     async fn what_waits_for_the_server_is_bounded() {
         let mut outbox = outbox("http://127.0.0.1:1".into());
-        outbox.waiting = true;
         outbox.held_max = 20_000;
         for n in 0..10 {
-            outbox.push(event(n, 4_000)).await;
+            outbox.push(event(n, 4_000));
             assert!(outbox.bytes <= 20_000, "{} bytes", outbox.bytes);
         }
         assert_eq!((outbox.queue.len(), outbox.lost), (10, 0));
@@ -568,7 +684,7 @@ mod tests {
         let last = outbox.queue[9].event.resp_body.as_ref().unwrap();
         assert_eq!(last.len(), 4_000, "the newest is whole");
         for n in 10..300 {
-            outbox.push(event(n, 4_000)).await;
+            outbox.push(event(n, 4_000));
             assert!(outbox.bytes <= 20_000, "{} bytes", outbox.bytes);
         }
         assert!(outbox.lost > 0);
@@ -581,5 +697,63 @@ mod tests {
                 .url
                 .ends_with(&outbox.lost.to_string())
         );
+    }
+
+    /// With a full queue going to a server that does not answer, what the browser asks for is
+    /// still taken, nothing under way is touched to make room, and a stop is acted on at once.
+    #[tokio::test]
+    async fn neither_the_browser_nor_a_stop_waits_for_an_upload() {
+        // Connections are made and never read.
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut outbox = outbox(format!("http://{}", silent.local_addr().unwrap()));
+        for n in 0..12 {
+            outbox.push(event(n, 1024 * 1024));
+        }
+        outbox.held_max = outbox.bytes;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let browsing = async {
+            for n in 12..100 {
+                tx.send(event(n, 1024)).await.unwrap();
+            }
+            // Room for one: the last has been taken once there is room for another.
+            drop(tx.reserve().await.unwrap());
+            stop.send(()).unwrap();
+        };
+        let both = async { tokio::join!(outbox.run(async || rx.recv().await, stopped), browsing) };
+        tokio::time::timeout(Duration::from_secs(30), both)
+            .await
+            .expect("both end while the upload is still under way");
+        assert_eq!((outbox.queue.len(), outbox.lost, outbox.sent), (100, 0, 0));
+        assert!(outbox.bytes <= outbox.held_max);
+        let sending = outbox.sending.as_ref().unwrap().events;
+        assert_eq!(sending, 3);
+        let whole = |held: &Held| held.event.resp_body.as_ref().unwrap().len() == 1024 * 1024;
+        assert!(outbox.queue.iter().take(sending).all(whole));
+        assert!(!whole(&outbox.queue[sending]), "the oldest after it is cut");
+    }
+
+    /// A trace stopped half way through an upload has the rest sent as it ends, and what was
+    /// under way is not sent twice.
+    #[tokio::test]
+    async fn an_upload_under_way_at_a_stop_is_made_once() {
+        let (url, seen) = slow_ingest(Duration::from_millis(500), |_, _| 200).await;
+        let mut outbox = outbox(url);
+        for n in 0..1200 {
+            outbox.push(event(n, 10));
+        }
+        let stop = async {
+            while seen.lock().unwrap().uploads.is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        outbox
+            .run(async || std::future::pending().await, stop)
+            .await;
+        assert_eq!((outbox.queue.len(), outbox.sent), (1200, 0));
+        assert_eq!(outbox.finish().await, 1200);
+        assert_eq!(urls(&seen), numbers(0..1200));
+        let seen = seen.lock().unwrap();
+        assert_eq!((seen.uploads.len(), seen.ended), (4, 1));
     }
 }

@@ -405,34 +405,25 @@ pub async fn run(cfg: TraceConfig) -> Result<(), BoxErr> {
     let mut lines = BufReader::new(stdout).lines();
 
     let mut outbox = Outbox::new(&cfg);
-    let mut ticker = tokio::time::interval(std::time::Duration::from_secs(cfg.flush_secs.max(1)));
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    // One wait for the whole loop, so that a Ctrl-C during an upload is not missed.
-    let stop = tokio::signal::ctrl_c();
-    tokio::pin!(stop);
-
-    loop {
-        tokio::select! {
-            line = lines.next_line() => {
-                match line {
-                    Ok(Some(l)) => {
-                        if let Some(raw) = parse_ek_line(&l) {
-                            if let Some(ev) = shape(&raw, cfg.host_filter.as_deref()) {
-                                outbox.push(ev).await;
-                            }
-                        }
+    let next = async || {
+        loop {
+            match lines.next_line().await {
+                Ok(Some(line)) => {
+                    let raw = parse_ek_line(&line);
+                    let event = raw.and_then(|raw| shape(&raw, cfg.host_filter.as_deref()));
+                    if event.is_some() {
+                        return event;
                     }
-                    Ok(None) => break, // tshark exited
-                    Err(e) => { eprintln!("\n  capture read error: {e}"); break; }
+                }
+                Ok(None) => return None, // tshark exited
+                Err(e) => {
+                    eprintln!("\n  capture read error: {e}");
+                    return None;
                 }
             }
-            _ = ticker.tick() => outbox.flush().await,
-            _ = &mut stop => {
-                println!("\n  stopping…");
-                break;
-            }
         }
-    }
+    };
+    outbox.run(next, tokio::signal::ctrl_c()).await;
 
     let total = outbox.finish().await;
     let _ = tshark.start_kill();

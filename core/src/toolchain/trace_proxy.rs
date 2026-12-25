@@ -837,62 +837,53 @@ pub async fn run_proxy(cfg: TraceConfig) -> Result<(), BoxErr> {
     }
     println!("  browsing captures into the session; Ctrl-C (or close the browser) to end.");
 
-    // Batch + flush loop.
     let post_client = crate::api::client();
     let mut outbox = Outbox::new(&cfg);
-    let mut ticker = tokio::time::interval(std::time::Duration::from_secs(cfg.flush_secs.max(1)));
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    // One wait for the whole loop, so that a Ctrl-C during an upload is not missed.
-    let stop = tokio::signal::ctrl_c();
-    tokio::pin!(stop);
-    // Signature of the last-seeded credential set, so periodic seeding re-posts only when the
-    // observed session auth actually changed (a new host, or a rotated secret).
-    let mut last_seed_sig: Option<String> = None;
-
-    loop {
-        tokio::select! {
-            ev = rx.recv() => {
-                match ev {
-                    Some(ev) => outbox.push(ev).await,
-                    None => break,
+    // Seed observed session credentials live, so they land in the arsenal while the operator
+    // is still browsing instead of only at Ctrl-C. Idempotent upsert on the server; the
+    // round-trip is skipped when nothing changed since the last seed (a new host, or a
+    // rotated secret).
+    let seeding = async {
+        let Some(store) = &seed_store else {
+            return std::future::pending().await;
+        };
+        let every = std::time::Duration::from_secs(cfg.flush_secs.max(1));
+        let mut last_seeded = Vec::new();
+        loop {
+            tokio::time::sleep(every).await;
+            let creds = build_seed_creds(store);
+            if creds != last_seeded {
+                match super::trace::post_seed_credentials(&post_client, &cfg, &creds).await {
+                    Ok(_) => last_seeded = creds,
+                    Err(e) => eprintln!("\n  credential seed error: {e}"),
                 }
             }
-            _ = ticker.tick() => {
-                outbox.flush().await;
-                // Seed observed session credentials live, so they land in the arsenal while the
-                // operator is still browsing instead of only at Ctrl-C. Idempotent upsert on the
-                // server; skip the round-trip when nothing changed since the last seed.
-                if let Some(store) = &seed_store {
-                    let creds = build_seed_creds(store);
-                    if !creds.is_empty() {
-                        let sig = serde_json::to_string(&creds).unwrap_or_default();
-                        if last_seed_sig.as_deref() != Some(sig.as_str()) {
-                            match super::trace::post_seed_credentials(&post_client, &cfg, &creds).await {
-                                Ok(_) => last_seed_sig = Some(sig),
-                                Err(e) => eprintln!("\n  credential seed error: {e}"),
-                            }
-                        }
-                    }
-                }
-            }
-            _ = &mut stop => { println!("\n  stopping…"); break; }
         }
+    };
+    tokio::select! {
+        _ = outbox.run(async || rx.recv().await, tokio::signal::ctrl_c()) => {}
+        () = seeding => {}
     }
 
     // Seed captured credentials while the session is still live (before the final `ended` flush).
     if let Some(store) = &seed_store {
         let creds = build_seed_creds(store);
         if !creds.is_empty() {
-            match super::trace::post_seed_credentials(&post_client, &cfg, &creds).await {
-                Ok(n) => println!("\n  seeded {n} session credential(s) to the arsenal"),
-                Err(e) => eprintln!("\n  credential seed error: {e}"),
+            tokio::select! {
+                seeded = super::trace::post_seed_credentials(&post_client, &cfg, &creds) => match seeded {
+                    Ok(n) => println!("\n  seeded {n} session credential(s) to the arsenal"),
+                    Err(e) => eprintln!("\n  credential seed error: {e}"),
+                },
+                _ = tokio::signal::ctrl_c() => {
+                    eprintln!("\n  the last session credentials were not seeded to the arsenal")
+                }
             }
         }
     }
 
-    // What was captured during the last upload is still in the channel.
+    // What was captured last may still be in the channel.
     while let Ok(ev) = rx.try_recv() {
-        outbox.push(ev).await;
+        outbox.push(ev);
     }
     let total = outbox.finish().await;
     if let Some(mut b) = browser_child {
