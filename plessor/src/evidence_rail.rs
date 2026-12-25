@@ -574,6 +574,11 @@ async fn only_a_path_that_names_a_sign_in_flow_gets_the_burst() {
         "/blogindex.php",
         "/api/bloginfo",
         "/preset",
+        "/api/cataloginfo",
+        "/cataloginventory",
+        "/cataloging",
+        "/weblogindex.php",
+        "/dialoginput",
     ] {
         let page = json!({"method": "GET", "url": format!("BASE{path}")});
         let (reported, seen) = unlimited(page, |_, _| said(200, "ok")).await;
@@ -601,7 +606,10 @@ async fn only_a_path_that_names_a_sign_in_flow_gets_the_burst() {
         "/userauth",
         "/signin2",
         "/weblogin",
+        "/weblogins",
         "/bloglogin",
+        "/loginform",
+        "/loginpage",
     ] {
         let join = if path.contains('?') { '&' } else { '?' };
         let page = json!({"method": "GET", "url": format!("BASE{path}{join}password=x")});

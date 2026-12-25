@@ -3467,13 +3467,31 @@ fn names_a_sensitive_flow(url: &str) -> bool {
     path_only(url).split('/').any(|segment| {
         let words = path_words(segment);
         words.iter().any(|w| {
-            // `bloginfo` and `blogindex` hold "login" across the end of another word.
-            let w = w.strip_prefix("blog").unwrap_or(w);
-            SENSITIVE_PART.iter().any(|p| w.contains(p))
+            let named = |p: &&str| match *p {
+                "login" => names_a_login(w),
+                p => w.contains(p),
+            };
+            SENSITIVE_PART.iter().any(named)
                 || (!w.ends_with("preset") && SENSITIVE_WORD.iter().any(|s| w.ends_with(s)))
         }) || words
             .windows(2)
             .any(|w| matches!(w.concat().as_str(), "signin" | "signup" | "login"))
+    })
+}
+
+/// Does `word` hold "login" as a word? `bloginfo`, `cataloginventory` and `dialoginput` hold
+/// it across the end of one word and the start of another.
+fn names_a_login(word: &str) -> bool {
+    // What follows the `in` of info, index, inventory, input, init, insert, install, internal
+    // and interface.
+    const ACROSS: &[&str] = &[
+        "dex", "ventory", "put", "it", "sert", "stall", "ternal", "terface",
+    ];
+    word.match_indices("login").any(|(at, login)| {
+        let after = &word[at + login.len()..];
+        let across =
+            matches!(after, "g" | "fo" | "fos") || ACROSS.iter().any(|end| after.starts_with(end));
+        !across
     })
 }
 
