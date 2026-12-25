@@ -78,8 +78,8 @@ pub(crate) async fn list_scans(mcp: &Mcp, args: &Value) -> Result<Done, Refusal>
         ),
         None => None,
     };
-    let mut all: Vec<JobMeta> = kept::scans(mcp)
-        .await
+    let mut listed = kept::listed(mcp).await;
+    let mut all: Vec<JobMeta> = std::mem::take(&mut listed.scans)
         .into_iter()
         .filter(|m| a.status.as_deref().is_none_or(|s| m.status == s))
         .filter(|m| {
@@ -100,7 +100,9 @@ pub(crate) async fn list_scans(mcp: &Mcp, args: &Value) -> Result<Done, Refusal>
         if (more || k < rows.len()) && k > 0 {
             value["next_cursor"] = json!(jobs::scan_cursor(&all[k - 1]));
         }
-        (format!("{k} scan(s), newest first."), value)
+        let mut summary = format!("{k} scan(s), newest first.");
+        listed.say_missing(mcp, &mut value, &mut summary);
+        (summary, value)
     });
     Ok(Done { value, summary })
 }
@@ -247,7 +249,7 @@ pub(crate) async fn list_findings(mcp: &Mcp, args: &Value) -> Result<Done, Refus
     // next page.
     let mut items: Vec<Value> = Vec::new();
     let mut at = after.clone();
-    let (more, unread) = loop {
+    let (more, unread, stopped) = loop {
         let page = kept::findings(mcp, scan.as_ref(), &mut at, limit).await;
         let mut found = page.found.into_iter();
         for f in found.by_ref() {
@@ -261,7 +263,7 @@ pub(crate) async fn list_findings(mcp: &Mcp, args: &Value) -> Result<Done, Refus
         }
         let more = page.more || found.len() > 0;
         if items.len() == limit || !more {
-            break (more, page.unread);
+            break (more, page.unread, page.stopped);
         }
     };
     let shown: Vec<Value> = items
@@ -290,33 +292,17 @@ pub(crate) async fn list_findings(mcp: &Mcp, args: &Value) -> Result<Done, Refus
             if more { ", more available" } else { "" }
         );
         if !unread.is_empty() {
-            value["unread"] = unread_json(&unread);
+            value["unread"] = kept::unread_json(&unread);
             summary.push_str(&format!(
                 " Not every engine could be read to the end: {}. next_cursor reads the rest once it \
                  can be.",
-                unread_text(&unread)
+                kept::unread_text(&unread)
             ));
         }
+        kept::say_stopped(&stopped, &mut value, &mut summary);
         (summary, value)
     });
     Ok(Done { value, summary })
-}
-
-/// The engines whose findings could not all be read, and why, as a result lists them.
-fn unread_json(unread: &[(&'static str, String)]) -> Value {
-    unread
-        .iter()
-        .map(|(engine, why)| json!({"engine": engine, "why": why}))
-        .collect()
-}
-
-/// [`unread_json`], as a summary says it.
-fn unread_text(unread: &[(&'static str, String)]) -> String {
-    let each: Vec<String> = unread
-        .iter()
-        .map(|(engine, why)| format!("{engine} ({why})"))
-        .collect();
-    each.join(", ")
 }
 
 /// The fields `export_findings` gives, one string a finding.
@@ -459,7 +445,7 @@ pub(crate) async fn export_findings(mcp: &Mcp, args: &Value) -> Result<Done, Ref
         if unread.is_empty() {
             String::new()
         } else {
-            format!(", as the rest could not be: {}", unread_text(&unread))
+            format!(", as the rest could not be: {}", kept::unread_text(&unread))
         }
     );
     let mut value = json!({
@@ -470,7 +456,7 @@ pub(crate) async fn export_findings(mcp: &Mcp, args: &Value) -> Result<Done, Ref
         "more": more,
     });
     if !unread.is_empty() {
-        value["unread"] = unread_json(&unread);
+        value["unread"] = kept::unread_json(&unread);
     }
     if let Some(label) = &a.save_to {
         let mut text = values.join("\n");

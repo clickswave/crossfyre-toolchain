@@ -352,13 +352,14 @@ async fn list_scans(
     let mut local_rows: Vec<Row> = Vec::new();
     let mut cloud_list: Vec<Row> = Vec::new();
     let mut local_more = false;
+    let mut listed = None;
     if l_side != Side::Done {
         let after = match &l_side {
             Side::After(c) => jobs::parse_scan_cursor(c),
             _ => None,
         };
-        let mut all: Vec<JobMeta> = crate::kept::scans(mcp)
-            .await
+        let kept = listed.insert(crate::kept::listed(mcp).await);
+        let mut all: Vec<JobMeta> = std::mem::take(&mut kept.scans)
             .into_iter()
             .filter(|m| status.is_none_or(|s| m.status == s))
             .filter(|m| {
@@ -472,10 +473,13 @@ async fn list_scans(
         value["cloud_error"] = json!(e);
     }
     let in_cloud = taken.iter().filter(|r| r.cloud).count();
-    let summary = format!(
+    let mut summary = format!(
         "{k} scan(s), newest first: {} local, {in_cloud} Cloud.",
         k - in_cloud
     );
+    if let Some(listed) = &listed {
+        listed.say_missing(mcp, &mut value, &mut summary);
+    }
     Ok(Done { value, summary })
 }
 

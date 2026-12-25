@@ -247,6 +247,57 @@ async fn findings_that_could_not_be_read_are_said_to_be_missing() {
     assert!(v.get("unread").is_none(), "{v}");
 }
 
+/// An installed engine that is not running is named by a list its scans or findings would
+/// be in, on the first call as on a later one, with how to start it. It leaves nothing to
+/// read on for, and one that is not installed is not named.
+#[tokio::test]
+async fn a_stopped_engine_is_named_by_the_lists_it_is_missing_from() {
+    let peer = FakePeer::new(Elicit::None);
+    let plessor = stub_engine(StubOpts::default()).await;
+    let toolmark = stub_engine(StubOpts::default()).await;
+    {
+        let mut k = plessor.kept.lock().unwrap();
+        let id = k.scan("http://a.test", "completed", json!({}), &at(1));
+        k.finding(&id, finding(1, "high"), &at(2));
+    }
+    let t = scope(&["a.test".into()], "")
+        .plessor(plessor.port)
+        .toolmark(toolmark.port)
+        .build();
+    let high = json!({"severity_min": "high"});
+    for (tool, args) in [("list_findings", high.clone()), ("list_scans", json!({}))] {
+        let v = ok(&t.call(&peer, tool, args).await).clone();
+        assert!(v.get("not_running").is_none(), "{v}");
+        assert!(v.get("unread").is_none(), "{v}");
+    }
+
+    // Running, and its list not to be read.
+    toolmark.kept.lock().unwrap().no_list = true;
+    let r = t.call(&peer, "list_scans", json!({})).await;
+    let v = ok(&r);
+    assert_eq!(v["scans"].as_array().unwrap().len(), 1, "{v}");
+    assert_eq!(v["unread"][0]["engine"], "toolmark", "{v}");
+    assert!(r.text.contains("toolmark ("), "{}", r.text);
+    toolmark.kept.lock().unwrap().no_list = false;
+
+    plessor.stop().await;
+    let named = json!([{"engine": "plessor", "start": "crossfyre extension start plessor"}]);
+    for (tool, args) in [("list_findings", high), ("list_scans", json!({}))] {
+        let r = t.call(&peer, tool, args).await;
+        let v = ok(&r);
+        assert_eq!(v["not_running"], named, "{tool}: {v}");
+        assert!(
+            r.text.contains("`crossfyre extension start plessor`"),
+            "{}",
+            r.text
+        );
+        assert!(v.get("unread").is_none(), "{tool}: {v}");
+        if tool == "list_findings" {
+            assert_eq!(v["more"], false, "{v}");
+        }
+    }
+}
+
 /// When an engine a list was reading stops, between two calls or during one, the answer
 /// says so. That holds for one that had findings to give and had given none yet, and not
 /// for one that had none to give.
@@ -627,7 +678,7 @@ async fn a_scan_no_longer_listed_still_gives_its_findings_by_its_handle() {
         .toolmark(toolmark.port)
         .no_redact()
         .build();
-    let listed = crate::kept::scans(&t.mcp).await;
+    let listed = crate::kept::listed(&t.mcp).await.scans;
     assert_eq!(listed.len(), 200);
     assert!(listed.iter().all(|m| m.id != old), "the scan is listed");
     let peer = FakePeer::new(Elicit::None);

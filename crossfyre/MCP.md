@@ -113,9 +113,9 @@ If you set `CFX_DAEMON_TOKEN` for the daemons, put it in the server's `env` in y
 | `extract_saved` | The URLs, paths, GraphQL operations and keys in a body `send_http_request` saved, or the matches of a regular expression, each distinct and capped. | No |
 | `oast_new` | A callback address on the OAST server for a payload sent by hand, under a label, kept alive for up to a week. | To the OAST server only |
 | `oast_hits` | What reached those addresses: time, protocol, source, name, and for HTTP the method, path, user agent, referer and request. | To the OAST server only |
-| `list_scans` | Scans, newest first. | No |
+| `list_scans` | Scans, newest first. Names an installed engine that is not running or whose scans could not be read, since what it keeps is not in the list. | No |
 | `get_scan` | One scan's status, progress, counts and notes, and for a fingerprint a row for each target done, read on with `next_cursor`. | No |
-| `list_findings` | Findings, oldest first, with a cursor that also follows a running scan. | No |
+| `list_findings` | Findings, oldest first, with a cursor that also follows a running scan. Names the engines whose findings it does not have, in `not_running` for one that is stopped. | No |
 | `export_findings` | One field (name, URL, host, class, parameter or template) of every finding of a scan in one call, returned or written to a file one a line. | No |
 | `get_finding` | One finding with up to 32 KB of evidence. | No |
 | `get_inventory` | What toolmark knows runs on each host in scope, with the CVE leads of each version and what a template scan answered for them. | No |
