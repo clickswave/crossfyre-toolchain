@@ -193,7 +193,6 @@ static PATTERNS: LazyLock<Vec<Pattern>> = LazyLock::new(|| {
     // Header field name characters (RFC 9110 `tchar`).
     let header = sensitive_names(r"!#$%&'*+.^_`|~0-9A-Za-z-");
     let member = sensitive_names(r#"^"\\"#);
-    let field = sensitive_names("A-Za-z0-9_.-");
     let mut v = vec![
         // A raw request or response pasted as evidence keeps its header names. Every
         // header `sensitive_name` would mask is masked here too: `X-Auth-Token:` and
@@ -255,66 +254,79 @@ static PATTERNS: LazyLock<Vec<Pattern>> = LazyLock::new(|| {
             shape: true,
             named: true,
         },
-        // `name=value` with one of those names, prefixed or not: `access_token=`,
-        // `client_secret=`, `api_key=`, `code=`. The character before the name is kept
-        // and is what makes `code` a whole name. The backslashes before a quote belong to
-        // the quote; a value that opens with one is masked by [`mask_quoted`].
-        p(
-            &format!(
-                r#"(?i)(?P<pre>^|[^A-Za-z0-9_.-])(?P<name>{field})=(?P<val>(?:\\*[^&\s#"'\\])+)"#
-            ),
-            "${pre}${name}=",
-            None,
-            "",
-        ),
     ]);
     v
+});
+
+/// `name=value` with one of those names, prefixed or not: `access_token=`,
+/// `client_secret=`, `api_key=`, `code=`. The character before the name is kept and is what
+/// makes `code` a whole name. The backslashes before a quote belong to the quote, and a
+/// value in quotes is [`QUOTED_VALUE`], masked before this one reads the letter in `b'...'`
+/// as a value.
+static UNQUOTED_VALUE: LazyLock<Pattern> = LazyLock::new(|| {
+    let field = sensitive_names("A-Za-z0-9_.-");
+    Pattern {
+        re: Regex::new(&format!(
+            r#"(?i)(?P<pre>^|[^A-Za-z0-9_.-])(?P<name>{field})=(?P<val>(?:\\*[^&\s#"'\\])+)"#
+        ))
+        .expect("redaction pattern"),
+        pre: "${pre}${name}=",
+        post: "",
+        mask: None,
+        shape: true,
+        named: false,
+    }
 });
 
 /// Mask secrets recognised by name or format anywhere in free text.
 pub(crate) fn redact_text(s: &str) -> String {
     let mut out = s.to_string();
     for p in PATTERNS.iter() {
-        if !p.re.is_match(&out) {
+        out = mask_pattern(out, p);
+    }
+    out = mask_quoted(&out, &QUOTED_VALUE);
+    out = mask_pattern(out, &UNQUOTED_VALUE);
+    out = mask_quoted(&out, &ESCAPED_MEMBER);
+    mask_nested_members(&out)
+}
+
+/// Mask what `p` finds in `s`.
+fn mask_pattern(s: String, p: &Pattern) -> String {
+    if !p.re.is_match(&s) {
+        return s;
+    }
+    let mut to = String::with_capacity(s.len());
+    // How far `s` is written to `to`, and where the next match is looked for.
+    let (mut written, mut from) = (0, 0);
+    while let Some(c) = p.re.captures_at(&s, from) {
+        let whole = c.get_match();
+        let name = c.name("name").map_or("", |m| m.as_str());
+        if (p.named && !sensitive_name(name)) || named_by_mask(name) {
+            // A JSON value that does not close where it should runs up to the quote
+            // that opens the next name, so that name is looked for from this one on.
+            from = match c.name("name") {
+                Some(m) if !p.named => m.end(),
+                _ => whole.end(),
+            };
             continue;
         }
-        let mut to = String::with_capacity(out.len());
-        // How far `out` is written to `to`, and where the next match is looked for.
-        let (mut written, mut from) = (0, 0);
-        while let Some(c) = p.re.captures_at(&out, from) {
-            let whole = c.get_match();
-            let name = c.name("name").map_or("", |m| m.as_str());
-            if (p.named && !sensitive_name(name)) || named_by_mask(name) {
-                // A JSON value that does not close where it should runs up to the quote
-                // that opens the next name, so that name is looked for from this one on.
-                from = match c.name("name") {
-                    Some(m) if !p.named => m.end(),
-                    _ => whole.end(),
-                };
-                continue;
+        to.push_str(&s[written..whole.start()]);
+        c.expand(p.pre, &mut to);
+        let val = c.name("val").map_or("", |m| m.as_str());
+        match &p.mask {
+            Some(m) => {
+                made(m);
+                to.push_str(m)
             }
-            to.push_str(&out[written..whole.start()]);
-            c.expand(p.pre, &mut to);
-            let val = c.name("val").map_or("", |m| m.as_str());
-            match &p.mask {
-                Some(m) => {
-                    made(m);
-                    to.push_str(m)
-                }
-                None if p.shape => to.push_str(&hidden_under(name, val)),
-                None => to.push_str(&hidden_as(val, false, p.pre)),
-            }
-            c.expand(p.post, &mut to);
-            written = whole.end();
-            from = written;
+            None if p.shape => to.push_str(&hidden_under(name, val)),
+            None => to.push_str(&hidden_as(val, false, p.pre)),
         }
-        to.push_str(&out[written..]);
-        out = to;
+        c.expand(p.post, &mut to);
+        written = whole.end();
+        from = written;
     }
-    for re in [&*ESCAPED_MEMBER, &*QUOTED_VALUE] {
-        out = mask_quoted(&out, re);
-    }
-    mask_nested_members(&out)
+    to.push_str(&s[written..]);
+    to
 }
 
 /// Whether `name` reads as a secret one only for the label of a mask an earlier pattern
@@ -347,11 +359,12 @@ static ESCAPED_MEMBER: LazyLock<Regex> = LazyLock::new(|| {
 
 /// `name="value"` and `name='value'` with one of those names, as an environment or a config
 /// file writes a value, or an attribute, the quotes escaped when the file is held inside a
-/// string.
+/// string. `kind` is what some languages write before the quote, as in `b'...'` and
+/// `$'...'`.
 static QUOTED_VALUE: LazyLock<Regex> = LazyLock::new(|| {
     let field = sensitive_names("A-Za-z0-9_.-");
     Regex::new(&format!(
-        r#"(?i)(?:^|[^A-Za-z0-9_.-])(?P<name>{field})=(?P<open>\\*["'])"#
+        r#"(?i)(?:^|[^A-Za-z0-9_.-])(?P<name>{field})=(?P<kind>[$@]{{1,2}}|[bruf]{{1,2}})?(?P<open>\\*["'])"#
     ))
     .expect("redaction pattern")
 });
@@ -366,6 +379,12 @@ static NESTED_MEMBER: LazyLock<Regex> = LazyLock::new(|| {
     ))
     .expect("redaction pattern")
 });
+
+/// An apostrophe a shell value in single quotes holds: the quotes close, the apostrophe is
+/// written by itself as `\'` or `"'"`, and they open again. The backslashes are doubled and
+/// the double quotes escaped when the text is held inside a string.
+static SHELL_APOSTROPHE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"^(?:\\+'|\\*"'\\*")'"#).expect("redaction pattern"));
 
 /// Whether `level` backslashes are what a quote is written with in text held inside a
 /// string some number of times: 0, 1, 3, 7.
@@ -426,39 +445,72 @@ fn string_end(s: &str, from: usize, level: usize, quote: char) -> (usize, usize)
     (end, end)
 }
 
-/// The quotes met so far on a line, by which one and by the backslashes before it.
+/// The strings open at a place in the text, outermost first, each as its quote and the
+/// level it is written at. A line closes what it opened.
 #[derive(Default)]
-struct Quotes {
+struct Strings {
     read: usize,
-    met: [[usize; 8]; 2],
+    run: usize,
+    open: Vec<(u8, usize)>,
 }
 
-impl Quotes {
-    /// Whether a string `quote` opened on this line is still open at `at`, so that the
-    /// `quote` there closes it. Asked of places in order, so the text is read once.
-    fn open_at(&mut self, s: &str, at: usize, level: usize, quote: char) -> bool {
-        let read = &s.as_bytes()[..self.read];
-        let mut run = read.iter().rev().take_while(|b| **b == b'\\').count();
-        for b in &s.as_bytes()[self.read..at] {
+impl Strings {
+    /// Whether the `quote` at `at` closes a string opened before it on its line. Asked of
+    /// places in order, so the text is read once.
+    fn closes(&mut self, s: &str, at: usize, level: usize, quote: char) -> bool {
+        for (i, b) in s.bytes().enumerate().take(at).skip(self.read) {
+            // The backslashes before a quote are its own and, two by two, those the text
+            // before it ends in: one that `level` are written before has `level` of them
+            // past a multiple of twice `level + 1`, and only one level has.
+            let level = (1 << self.run.trailing_ones()) - 1;
             match b {
-                b'\n' => self.met = Default::default(),
-                b'"' | b'\'' if run < 8 => self.met[usize::from(*b == b'"')][run] += 1,
+                b'\n' => self.open.clear(),
+                // A line break in the text a string holds, written as `\n`.
+                b'n' if self.run > 0 => {
+                    if let Some(i) = self
+                        .open
+                        .iter()
+                        .position(|(q, l)| *q == b'"' && 2 * l + 1 == level)
+                    {
+                        self.open.truncate(i + 1);
+                    }
+                }
+                b'"' | b'\'' => match self.open.iter().rposition(|o| *o == (b, level)) {
+                    Some(i) => self.open.truncate(i),
+                    None if b == b'\'' && in_word(s, i) => {}
+                    None => self.open.push((b, level)),
+                },
                 _ => {}
             }
-            run = if *b == b'\\' { run + 1 } else { 0 };
+            self.run = if b == b'\\' { self.run + 1 } else { 0 };
         }
         self.read = at;
-        level < 8 && self.met[usize::from(quote == '"')][level] % 2 == 1
+        self.open.contains(&(quote as u8, level))
+    }
+
+    /// Go on from `at`, past a whole string, with the ones open before it.
+    fn pass(&mut self, at: usize) {
+        (self.read, self.run) = (at, 0);
     }
 }
 
+/// Whether the single quote at `at` is the apostrophe of a word, as in `don't`, and not the
+/// start of a string after `return` or the letters of `b'...'`.
+fn in_word(s: &str, at: usize) -> bool {
+    let before = s[..at].rsplit(|c: char| !c.is_alphanumeric()).next();
+    let word = before.unwrap_or_default();
+    let kind = word.len() <= 2 && word.bytes().all(|b| b"brufBRUF".contains(&b));
+    !kind && word != "return" && s[at + 1..].starts_with(char::is_alphanumeric)
+}
+
 /// Mask the values `re` finds, [`ESCAPED_MEMBER`] or [`QUOTED_VALUE`], up to the quote that
-/// closes each, or to the end of what was captured. The rest keeps its bytes, and the
-/// quotes stay escaped as they were, so JSON that held the value still parses.
+/// closes each, or to the end of what was captured. What is written before the quote to say
+/// its kind goes with the value. The rest keeps its bytes, and the quotes stay escaped as
+/// they were, so JSON that held the value still parses.
 fn mask_quoted(s: &str, re: &Regex) -> String {
     let mut out = String::with_capacity(s.len());
     let (mut written, mut from) = (0, 0);
-    let mut quotes = Quotes::default();
+    let mut strings = Strings::default();
     while let Some(c) = re.captures_at(s, from) {
         let name = c.name("name").expect("in the pattern");
         from = name.end();
@@ -484,21 +536,36 @@ fn mask_quoted(s: &str, re: &Regex) -> String {
             '\''
         };
         // `"/cb?token=" + t`: the quote closes the string the name is in, and no value
-        // follows it.
-        let next = s[open.end()..].trim_start_matches('\\').chars().next();
-        if level.is_none()
-            && next.is_none_or(|n| n.is_whitespace() || ",;:)]}>+&\"'".contains(n))
-            && quotes.open_at(s, open.start() + slashes, slashes, quote)
-        {
-            continue;
+        // follows it. Read only before what can follow a string, so that text whose quotes
+        // do not pair up still loses a value that starts with a letter or a digit.
+        if level.is_none() && strings.closes(s, open.start() + slashes, slashes, quote) {
+            let rest = s[open.end()..].trim_start_matches('\\');
+            let escape = rest.len() < s.len() - open.end() && rest.starts_with(['n', 'r', 't']);
+            if escape
+                || rest
+                    .chars()
+                    .next()
+                    .is_none_or(|n| n.is_whitespace() || ",;:)]}>+&\"'./?|<!=".contains(n))
+            {
+                continue;
+            }
         }
-        let (end, after) = string_end(s, open.end(), slashes, quote);
+        let (mut end, mut after) = string_end(s, open.end(), slashes, quote);
+        while level.is_none()
+            && after > end
+            && open.as_str() == "'"
+            && let Some(m) = SHELL_APOSTROPHE.find(&s[after..])
+        {
+            (end, after) = string_end(s, after + m.end(), slashes, quote);
+        }
         if level.is_none() && end == open.end() {
             continue;
         }
-        out.push_str(&s[written..open.end()]);
+        out.push_str(&s[written..c.name("kind").map_or(open.start(), |k| k.start())]);
+        out.push_str(open.as_str());
         out.push_str(&hidden_under(name.as_str(), &s[open.end()..end]));
         out.push_str(open.as_str());
+        strings.pass(after);
         (written, from) = (after, after);
     }
     out.push_str(&s[written..]);
@@ -1855,6 +1922,77 @@ mod unit {
             (
                 "go('/cb?code=' + c + '&s=1')",
                 "go('/cb?code=' + c + '&s=1')",
+            ),
+            (
+                r#""/cb?token=".concat(e,"&state=").concat(r)"#,
+                r#""/cb?token=".concat(e,"&state=").concat(r)"#,
+            ),
+            (
+                "u=\"/s?key=\".concat(n)},f=function(){g()}\nh()",
+                "u=\"/s?key=\".concat(n)},f=function(){g()}\nh()",
+            ),
+            ("'/cb?code='.$c.'&s=1'", "'/cb?code='.$c.'&s=1'"),
+            ("return'cb?token='+c+'&s=1'", "return'cb?token='+c+'&s=1'"),
+            (
+                r#"k=e==="token="?1:"key="==e||"sid="!=e||"code="|e"#,
+                r#"k=e==="token="?1:"key="==e||"sid="!=e||"code="|e"#,
+            ),
+            (
+                r#"<input value="?token="/><i>"key="</i>"#,
+                r#"<input value="?token="/><i>"key="</i>"#,
+            ),
+            (
+                r#"{"js":"go(\"/cb?token=\"\n+ c)","q":"keep"}"#,
+                r#"{"js":"go(\"/cb?token=\"\n+ c)","q":"keep"}"#,
+            ),
+            // A string that ends in a backslash closes where it does.
+            (
+                r#"{"p":"C:\\dir\\","u":"/cb?token=","q":"keep"}"#,
+                r#"{"p":"C:\\dir\\","u":"/cb?token=","q":"keep"}"#,
+            ),
+            (
+                r#"{"b":"{\"p\":\"C:\\\\\",\"u\":\"/?token=\",\"q\":1}"}"#,
+                r#"{"b":"{\"p\":\"C:\\\\\",\"u\":\"/?token=\",\"q\":1}"}"#,
+            ),
+            // An apostrophe opens no string: in another string, in a word, on another line.
+            (
+                r#"{"m":"the users' own","env":"PASSWORD='+s3cret'"}"#,
+                r#"{"m":"the users' own","env":"PASSWORD='[redacted]'"}"#,
+            ),
+            (
+                "I don't know, PASSWORD='+s3cret'",
+                "I don't know, PASSWORD='[redacted]'",
+            ),
+            (
+                r#"{"env":"A=1 # users' own\nPASSWORD='+s3cret'\n"}"#,
+                r#"{"env":"A=1 # users' own\nPASSWORD='[redacted]'\n"}"#,
+            ),
+            ("a=b'x' PASSWORD='+s3cret'", "a=b'x' PASSWORD='[redacted]'"),
+            // The letters or signs that say what kind of string it is go with the value.
+            (
+                "secret_key=b's3cret', debug=True",
+                "secret_key='[redacted]', debug=True",
+            ),
+            (
+                r#"API_KEY=$'s3cret' token=Rb"s3cret" Password=@"s3cret";"#,
+                r#"API_KEY='[redacted]' token="[redacted]" Password="[redacted]";"#,
+            ),
+            (
+                r#"{"e":"secret_key=b's3cret'","u":"/cb?code=b","q":"keep"}"#,
+                r#"{"e":"secret_key='[redacted]'","u":"/cb?code=[redacted]","q":"keep"}"#,
+            ),
+            // An apostrophe in a shell's single quotes, both ways of writing it.
+            (
+                r"DB_PASSWORD='it'\''s3cret'\'' x' PORT='80'",
+                "DB_PASSWORD='[redacted]' PORT='80'",
+            ),
+            (
+                r#"DB_PASSWORD=''"'"'s3cret' PORT='80'"#,
+                "DB_PASSWORD='[redacted]' PORT='80'",
+            ),
+            (
+                r#"{"env":"KEY='it'\\''s3cret'\nAPI_KEY=''\"'\"'s3cret'","q":"keep"}"#,
+                r#"{"env":"KEY='[redacted]'\nAPI_KEY='[redacted]'","q":"keep"}"#,
             ),
             // An unquoted value that ends a string held in another keeps its escape.
             (
