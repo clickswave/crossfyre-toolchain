@@ -33,6 +33,54 @@ pub struct Solved {
     pub user_agent: Option<String>,
 }
 
+/// How the cookies of a challenge begin: Cloudflare, Akamai, Imperva, DataDome, HUMAN, AWS
+/// WAF, Sucuri and DDoS-Guard.
+const CHALLENGE_COOKIES: &[&str] = &[
+    "cf_",
+    "__cf",
+    "_cfuvid",
+    "_abck",
+    "ak_bmsc",
+    "bm_",
+    "incap_ses_",
+    "visid_incap_",
+    "nlbi_",
+    "reese84",
+    "datadome",
+    "_px",
+    "pxcts",
+    "aws-waf-token",
+    "sucuri_cloudproxy_",
+    "__ddg",
+];
+
+impl Solved {
+    /// The `Cookie:` value of a request that also carries `credential`, the scan's own.
+    ///
+    /// The solver's browser loaded the site signed out, so where both name a cookie the
+    /// credential's is sent: the solver's would be the session of nobody. Not a cookie of
+    /// the challenge itself, which is good only from the browser that cleared it.
+    pub fn cookies_beside(&self, credential: &str) -> String {
+        fn cookies(header: &str) -> impl Iterator<Item = &str> {
+            header.split(';').map(str::trim).filter(|c| !c.is_empty())
+        }
+        let name = |cookie: &str| cookie.split('=').next().unwrap_or_default().to_string();
+        let of_the_challenge =
+            |cookie: &str| CHALLENGE_COOKIES.iter().any(|c| cookie.starts_with(c));
+        let solved: Vec<String> = cookies(&self.cookie_header).map(name).collect();
+        let kept: Vec<&str> = cookies(credential)
+            .filter(|c| !(of_the_challenge(c) && solved.contains(&name(c))))
+            .collect();
+        let names: Vec<String> = kept.iter().map(|c| name(c)).collect();
+        let added = cookies(&self.cookie_header).filter(|c| !names.contains(&name(c)));
+        kept.iter()
+            .copied()
+            .chain(added)
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+}
+
 /// Why the solver is not used for an op with this egress, or `None` when it is.
 pub fn not_used(egress: &transport::Egress) -> Option<&'static str> {
     matches!(egress, transport::Egress::Proxy(_))

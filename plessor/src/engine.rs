@@ -959,11 +959,16 @@ pub(crate) fn scan_client(
         }
     }
     // Challenge clearance (from the solver): the cf_clearance cookie must ride
-    // on every request, and the UA must match the solver's browser or the
-    // cookie is rejected - so adopt the solver's UA for the fingerprint too.
+    // on every request, beside the credential's own cookies, and the UA must
+    // match the solver's browser or the cookie is rejected - so adopt the
+    // solver's UA for the fingerprint too.
     let mut ua = ident.user_agent.clone();
     if let Some(sol) = clearance {
-        if let Ok(val) = transport::HeaderValue::from_str(&sol.cookie_header) {
+        let own = extra_headers
+            .get(transport::header::COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default();
+        if let Ok(val) = transport::HeaderValue::from_str(&sol.cookies_beside(own)) {
             extra_headers.insert(transport::header::COOKIE, val);
         }
         if let Some(sua) = &sol.user_agent {
@@ -1425,6 +1430,66 @@ mod ledger_tests {
             }
         });
         port
+    }
+
+    /// The Cookie header a scan's client sends with the credential `auth` and a clearance
+    /// of the cookies `solved`.
+    async fn cookies_sent(auth: Value, solved: &str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let asked = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let n = s.read(&mut buf).await.unwrap();
+            let ok = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            s.write_all(ok).await.unwrap();
+            String::from_utf8_lossy(&buf[..n]).into_owned()
+        });
+        let params = ScanParams {
+            egress: transport::Egress::Direct,
+            ..serde_json::from_value(json!({"target": url, "auth": auth})).unwrap()
+        };
+        let mode = adaptive::identity::Mode::from_flags(false, None);
+        let ident = adaptive::identity::resolve(&mode, Some(url.as_str()));
+        let clearance = crate::solver::Solved {
+            cookie_header: solved.to_string(),
+            user_agent: Some("UA".to_string()),
+        };
+        let client = scan_client(
+            &params,
+            params.auth.as_ref(),
+            &mode,
+            &ident,
+            Some(&clearance),
+        )
+        .unwrap();
+        client.get(&url).send().await.unwrap();
+        let head = asked.await.unwrap();
+        let cookies: Vec<&str> = head
+            .lines()
+            .filter_map(|l| l.split_once(": "))
+            .filter(|(name, _)| name.eq_ignore_ascii_case("cookie"))
+            .map(|(_, value)| value)
+            .collect();
+        cookies.join(" | ")
+    }
+
+    /// The scan stays signed in once a challenge is cleared: the session goes beside the
+    /// clearance, and is not taken over by the one the solver's browser was given.
+    #[tokio::test]
+    async fn a_cleared_challenge_leaves_the_credential_in_place() {
+        let solved = "cf_clearance=c; session=anon; lang=en";
+        let session = json!({"cookies": "session=s1; cf_clearance=old; theme=dark"});
+        let sent = cookies_sent(session, solved).await;
+        assert_eq!(sent, "session=s1; theme=dark; cf_clearance=c; lang=en");
+        let as_a_header = json!({"headers": {"Cookie": "session=s1"}});
+        let sent = cookies_sent(as_a_header, solved).await;
+        assert_eq!(sent, "session=s1; cf_clearance=c; lang=en");
+        // Without a cookie in the credential the solver's go as they are.
+        assert_eq!(cookies_sent(Value::Null, solved).await, solved);
+        let bearer = json!({"headers": {"Authorization": "Bearer t"}});
+        assert_eq!(cookies_sent(bearer, solved).await, solved);
     }
 
     /// The `log` lines of what a scan said.
