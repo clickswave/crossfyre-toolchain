@@ -110,15 +110,6 @@ pub fn try_build_client(
     build(o, redirect, resolve, true)
 }
 
-/// [`build_client`] for a caller that puts credentials on each request rather than
-/// in `auth`, such as a recorded flow's own headers: it follows a redirect only
-/// while it stays on the origin it started from. Every target client does that
-/// (see [`transport::ClientConfig::same_origin_redirects`]); this one says so
-/// where the reason is the headers.
-pub fn build_client_keeping_origin(o: ClientOpts) -> Option<Client> {
-    build(o, transport::Redirect::Limited(3), Vec::new(), true).ok()
-}
-
 fn build(
     o: ClientOpts,
     redirect: transport::Redirect,

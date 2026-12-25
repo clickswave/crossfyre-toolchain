@@ -40,9 +40,17 @@
 //!     recorded value is found in the later request and replaced with the fresh
 //!     one. That is mechanical, and where it cannot be done the clean replay
 //!     fails and the flow is called untestable instead of being guessed at.
+//!   * **No recorded credential header.** An `Authorization` or API key header is
+//!     the recorded session as much as a cookie is, so one goes out only with a
+//!     value an earlier step of this replay handed out.
+//!   * **No redirect followed.** The browser's next request is the next step of
+//!     the recording. Following one here would turn an answer of "sign in first"
+//!     into the 200 of the sign-in page.
 
+use regex::Regex;
 use serde::Deserialize;
 use std::collections::HashMap;
+use std::sync::LazyLock;
 
 /// One captured exchange, as the control plane recorded it.
 #[derive(Debug, Clone, Deserialize)]
@@ -90,6 +98,43 @@ pub const DROP_HEADERS: &[&str] = &[
 pub fn replayable_header(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
     !DROP_HEADERS.contains(&n.as_str())
+}
+
+/// Does this header say who is calling? A CSRF header does not: it is a value to
+/// re-correlate, and one with no fresh source is the server's to refuse.
+fn carries_a_credential(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    if ["csrf", "xsrf", "authenticity"]
+        .iter()
+        .any(|w| n.contains(w))
+    {
+        return false;
+    }
+    matches!(n.as_str(), "token" | "x-token")
+        || [
+            "auth",
+            "session",
+            "api-key",
+            "apikey",
+            "access-token",
+            "jwt",
+        ]
+        .iter()
+        .any(|w| n.contains(w))
+}
+
+/// Did this replay hand out the credential in a header's recorded `value`?
+///
+/// The scheme word is left out, since an answer that says `"token_type": "Bearer"` has
+/// handed out no token, and so is a value that is only a small part of it, such as the
+/// user id in front of a key.
+fn handed_out(value: &str, links: &[Link], fresh: &HashMap<(usize, String), String>) -> bool {
+    let secret = value.split_once(' ').map_or(value, |(_, s)| s);
+    links.iter().any(|l| {
+        secret.contains(&l.original)
+            && l.original.len() * 2 >= secret.len()
+            && l.resolve(fresh).is_some()
+    })
 }
 
 /// A value a later request carries that an earlier response produced.
@@ -268,6 +313,72 @@ pub fn substitute(text: &str, links: &[Link], fresh: &HashMap<(usize, String), S
     out
 }
 
+/// A word with a digit in it: an id, a count, a time, most tokens.
+static GENERATED: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[A-Za-z0-9_-]*[0-9][A-Za-z0-9_-]*").unwrap());
+/// A long run of base64, which `+` and `/` would otherwise cut into words.
+static BASE64: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[A-Za-z0-9+/_-]{20,}={0,2}").unwrap());
+
+/// Text without the parts a second run of the same request would not repeat.
+fn fixed_text(text: &str) -> String {
+    GENERATED.replace_all(text, "#").into_owned()
+}
+
+/// [`fixed_text`] of a body, where a token may be base64. Not for a `Location`, where a
+/// long path would read as one.
+fn fixed_page(body: &str) -> String {
+    let body = BASE64.replace_all(body, |c: &regex::Captures| {
+        let run = &c[0];
+        let has = |kind: fn(&u8) -> bool| run.as_bytes().iter().any(kind);
+        if has(u8::is_ascii_digit) && has(u8::is_ascii_uppercase) && has(u8::is_ascii_lowercase) {
+            "#".to_string()
+        } else {
+            run.to_string()
+        }
+    });
+    fixed_text(&body)
+}
+
+/// What a replayed step was answered with, reduced to what two replays can be compared on.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Answer {
+    /// Zero for a step that was left out.
+    pub status: u16,
+    /// Where it redirects to, as [`fixed_text`].
+    pub place: String,
+    /// The body, as [`fixed_page`].
+    pub page: String,
+    /// Whether the body asks for a password.
+    pub signs_in: bool,
+}
+
+impl Answer {
+    fn of(r: &probe::Resp) -> Self {
+        Self {
+            status: r.status,
+            place: fixed_text(r.location.as_deref().unwrap_or_default()),
+            page: fixed_page(&r.body),
+            signs_in: asks_for_a_password(&r.body),
+        }
+    }
+
+    /// The same status class and the same place to go next: a redirect to the sign-in page
+    /// is not the redirect to the receipt.
+    fn went_where(&self, other: &Self) -> bool {
+        same_outcome(self.status, other.status) && self.place == other.place
+    }
+}
+
+fn asks_for_a_password(body: &str) -> bool {
+    body.split('<').any(|tag| {
+        let tag = tag.split('>').next().unwrap_or(tag);
+        tag.get(..5)
+            .is_some_and(|name| name.eq_ignore_ascii_case("input"))
+            && attr(tag, "type").is_some_and(|t| t.eq_ignore_ascii_case("password"))
+    })
+}
+
 /// Did this replay of a step land where the recording did?
 ///
 /// Compared by class rather than exact code: a recording that saw `200` and a
@@ -280,14 +391,34 @@ fn class(status: u16) -> u8 {
     match status {
         0 => 0,
         100..=199 => 1,
-        // 2xx and 3xx are both "the application accepted this": a form POST that
-        // redirects on success is the overwhelmingly common shape, and treating
-        // its 302 as a different outcome from a 200 would make almost every
-        // recorded flow untestable.
-        200..=399 => 2,
+        // The page is the one the browser already had.
+        200..=299 | 304 => 2,
+        // Not a success of the same kind as a page: a form that redirects when it is
+        // accepted was recorded redirecting, and a page that now redirects is most
+        // often sending a signed-out caller to sign in.
+        300..=399 => 3,
         400..=499 => 4,
         _ => 5,
     }
+}
+
+fn accepted(status: u16) -> bool {
+    matches!(class(status), 2 | 3)
+}
+
+/// Does a request of this method leave the application as it was? Leaving such a step out
+/// skips nothing, and sending it twice repeats nothing.
+fn only_reads(method: &str) -> bool {
+    ["GET", "HEAD", "OPTIONS", "QUERY"]
+        .iter()
+        .any(|m| method.eq_ignore_ascii_case(m))
+}
+
+/// Where a replay stopped being the recorded flow, and what it got there.
+#[derive(Debug, PartialEq)]
+pub struct Diverged {
+    pub step: usize,
+    pub how: String,
 }
 
 /// Was the flow reproduced well enough to draw conclusions from?
@@ -295,14 +426,62 @@ fn class(status: u16) -> u8 {
 /// Every step has to land where the recording did. Anything less and a later
 /// "this step was skippable" is indistinguishable from the replay having broken
 /// at that point, which is the failure this whole module is arranged to avoid.
-pub fn reproduced(steps: &[Step], replayed: &[u16]) -> Result<(), usize> {
+///
+/// A recording that begins after its sign-in is the case to catch, since every step of it
+/// can still answer 200 or 302 to a session that is signed out.
+pub fn reproduced(steps: &[Step], replayed: &[Answer]) -> Result<(), Diverged> {
+    let nothing = Answer::default();
     for (i, s) in steps.iter().enumerate() {
-        let got = replayed.get(i).copied().unwrap_or(0);
-        if !same_outcome(s.status, got) {
-            return Err(i);
-        }
+        let got = replayed.get(i).unwrap_or(&nothing);
+        let how = if !same_outcome(s.status, got.status) {
+            let to = if got.place.is_empty() {
+                String::new()
+            } else {
+                format!(" to {}", got.place)
+            };
+            format!(
+                "answered {}{to} where the recording saw {}",
+                got.status, s.status
+            )
+        } else if got.signs_in && !s.response.is_empty() && !asks_for_a_password(&s.response) {
+            "answered with a sign-in form where the recording saw none".to_string()
+        } else {
+            continue;
+        };
+        return Err(Diverged { step: i, how });
+    }
+    // The recording does not say where its redirects went, so a session that is signed out
+    // shows in a flow of nothing else only by every one going to the same place, whatever
+    // page the query says to come back to.
+    let path = |a: &Answer| a.place.split('?').next().unwrap_or_default().to_string();
+    if let [first, rest @ ..] = replayed
+        && !rest.is_empty()
+        && class(first.status) == 3
+        && rest
+            .iter()
+            .all(|a| class(a.status) == 3 && path(a) == path(first))
+    {
+        return Err(Diverged {
+            step: 0,
+            how: format!(
+                "answered with a redirect to {}, as every other step was, which is what a \
+                 session that is not signed in gets",
+                path(first)
+            ),
+        });
     }
     Ok(())
+}
+
+/// What the steps after a skipped one did, against the clean replay.
+#[derive(Debug, PartialEq)]
+pub enum After {
+    /// All of them answered as they did there.
+    Same,
+    /// All of them were accepted, and this one showed another page.
+    OtherPage(usize),
+    /// One of them was refused or sent somewhere else, or there are none.
+    Changed,
 }
 
 /// With step `k` left out, did the steps after it still land where they did in
@@ -312,16 +491,20 @@ pub fn reproduced(steps: &[Step], replayed: &[u16]) -> Result<(), usize> {
 /// the clean replay is what this engine established it can reproduce. Comparing
 /// against the recording would re-admit every difference the replay itself
 /// introduces.
-pub fn steps_after_still_worked(k: usize, clean: &[u16], variant: &[u16]) -> bool {
-    let after: Vec<usize> = (k + 1..clean.len()).collect();
-    if after.is_empty() {
-        return false;
+pub fn steps_after(k: usize, clean: &[Answer], variant: &[Answer]) -> After {
+    let mut seen = After::Changed;
+    for (i, (c, v)) in clean.iter().zip(variant).enumerate().skip(k + 1) {
+        if !accepted(c.status) || !v.went_where(c) {
+            return After::Changed;
+        }
+        if seen == After::Changed {
+            seen = After::Same;
+        }
+        if seen == After::Same && v.page != c.page {
+            seen = After::OtherPage(i);
+        }
     }
-    after.iter().all(|&i| {
-        let c = clean.get(i).copied().unwrap_or(0);
-        let v = variant.get(i).copied().unwrap_or(0);
-        class(c) == 2 && same_outcome(c, v)
-    })
+    seen
 }
 
 /// Values that differ between two identities' runs of the same flow.
@@ -503,22 +686,97 @@ mod tests {
         assert_eq!(out, "csrf=tok-NEWNEW99&pay=now");
     }
 
+    fn page(status: u16, body: &str) -> Answer {
+        Answer {
+            status,
+            page: fixed_page(body),
+            signs_in: asks_for_a_password(body),
+            ..Answer::default()
+        }
+    }
+
+    fn sent_to(place: &str) -> Answer {
+        Answer {
+            status: 302,
+            place: fixed_text(place),
+            ..Answer::default()
+        }
+    }
+
     #[test]
-    fn a_redirect_on_success_is_the_same_outcome_as_a_page() {
-        // A form POST that 302s on success is the common shape; calling that a
-        // different outcome from 200 would make most flows untestable.
-        assert!(same_outcome(200, 302));
+    fn a_page_that_now_redirects_is_another_outcome() {
+        assert!(same_outcome(200, 201));
+        assert!(same_outcome(302, 303));
+        // The browser's cached copy of the page.
+        assert!(same_outcome(304, 200));
+        assert!(!same_outcome(200, 302));
         assert!(!same_outcome(200, 403));
         assert!(!same_outcome(403, 200));
     }
 
     #[test]
     fn a_flow_that_did_not_reproduce_names_the_step_that_failed() {
-        let steps = vec![step("/a", "", 200, ""), step("/b", "", 200, "")];
-        assert!(reproduced(&steps, &[200, 302]).is_ok());
-        assert_eq!(reproduced(&steps, &[200, 403]), Err(1));
+        let steps = vec![step("/a", "", 302, ""), step("/b", "", 200, "a cart")];
+        let failed = |replayed: &[Answer]| reproduced(&steps, replayed).err().map(|d| d.step);
+        assert_eq!(failed(&[sent_to("/b"), page(200, "")]), None);
+        assert_eq!(failed(&[sent_to("/b"), page(403, "")]), Some(1));
+        assert_eq!(failed(&[sent_to("/b"), sent_to("/login")]), Some(1));
+        assert_eq!(
+            failed(&[sent_to("/b"), page(200, "<INPUT name=p type='password'>")]),
+            Some(1)
+        );
         // A step that never answered is a failure to reproduce, not a pass.
-        assert_eq!(reproduced(&steps, &[200]), Err(1));
+        assert_eq!(failed(&[sent_to("/b")]), Some(1));
+
+        // Nothing but redirects, all of them to sign in and come back.
+        let steps = vec![step("/a", "", 302, ""), step("/b", "", 302, "")];
+        let to_sign_in = [sent_to("/login?next=/a"), sent_to("/login?next=/b")];
+        assert!(reproduced(&steps, &to_sign_in).is_err());
+        assert!(reproduced(&steps, &[sent_to("/b"), sent_to("/done")]).is_ok());
+    }
+
+    #[test]
+    fn a_page_is_compared_without_what_changes_between_two_runs() {
+        assert_eq!(
+            fixed_page("<p>Order 1042 paid</p><input value=\"Zm9+vYmFy/QmF6cXV4eHl6eg==\">"),
+            fixed_page("<p>Order 1043 paid</p><input value=\"aGVsbG8/d29y+GQhISEhIQ1x\">")
+        );
+        assert_ne!(
+            fixed_page("Order 1042 paid"),
+            fixed_page("Order 1042 refused")
+        );
+        // A long path is not a token, whatever its case and digits.
+        assert_ne!(
+            sent_to("/Shop2/Account/SignIn").place,
+            sent_to("/Shop2/Checkout/Complete").place
+        );
+        assert_eq!(sent_to("/orders/1042").place, sent_to("/orders/1043").place);
+    }
+
+    #[test]
+    fn a_credential_header_counts_as_handed_out_only_with_its_own_value() {
+        for n in ["Authorization", "X-Api-Key", "apikey", "X-Auth-Token"] {
+            assert!(carries_a_credential(n), "{n}");
+        }
+        for n in ["X-CSRF-Token", "X-XSRF-TOKEN", "Content-Type", "Accept"] {
+            assert!(!carries_a_credential(n), "{n}");
+        }
+        let link = |original: &str| Link {
+            sources: vec![(0, original.to_string())],
+            original: original.to_string(),
+        };
+        let links = [link("Bearer"), link("user-7"), link("tok-2f8a91bc")];
+        let fresh_for = |original: &str| {
+            HashMap::from([((0usize, original.to_string()), "fresh-value".to_string())])
+        };
+        let bearer = "Bearer tok-2f8a91bc";
+        assert!(handed_out(bearer, &links, &fresh_for("tok-2f8a91bc")));
+        assert!(!handed_out(bearer, &links, &fresh_for("Bearer")));
+        assert!(!handed_out(
+            "user-7:0a1b2c3d4e5f",
+            &links,
+            &fresh_for("user-7")
+        ));
     }
 
     #[test]
@@ -588,22 +846,39 @@ mod tests {
 
     #[test]
     fn skipping_matters_only_when_the_later_steps_still_succeed() {
-        // Clean replay: everything succeeded.
-        let clean = vec![200, 200, 200, 200];
-        // Without step 1, the rest still succeed: the order is not enforced.
-        assert!(steps_after_still_worked(1, &clean, &[200, 0, 200, 200]));
-        // Without step 1 the rest are refused: it is enforced.
-        assert!(!steps_after_still_worked(1, &clean, &[200, 0, 403, 403]));
+        let done = [
+            sent_to("/home"),
+            page(200, "cart"),
+            page(200, "review"),
+            sent_to("/orders/7"),
+        ];
+        let without_1 = |third: Answer, fourth: Answer| {
+            let ran = [done[0].clone(), Answer::default(), third, fourth];
+            steps_after(1, &done, &ran)
+        };
+        // Everything succeeded, so the order is not enforced.
+        let same = without_1(page(200, "review"), sent_to("/orders/8"));
+        assert_eq!(same, After::Same);
+        // Refused, or sent somewhere else: it is enforced.
+        let refused = without_1(page(403, "review"), page(403, ""));
+        assert_eq!(refused, After::Changed);
+        let elsewhere = without_1(page(200, "review"), sent_to("/login"));
+        assert_eq!(elsewhere, After::Changed);
+        // Accepted, but not the page the flow shows.
+        let other = without_1(page(200, "sign in"), sent_to("/orders/8"));
+        assert_eq!(other, After::OtherPage(2));
         // The last step has nothing after it, so there is nothing to conclude.
-        assert!(!steps_after_still_worked(3, &clean, &[200, 200, 200, 0]));
+        assert_eq!(steps_after(3, &done, &done), After::Changed);
     }
 
     #[test]
     fn a_step_that_failed_in_the_clean_replay_proves_nothing_when_skipped() {
         // Step 2 was already failing before anything was skipped, so its
         // "success" without step 1 cannot mean the order is unenforced.
-        let clean = vec![200, 200, 403, 200];
-        assert!(!steps_after_still_worked(1, &clean, &[200, 0, 403, 200]));
+        let clean = [200, 200, 403, 200].map(|status| page(status, ""));
+        let mut variant = clean.clone();
+        variant[1] = Answer::default();
+        assert_eq!(steps_after(1, &clean, &variant), After::Changed);
     }
 }
 
@@ -701,7 +976,7 @@ struct Replay<'a> {
 
 impl<'a> Replay<'a> {
     fn new(p: &FlowParams, steps: &'a [Step]) -> Result<Self, Stopped> {
-        let client = probe::build_client_keeping_origin(ClientOpts {
+        let opts = ClientOpts {
             evasive: p.evasive,
             identify: p.identify.clone(),
             // Deliberately no auth. A recorded flow that begins with a login
@@ -714,8 +989,9 @@ impl<'a> Replay<'a> {
             block_internal: p.block_internal,
             egress: &p.egress,
             verify_certs: false,
-        })
-        .ok_or(Stopped::Unanswered)?;
+        };
+        let client = probe::build_client_with(opts, transport::Redirect::None, Vec::new())
+            .ok_or(Stopped::Unanswered)?;
         Ok(Self {
             client,
             steps,
@@ -744,7 +1020,10 @@ impl<'a> Replay<'a> {
         let headers: Vec<(String, String)> = s
             .headers
             .iter()
-            .filter(|(k, _)| replayable_header(k))
+            .filter(|(k, v)| {
+                replayable_header(k)
+                    && (!carries_a_credential(k) || handed_out(v, &links, &self.fresh))
+            })
             .map(|(k, v)| (k.clone(), substitute(v, &links, &self.fresh)))
             .collect();
         let ctype = headers
@@ -765,23 +1044,23 @@ impl<'a> Replay<'a> {
 
 /// A single replay of the flow, optionally with one step left out.
 ///
-/// Returns the status of every step, `0` for the omitted one.
-async fn replay(p: &FlowParams, skip: Option<usize>) -> Result<Vec<u16>, Stopped> {
+/// Returns the answer to every step, an empty one for the omitted step.
+async fn replay(p: &FlowParams, skip: Option<usize>) -> Result<Vec<Answer>, Stopped> {
     let mut run = Replay::new(p, &p.steps)?;
-    let mut statuses = vec![0u16; p.steps.len()];
-    for (i, status) in statuses.iter_mut().enumerate() {
+    let mut answers = vec![Answer::default(); p.steps.len()];
+    for (i, answer) in answers.iter_mut().enumerate() {
         if Some(i) != skip {
-            *status = run.send(i).await?.status;
+            *answer = Answer::of(&run.send(i).await?);
         }
     }
-    Ok(statuses)
+    Ok(answers)
 }
 
-/// What a replay of one identity's steps came to: the status of each, every value each
+/// What a replay of one identity's steps came to: the answer to each, every value each
 /// produced, and the body of each.
-type Values = (Vec<u16>, HashMap<(usize, String), String>, Vec<String>);
+type Values = (Vec<Answer>, HashMap<(usize, String), String>, Vec<String>);
 
-/// Replay a flow and return both its statuses and every value each step
+/// Replay a flow and return both its answers and every value each step
 /// produced, so two identities' runs can be compared.
 ///
 /// `swap` poisons one correlated value: after step `.0` answers, whatever it
@@ -799,11 +1078,11 @@ async fn replay_values(
     swap: Option<(usize, &str, &str)>,
 ) -> Result<Values, Stopped> {
     let mut run = Replay::new(p, steps)?;
-    let mut statuses = Vec::new();
+    let mut answers = Vec::new();
     let mut bodies = Vec::new();
     for i in 0..steps.len() {
         let r = run.send(i).await?;
-        statuses.push(r.status);
+        answers.push(Answer::of(&r));
         bodies.push(r.body);
         // Poison the one value under test, so every later step that correlates
         // against it carries the other identity's object instead of its own.
@@ -813,7 +1092,7 @@ async fn replay_values(
             run.fresh.insert((i, key.to_string()), value.to_string());
         }
     }
-    Ok((statuses, run.fresh, bodies))
+    Ok((answers, run.fresh, bodies))
 }
 
 /// Run the flow experiments and stream what they found.
@@ -886,16 +1165,16 @@ pub async fn run(p: FlowParams, tx: mpsc::UnboundedSender<Value>) {
             "type": "log",
             "message": format!(
                 "{label} is UNTESTABLE: replaying it unchanged from a fresh session diverged at \
-                 step {} ({} {}), which answered {} where the recording saw {}. Every experiment \
-                 below it would be measuring the broken replay rather than the application, so \
-                 none were run. Usually this is a value the recording carried that is not \
-                 re-derivable from the responses: a token in a header the capture did not record, \
-                 or a step performed outside the browser.",
-                bad + 1,
-                p.steps[bad].method,
-                p.steps[bad].url,
-                clean.get(bad).copied().unwrap_or(0),
-                p.steps[bad].status
+                 step {} ({} {}), which was {}. Every experiment below it would be measuring the \
+                 broken replay rather than the application, so none were run. Usually this is a \
+                 recording that begins after its sign-in, since the recorded cookie, \
+                 Authorization and API key headers are not sent as recorded: one goes out only \
+                 with a value an earlier step of the replay handed out. It can also be a token in a header the \
+                 capture did not record, or a step the span leaves out, a redirect included.",
+                bad.step + 1,
+                p.steps[bad.step].method,
+                p.steps[bad.step].url,
+                bad.how
             )
         }));
         let _ = tx.send(json!({"type":"done","found":0}));
@@ -915,22 +1194,31 @@ pub async fn run(p: FlowParams, tx: mpsc::UnboundedSender<Value>) {
     // is an order. The constant's own comment says every request here is a real
     // state change on somebody's application, and the run never said so. The
     // race probe announces exactly this and this did not.
-    let replays = 1 + (p.steps.len() - 1).min(MAX_SKIP_TESTS);
+    let last = p.steps.len() - 1;
+    let skips: Vec<usize> = (0..last)
+        .filter(|&k| !only_reads(&p.steps[k].method))
+        .take(MAX_SKIP_TESTS)
+        .collect();
+    let repeats = !only_reads(&p.steps[last].method);
+    let replays = 1 + skips.len() + usize::from(repeats);
     let _ = tx.send(json!({
         "type": "log",
         "message": format!(
-            "this will replay the flow {replays} time(s) in total, the control plus one per step \
-             tested for being skippable, and every request in every replay is a real change on \
-             the application. If the recording is a checkout, that is {replays} checkouts. There \
-             is no version of this experiment that asks the question without doing so."
+            "this will replay the flow {replays} time(s) in total: the control, one for each of \
+             the {} step(s) tested for being skippable, and {} that sends the final step twice. \
+             Every request in every replay is a real change on the application. If the recording \
+             is a checkout, that is {replays} checkouts. There is no version of this experiment \
+             that asks the question without doing so. A step that only reads a page is not \
+             tested, since leaving it out skips nothing.",
+            skips.len(),
+            if repeats { "one" } else { "none" }
         )
     }));
 
     let mut found = 0i64;
 
     // Experiment one: leave a step out.
-    let last = p.steps.len() - 1;
-    for k in 0..last.min(MAX_SKIP_TESTS) {
+    for k in skips {
         let variant = match replay(&p, Some(k)).await {
             Ok(variant) => variant,
             Err(stopped) => {
@@ -944,8 +1232,24 @@ pub async fn run(p: FlowParams, tx: mpsc::UnboundedSender<Value>) {
                 continue;
             }
         };
-        if !steps_after_still_worked(k, &clean, &variant) {
-            continue;
+        match steps_after(k, &clean, &variant) {
+            After::Changed => continue,
+            After::OtherPage(i) => {
+                // What a sign-in form or an error served as 200 looks like, and also a
+                // page that names what the skipped step saved.
+                let _ = tx.send(json!({
+                    "type": "log",
+                    "message": format!(
+                        "{label}: without step {} every later step was accepted, but step {} \
+                         showed a different page than it does in the full flow. Not reported as \
+                         a finding, and worth a look by hand.",
+                        k + 1,
+                        i + 1
+                    )
+                }));
+                continue;
+            }
+            After::Same => {}
         }
         let f = Finding::new(
             "plessor-flow",
@@ -981,18 +1285,29 @@ pub async fn run(p: FlowParams, tx: mpsc::UnboundedSender<Value>) {
     //
     // The sequential sibling of the race check. That one asks whether a limit
     // survives concurrency; this asks whether there is a limit at all.
-    let twice = replay_with_repeat(&p).await;
-    if let Err(stopped) = &twice {
-        let _ = tx.send(json!({
-            "type": "log",
-            "message": format!(
-                "{label}: whether its final step is accepted twice was not tested: {stopped}."
-            )
-        }));
-    }
-    if let Ok(twice) = twice
-        && class(twice.0) == 2
-        && class(twice.1) == 2
+    let twice = if repeats {
+        replay_with_repeat(&p)
+            .await
+            .inspect_err(|stopped| {
+                let _ = tx.send(json!({
+                    "type": "log",
+                    "message": format!(
+                        "{label}: whether its final step is accepted twice was not tested: \
+                         {stopped}."
+                    )
+                }));
+            })
+            .ok()
+    } else {
+        None
+    };
+    // Accepted means answered both times as in the clean replay. A second order that is
+    // sent back to the cart, or told it was already placed, was not.
+    if let Some((once, again)) = twice
+        && accepted(clean[last].status)
+        && [&once, &again]
+            .iter()
+            .all(|a| a.went_where(&clean[last]) && a.page == clean[last].page)
     {
         let f = Finding::new(
             "plessor-flow",
@@ -1009,7 +1324,7 @@ pub async fn run(p: FlowParams, tx: mpsc::UnboundedSender<Value>) {
              Accepted twice, it can be accepted as many times as it is sent. This is the \
              sequential case; whether the same limit survives concurrent requests is what the \
              `race` class asks, and the two have different fixes.",
-            p.steps[last].method, p.steps[last].url, twice.0, twice.1
+            p.steps[last].method, p.steps[last].url, once.status, again.status
         ))
         .with("repeated_step", json!(last + 1))
         .build();
@@ -1082,7 +1397,7 @@ async fn cross_identity(p: &FlowParams, label: &str, tx: &mpsc::UnboundedSender<
             "message": format!(
                 "{label}: the first user's recording did not replay (diverged at step {}), so the \
                  cross-identity experiment was not run.",
-                bad + 1
+                bad.step + 1
             )
         }));
         return 0;
@@ -1100,7 +1415,7 @@ async fn cross_identity(p: &FlowParams, label: &str, tx: &mpsc::UnboundedSender<
             "message": format!(
                 "{label}: the second user's recording did not replay (diverged at step {}), so \
                  the cross-identity experiment was not run.",
-                bad + 1
+                bad.step + 1
             )
         }));
         return 0;
@@ -1217,16 +1532,16 @@ async fn cross_identity(p: &FlowParams, label: &str, tx: &mpsc::UnboundedSender<
 }
 
 /// Replay the flow, then send its last step a second time on the same session.
-/// Returns the two statuses of that final step.
-async fn replay_with_repeat(p: &FlowParams) -> Result<(u16, u16), Stopped> {
+/// Returns the two answers to that final step.
+async fn replay_with_repeat(p: &FlowParams) -> Result<(Answer, Answer), Stopped> {
     let mut run = Replay::new(p, &p.steps)?;
     let last = p.steps.len() - 1;
     for i in 0..last {
         run.send(i).await?;
     }
-    let first = run.send(last).await?.status;
+    let first = Answer::of(&run.send(last).await?);
     // Same session, same body, immediately again.
-    Ok((first, run.send(last).await?.status))
+    Ok((first, Answer::of(&run.send(last).await?)))
 }
 
 #[cfg(test)]
@@ -1238,6 +1553,12 @@ mod replay_tests {
     /// A loopback listener that answers every request with `reply` and keeps the
     /// request heads it read.
     fn listener(reply: String) -> (u16, Arc<Mutex<Vec<String>>>) {
+        app(move |_| reply.clone())
+    }
+
+    /// A loopback listener that answers a request with what `handle` makes of its head,
+    /// lowercased, and keeps the heads it read.
+    fn app(handle: impl Fn(&str) -> String + Send + 'static) -> (u16, Arc<Mutex<Vec<String>>>) {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = l.local_addr().unwrap().port();
         let seen = Arc::new(Mutex::new(Vec::new()));
@@ -1245,21 +1566,258 @@ mod replay_tests {
         std::thread::spawn(move || {
             for s in l.incoming() {
                 let Ok(mut s) = s else { return };
-                let mut head = Vec::new();
+                let mut got = Vec::new();
                 let mut buf = [0u8; 4096];
-                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
-                    match s.read(&mut buf) {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => head.extend_from_slice(&buf[..n]),
+                let mut more = |got: &mut Vec<u8>| match s.read(&mut buf) {
+                    Ok(0) | Err(_) => false,
+                    Ok(n) => {
+                        got.extend_from_slice(&buf[..n]);
+                        true
                     }
-                }
-                log.lock()
-                    .unwrap()
-                    .push(String::from_utf8_lossy(&head).to_ascii_lowercase());
+                };
+                let end = |got: &[u8]| got.windows(4).position(|w| w == b"\r\n\r\n");
+                while end(&got).is_none() && more(&mut got) {}
+                let end = end(&got).map_or(got.len(), |at| at + 4);
+                let head = String::from_utf8_lossy(&got[..end]).to_ascii_lowercase();
+                // The body too: closing on one that was not read resets the connection.
+                let body = header(&head, "content-length")
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(0);
+                while got.len() < end + body && more(&mut got) {}
+                let reply = handle(&head);
+                log.lock().unwrap().push(head);
                 let _ = s.write_all(reply.as_bytes());
             }
         });
         (port, seen)
+    }
+
+    fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
+        head.lines()
+            .find_map(|l| l.strip_prefix(name)?.strip_prefix(':'))
+            .map(str::trim)
+    }
+
+    fn reply(status: &str, headers: &str, body: &str) -> String {
+        format!(
+            "HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    fn redirect(to: &str) -> String {
+        reply("302 Found", &format!("Location: {to}\r\n"), "")
+    }
+
+    const SIGN_IN: &str = "<form action=/login><input name=pw type=password></form>";
+
+    /// Run a flow of (method, path, headers, recorded status, recorded response) against
+    /// `port`, and return the skipped steps and the repeated ones it reported, and what it
+    /// said.
+    async fn run_steps(
+        port: u16,
+        steps: &[(&str, &str, Value, u16, &str)],
+    ) -> (Vec<u64>, Vec<u64>, String) {
+        let at = format!("http://127.0.0.1:{port}");
+        let steps: Vec<Value> = steps
+            .iter()
+            .map(|(method, path, headers, status, response)| {
+                json!({
+                    "method": method, "url": format!("{at}{path}"), "headers": headers,
+                    "status": status, "response": response,
+                    "body": if *method == "POST" { "go=now" } else { "" },
+                })
+            })
+            .collect();
+        let mut p: FlowParams =
+            serde_json::from_value(json!({"target": at, "steps": steps, "timeout_ms": 5000}))
+                .unwrap();
+        p.egress = transport::Egress::Direct;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        run(p, tx).await;
+        let (mut skipped, mut repeated, mut said) = (Vec::new(), Vec::new(), String::new());
+        while let Ok(event) = rx.try_recv() {
+            said.push_str(event["message"].as_str().unwrap_or_default());
+            said.push('\n');
+            let found = event["data"].to_string();
+            let number = |key: &str| {
+                let after = found.split_once(&format!("\"{key}\":"))?.1;
+                let digits = after.split(|c: char| !c.is_ascii_digit()).next()?;
+                digits.parse::<u64>().ok()
+            };
+            skipped.extend(number("skipped_step"));
+            repeated.extend(number("repeated_step"));
+        }
+        (skipped, repeated, said)
+    }
+
+    /// A shop with a session cookie. Signed out, `refuse` answers every page but the
+    /// sign-in. Signed in, nothing checks that an address was given before paying.
+    fn shop(refuse: fn() -> String) -> u16 {
+        let orders = std::sync::atomic::AtomicUsize::new(1000);
+        app(move |head| {
+            let path = head.split(' ').nth(1).unwrap_or_default();
+            if path == "/login" {
+                return if head.starts_with("post ") {
+                    reply(
+                        "302 Found",
+                        "Location: /home\r\nSet-Cookie: sid=in; Path=/\r\n",
+                        "",
+                    )
+                } else {
+                    reply("200 OK", "Content-Type: text/html\r\n", SIGN_IN)
+                };
+            }
+            if !header(head, "cookie").is_some_and(|c| c.contains("sid=in")) {
+                return refuse();
+            }
+            let n = orders.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            match path {
+                "/address" => redirect("/cart"),
+                "/pay" => redirect(&format!("/done/{n}")),
+                _ => reply("200 OK", "", &format!("<p>your cart, request {n}</p>")),
+            }
+        })
+        .0
+    }
+
+    /// An application that sends a signed-out caller to its sign-in page answers every step
+    /// without the sign-in, and enforces it. The step it does not enforce is still found.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_redirect_to_the_sign_in_page_is_not_a_step_that_worked() {
+        let port = shop(|| redirect("/login"));
+        let none = json!([]);
+        let (skipped, repeated, said) = run_steps(
+            port,
+            &[
+                ("POST", "/login", none.clone(), 302, ""),
+                ("GET", "/cart", none.clone(), 200, "<p>your cart</p>"),
+                ("POST", "/address", none.clone(), 302, ""),
+                ("POST", "/pay", none.clone(), 302, ""),
+            ],
+        )
+        .await;
+        assert_eq!(skipped, [3], "{said}");
+        // Two orders out of one flow.
+        assert_eq!(repeated, [4], "{said}");
+    }
+
+    /// The same shop answering a signed-out caller with the sign-in form itself, as a 200.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_sign_in_form_in_place_of_the_page_is_not_a_step_that_worked() {
+        let port = shop(|| reply("200 OK", "", SIGN_IN));
+        let none = json!([]);
+        let (skipped, _, said) = run_steps(
+            port,
+            &[
+                ("POST", "/login", none.clone(), 302, ""),
+                ("GET", "/cart", none.clone(), 200, "<p>your cart</p>"),
+            ],
+        )
+        .await;
+        assert_eq!(skipped, [] as [u64; 0], "{said}");
+        assert!(said.contains("showed a different page"), "{said}");
+    }
+
+    /// A page view shows nothing by being left out or sent twice.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_step_that_only_reads_is_neither_skipped_nor_repeated() {
+        let (port, _) = listener(reply("200 OK", "", "a page"));
+        let none = json!([]);
+        let (skipped, repeated, said) = run_steps(
+            port,
+            &[
+                ("GET", "/cart", none.clone(), 200, "a page"),
+                ("GET", "/done", none.clone(), 200, "a page"),
+            ],
+        )
+        .await;
+        assert_eq!(skipped, [] as [u64; 0], "{said}");
+        assert_eq!(repeated, [] as [u64; 0], "{said}");
+    }
+
+    /// A recording that begins after its sign-in replays signed out, whichever way the
+    /// application says so, and nothing is concluded from it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_flow_recorded_after_its_sign_in_is_untestable() {
+        let none = json!([]);
+        let cart = ("GET", "/cart", none.clone(), 200, "<p>your cart</p>");
+        let address = ("POST", "/address", none.clone(), 302, "");
+        let pay = ("POST", "/pay", none.clone(), 302, "");
+        let to_sign_in = || redirect("/login");
+        for (refuse, steps) in [
+            (
+                to_sign_in as fn() -> String,
+                vec![address.clone(), cart.clone()],
+            ),
+            (to_sign_in, vec![address, pay]),
+            (|| reply("200 OK", "", SIGN_IN), vec![cart.clone(), cart]),
+        ] {
+            let (skipped, repeated, said) = run_steps(shop(refuse), &steps).await;
+            assert!(said.contains("UNTESTABLE"), "{said}");
+            assert!(skipped.is_empty() && repeated.is_empty(), "{said}");
+        }
+    }
+
+    /// A bearer token is the recorded session. Without the step that hands one out, the
+    /// recorded one is not sent in its place, although the application would still take it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_recorded_bearer_token_does_not_stand_in_for_a_skipped_sign_in() {
+        let (port, seen) = app(|head| {
+            if head.starts_with("post /login ") {
+                return reply(
+                    "200 OK",
+                    "",
+                    r#"{"token_type":"Bearer","token":"tok-fresh-22"}"#,
+                );
+            }
+            match header(head, "authorization") {
+                Some("bearer tok-fresh-22" | "bearer tok-recorded-11") => {
+                    reply("200 OK", "", r#"{"paid":true}"#)
+                }
+                _ => reply("401 Unauthorized", "", ""),
+            }
+        });
+        let bearer = json!([["Authorization", "Bearer tok-recorded-11"]]);
+        let handed = r#"{"token_type":"Bearer","token":"tok-recorded-11"}"#;
+        let pay = ("POST", "/pay", bearer, 200, r#"{"paid":true}"#);
+        let steps = [("POST", "/login", json!([]), 200, handed), pay.clone()];
+        let (skipped, repeated, said) = run_steps(port, &steps).await;
+        assert_eq!(skipped, [] as [u64; 0], "{said}");
+        // The clean replay ran, on the token it was handed.
+        assert_eq!(repeated, [2], "{said}");
+        let heads = seen.lock().unwrap().concat();
+        assert!(heads.contains("tok-fresh-22"), "{heads}");
+        assert!(!heads.contains("tok-recorded-11"), "{heads}");
+
+        // With no step that hands one out there is no session to test.
+        let (_, _, said) = run_steps(port, &[pay.clone(), pay]).await;
+        assert!(said.contains("UNTESTABLE"), "{said}");
+    }
+
+    /// A second order the application answers with "already placed" was not accepted.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_repeat_the_application_turns_away_is_not_accepted_twice() {
+        let paid = std::sync::atomic::AtomicBool::new(false);
+        let (port, _) = app(move |head| {
+            use std::sync::atomic::Ordering::Relaxed;
+            if head.starts_with("post /pay ") {
+                let again = paid.swap(true, Relaxed);
+                return redirect(if again { "/cart" } else { "/done" });
+            }
+            paid.store(false, Relaxed);
+            reply("200 OK", "", "a page")
+        });
+        let none = json!([]);
+        let (_, repeated, said) = run_steps(
+            port,
+            &[
+                ("GET", "/cart", none.clone(), 200, "a page"),
+                ("POST", "/pay", none.clone(), 302, ""),
+            ],
+        )
+        .await;
+        assert_eq!(repeated, [] as [u64; 0], "{said}");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1275,7 +1833,7 @@ mod replay_tests {
             "steps": [{
                 "method": "GET",
                 "url": format!("http://127.0.0.1:{a}/out"),
-                "headers": [["X-Api-Key", "recorded-key"]],
+                "headers": [["X-Tenant", "recorded-tenant"]],
                 "status": 302,
             }],
             "timeout_ms": 5000,
@@ -1283,14 +1841,14 @@ mod replay_tests {
         .unwrap();
         p.egress = transport::Egress::Direct;
 
-        let statuses = replay(&p, None).await.expect("the replay ran");
+        let answers = replay(&p, None).await.expect("the replay ran");
 
         assert!(
             b_seen.lock().unwrap().is_empty(),
             "another origin got the recorded header: {:?}",
             b_seen.lock().unwrap()
         );
-        assert_eq!(statuses, vec![302]);
+        assert_eq!(answers[0].status, 302);
     }
 
     /// A step's URL recorded out of an earlier response goes where the target's answer says
@@ -1353,7 +1911,8 @@ mod replay_tests {
         let mut p = flow(a);
         p.steps[0].response = json!({"next": "step-2"}).to_string();
         p.steps[1].url = p.steps[1].url.replace("step2", "step-2");
-        assert_eq!(replay(&p, None).await.unwrap(), [200, 200]);
+        let answers = replay(&p, None).await.unwrap();
+        assert_eq!([answers[0].status, answers[1].status], [200, 200]);
         assert!(a_seen.lock().unwrap()[1].starts_with("post /fresh2"));
     }
 }
