@@ -633,15 +633,21 @@ impl Listed {
         }
     }
 
-    /// As a daemon answers with it, `why_not` being why it cannot be taken up, if not.
+    /// As a daemon lists it, `why_not` being why it cannot be taken up, if not. Of its
+    /// settings only [`LISTED_SETTINGS`] are said: the rest, such as a scope file's whole
+    /// list of hosts, would make a long list too long to read, and `scan_info` gives them.
     pub fn to_json(&self, why_not: Option<String>) -> serde_json::Value {
+        let settings: serde_json::Map<String, serde_json::Value> = LISTED_SETTINGS
+            .iter()
+            .filter_map(|k| Some((k.to_string(), self.settings.get(k)?.clone())))
+            .collect();
         serde_json::json!({
             "id": self.id,
             "target": self.target,
             "status": self.status,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
-            "settings": self.settings,
+            "settings": settings,
             "progress": self.progress,
             "findings": self.findings,
             "by_severity": self.by_severity,
@@ -650,6 +656,10 @@ impl Listed {
         })
     }
 }
+
+/// The settings a listed scan says, which are those crossfyre mcp reads: what the scan did,
+/// what crossfyre mcp said of it when it started it, and the ports it tried.
+const LISTED_SETTINGS: [&str; 3] = ["operation", "mcp", "ports"];
 
 /// How many scans a daemon lists, the latest first, beside those of the last hour.
 const LISTED: i64 = 200;
@@ -1177,6 +1187,8 @@ mod tests {
         );
     }
 
+    /// A listed scan says why it cannot be taken up, and of its settings only those a list
+    /// is read for, not the hosts its scope file named.
     #[test]
     fn only_a_stopped_scan_given_no_credential_is_taken_up_from_what_was_kept() {
         let scan = |status: &str, settings: serde_json::Value| Listed {
@@ -1207,14 +1219,23 @@ mod tests {
             Some("it is completed")
         );
         assert_eq!(
-            scan("stopped", serde_json::json!({"tasks": 4})).to_json(None),
+            scan(
+                "stopped",
+                serde_json::json!({
+                    "operation": "scan", "mcp": {"tool": "scan_ports"}, "ports": [80],
+                    "tasks": 4, "scope": ["app.example"], "rate_cap": {"hosts": ["app.example"]},
+                })
+            )
+            .to_json(None),
             serde_json::json!({
                 "id": "s-1",
                 "target": "app.example",
                 "status": "stopped",
                 "created_at": "2026-11-19T10:00:00Z",
                 "updated_at": "2026-11-19T11:00:00Z",
-                "settings": {"tasks": 4},
+                "settings": {
+                    "operation": "scan", "mcp": {"tool": "scan_ports"}, "ports": [80],
+                },
                 "progress": {},
                 "findings": 0,
                 "by_severity": {},
