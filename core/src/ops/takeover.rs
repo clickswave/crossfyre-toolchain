@@ -8,6 +8,12 @@
 use super::{OpEnv, Relay};
 use crate::*;
 
+/// Whether a `finding` event's data is a takeover found. voyage also sends a name it could
+/// not settle as a finding at `info`, which is passed on but found nothing.
+fn is_found(data: &serde_json::Value) -> bool {
+    data["verdict"] != "unknown"
+}
+
 pub async fn handle(env: OpEnv) {
     let OpEnv {
         op_id,
@@ -92,7 +98,9 @@ pub async fn handle(env: OpEnv) {
 
         match event["type"].as_str().unwrap_or("") {
             "finding" => {
-                found_count += 1;
+                if is_found(&event["data"]) {
+                    found_count += 1;
+                }
                 let mut fdata = event["data"].clone();
                 if let Some(obj) = fdata.as_object_mut() {
                     obj.insert("operation_id".to_string(), serde_json::json!(op_id));
@@ -156,4 +164,23 @@ pub async fn handle(env: OpEnv) {
             Some((processed.max(1), total.max(processed).max(1))),
         )
         .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A name voyage could not settle is not counted as found; each of its findings is.
+    #[test]
+    fn a_name_not_settled_is_not_counted_as_found() {
+        for (verdict, found) in [
+            ("dangling_nxdomain", true),
+            ("unclaimed_service", true),
+            ("lame_delegation", true),
+            ("unknown", false),
+        ] {
+            let data = serde_json::json!({"target": "a.example.test", "verdict": verdict});
+            assert_eq!(is_found(&data), found, "{verdict}");
+        }
+    }
 }
