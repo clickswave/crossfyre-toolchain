@@ -5,7 +5,8 @@
 //! request-shape discovery and authorization testing take the same kind of list
 //! and checked nothing, so an endpoint on another host was tested as readily as
 //! one on the target. The platform builds those lists from recorded operations,
-//! and a recording can hold a host the operator never named.
+//! and a recording can hold a host the operator never named. A recorded flow is
+//! such a list too, in an order.
 //!
 //! Two listeners: the target, and one reachable under a different host name that
 //! is not on any scope list. Each engine is handed one endpoint on each. Nothing
@@ -115,6 +116,51 @@ async fn authz(target: String, other: String, tx: mpsc::UnboundedSender<serde_js
     }))
     .expect("authz params");
     crate::authz::run(params, tx).await;
+}
+
+/// A flow of `steps`, and whether it could be tested.
+async fn run_flow(target: &str, scope: serde_json::Value, steps: &[String]) -> Vec<String> {
+    let steps: Vec<serde_json::Value> = steps
+        .iter()
+        .map(|url| json!({"method": "GET", "url": url, "status": 200}))
+        .collect();
+    let mut params: crate::flow::FlowParams = serde_json::from_value(json!({
+        "target": target, "scope": scope, "steps": steps, "timeout_ms": 2000,
+    }))
+    .expect("flow params");
+    params.egress = transport::Egress::Direct;
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    crate::flow::run(params, tx).await;
+    let mut said = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        said.extend(event["message"].as_str().map(str::to_string));
+    }
+    said
+}
+
+/// A recorded flow with a step at a host neither the target nor on the scope list is not
+/// run at all, whichever user's recording the step is in, and says which host. With the
+/// host on the list, every step is sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_flow_with_a_step_outside_the_scope_is_not_run() {
+    let (tport, tseen) = counting("127.0.0.1:0").await;
+    let (oport, oseen) = counting("127.0.0.1:0").await;
+    let target = format!("http://127.0.0.1:{tport}");
+    let other = format!("http://localhost:{oport}");
+    let steps = [format!("{target}/a"), format!("{other}/pay")];
+    // A caller with no scope list sends null, which reads as an empty one.
+    let said = run_flow(&target, json!(null), &steps).await;
+    assert_eq!(oseen.load(Ordering::SeqCst), 0, "{said:?}");
+    assert_eq!(tseen.load(Ordering::SeqCst), 0, "{said:?}");
+    assert!(
+        said.iter()
+            .any(|m| m.contains("UNTESTABLE") && m.contains(&other)),
+        "{said:?}"
+    );
+
+    let said = run_flow(&target, json!(["localhost"]), &steps).await;
+    assert!(oseen.load(Ordering::SeqCst) > 0, "{said:?}");
+    assert!(tseen.load(Ordering::SeqCst) > 0, "{said:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

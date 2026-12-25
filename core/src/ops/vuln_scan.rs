@@ -94,6 +94,9 @@ pub async fn handle(env: OpEnv) {
             "steps": data["steps"].clone(),
             // The same flow as a second user, when one was marked.
             "other_steps": data["other_steps"].clone(),
+            // Destinations beyond the target the OPERATOR authorised. Never
+            // widened by anything a scan discovers.
+            "scope": data["scope"].clone(),
             "evasive": data["evasive"].clone(),
             "identify": data["identify"].clone(),
             "block_internal": data["block_internal"].as_bool().unwrap_or(false),

@@ -6405,6 +6405,22 @@ mod credential_scope_tests {
         }
     }
 
+    /// The engine holds a recorded flow to the target and the scope list, so it is given
+    /// the list the operation came with.
+    #[tokio::test]
+    async fn a_recorded_flow_goes_to_the_engine_with_the_scope_list() {
+        let data = json!({
+            "target": TARGET, "mode": "flow", "scope": ["pay.victim.test"],
+            "steps": [{"method": "GET", "url": "http://app.victim.test/cart", "status": 200},
+                      {"method": "POST", "url": "https://pay.victim.test/pay", "status": 200}],
+        });
+        let (req, _) =
+            engine_request("vuln-scan-1", "plessor", "op-flow-scope", data, json!([])).await;
+        assert_eq!(req["operation"], "flow", "{req}");
+        assert_eq!(req["steps"].as_array().unwrap().len(), 2, "{req}");
+        assert_eq!(req["scope"], json!(["pay.victim.test"]), "{req}");
+    }
+
     /// A credential that records no hosts is not restricted, on the platform or here.
     #[tokio::test]
     async fn a_credential_with_no_hosts_keeps_every_endpoint() {

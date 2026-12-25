@@ -626,6 +626,10 @@ use transport::Client;
 pub struct FlowParams {
     #[serde(default)]
     pub target: String,
+    /// Destinations beyond the target that the operator authorised, as on the
+    /// injection pass. A flow with a step anywhere else is not run.
+    #[serde(default, deserialize_with = "crate::probe::de_null_seq")]
+    pub scope: Vec<String>,
     /// The flow, in the order it was recorded.
     #[serde(default)]
     pub steps: Vec<Step>,
@@ -660,60 +664,122 @@ fn d_timeout() -> u64 {
     15_000
 }
 
-/// A single replay of the flow, optionally with one step left out.
-///
-/// Returns the status of every step, `0` for the omitted one. A fresh client
-/// each time is what makes it a fresh session: the jar starts empty, so the
-/// flow's own login is the only thing that can authenticate it.
-async fn replay(p: &FlowParams, skip: Option<usize>) -> Option<Vec<u16>> {
-    let client: Client = probe::build_client_keeping_origin(ClientOpts {
-        evasive: p.evasive,
-        identify: p.identify.clone(),
-        // Deliberately no auth. A recorded flow that begins with a login
-        // establishes its own session, and handing it one up front would hide
-        // the very thing being tested.
-        auth: None,
-        target: &p.target,
-        timeout_ms: p.timeout_ms,
-        min_timeout_ms: 0,
-        block_internal: p.block_internal,
-        egress: &p.egress,
-        verify_certs: false,
-    })?;
+/// Why a replay stopped before its last step.
+#[derive(Debug)]
+enum Stopped {
+    /// No client, or a step the target did not answer.
+    Unanswered,
+    /// Step `step` would have gone to `to`, off the origin it was recorded on: a value it
+    /// takes from an earlier response came back as another host.
+    LeftOrigin { step: usize, to: String },
+}
 
-    let mut statuses = vec![0u16; p.steps.len()];
-    // What each step's response produced this time round, keyed the same way
-    // the links are, so a later step can find the fresh value.
-    let mut fresh: HashMap<(usize, String), String> = HashMap::new();
-
-    for (i, s) in p.steps.iter().enumerate() {
-        if Some(i) == skip {
-            continue;
+impl std::fmt::Display for Stopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Stopped::Unanswered => write!(f, "the target stopped answering"),
+            Stopped::LeftOrigin { step, to } => write!(
+                f,
+                "a value the target answered with would have sent step {} to {to}, which is not \
+                 the origin it was recorded on, so it was not sent",
+                step + 1
+            ),
         }
-        let links = links_for(&p.steps, i);
-        let url = substitute(&s.url, &links, &fresh);
-        let body = substitute(&s.body, &links, &fresh);
+    }
+}
+
+/// One replay of a recorded flow, a step at a time.
+struct Replay<'a> {
+    /// Its own, which is what makes it a fresh session: the jar starts empty, so the flow's
+    /// own login is the only thing that can authenticate it.
+    client: Client,
+    steps: &'a [Step],
+    /// What each step's response produced this time round, keyed the same way the links
+    /// are, so a later step can find the fresh value.
+    fresh: HashMap<(usize, String), String>,
+}
+
+impl<'a> Replay<'a> {
+    fn new(p: &FlowParams, steps: &'a [Step]) -> Result<Self, Stopped> {
+        let client = probe::build_client_keeping_origin(ClientOpts {
+            evasive: p.evasive,
+            identify: p.identify.clone(),
+            // Deliberately no auth. A recorded flow that begins with a login
+            // establishes its own session, and handing it one up front would hide
+            // the very thing being tested.
+            auth: None,
+            target: &p.target,
+            timeout_ms: p.timeout_ms,
+            min_timeout_ms: 0,
+            block_internal: p.block_internal,
+            egress: &p.egress,
+            verify_certs: false,
+        })
+        .ok_or(Stopped::Unanswered)?;
+        Ok(Self {
+            client,
+            steps,
+            fresh: HashMap::new(),
+        })
+    }
+
+    /// Send step `i`, with the values this replay has for the recorded ones, and keep what
+    /// it answers for the steps after it.
+    ///
+    /// The step's scheme, host and port stay the recorded ones. A recorded value can cover
+    /// any part of a URL, a `next` link all of it, and whoever writes it at replay time
+    /// would otherwise pick where the step's method, headers and body go.
+    async fn send(&mut self, i: usize) -> Result<probe::Resp, Stopped> {
+        let s = &self.steps[i];
+        let links = links_for(self.steps, i);
+        let url = substitute(&s.url, &links, &self.fresh);
+        let origin = crate::verify::origin_of(&url);
+        if origin != crate::verify::origin_of(&s.url) {
+            return Err(Stopped::LeftOrigin {
+                step: i,
+                to: origin.unwrap_or(url),
+            });
+        }
+        let body = substitute(&s.body, &links, &self.fresh);
         let headers: Vec<(String, String)> = s
             .headers
             .iter()
             .filter(|(k, _)| replayable_header(k))
-            .map(|(k, v)| (k.clone(), substitute(v, &links, &fresh)))
+            .map(|(k, v)| (k.clone(), substitute(v, &links, &self.fresh)))
             .collect();
         let ctype = headers
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
             .map(|(_, v)| v.clone())
             .unwrap_or_else(|| "application/x-www-form-urlencoded".to_string());
-
         let body_arg = (!body.is_empty()).then_some((body.as_str(), ctype.as_str()));
-        let r = probe::send_with(&client, &s.method, &url, body_arg, &headers).await?;
-        statuses[i] = r.status;
+        let r = probe::send_with(&self.client, &s.method, &url, body_arg, &headers)
+            .await
+            .ok_or(Stopped::Unanswered)?;
         for (k, v) in values_from(&r.body) {
-            fresh.insert((i, k), v);
+            self.fresh.insert((i, k), v);
+        }
+        Ok(r)
+    }
+}
+
+/// A single replay of the flow, optionally with one step left out.
+///
+/// Returns the status of every step, `0` for the omitted one.
+async fn replay(p: &FlowParams, skip: Option<usize>) -> Result<Vec<u16>, Stopped> {
+    let mut run = Replay::new(p, &p.steps)?;
+    let mut statuses = vec![0u16; p.steps.len()];
+    for (i, status) in statuses.iter_mut().enumerate() {
+        if Some(i) != skip {
+            *status = run.send(i).await?.status;
         }
     }
-    Some(statuses)
+    Ok(statuses)
 }
+
+/// What a replay of one identity's steps came to: the status of each, every value each
+/// produced, and the body of each.
+type Values = (Vec<u16>, HashMap<(usize, String), String>, Vec<String>);
 
 /// Replay a flow and return both its statuses and every value each step
 /// produced, so two identities' runs can be compared.
@@ -731,53 +797,23 @@ async fn replay_values(
     p: &FlowParams,
     steps: &[Step],
     swap: Option<(usize, &str, &str)>,
-) -> Option<(Vec<u16>, HashMap<(usize, String), String>, Vec<String>)> {
-    let client: Client = probe::build_client_keeping_origin(ClientOpts {
-        evasive: p.evasive,
-        identify: p.identify.clone(),
-        auth: None,
-        target: &p.target,
-        timeout_ms: p.timeout_ms,
-        min_timeout_ms: 0,
-        block_internal: p.block_internal,
-        egress: &p.egress,
-        verify_certs: false,
-    })?;
-    let mut statuses = vec![0u16; steps.len()];
-    let mut fresh: HashMap<(usize, String), String> = HashMap::new();
-    let mut bodies: Vec<String> = Vec::new();
-
-    for (i, s) in steps.iter().enumerate() {
-        let links = links_for(steps, i);
-        let url = substitute(&s.url, &links, &fresh);
-        let body = substitute(&s.body, &links, &fresh);
-        let headers: Vec<(String, String)> = s
-            .headers
-            .iter()
-            .filter(|(k, _)| replayable_header(k))
-            .map(|(k, v)| (k.clone(), substitute(v, &links, &fresh)))
-            .collect();
-        let ctype = headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
-            .map(|(_, v)| v.clone())
-            .unwrap_or_else(|| "application/x-www-form-urlencoded".to_string());
-        let body_arg = (!body.is_empty()).then_some((body.as_str(), ctype.as_str()));
-        let r = probe::send_with(&client, &s.method, &url, body_arg, &headers).await?;
-        statuses[i] = r.status;
-        for (k, v) in values_from(&r.body) {
-            fresh.insert((i, k), v);
-        }
+) -> Result<Values, Stopped> {
+    let mut run = Replay::new(p, steps)?;
+    let mut statuses = Vec::new();
+    let mut bodies = Vec::new();
+    for i in 0..steps.len() {
+        let r = run.send(i).await?;
+        statuses.push(r.status);
+        bodies.push(r.body);
         // Poison the one value under test, so every later step that correlates
         // against it carries the other identity's object instead of its own.
         if let Some((step, key, value)) = swap
             && step == i
         {
-            fresh.insert((i, key.to_string()), value.to_string());
+            run.fresh.insert((i, key.to_string()), value.to_string());
         }
-        bodies.push(r.body);
     }
-    Some((statuses, fresh, bodies))
+    Ok((statuses, run.fresh, bodies))
 }
 
 /// Run the flow experiments and stream what they found.
@@ -802,17 +838,48 @@ pub async fn run(p: FlowParams, tx: mpsc::UnboundedSender<Value>) {
         return;
     }
 
-    // The control. Everything below depends on it.
-    let Some(clean) = replay(&p, None).await else {
+    // A recording can hold a step at a payment or identity provider nobody put in scope.
+    // Leaving that step out would test a flow that was never recorded, so nothing is run.
+    let (authorised, _) = crate::scope::parse(&p.scope);
+    let mut outside: Vec<String> = p
+        .steps
+        .iter()
+        .chain(&p.other_steps)
+        .filter(|s| !crate::inject::in_scope(&p.target, &s.url, &authorised))
+        .map(|s| crate::verify::origin_of(&s.url).unwrap_or_else(|| s.url.clone()))
+        .collect();
+    if !outside.is_empty() {
+        outside.sort();
+        outside.dedup();
         let _ = tx.send(json!({
             "type": "log",
             "message": format!(
-                "{label} could not be replayed at all: the target stopped answering. No conclusion \
-                 was drawn, and the absence of findings here is not evidence."
+                "{label} is UNTESTABLE: it has a step at {}, which is neither the scan target ({}) \
+                 nor on the workspace scope list, so nothing was sent. The flow without that step \
+                 is not the one recorded. Add the host to the scope list if you may test it, or \
+                 mark a span that keeps to the target.",
+                outside.join(", "),
+                p.target
             )
         }));
         let _ = tx.send(json!({"type":"done","found":0}));
         return;
+    }
+
+    // The control. Everything below depends on it.
+    let clean = match replay(&p, None).await {
+        Ok(clean) => clean,
+        Err(stopped) => {
+            let _ = tx.send(json!({
+                "type": "log",
+                "message": format!(
+                    "{label} could not be replayed: {stopped}. No conclusion was drawn, and the \
+                     absence of findings here is not evidence."
+                )
+            }));
+            let _ = tx.send(json!({"type":"done","found":0}));
+            return;
+        }
     };
     if let Err(bad) = reproduced(&p.steps, &clean) {
         let _ = tx.send(json!({
@@ -864,8 +931,18 @@ pub async fn run(p: FlowParams, tx: mpsc::UnboundedSender<Value>) {
     // Experiment one: leave a step out.
     let last = p.steps.len() - 1;
     for k in 0..last.min(MAX_SKIP_TESTS) {
-        let Some(variant) = replay(&p, Some(k)).await else {
-            continue;
+        let variant = match replay(&p, Some(k)).await {
+            Ok(variant) => variant,
+            Err(stopped) => {
+                let _ = tx.send(json!({
+                    "type": "log",
+                    "message": format!(
+                        "{label}: whether step {} can be skipped was not tested: {stopped}.",
+                        k + 1
+                    )
+                }));
+                continue;
+            }
         };
         if !steps_after_still_worked(k, &clean, &variant) {
             continue;
@@ -904,7 +981,16 @@ pub async fn run(p: FlowParams, tx: mpsc::UnboundedSender<Value>) {
     //
     // The sequential sibling of the race check. That one asks whether a limit
     // survives concurrency; this asks whether there is a limit at all.
-    if let Some(twice) = replay_with_repeat(&p).await
+    let twice = replay_with_repeat(&p).await;
+    if let Err(stopped) = &twice {
+        let _ = tx.send(json!({
+            "type": "log",
+            "message": format!(
+                "{label}: whether its final step is accepted twice was not tested: {stopped}."
+            )
+        }));
+    }
+    if let Ok(twice) = twice
         && class(twice.0) == 2
         && class(twice.1) == 2
     {
@@ -974,13 +1060,21 @@ async fn cross_identity(p: &FlowParams, label: &str, tx: &mpsc::UnboundedSender<
     // Both identities have to replay cleanly, for the same reason the first
     // experiment needs a clean replay: otherwise a swap that "works" is
     // indistinguishable from a replay that was already broken.
-    let Some((a_status, a_vals, _)) = replay_values(p, &p.steps, None).await else {
+    let not_run = |whose: &str, stopped: Stopped| {
         let _ = tx.send(json!({
             "type": "log",
-            "message": format!("{label}: the first user's flow stopped answering, so the \
-                                cross-identity experiment was not run.")
+            "message": format!(
+                "{label}: the {whose} user's flow was not replayed: {stopped}. The cross-identity \
+                 experiment was not run."
+            )
         }));
-        return 0;
+    };
+    let (a_status, a_vals, _) = match replay_values(p, &p.steps, None).await {
+        Ok(ran) => ran,
+        Err(stopped) => {
+            not_run("first", stopped);
+            return 0;
+        }
     };
     if let Err(bad) = reproduced(&p.steps, &a_status) {
         let _ = tx.send(json!({
@@ -993,8 +1087,12 @@ async fn cross_identity(p: &FlowParams, label: &str, tx: &mpsc::UnboundedSender<
         }));
         return 0;
     }
-    let Some((b_status, b_vals, _)) = replay_values(p, &p.other_steps, None).await else {
-        return 0;
+    let (b_status, b_vals, _) = match replay_values(p, &p.other_steps, None).await {
+        Ok(ran) => ran,
+        Err(stopped) => {
+            not_run("second", stopped);
+            return 0;
+        }
     };
     if let Err(bad) = reproduced(&p.other_steps, &b_status) {
         let _ = tx.send(json!({
@@ -1029,13 +1127,23 @@ async fn cross_identity(p: &FlowParams, label: &str, tx: &mpsc::UnboundedSender<
     let mut found = 0i64;
     let mut accepted_without_evidence: Vec<String> = Vec::new();
     let tried = candidates.len().min(MAX_IDENTITY_TESTS);
+    let mut untested = 0usize;
     for (step, key, a_val, b_val) in candidates.into_iter().take(MAX_IDENTITY_TESTS) {
         // Replay as the SECOND user, carrying the FIRST user's object.
-        let Some((sw_status, _, sw_bodies)) =
-            replay_values(p, &p.other_steps, Some((step, &key, &a_val))).await
-        else {
-            continue;
-        };
+        let (sw_status, _, sw_bodies) =
+            match replay_values(p, &p.other_steps, Some((step, &key, &a_val))).await {
+                Ok(ran) => ran,
+                Err(stopped) => {
+                    let _ = tx.send(json!({
+                        "type": "log",
+                        "message": format!(
+                            "{label}: swapping `{key}` was not tested: {stopped}."
+                        )
+                    }));
+                    untested += 1;
+                    continue;
+                }
+            };
         // It has to be accepted exactly where the second user's own run was.
         if reproduced(&p.other_steps, &sw_status).is_err() {
             continue;
@@ -1088,11 +1196,12 @@ async fn cross_identity(p: &FlowParams, label: &str, tx: &mpsc::UnboundedSender<
         let _ = tx.send(json!({"type":"finding","data":f}));
         found += 1;
     }
-    if found == 0 {
+    if found == 0 && untested < tried {
         let msg = if accepted_without_evidence.is_empty() {
             format!(
-                "{label}: {tried} per-identity value(s) were swapped between the two users and \
-                 every one was refused. Object authorization holds inside this flow."
+                "{label}: {} per-identity value(s) were swapped between the two users and \
+                 every one was refused. Object authorization holds inside this flow.",
+                tried - untested
             )
         } else {
             format!(
@@ -1109,51 +1218,15 @@ async fn cross_identity(p: &FlowParams, label: &str, tx: &mpsc::UnboundedSender<
 
 /// Replay the flow, then send its last step a second time on the same session.
 /// Returns the two statuses of that final step.
-async fn replay_with_repeat(p: &FlowParams) -> Option<(u16, u16)> {
-    let client: Client = probe::build_client_keeping_origin(ClientOpts {
-        evasive: p.evasive,
-        identify: p.identify.clone(),
-        auth: None,
-        target: &p.target,
-        timeout_ms: p.timeout_ms,
-        min_timeout_ms: 0,
-        block_internal: p.block_internal,
-        egress: &p.egress,
-        verify_certs: false,
-    })?;
-    let mut fresh: HashMap<(usize, String), String> = HashMap::new();
+async fn replay_with_repeat(p: &FlowParams) -> Result<(u16, u16), Stopped> {
+    let mut run = Replay::new(p, &p.steps)?;
     let last = p.steps.len() - 1;
-    let mut first_status = 0u16;
-    let mut second_status = 0u16;
-
-    for (i, s) in p.steps.iter().enumerate() {
-        let links = links_for(&p.steps, i);
-        let url = substitute(&s.url, &links, &fresh);
-        let body = substitute(&s.body, &links, &fresh);
-        let headers: Vec<(String, String)> = s
-            .headers
-            .iter()
-            .filter(|(k, _)| replayable_header(k))
-            .map(|(k, v)| (k.clone(), substitute(v, &links, &fresh)))
-            .collect();
-        let ctype = headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
-            .map(|(_, v)| v.clone())
-            .unwrap_or_else(|| "application/x-www-form-urlencoded".to_string());
-        let body_arg = (!body.is_empty()).then_some((body.as_str(), ctype.as_str()));
-        let r = probe::send_with(&client, &s.method, &url, body_arg, &headers).await?;
-        for (k, v) in values_from(&r.body) {
-            fresh.insert((i, k), v);
-        }
-        if i == last {
-            first_status = r.status;
-            // Same session, same body, immediately again.
-            let again = probe::send_with(&client, &s.method, &url, body_arg, &headers).await?;
-            second_status = again.status;
-        }
+    for i in 0..last {
+        run.send(i).await?;
     }
-    Some((first_status, second_status))
+    let first = run.send(last).await?.status;
+    // Same session, same body, immediately again.
+    Ok((first, run.send(last).await?.status))
 }
 
 #[cfg(test)]
@@ -1218,5 +1291,69 @@ mod replay_tests {
             b_seen.lock().unwrap()
         );
         assert_eq!(statuses, vec![302]);
+    }
+
+    /// A step's URL recorded out of an earlier response goes where the target's answer says
+    /// now, and never off the origin the step was recorded on: not in a replay, nor in the
+    /// ones that compare two users' values and repeat the last step.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_response_does_not_move_a_later_step_to_another_origin() {
+        let ok = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+        let (b, b_seen) = listener(ok.into());
+        let answers = |next: String| {
+            let body = json!({"next": next}).to_string();
+            listener(format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+                 Connection: close\r\n\r\n{body}",
+                body.len()
+            ))
+        };
+        let flow = |a: u16| {
+            let at = |path: &str| format!("http://127.0.0.1:{a}/{path}");
+            let mut p: FlowParams = serde_json::from_value(json!({
+                "target": at(""),
+                "steps": [
+                    {"method": "GET", "url": at("start"), "status": 200,
+                     "response": json!({"next": at("step2")}).to_string()},
+                    {"method": "POST", "url": at("step2"), "status": 200,
+                     "headers": [["X-Api-Key", "recorded-key"]], "body": "pay=now"},
+                ],
+                "timeout_ms": 5000,
+            }))
+            .unwrap();
+            p.egress = transport::Egress::Direct;
+            p
+        };
+        let (a, a_seen) = answers(format!("http://127.0.0.1:{b}/x"));
+        let p = flow(a);
+
+        for stopped in [
+            replay(&p, None).await.err(),
+            replay_values(&p, &p.steps, None).await.err(),
+            replay_with_repeat(&p).await.err(),
+        ] {
+            assert!(
+                matches!(&stopped, Some(Stopped::LeftOrigin { step: 1, to })
+                    if *to == format!("http://127.0.0.1:{b}")),
+                "{stopped:?}"
+            );
+        }
+        assert!(
+            b_seen.lock().unwrap().is_empty(),
+            "another origin got the step: {:?}",
+            b_seen.lock().unwrap()
+        );
+        // Each replay got as far as the first step, and no further.
+        let seen = a_seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 3, "{seen:?}");
+        assert!(seen.iter().all(|r| r.starts_with("get /start")), "{seen:?}");
+
+        // On the same origin the step goes where the answer says.
+        let (a, a_seen) = answers("fresh2".into());
+        let mut p = flow(a);
+        p.steps[0].response = json!({"next": "step-2"}).to_string();
+        p.steps[1].url = p.steps[1].url.replace("step2", "step-2");
+        assert_eq!(replay(&p, None).await.unwrap(), [200, 200]);
+        assert!(a_seen.lock().unwrap()[1].starts_with("post /fresh2"));
     }
 }

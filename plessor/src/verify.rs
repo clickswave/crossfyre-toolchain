@@ -137,7 +137,7 @@ fn mentions(sent: &crate::proof::Sent, text: &str) -> bool {
 }
 
 /// The scheme, host and port `url` goes to.
-fn origin_of(url: &str) -> Option<String> {
+pub(crate) fn origin_of(url: &str) -> Option<String> {
     let url = reqwest::Url::parse(url).ok()?;
     Some(url.origin().ascii_serialization())
 }
