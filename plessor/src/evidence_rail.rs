@@ -668,6 +668,11 @@ async fn a_request_that_tries_nothing_is_not_sent_in_a_burst() {
         post("/login", &[("password", ""), ("token", "a1")]),
         post("/verify", &[("otp", ""), ("token", "a1")]),
         post("/send-otp", &[("phone", ""), ("csrf", "a1")]),
+        post("/auth/google", &[("authenticity_token", "a1")]),
+        post("/auth/google", &[("__RequestVerificationToken", "a1")]),
+        post("/auth/google", &[("_token", "a1")]),
+        post("/auth/google", &[("form[_token]", "a1")]),
+        get("/auth/google?_token=a1"),
     ] {
         for status in [200, 302, 400, 401, 411, 422] {
             let page = move |_: &Asked, _: usize| said(status, "username, password");
@@ -686,6 +691,7 @@ async fn a_request_that_tries_nothing_is_not_sent_in_a_burst() {
         post("/forgot-password", &[("email", ""), ("next", "")]),
         post("/verify", &[("phone", "5550100")]),
         post("/resend-otp", &[]),
+        post("/resend-otp", &[("authenticity_token", "a1")]),
     ] {
         let (reported, _) = unlimited(endpoint.clone(), |_, _| said(200, "ok")).await;
         assert_eq!(reported, 1, "{endpoint}");
@@ -697,6 +703,8 @@ async fn a_request_turned_away_for_what_it_lacks_is_not_an_attempt() {
     let refuses = |status: u16| move |_: &Asked, _: usize| said(status, "username is required");
     let lacking = [
         json!({"method": "POST", "url": "BASE/resend-otp"}),
+        json!({"method": "POST", "url": "BASE/resend-otp", "body": [
+            {"name": "authenticity_token", "value": "a1"}]}),
         json!({"method": "POST", "url": "BASE/login", "body": [
             {"name": "tenant", "value": ""}, {"name": "password", "value": "x"}]}),
     ];

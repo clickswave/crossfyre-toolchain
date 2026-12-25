@@ -3576,6 +3576,24 @@ static CODE_FOR: &[&str] = &[
     "backup",
 ];
 
+/// Is this the token by which an application knows its own form? It says nothing about who
+/// sends the form, and nobody guesses it.
+pub(crate) fn is_anti_forgery(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    [
+        "csrf",
+        "xsrf",
+        "authenticity",
+        "antiforgery",
+        "requestverificationtoken",
+    ]
+    .iter()
+    .any(|w| n.contains(w))
+        // Laravel's, and Symfony's `form[_token]`.
+        || n == "_token"
+        || n.ends_with("[_token]")
+}
+
 /// Is this field a code someone was sent, as `otp`, `pin2` and `reset_token` are? A bare
 /// `code` or `token` counts, and not one of another kind: a `csrf_token`, a `country_code`.
 fn is_code_field(name: &str) -> bool {
@@ -3592,7 +3610,7 @@ fn is_code_field(name: &str) -> bool {
 /// Does a request to `url` with the fields `body` try something a sign-in flow would count: a
 /// password or a code that is filled in, or, where the request `acts` and asks for neither, an
 /// account to act on? Loading the page of a form tries nothing, and neither does sending the
-/// form in empty.
+/// form in empty or with no more than its own token.
 fn tries_something(url: &str, body: &[BodyField], acts: bool) -> bool {
     let query = query_param_names(url).into_iter().map(|n| {
         let value = current_value(url, &n).unwrap_or_default();
@@ -3600,6 +3618,7 @@ fn tries_something(url: &str, body: &[BodyField], acts: bool) -> bool {
     });
     let fields: Vec<(String, String)> = query
         .chain(body.iter().map(|f| (f.name.clone(), f.value.clone())))
+        .filter(|(n, _)| !is_anti_forgery(n))
         .collect();
     let filled = |(_, value): &&(String, String)| !value.is_empty();
     if fields.iter().any(|(n, _)| is_credential_field(n)) {
@@ -3625,11 +3644,15 @@ fn tries_something(url: &str, body: &[BodyField], acts: bool) -> bool {
             .split('/')
             .any(|s| path_words(s).iter().any(|w| w.contains("send")))
     };
-    acts && (on_an_account
-        || match body {
-            [] => sends(),
-            fields => fields.iter().all(|f| !f.value.is_empty()),
-        })
+    acts && (on_an_account || all_filled(body).unwrap_or_else(sends))
+}
+
+/// Whether every field of `body` is filled in, or `None` where it has none besides the form's
+/// own token.
+fn all_filled(body: &[BodyField]) -> Option<bool> {
+    let mut asked = body.iter().filter(|f| !is_anti_forgery(&f.name)).peekable();
+    asked.peek()?;
+    Some(asked.all(|f| !f.value.is_empty()))
 }
 
 /// Replace identity fields in a query string with one that belongs to nobody.
@@ -3707,8 +3730,7 @@ async fn probe_ratelimit(
         return None;
     }
     // Whether the request has everything it was recorded with a field for.
-    let complete =
-        !acts || (!asked.body.is_empty() && asked.body.iter().all(|f| !f.value.is_empty()));
+    let complete = !acts || all_filled(&asked.body).unwrap_or(false);
     // The body in the endpoint's own encoding: a form handler that is sent JSON sees no
     // fields, and never counts an attempt.
     let body_owned = crate::race::baseline_body(&asked);
