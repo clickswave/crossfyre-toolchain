@@ -1077,9 +1077,10 @@ struct TakeoverParams {
     #[serde(default)]
     block_internal: bool,
     /// Scope entries, in cfx_scope's syntax, that a confirmation fetch has to be
-    /// admitted by, host and port. Empty fetches from every host checked. The name
-    /// servers a delegation names are asked whatever it says: they are DNS servers
-    /// the domain's own records name, asked about its names, as a resolver asks them.
+    /// admitted by, host and port. A name they exclude is left out before anything is
+    /// looked up. Empty checks and fetches from every host. The name servers a
+    /// delegation names are asked whatever it says: they are DNS servers the domain's
+    /// own records name, asked about its names, as a resolver asks them.
     #[serde(default)]
     scope: Vec<String>,
     /// Follow a confirmation fetch's redirects, at most three. Absent = true, as a
@@ -1486,7 +1487,7 @@ async fn handle_stream_takeover(
         let mut hosts: Vec<String> = if !params.hosts.is_empty() {
             params.hosts.clone()
         } else {
-            let domain = params.domain.trim().to_lowercase();
+            let domain = crate::takeover::plain_name(&params.domain);
             let passive =
                 crate::scanners::passive_scan::execute(&domain, &ua, &[], &req.egress).await;
             let mut found: Vec<String> = match passive {
@@ -1505,14 +1506,19 @@ async fn handle_stream_takeover(
             found
         };
 
+        // One name written two ways is checked and counted once.
+        for h in hosts.iter_mut() {
+            *h = crate::takeover::plain_name(h);
+        }
+        hosts.sort();
+        hosts.dedup();
+
         // A name the scope excludes is neither looked up nor reported, whether it was
         // given or found under the domain.
         let listed = hosts.len();
         hosts.retain(|h| !crate::fence::excluded(h, scope.as_ref().as_ref()));
         let excluded = listed - hosts.len();
 
-        hosts.sort();
-        hosts.dedup();
         let truncated = hosts.len().saturating_sub(params.max_hosts);
         hosts.truncate(params.max_hosts);
 
@@ -2900,7 +2906,8 @@ mod egress_tests {
     }
 
     /// A name the scope excludes is not asked about and not reported, and the check
-    /// says how many it left out.
+    /// says how many it left out. A name given twice, once with the root's dot or in
+    /// other letter case, is one name, checked or left out.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_takeover_leaves_out_the_names_the_scope_excludes() {
         use crate::delegation::lab::{Delegated, Lab};
@@ -2914,7 +2921,7 @@ mod egress_tests {
         let op = serde_json::json!({
             "operation": "takeover",
             "response": "stream",
-            "hosts": ["a.sea.corp.test", "b.sea.corp.test", "B.sea.corp.test."],
+            "hosts": ["a.sea.corp.test", "A.sea.corp.test.", "b.sea.corp.test", "B.sea.corp.test."],
             "dns_server": lab.dns_server(),
             "timeout_ms": 3000,
             "scope": ["*.corp.test", "!b.sea.corp.test"],
@@ -2934,9 +2941,11 @@ mod egress_tests {
         assert!(
             events
                 .iter()
-                .any(|e| e["message"] == "names the scope excludes, not checked: 2"),
+                .any(|e| e["message"] == "names the scope excludes, not checked: 1"),
             "{events:?}"
         );
+        let done = events.iter().find(|e| e["type"] == "done").unwrap();
+        assert_eq!(done["total"], 1, "{done}");
     }
 
     /// A name whose delegation nobody answered about is shown with the findings at

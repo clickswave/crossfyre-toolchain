@@ -920,6 +920,11 @@ pub(crate) async fn is_nxdomain(resolver: &TokioResolver, name: &str) -> bool {
     }
 }
 
+/// `name` as a check reads it: trimmed, lowercase and without the root's dot.
+pub fn plain_name(name: &str) -> String {
+    name.trim().trim_end_matches('.').to_lowercase()
+}
+
 /// Check one host for a takeover-shaped misconfiguration.
 ///
 /// `fetch` is the HTTP body fetcher, injected so the caller owns the client
@@ -931,7 +936,7 @@ where
     F: FnOnce(String) -> Fut,
     Fut: std::future::Future<Output = Option<String>>,
 {
-    let host = host.trim().trim_end_matches('.').to_lowercase();
+    let host = plain_name(host);
     let mut chain = Vec::new();
     let servfail = cname_chain(resolver, &host, &mut chain).await;
 
