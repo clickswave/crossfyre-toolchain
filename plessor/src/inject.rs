@@ -2113,12 +2113,13 @@ fn reaches_more_rows(payload: &str) -> bool {
 
 /// Hold `ep` to what is a test of it rather than a use of it, before anything is sent:
 /// false when it must not be sent at all, and otherwise with the fields that would change a
-/// credential gone from it. Both are said on `tx`.
+/// credential or press a button gone from it. Each is said on `tx`.
 ///
-/// An action skips the endpoint whole, not per-parameter, because the other parameters ride
-/// along in the same request. This sat after the inventory, rate-limit, CORS, XXE and
-/// exposure probes of the injection pass, which send the endpoint's URL as recorded, so a
-/// `?action=delete` link was requested and DVWA's password-change link went out with its
+/// An action named by the URL or by a recorded value skips the endpoint whole. One named by
+/// a field, the `delete` button of a form that also saves, is not performed by a request
+/// without the field, so only that goes. This sat after the inventory, rate-limit, CORS, XXE
+/// and exposure probes of the injection pass, which send the endpoint's URL as recorded, so
+/// a `?action=delete` link was requested and DVWA's password-change link went out with its
 /// password fields on it. Structure fuzzing did not have it at all, and sent a JSON
 /// password change whole (action_rail.rs holds each).
 pub(crate) fn keep_to_a_test(
@@ -2147,27 +2148,47 @@ pub(crate) fn keep_to_a_test(
     // leave - from the declared params, from the body, and from the URL's own query, which
     // is where DVWA carries them - and everything else is tested as usual. If nothing
     // survives, there was nothing here but the credential change.
-    let dropped = credential_change(&names);
-    if dropped.is_empty() {
+    let buttons = action_fields(&names);
+    let secrets = credential_change(&names);
+    if buttons.is_empty() && secrets.is_empty() {
         return true;
     }
-    ep.params.retain(|n| !dropped.contains(n));
-    ep.body.retain(|f| !dropped.contains(&f.name));
-    for n in &dropped {
+    for n in buttons.iter().chain(&secrets) {
+        ep.params.retain(|p| p != n);
+        ep.body.retain(|f| f.name != *n);
         ep.url = drop_param(&ep.url, n);
     }
     let left = ep.params.len() + ep.body.len();
-    let _ = tx.send(json!({"type":"log","message": format!(
-        "{} {}: this is a credential-change form, so {} field(s) that could set the secret were \
-         removed from the request ({}). A request without them cannot change the credential. {}",
-        ep.method, ep.url, dropped.len(), dropped.join(", "),
-        if left == 0 {
-            "Nothing else was declared here, so the endpoint is not tested.".to_string()
-        } else {
-            format!("The remaining {left} field(s) are tested as usual.")
-        }
-    )}));
+    let rest = if left == 0 {
+        "Nothing else was declared here, so the endpoint is not tested.".to_string()
+    } else {
+        format!("The remaining {left} field(s) are tested as usual.")
+    };
+    if !buttons.is_empty() {
+        let _ = tx.send(json!({"type":"log","message": format!(
+            "{} {}: {} field(s) named after an action were removed from the request ({}), \
+             because handing one over is pressing its button. {rest}",
+            ep.method, ep.url, buttons.len(), buttons.join(", "),
+        )}));
+    }
+    if !secrets.is_empty() {
+        let _ = tx.send(json!({"type":"log","message": format!(
+            "{} {}: this is a credential-change form, so {} field(s) that could set the secret \
+             were removed from the request ({}). A request without them cannot change the \
+             credential. {rest}",
+            ep.method, ep.url, secrets.len(), secrets.join(", "),
+        )}));
+    }
     left > 0
+}
+
+/// Of `names`, the fields of one request, those that perform an action by being in it.
+pub(crate) fn action_fields(names: &[String]) -> Vec<String> {
+    names
+        .iter()
+        .filter(|n| action::in_name(n).is_some())
+        .cloned()
+        .collect()
 }
 
 /// Whether a request to `url` with the `body` as recorded performs an action, which is said
@@ -2239,29 +2260,10 @@ pub(crate) fn is_credential_field(name: &str) -> bool {
     }
     // These two are inside ordinary names as well (`passenger`, `pwa`), so they count only
     // where a word ends, with or without a number: `pass1`, `user_pass`, `newPass`, `pw2`.
-    words(name).iter().any(|w| {
+    action::words(name).iter().any(|w| {
         let w = w.trim_end_matches(|c: char| c.is_ascii_digit());
         w == "pw" || (w.ends_with("pass") && !matches!(w, "bypass" | "compass"))
     })
-}
-
-/// The words of a field name in lower case, split on punctuation and where a capital starts
-/// one.
-fn words(name: &str) -> Vec<String> {
-    let mut out = vec![String::new()];
-    let mut before = ' ';
-    for c in name.chars() {
-        if !c.is_ascii_alphanumeric() || (c.is_ascii_uppercase() && !before.is_ascii_uppercase()) {
-            out.push(String::new());
-        }
-        if c.is_ascii_alphanumeric() {
-            out.last_mut()
-                .expect("starts with one")
-                .push(c.to_ascii_lowercase());
-        }
-        before = c;
-    }
-    out
 }
 
 /// Remove one parameter from a URL's query entirely.

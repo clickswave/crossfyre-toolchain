@@ -905,13 +905,15 @@ fn render_body(fields: &HashSet<String>, is_json: bool, only: Option<&str>) -> S
     }
 }
 
-/// Those of `names` a request may carry together: all of them, or, when they are a form that
-/// changes a credential, all but the fields that would set it. A name learned from an error
-/// is reported either way, and [`say_left_out`] says which are left out.
+/// Those of `names` a request may carry together: all but those that perform an action by
+/// being in it and, when they are a form that changes a credential, those that would set it.
+/// A name learned from an error is reported either way, and [`say_left_out`] says which are
+/// left out.
 fn sendable(names: &HashSet<String>) -> Vec<String> {
     let mut names: Vec<String> = names.iter().cloned().collect();
-    let dropped = crate::inject::credential_change(&names);
-    names.retain(|n| !dropped.contains(n));
+    let secrets = crate::inject::credential_change(&names);
+    let buttons = crate::inject::action_fields(&names);
+    names.retain(|n| !secrets.contains(n) && !buttons.contains(n));
     names
 }
 
@@ -923,6 +925,16 @@ fn say_left_out(
     tx: &mpsc::UnboundedSender<Value>,
 ) {
     let known: Vec<String> = known.iter().cloned().collect();
+    let mut buttons = crate::inject::action_fields(&known);
+    if !buttons.is_empty() {
+        buttons.sort();
+        let _ = tx.send(json!({"type":"log","message": format!(
+            "{method} {url}: {} field(s) named after an action were left out of the requests \
+             ({}), because handing one over is pressing its button. The other fields are probed \
+             as usual.",
+            buttons.len(), buttons.join(", ")
+        )}));
+    }
     let mut dropped = crate::inject::credential_change(&known);
     if dropped.is_empty() {
         return;

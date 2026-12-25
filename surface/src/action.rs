@@ -1,10 +1,12 @@
 //! Which requests perform an action rather than ask for something.
 //!
 //! A verb in the QUERY is the classic GET drawn as a button (`?action=delete`,
-//! `?do=reset`), and a body field that dispatches says the same of a POST. A verb in the
-//! PATH is usually a noun in a URL (`/password/reset` renders a form), so only whole
-//! segments that cannot be anything else count. The crawler reports such an endpoint and
-//! does not follow it, and the engines that take the crawler's list do not test it.
+//! `?do=reset`), a body field that dispatches says the same of a POST, and a button of a
+//! form says it in its own name (`logout`, `deleteUser`). A verb in the PATH is usually a
+//! noun in a URL (`/password/reset` renders a form), so only whole segments that cannot be
+//! anything else count. The crawler reports such an endpoint and does not follow it, and the
+//! engines that take the crawler's list do not test it. A field named after an action they
+//! leave out, and test the rest.
 //!
 //! The rule comes from a measured failure. Mutillidae draws its settings as links: one GET
 //! to `index.php?do=toggle-enforce-ssl` puts the session into SSL-enforced mode, after
@@ -84,7 +86,7 @@ pub fn in_url(url: &str) -> Option<String> {
         let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
         let (k, v) = (decoded(k), decoded(v));
         // A key that is itself a verb is the whole message: `?logout=1`.
-        if let Some(verb) = verb_in(&k).or_else(|| in_field(&k, &v)) {
+        if let Some(verb) = in_name(&k).or_else(|| in_field(&k, &v)) {
             return Some(verb);
         }
     }
@@ -114,13 +116,57 @@ pub fn in_field(name: &str, value: &str) -> Option<String> {
         .flatten()
 }
 
-/// The first verb among the words of `s`, split on anything that is not a letter or digit,
-/// so `toggle-enforce-ssl` yields `toggle`, and `password_resets` yields `resets` rather
-/// than `reset`.
+/// The verb in a field's own name, when handing the field over performs an action: the
+/// button of a form, `logout` or `deleteUser`, whatever its value.
+///
+/// `publish_date`, `lock_version` and `reset_token` hold a verb and are what a record has.
+/// `delete_date=5` can still be the date to delete, so only verbs that take nothing away
+/// for good are read so.
+pub fn in_name(name: &str) -> Option<String> {
+    let verb = verb_in(name)?;
+    let of_a_record = match words(name).pop()?.as_str() {
+        "date" | "time" | "at" | "by" | "version" | "reason" => matches!(
+            verb.as_str(),
+            "reset" | "lock" | "install" | "publish" | "archive" | "ban" | "reject" | "approve"
+        ),
+        "token" | "code" | "key" => verb == "reset",
+        _ => false,
+    };
+    (!of_a_record).then_some(verb)
+}
+
+/// The first verb among the [`words`] of `s`, so `toggle-enforce-ssl` yields `toggle`, and
+/// `password_resets` yields `resets` rather than `reset`. Two words are read as one as well:
+/// `signOut` and `log-out` are `signout` and `logout`.
 fn verb_in(s: &str) -> Option<String> {
-    s.split(|c: char| !c.is_ascii_alphanumeric())
-        .map(str::to_ascii_lowercase)
-        .find(|t| VERBS.contains(&t.as_str()))
+    let words = words(s);
+    (0..words.len()).find_map(|i| {
+        let pair = words.get(i + 1).map(|next| format!("{}{next}", words[i]));
+        [Some(words[i].clone()), pair]
+            .into_iter()
+            .flatten()
+            .find(|w| VERBS.contains(&w.as_str()))
+    })
+}
+
+/// The words of a name in lower case, split on anything that is not a letter or digit and
+/// where a capital starts one.
+pub fn words(name: &str) -> Vec<String> {
+    let mut out = vec![String::new()];
+    let mut before = ' ';
+    for c in name.chars() {
+        if !c.is_ascii_alphanumeric() || (c.is_ascii_uppercase() && !before.is_ascii_uppercase()) {
+            out.push(String::new());
+        }
+        if c.is_ascii_alphanumeric() {
+            out.last_mut()
+                .expect("starts with one")
+                .push(c.to_ascii_lowercase());
+        }
+        before = c;
+    }
+    out.retain(|w| !w.is_empty());
+    out
 }
 
 /// `s` with its percent-escapes and `+` read.
@@ -167,6 +213,10 @@ mod tests {
             ("http://h/x?mode=reset", "reset"),
             ("http://h/x?logout=1", "logout"),
             ("http://h/index.php?page=logout.php", "logout"),
+            ("http://h/app.do?method=deleteUser&id=5", "delete"),
+            ("http://h/app?deleteUser=5", "delete"),
+            ("http://h/app?action=signOut", "signout"),
+            ("http://h/app?action=log-out", "logout"),
         ] {
             assert_eq!(in_url(u).as_deref(), Some(word), "{u}");
         }
@@ -213,6 +263,9 @@ mod tests {
             "http://h/ui?tab=lock",
             "http://h/items?status=archive&sort=date",
             "http://h/search?q=how+to+delete+a+user",
+            // And one in the name of what a record has is a field of it.
+            "http://h/posts?publish_date=2026&sort=name",
+            "http://h/password?reset_token=abc",
         ] {
             assert_eq!(in_url(u), None, "{u}");
         }
@@ -221,8 +274,46 @@ mod tests {
     #[test]
     fn a_field_names_an_action_only_when_it_dispatches() {
         assert_eq!(in_field("Action", "delete_user").as_deref(), Some("delete"));
+        for (value, verb) in [
+            ("deleteUser", "delete"),
+            ("removeItem", "remove"),
+            ("DELETE", "delete"),
+            ("userSignOut", "signout"),
+        ] {
+            assert_eq!(in_field("action", value).as_deref(), Some(verb), "{value}");
+        }
         assert_eq!(in_field("action", "save"), None);
+        assert_eq!(in_field("action", "saveUndeletedItem"), None);
         assert_eq!(in_field("comment", "delete"), None);
         assert_eq!(in_field("transaction", "delete"), None);
+    }
+
+    #[test]
+    fn a_field_whose_name_is_a_button_is_told_from_one_of_a_record() {
+        for (name, verb) in [
+            ("logout", "logout"),
+            ("Logout", "logout"),
+            ("btnDelete", "delete"),
+            ("delete_id", "delete"),
+            ("delete_date", "delete"),
+            ("user[remove]", "remove"),
+            ("resetPassword", "reset"),
+            ("revoke_token", "revoke"),
+        ] {
+            assert_eq!(in_name(name).as_deref(), Some(verb), "{name}");
+        }
+        for name in [
+            "publish_date",
+            "publishAt",
+            "lock_version",
+            "reset_token",
+            "reject_reason",
+            "blocked",
+            "enabled",
+            "title",
+            "",
+        ] {
+            assert_eq!(in_name(name), None, "{name}");
+        }
     }
 }

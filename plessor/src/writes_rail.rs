@@ -333,7 +333,7 @@ async fn a_post_is_not_sent_a_payload_that_reaches_other_rows_by_default() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_list_of_ids_in_a_post_is_sent_no_condition_by_default() {
     let selects = |b: &&String| b.to_ascii_uppercase().contains("AND");
-    for (name, value) in [("ids", "5"), ("id[]", "5"), ("remove", "5,6")] {
+    for (name, value) in [("ids", "5"), ("id[]", "5"), ("chosen", "5,6")] {
         let sent = bodies_sent(Some("POST"), name, value, false).await;
         let wide: Vec<&String> = sent.iter().filter(selects).collect();
         assert!(wide.is_empty(), "{wide:#?}");

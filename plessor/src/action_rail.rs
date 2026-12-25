@@ -138,6 +138,8 @@ fn actions_without_a_query_verb() -> (serde_json::Value, Vec<&'static str>) {
          "body": [{"name": "action", "value": "delete"}, {"name": "id", "value": "5"}]},
         {"method": "POST", "url": "BASE/items/json", "body_type": "json",
          "body": [{"name": "do", "value": "remove-item"}, {"name": "id", "value": "5"}]},
+        {"method": "POST", "url": "BASE/items/camel", "body_type": "json",
+         "body": [{"name": "action", "value": "deleteUser"}, {"name": "id", "value": "5"}]},
         {"method": "POST", "url": "BASE/items/5", "body_type": "json",
          "body": [{"name": "_method", "value": "DELETE"}, {"name": "id", "value": "5"}]},
         {"method": "POST", "url": "BASE/items/6?_method=delete", "body_type": "json",
@@ -152,6 +154,7 @@ fn actions_without_a_query_verb() -> (serde_json::Value, Vec<&'static str>) {
         "/account/destroy",
         "/items/form",
         "/items/json",
+        "/items/camel",
         "/items/5",
         "/items/6",
     ];
@@ -214,6 +217,53 @@ async fn an_action_named_by_a_path_or_a_body_is_never_requested() {
     }
     assert!(requested.is_empty(), "requested: {requested:?}");
     assert!(unsaid.is_empty(), "skipped without a word: {unsaid:?}");
+}
+
+/// The button of a form is a field like the others in what the crawler reports, without a
+/// value. None of the three passes hands one over, by name or beside the other fields, each
+/// says so, and the fields beside it are still tested.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_field_named_after_an_action_is_never_handed_over() {
+    let form = json!([
+        {"method": "GET", "url": "BASE/account", "params": ["logout"], "known_fields": ["logout"]},
+        {"method": "GET", "url": "BASE/users", "params": ["who", "deleteUser"],
+         "known_fields": ["who", "deleteUser"]},
+        {"method": "POST", "url": "BASE/session", "body": [{"name": "logout"}],
+         "known_fields": ["logout"]},
+        {"method": "POST", "url": "BASE/post", "body_type": "json",
+         "body": [{"name": "headline"}, {"name": "delete"}],
+         "known_fields": ["headline", "delete"]},
+    ]);
+    for (pass, (seen, said)) in [
+        (
+            "inject",
+            run_engine(OK, form.clone(), crate::inject::run).await,
+        ),
+        ("fuzz", run_engine(OK, form.clone(), crate::fuzz::run).await),
+        ("discover", run_engine(OK, form, crate::discover::run).await),
+    ] {
+        let pressed: Vec<&String> = seen
+            .iter()
+            .filter(|r| r.contains("logout") || r.contains("delete"))
+            .collect();
+        assert!(pressed.is_empty(), "{pass}: {pressed:?}");
+        for (path, field) in [
+            ("/account", "logout"),
+            ("/users", "deleteUser"),
+            ("/session", "logout"),
+            ("/post", "delete"),
+        ] {
+            assert!(
+                said.iter()
+                    .any(|m| m.contains(path) && m.contains(&format!("({field})"))),
+                "{pass} left out {field} without a word: {said:?}"
+            );
+        }
+        assert!(
+            seen.iter().any(|r| r.contains("\"headline\"")),
+            "{pass} did not test the field beside the button, so this proves nothing: {seen:?}"
+        );
+    }
 }
 
 /// A `_method` that asks for DELETE is held as a DELETE is: `test_writes` lets it be tested.
