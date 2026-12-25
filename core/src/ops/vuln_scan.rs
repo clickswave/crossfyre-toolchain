@@ -98,8 +98,6 @@ pub async fn handle(env: OpEnv) {
             // Destinations beyond the target the OPERATOR authorised. Never
             // widened by anything a scan discovers.
             "scope": data["scope"].clone(),
-            "evasive": data["evasive"].clone(),
-            "identify": data["identify"].clone(),
             "block_internal": data["block_internal"].as_bool().unwrap_or(false),
         })
     } else if mode == "fuzz" {
