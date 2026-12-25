@@ -1170,6 +1170,15 @@ pub fn spawn_node_daemon(
 /// (see [`run_boot`]) and not the one daemon.
 const UPDATED_EXIT: i32 = 7;
 
+/// The status a node daemon exits with when it could not start for a reason that can pass
+/// without a change here: the platform was out of reach for all of [`START_RETRY_WINDOW`],
+/// or it refuses the node, as while its owner is suspended.
+const TRY_LATER_EXIT: i32 = 8;
+
+/// How long the supervisor waits to start a node again that exited with
+/// [`TRY_LATER_EXIT`].
+const TRY_LATER: std::time::Duration = std::time::Duration::from_secs(300);
+
 /// The nodes that ran under a supervisor until an update had it start itself again, by
 /// id with a comma between them, for the supervisor that takes its place.
 const RAN_BEFORE_ENV: &str = "CFX_NODES_RAN_BEFORE_UPDATE";
@@ -1324,8 +1333,10 @@ async fn supervise(
     // already running). We hold these back from an immediate respawn so a
     // node that fails to start doesn't hot-loop. The hold is cleared once the
     // node's `.toml` disappears, so removing+re-adding it (or restarting boot)
-    // gives it a fresh attempt.
-    let mut dead: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // gives it a fresh attempt. One that said to try later is held until the
+    // time kept with it.
+    let mut dead: std::collections::HashMap<String, Option<tokio::time::Instant>> =
+        std::collections::HashMap::new();
 
     let mut sigterm = os::StopSignal::new().expect("failed to install SIGTERM handler");
     let mut rescan = tokio::time::interval(BOOT_RESCAN_INTERVAL);
@@ -1371,23 +1382,27 @@ async fn supervise(
                 // 1. Reap children that exited on their own; park them in
                 //    `dead` so we don't respawn a flapping node every tick.
                 let mut updated = Vec::new();
-                let exited: Vec<String> = children.iter_mut()
+                let exited: Vec<(String, Option<tokio::time::Instant>)> = children.iter_mut()
                     .filter_map(|(id, child)| match child.try_wait() {
                         Ok(Some(status)) if status.code() == Some(UPDATED_EXIT) => {
                             println!("[boot] Node {id} was updated. Starting everything here again as the new version...");
                             updated.push(id.clone());
-                            Some(id.clone())
+                            Some((id.clone(), None))
+                        }
+                        Ok(Some(status)) if status.code() == Some(TRY_LATER_EXIT) => {
+                            println!("[boot] Node {id} could not start. Trying again in {} minutes.", TRY_LATER.as_secs() / 60);
+                            Some((id.clone(), Some(tokio::time::Instant::now() + TRY_LATER)))
                         }
                         Ok(Some(status)) => {
                             println!("[boot] Node {id} exited ({status}). Holding until its config changes.");
-                            Some(id.clone())
+                            Some((id.clone(), None))
                         }
                         _ => None,
                     })
                     .collect();
-                for id in exited {
+                for (id, until) in exited {
                     children.remove(&id);
-                    dead.insert(id);
+                    dead.insert(id, until);
                 }
                 if !updated.is_empty() {
                     updated.extend(children.keys().cloned());
@@ -1402,10 +1417,12 @@ async fn supervise(
                 };
                 let current_set: std::collections::HashSet<&String> = current.iter().collect();
 
-                // 3. Start nodes that appeared and aren't already running/held.
+                // 3. Start nodes that appeared and aren't already running/held, and
+                //    those whose hold is over.
+                dead.retain(|_, until| until.is_none_or(|at| at > tokio::time::Instant::now()));
                 for id in &current {
-                    if !children.contains_key(id) && !dead.contains(id) {
-                        println!("[boot] New node detected: {id}");
+                    if !children.contains_key(id) && !dead.contains_key(id) {
+                        println!("[boot] Starting node {id}");
                         if let Some(child) = spawn_node_daemon(exe, base, id, force) {
                             children.insert(id.clone(), child);
                         }
@@ -1427,7 +1444,7 @@ async fn supervise(
                         let _ = child.try_wait();
                     }
                 }
-                dead.retain(|id| current_set.contains(id));
+                dead.retain(|id, _| current_set.contains(id));
             }
         }
     };
@@ -1475,17 +1492,36 @@ pub fn prompt_node_key(no_prompt: bool) -> Result<String, Box<dyn std::error::Er
     Ok(key)
 }
 
-/// Marker error: the control plane doesn't recognise this node's API key
-/// (deleted in the dashboard, or the key was revoked). The daemon treats this
-/// as terminal - it stops instead of retrying a key that will never work.
+/// An answer of the controller's that gives a starting node no state.
 #[derive(Debug)]
-pub struct NodeDeleted;
-impl std::fmt::Display for NodeDeleted {
+enum NoState {
+    /// It does not know the node's key: the node was deleted, or its key revoked.
+    Deleted,
+    /// It has the node as running, elsewhere or here until it notices that one has ended.
+    Running {
+        node_name: String,
+        last_seen: String,
+    },
+    /// Any other status, as while it is being deployed or the node's owner is suspended.
+    Answered(reqwest::StatusCode),
+}
+
+impl std::fmt::Display for NoState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "node not found on the server (deleted or key revoked)")
+        match self {
+            Self::Deleted => write!(f, "node not found on the server (deleted or key revoked)"),
+            Self::Running {
+                node_name,
+                last_seen,
+            } => write!(
+                f,
+                "node '{node_name}' is already running elsewhere (last heartbeat {last_seen})"
+            ),
+            Self::Answered(status) => write!(f, "authorize-node returned {status}"),
+        }
     }
 }
-impl std::error::Error for NodeDeleted {}
+impl std::error::Error for NoState {}
 
 /// Delete a node's on-disk registration: config + pid lock + network dir.
 ///
@@ -2592,7 +2628,7 @@ pub fn which_binary(name: &str) -> Option<std::path::PathBuf> {
 /// piece is refreshed in-place so dashboard edits take effect on the next
 /// daemon restart without needing the operator to re-run --init. The egress
 /// proxy also changes while the daemon runs, when the platform announces it.
-pub async fn refresh_node_state(
+async fn refresh_node_state(
     config: &mut Config,
     config_path: &std::path::Path,
     net_dir: &std::path::Path,
@@ -2606,14 +2642,11 @@ pub async fn refresh_node_state(
         .send_api()
         .await?;
 
-    // 401 = the server doesn't know this api_key (node deleted / key revoked).
-    // Surface it as a terminal NodeDeleted error so the daemon stops cleanly
-    // instead of retrying a key that will never authorize.
     if res.status() == reqwest::StatusCode::UNAUTHORIZED {
-        return Err(Box::new(NodeDeleted));
+        return Err(Box::new(NoState::Deleted));
     }
     if !res.status().is_success() {
-        return Err(format!("authorize-node returned {}", res.status()).into());
+        return Err(Box::new(NoState::Answered(res.status())));
     }
 
     let json_resp: serde_json::Value = res.json().await?;
@@ -2622,12 +2655,11 @@ pub async fn refresh_node_state(
         // Server says this api_key already has a live node elsewhere - the
         // daemon caller must surface this so the operator knows another
         // instance is still holding the slot.
-        let node_name = json_resp["node_name"].as_str().unwrap_or("unknown");
-        let last_seen = json_resp["last_seen"].as_str().unwrap_or("unknown");
-        return Err(format!(
-            "node '{node_name}' is already running elsewhere (last heartbeat {last_seen}). Use --force to take over."
-        )
-        .into());
+        let said = |key: &str| json_resp[key].as_str().unwrap_or("unknown").to_string();
+        return Err(Box::new(NoState::Running {
+            node_name: said("node_name"),
+            last_seen: said("last_seen"),
+        }));
     }
 
     if let Some(jwt) = json_resp["nats_user_jwt"].as_str() {
@@ -2923,15 +2955,9 @@ pub async fn run_daemon(
     // falling through to a cached config (which would let two daemons race
     // for the same NATS subjects). A controller that is not up yet is waited
     // for (see START_RETRY_WINDOW).
-    let refresh_result = until_reachable(
-        "Crossfyre",
-        async || refresh_node_state(&mut config, &config_path, &paths.network_dir, force).await,
-        |e| controller_unreachable(&**e),
-    )
-    .await;
-
-    if let Err(e) = refresh_result {
-        if e.downcast_ref::<NodeDeleted>().is_some() {
+    if let Err(e) = start_state(&mut config, &config_path, &paths.network_dir, force).await {
+        let answer = e.downcast_ref::<NoState>();
+        if matches!(answer, Some(NoState::Deleted)) {
             eprintln!(
                 "\n  Node {} not found on the server (deleted in the dashboard, or its key was revoked).",
                 paths.node_id
@@ -2943,7 +2969,13 @@ pub async fn run_daemon(
             std::process::exit(1);
         }
         eprintln!("\n  Cannot start daemon: {e}");
-        eprintln!("  crossfyre node up --force   # take over the nodes on this machine");
+        if matches!(answer, Some(NoState::Running { .. })) {
+            eprintln!("  crossfyre node up --force   # take over the nodes on this machine");
+        }
+        if worth_a_later_start(&*e) {
+            drop(_pid_guard);
+            std::process::exit(TRY_LATER_EXIT);
+        }
         std::process::exit(1);
     }
 
@@ -3059,13 +3091,26 @@ pub async fn run_daemon(
     // NATS that is not up yet is waited for, as the controller is (see
     // START_RETRY_WINDOW). Not with async-nats' retry_on_initial_connect: that retries
     // for good in the background while the node looks connected.
-    let nats_client = until_reachable(
+    let connected = until_reachable(
         &format!("NATS at {nats_url}"),
         async || options().connect(nats_url).await,
         nats_unreachable,
     )
-    .await
-    .map_err(|e| format!("could not connect to NATS at {nats_url}: {e}"))?;
+    .await;
+    let nats_client = match connected {
+        Ok(client) => client,
+        Err(e) => {
+            let why = format!("could not connect to NATS at {nats_url}: {e}");
+            if nats_unreachable(&e) {
+                eprintln!("Error: {why}");
+                // An exit runs no drop, so these are let go of first.
+                drop(_egress_guard);
+                drop(_pid_guard);
+                std::process::exit(TRY_LATER_EXIT);
+            }
+            return Err(why.into());
+        }
+    };
 
     // Subscribe to the job/control channel for this node
     let job_subject = format!("cfx.jobs.{}", config.node_id);
@@ -4168,19 +4213,26 @@ fn stage_origin_root_cert(dir: Option<&std::path::Path>) -> std::io::Result<std:
 /// reboot silently killed the fleet until a human ran `systemctl restart` by hand, and
 /// the dashboard just said 0 nodes online without saying why.
 ///
-/// Only genuinely transient failures are retried. A deleted node, a revoked key, another
-/// daemon holding the same api_key or a refused NATS login are permanent and still exit
-/// immediately: retrying those would spin forever hiding a real problem.
+/// Only genuinely transient failures are retried. A deleted node, a revoked key or a
+/// refused NATS login is permanent and still exits immediately: retrying those would spin
+/// forever hiding a real problem. Another daemon holding the same api_key is waited for
+/// only as long as [`LET_GO_WINDOW`].
 const START_RETRY_WINDOW: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// How long a starting node goes on asking while the controller has it as running. A node
+/// that could not say it was ending, because it was killed or its NATS connection was
+/// down, is held as running for up to 25 seconds after its last heartbeat, and one started
+/// again in that time is this same node.
+const LET_GO_WINDOW: std::time::Duration = std::time::Duration::from_secs(45);
 
 /// Try `attempt` until it succeeds, until it fails in a way `transient` says waiting
 /// will not mend, or until [`START_RETRY_WINDOW`] has passed since the first try. The
 /// wait after a failure is 2 seconds and then twice the one before, up to 30, and each
-/// one is announced with `what`, the part of the control plane that did not answer.
+/// one is announced with `what`, the part of the control plane that was asked.
 async fn until_reachable<T, E: std::fmt::Display>(
     what: &str,
     mut attempt: impl AsyncFnMut() -> Result<T, E>,
-    transient: impl Fn(&E) -> bool,
+    mut transient: impl FnMut(&E) -> bool,
 ) -> Result<T, E> {
     let started = tokio::time::Instant::now();
     let mut wait = std::time::Duration::from_secs(2);
@@ -4192,20 +4244,48 @@ async fn until_reachable<T, E: std::fmt::Display>(
         if !transient(&e) || started.elapsed() >= START_RETRY_WINDOW {
             return Err(e);
         }
-        eprintln!(
-            "  {what} is not reachable yet ({e}); retrying in {}s",
-            wait.as_secs()
-        );
+        eprintln!("  {what}: {e}; trying again in {}s", wait.as_secs());
         tokio::time::sleep(wait).await;
         wait = (wait * 2).min(std::time::Duration::from_secs(30));
     }
 }
 
-/// Whether a refresh that failed may succeed if tried again: the controller did not
-/// answer, as while it starts. An answer it gave is final.
-fn controller_unreachable(e: &(dyn std::error::Error + 'static)) -> bool {
-    e.downcast_ref::<reqwest::Error>()
-        .is_some_and(|re| re.is_connect() || re.is_timeout() || re.is_request())
+/// [`refresh_node_state`], tried again while what stopped it can pass: see
+/// [`START_RETRY_WINDOW`] and [`LET_GO_WINDOW`].
+async fn start_state(
+    config: &mut Config,
+    config_path: &std::path::Path,
+    net_dir: &std::path::Path,
+    force: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut held_since = None;
+    until_reachable(
+        "Crossfyre",
+        async || refresh_node_state(config, config_path, net_dir, force).await,
+        |e| match e.downcast_ref::<NoState>() {
+            Some(NoState::Running { .. }) => {
+                let since = held_since.get_or_insert_with(tokio::time::Instant::now);
+                since.elapsed() < LET_GO_WINDOW
+            }
+            Some(NoState::Answered(status)) => {
+                status.is_server_error() || *status == reqwest::StatusCode::TOO_MANY_REQUESTS
+            }
+            _ => worth_a_later_start(&**e),
+        },
+    )
+    .await
+}
+
+/// Whether a refresh that failed may succeed later with nothing changed here: the
+/// controller did not answer, as while it starts, something in front of it answered in its
+/// place, or it refused the node without saying that the node is gone or running.
+fn worth_a_later_start(e: &(dyn std::error::Error + 'static)) -> bool {
+    match e.downcast_ref::<NoState>() {
+        Some(answer) => matches!(answer, NoState::Answered(_)),
+        None => e
+            .downcast_ref::<reqwest::Error>()
+            .is_some_and(|re| !re.is_builder()),
+    }
 }
 
 /// Whether a first connection to NATS that failed may succeed if tried again: nothing
@@ -4286,6 +4366,114 @@ mod start_retry_tests {
             "{:?}",
             started.elapsed()
         );
+    }
+
+    const HELD: (u16, &str) = (
+        200,
+        r#"{"valid": false, "error": "already_running", "node_name": "alpha"}"#,
+    );
+    const LET_IN: (u16, &str) = (200, r#"{"valid": true}"#);
+
+    /// Starts a node against a controller that gives each of `answers` in turn, and the
+    /// last of them from then on: how the start ended, how many times it asked, and how
+    /// long it took.
+    async fn start_against(answers: &[(u16, &str)]) -> (Result<(), String>, usize, Duration) {
+        let _toolchain = toolchain::config::TestToolchainDir::new();
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        let mut replies: Vec<String> = answers
+            .iter()
+            .map(|(code, body)| {
+                format!(
+                    "HTTP/1.1 {code} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            })
+            .collect();
+        replies.reverse();
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = Arc::clone(&asked);
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                egress::testkit::read_http_request(&mut s).await.unwrap();
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let reply = match replies.len() {
+                    1 => replies[0].clone(),
+                    _ => replies.pop().unwrap(),
+                };
+                tokio::io::AsyncWriteExt::write_all(&mut s, reply.as_bytes())
+                    .await
+                    .unwrap();
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let mut config: Config = toml::from_str(&format!(
+            "api_key = \"k\"\nnode_id = \"alpha\"\napi_url = \"{url}\"\n"
+        ))
+        .unwrap();
+        let started = tokio::time::Instant::now();
+        let path = dir.path().join("alpha.toml");
+        let ended = start_state(&mut config, &path, dir.path(), false).await;
+        let later =
+            |e: Box<dyn std::error::Error>| format!("{e} later={}", worth_a_later_start(&*e));
+        (
+            ended.map_err(later),
+            asked.load(std::sync::atomic::Ordering::SeqCst),
+            started.elapsed(),
+        )
+    }
+
+    /// While the platform is deployed, what is in front of it answers in its place, with
+    /// a 5xx or a page of its own. The first such answer ended the node for good.
+    #[tokio::test(start_paused = true)]
+    async fn a_node_waits_for_a_platform_that_answers_with_errors() {
+        let page = (200, "<html>back soon</html>");
+        let answers = [(500, "{}"), (502, "bad gateway"), (429, ""), page, LET_IN];
+        let (ended, asked, _) = start_against(&answers).await;
+        assert_eq!((ended, asked), (Ok(()), 5));
+
+        // One that never comes back ends the start, which is worth another one later.
+        let (ended, _, took) = start_against(&[(503, "")]).await;
+        let why = ended.unwrap_err();
+        assert!(why.ends_with("503 Service Unavailable later=true"), "{why}");
+        assert!(took >= START_RETRY_WINDOW, "{took:?}");
+    }
+
+    /// The platform has a node that was killed, or that had lost its NATS connection, as
+    /// running for 20 seconds and until its next look. The same node started again in
+    /// that time was refused, and stayed down.
+    #[tokio::test(start_paused = true)]
+    async fn a_node_waits_for_the_platform_to_let_go_of_the_one_it_replaces() {
+        // Asked at 0, 2, 6, 14 and 30 seconds.
+        let (ended, asked, took) = start_against(&[HELD, HELD, HELD, HELD, LET_IN]).await;
+        assert_eq!((ended, asked), (Ok(()), 5));
+        assert!(took >= Duration::from_secs(25), "{took:?}");
+
+        // The time is counted from when the platform first said so, not from the start.
+        let down = (503, "");
+        let mut answers = vec![down; 7];
+        answers.extend([HELD, HELD, LET_IN]);
+        let (ended, asked, _) = start_against(&answers).await;
+        assert_eq!((ended, asked), (Ok(()), 10));
+
+        // A node that does run elsewhere is reported, and is not tried again later.
+        let (ended, _, took) = start_against(&[HELD]).await;
+        let why = ended.unwrap_err();
+        assert!(why.contains("already running elsewhere"), "{why}");
+        assert!(why.ends_with("later=false"), "{why}");
+        assert!(took <= Duration::from_secs(60), "{took:?}");
+    }
+
+    /// A refusal ends the start at once. Only one of a node the platform still has can
+    /// pass, as when its owner's suspension is lifted.
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_node_is_not_tried_again_at_once() {
+        for (code, later) in [(401, false), (403, true)] {
+            let (ended, asked, _) = start_against(&[(code, "")]).await;
+            let why = ended.unwrap_err();
+            assert_eq!(asked, 1, "{code}");
+            assert!(why.ends_with(&format!("later={later}")), "{code}: {why}");
+        }
     }
 
     #[test]
@@ -7164,6 +7352,50 @@ mod node_update_tests {
             fs::read_to_string(base.join("beta")).unwrap().trim(),
             "stopped"
         );
+    }
+
+    /// A node that could not start because the platform was out of reach, or refused it for
+    /// a time, is started again after a while. It was held like one that had crashed, until
+    /// someone restarted the service.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_node_the_platform_did_not_take_is_started_again_later() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        fs::create_dir_all(nodes_dir(base)).unwrap();
+        let ids = ["alpha", "crashed"].map(String::from);
+        for id in &ids {
+            fs::write(
+                nodes_dir(base).join(format!("{id}.toml")),
+                format!("api_key = \"k\"\nnode_id = \"{id}\"\napi_url = \"http://127.0.0.1:1\"\n"),
+            )
+            .unwrap();
+        }
+        // Run as `node daemon <id> --data-dir <base>`. The second start of alpha ends the
+        // supervisor's loop, which nothing else here does.
+        let exe = base.join("node");
+        script(
+            &exe,
+            &format!(
+                "echo started >>\"$4/$2\"\n\
+                 [ \"$2\" = crashed ] && exit 1\n\
+                 [ $(wc -l <\"$4/$2\") = 1 ] && exit {TRY_LATER_EXIT}\n\
+                 exit {UPDATED_EXIT}"
+            ),
+        );
+        let started = tokio::time::Instant::now();
+        let children = start_nodes(&exe, base, &ids, false, &[]);
+        // The clock runs ahead while nothing else happens, so this is seconds in earnest.
+        let ended = tokio::time::timeout(
+            std::time::Duration::from_secs(10 * 24 * 3600),
+            supervise(&exe, base, false, children, None, || ()),
+        )
+        .await
+        .expect("the node stays held");
+        assert_eq!(ended, Ended::Updated(vec!["alpha".to_string()]));
+        assert!(started.elapsed() >= TRY_LATER, "{:?}", started.elapsed());
+        let crashed = fs::read_to_string(base.join("crashed")).unwrap();
+        assert_eq!(crashed.lines().count(), 1, "a crash is not started again");
     }
 
     /// A node that is busy when the one beside it updates does not hear that it is to stop,
