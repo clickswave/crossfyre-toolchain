@@ -8,6 +8,10 @@
 //! says it must never be requested, and DVWA's password-change link went out with
 //! its password fields still on it.
 //!
+//! Structure fuzzing and request-shape discovery take the same endpoints and had
+//! neither guard: fuzzing sent a JSON password change whole, as its baseline and
+//! again in every mutated body.
+//!
 //! As in writes_rail, this counts what arrives at a socket rather than testing
 //! any probe's reasoning, and it asserts both directions: nothing guarded
 //! arrives, and an ordinary endpoint beside it is still probed, so the test
@@ -19,12 +23,12 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 
-/// A listener that answers everything and keeps every request line it saw.
+/// A listener that answers everything and keeps every request it saw, body and all.
 async fn recording_target() -> (String, Arc<Mutex<Vec<String>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");
-    let lines = Arc::new(Mutex::new(Vec::new()));
-    let kept = Arc::clone(&lines);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let kept = Arc::clone(&seen);
     tokio::spawn(async move {
         loop {
             let Ok((mut sock, _)) = listener.accept().await else {
@@ -37,9 +41,8 @@ async fn recording_target() -> (String, Arc<Mutex<Vec<String>>>) {
                     match sock.read(&mut buf).await {
                         Ok(0) | Err(_) => return,
                         Ok(n) => {
-                            let head = String::from_utf8_lossy(&buf[..n]);
-                            let first = head.lines().next().unwrap_or("").to_string();
-                            kept.lock().expect("lock").push(first);
+                            let said = String::from_utf8_lossy(&buf[..n]).into_owned();
+                            kept.lock().expect("lock").push(said);
                             let body = br#"{"ok":true,"id":1}"#;
                             let resp = format!(
                                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
@@ -58,33 +61,35 @@ async fn recording_target() -> (String, Arc<Mutex<Vec<String>>>) {
             });
         }
     });
-    (format!("http://{addr}"), lines)
+    (format!("http://{addr}"), seen)
 }
 
-async fn run_pass(endpoints: serde_json::Value) -> Vec<String> {
-    let (base, lines) = recording_target().await;
-    let endpoints: Vec<serde_json::Value> = endpoints
-        .as_array()
-        .expect("array")
-        .iter()
-        .map(|e| {
-            let mut e = e.clone();
-            let url = e["url"].as_str().expect("url").replace("BASE", &base);
-            e["url"] = json!(url);
-            e
-        })
-        .collect();
+/// What the target saw of one engine, run by `engine` over `endpoints`, in whose URLs BASE
+/// stands for the target.
+async fn run_engine<P, F, Fut>(endpoints: serde_json::Value, engine: F) -> Vec<String>
+where
+    P: serde::de::DeserializeOwned,
+    F: FnOnce(P, mpsc::UnboundedSender<serde_json::Value>) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    let (base, seen) = recording_target().await;
+    let endpoints: serde_json::Value =
+        serde_json::from_str(&endpoints.to_string().replace("BASE", &base)).expect("endpoints");
     // No classes named, so every default probe runs, which is the case that
     // matters: inventory, rate limit, CORS, XXE and exposure all run by default.
     let params = serde_json::from_value(json!({
         "target": base, "evasive": false, "timeout_ms": 2000, "tasks": 1,
         "endpoints": endpoints,
     }))
-    .expect("inject params");
+    .expect("params");
     let (tx, mut rx) = mpsc::unbounded_channel();
-    crate::inject::run(params, tx).await;
+    engine(params, tx).await;
     while rx.try_recv().is_ok() {}
-    lines.lock().expect("lock").clone()
+    seen.lock().expect("lock").clone()
+}
+
+async fn run_pass(endpoints: serde_json::Value) -> Vec<String> {
+    run_engine(endpoints, crate::inject::run).await
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -128,4 +133,68 @@ async fn a_password_change_link_never_carries_its_password_fields() {
         seen.iter().any(|l| l.contains("/vulnerabilities/csrf/")),
         "the endpoint was not tested at all, so this proves nothing: {seen:?}"
     );
+}
+
+/// A JSON password change is fuzzed without the fields that would set the password, in the
+/// baseline and in every mutated body, and an endpoint whose query names an action is not
+/// requested at all.
+#[tokio::test(flavor = "multi_thread")]
+async fn structure_fuzzing_changes_no_password_and_requests_no_action() {
+    let seen = run_engine(
+        json!([
+            {"method": "POST", "url": "BASE/api/users/me", "body_type": "json", "body": [
+                {"name": "name", "value": "a"},
+                {"name": "password", "value": "x1"},
+                {"name": "password_confirmation", "value": "x1"}]},
+            // No values recorded: each field would go out with the same default.
+            {"method": "POST", "url": "BASE/api/reset", "body_type": "json", "body": [
+                {"name": "new_password"}, {"name": "confirm_password"}]},
+            {"method": "POST", "url": "BASE/api/account?action=delete", "body_type": "json",
+             "body": [{"name": "reason", "value": "x"}]},
+            {"method": "POST", "url": "BASE/api/account?view=list", "body_type": "json",
+             "body": [{"name": "reason", "value": "x"}]},
+        ]),
+        crate::fuzz::run,
+    )
+    .await;
+    let bad: Vec<&String> = seen
+        .iter()
+        .filter(|r| r.contains("password") || r.contains("action=delete"))
+        .collect();
+    assert!(bad.is_empty(), "{bad:?}");
+    for (path, field) in [("/api/users/me", "\"name\""), ("view=list", "\"reason\"")] {
+        assert!(
+            seen.iter().any(|r| r.contains(path) && r.contains(field)),
+            "{path} was not fuzzed, so this proves nothing: {seen:?}"
+        );
+    }
+}
+
+/// Discovery sends a body or a query of every field it knows, so a password and its
+/// confirmation among them set the password. They are left out, wherever they came from,
+/// and an endpoint whose query names an action is not requested at all.
+#[tokio::test(flavor = "multi_thread")]
+async fn discovery_changes_no_password_and_requests_no_action() {
+    let seen = run_engine(
+        json!([
+            {"method": "POST", "url": "BASE/api/users/me",
+             "known_fields": ["name", "password", "password_confirmation"]},
+            {"method": "GET", "url": "BASE/csrf/?password_new=x1&password_conf=x1&Change=Change",
+             "known_fields": ["password_new", "password_conf", "Change"]},
+            {"method": "GET", "url": "BASE/admin/users?action=delete&id=5"},
+        ]),
+        crate::discover::run,
+    )
+    .await;
+    let bad: Vec<&String> = seen
+        .iter()
+        .filter(|r| r.contains("password") || r.contains("action=delete"))
+        .collect();
+    assert!(bad.is_empty(), "{bad:?}");
+    for (path, field) in [("/api/users/me", "\"name\""), ("/csrf/", "Change=Change")] {
+        assert!(
+            seen.iter().any(|r| r.contains(path) && r.contains(field)),
+            "{path} was not probed, so this proves nothing: {seen:?}"
+        );
+    }
 }

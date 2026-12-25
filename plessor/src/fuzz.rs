@@ -132,16 +132,22 @@ pub async fn run(mut params: FuzzParams, tx: mpsc::UnboundedSender<Value>) {
             let _ = tx.send(json!({"type":"progress","processed": done, "total": total}));
             continue;
         }
+        let mut ep = ep.clone();
+        if !crate::inject::keep_to_a_test(&mut ep, &tx) {
+            done += 1;
+            let _ = tx.send(json!({"type":"progress","processed": done, "total": total}));
+            continue;
+        }
         // A JSON body shape is required to build a valid baseline to mutate against.
         if ep.body_type.eq_ignore_ascii_case("json") && !ep.body.is_empty() {
             if want("typefuzz") {
-                for f in probe_typefuzz(&client, ep).await {
+                for f in probe_typefuzz(&client, &ep).await {
                     let _ = tx.send(json!({"type":"finding","data":f}));
                     found += 1;
                 }
             }
             if want("massassign") {
-                for f in probe_massassign(&client, ep).await {
+                for f in probe_massassign(&client, &ep).await {
                     let _ = tx.send(json!({"type":"finding","data":f}));
                     found += 1;
                 }

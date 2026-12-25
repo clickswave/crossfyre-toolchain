@@ -1474,76 +1474,11 @@ async fn run_endpoint(mut ep: InjEndpoint, ctx: EndpointCtx) -> EndpointOutcome 
             starved: false,
         };
     }
-    // Before anything is sent: is submitting this endpoint an action rather than
-    // a test? If so it is skipped whole, not per-parameter, because the other
-    // parameters ride along in the same request. This and the credential check
-    // below sat after the inventory, rate-limit, CORS, XXE and exposure probes,
-    // which send the endpoint's URL as recorded, so a `?action=delete` link was
-    // requested and DVWA's password-change link went out with its password
-    // fields on it before either guard ran (action_rail.rs holds both).
-    {
-        let mut names: Vec<String> = if ep.params.is_empty() {
-            query_param_names(&ep.url)
-        } else {
-            ep.params.clone()
+    if !keep_to_a_test(&mut ep, &tx) {
+        return EndpointOutcome {
+            found: 0,
+            starved: false,
         };
-        names.extend(ep.body.iter().map(|b| b.name.clone()));
-        if let Some(verb) = names_an_action(&ep.url) {
-            let _ = tx.send(json!({"type":"log","message": format!(
-                "skipped {} {} without testing it: `{}` in the query names an action, and requesting \
-                 it performs that action. The crawler reports these and does not follow them; neither \
-                 does this. A finding behind a button is not worth logging the scan out to reach.",
-                ep.method, ep.url, verb
-            )}));
-            return EndpointOutcome {
-                found,
-                starved: false,
-            };
-        }
-        if let Some(which) = changes_a_credential(&names) {
-            // Drop the fields that could set the secret; keep the endpoint.
-            //
-            // The first version of this skipped the whole endpoint, on the
-            // reasoning that every parameter rides in the same request. True,
-            // and too blunt: RailsGoat's account form is `POST /users/1` with
-            // `user[password]`, `user[password_confirmation]` AND `user[id]`,
-            // and `user[id]` is a SQL injection. Refusing the endpoint traded a
-            // real high-severity finding for safety that did not need it.
-            //
-            // A request that does not carry a password field cannot set a
-            // password. So those fields leave - from the declared params, from
-            // the body, and from the URL's own query, which is where DVWA
-            // carries them - and everything else is tested as usual. If nothing
-            // survives, there was nothing here but the credential change.
-            let dropped: Vec<String> = names
-                .iter()
-                .filter(|n| is_credential_field(n))
-                .cloned()
-                .collect();
-            ep.params.retain(|n| !is_credential_field(n));
-            ep.body.retain(|f| !is_credential_field(&f.name));
-            for n in &dropped {
-                ep.url = drop_param(&ep.url, n);
-            }
-            let left = ep.params.len() + ep.body.len();
-            let _ = tx.send(json!({"type":"log","message": format!(
-                "{} {}: `{which}` alongside a confirmation field makes this a credential-change \
-                 form, so {} field(s) that could set the secret were removed from the request \
-                 ({}). A request without them cannot change the credential. {}",
-                ep.method, ep.url, dropped.len(), dropped.join(", "),
-                if left == 0 {
-                    "Nothing else was declared here, so the endpoint is not tested.".to_string()
-                } else {
-                    format!("The remaining {left} field(s) are tested as usual.")
-                }
-            )}));
-            if left == 0 {
-                return EndpointOutcome {
-                    found,
-                    starved: false,
-                };
-            }
-        }
     }
     let mut sites = 0usize;
     let mut starved = 0usize;
@@ -2077,6 +2012,88 @@ fn names_an_action(url: &str) -> Option<String> {
     None
 }
 
+/// Hold `ep` to what is a test of it rather than a use of it, before anything is sent:
+/// false when it must not be sent at all, and otherwise with the fields that would change a
+/// credential gone from it. Both are said on `tx`.
+///
+/// An action skips the endpoint whole, not per-parameter, because the other parameters ride
+/// along in the same request. This sat after the inventory, rate-limit, CORS, XXE and
+/// exposure probes of the injection pass, which send the endpoint's URL as recorded, so a
+/// `?action=delete` link was requested and DVWA's password-change link went out with its
+/// password fields on it. Structure fuzzing did not have it at all, and sent a JSON
+/// password change whole (action_rail.rs holds each).
+pub(crate) fn keep_to_a_test(ep: &mut InjEndpoint, tx: &mpsc::UnboundedSender<Value>) -> bool {
+    if is_an_action(&ep.method, &ep.url, tx) {
+        return false;
+    }
+    let mut names: Vec<String> = if ep.params.is_empty() {
+        query_param_names(&ep.url)
+    } else {
+        ep.params.clone()
+    };
+    names.extend(ep.body.iter().map(|b| b.name.clone()));
+    // Drop the fields that could set the secret; keep the endpoint.
+    //
+    // The first version of this skipped the whole endpoint, on the reasoning that every
+    // parameter rides in the same request. True, and too blunt: RailsGoat's account form is
+    // `POST /users/1` with `user[password]`, `user[password_confirmation]` AND `user[id]`,
+    // and `user[id]` is a SQL injection. Refusing the endpoint traded a real high-severity
+    // finding for safety that did not need it.
+    //
+    // A request that does not carry a password field cannot set a password. So those fields
+    // leave - from the declared params, from the body, and from the URL's own query, which
+    // is where DVWA carries them - and everything else is tested as usual. If nothing
+    // survives, there was nothing here but the credential change.
+    let dropped = credential_change(&names);
+    if dropped.is_empty() {
+        return true;
+    }
+    ep.params.retain(|n| !dropped.contains(n));
+    ep.body.retain(|f| !dropped.contains(&f.name));
+    for n in &dropped {
+        ep.url = drop_param(&ep.url, n);
+    }
+    let left = ep.params.len() + ep.body.len();
+    let _ = tx.send(json!({"type":"log","message": format!(
+        "{} {}: this is a credential-change form, so {} field(s) that could set the secret were \
+         removed from the request ({}). A request without them cannot change the credential. {}",
+        ep.method, ep.url, dropped.len(), dropped.join(", "),
+        if left == 0 {
+            "Nothing else was declared here, so the endpoint is not tested.".to_string()
+        } else {
+            format!("The remaining {left} field(s) are tested as usual.")
+        }
+    )}));
+    left > 0
+}
+
+/// Whether requesting `url` performs an action, by [`names_an_action`], which is said on
+/// `tx` when it does.
+pub(crate) fn is_an_action(method: &str, url: &str, tx: &mpsc::UnboundedSender<Value>) -> bool {
+    let Some(verb) = names_an_action(url) else {
+        return false;
+    };
+    let _ = tx.send(json!({"type":"log","message": format!(
+        "skipped {method} {url} without testing it: `{verb}` in the query names an action, and \
+         requesting it performs that action. The crawler reports these and does not follow them; \
+         neither does this. A finding behind a button is not worth logging the scan out to reach."
+    )}));
+    true
+}
+
+/// Of `names`, the fields of one request, those to leave out of it: every one that could set
+/// a credential when together they are a form that changes one, and none otherwise.
+pub(crate) fn credential_change(names: &[String]) -> Vec<String> {
+    if changes_a_credential(names).is_none() {
+        return Vec::new();
+    }
+    names
+        .iter()
+        .filter(|n| is_credential_field(n))
+        .cloned()
+        .collect()
+}
+
 /// A field that could SET a credential if it rides in the request.
 fn is_credential_field(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
@@ -2084,7 +2101,7 @@ fn is_credential_field(name: &str) -> bool {
 }
 
 /// Remove one parameter from a URL's query entirely.
-fn drop_param(url: &str, name: &str) -> String {
+pub(crate) fn drop_param(url: &str, name: &str) -> String {
     let Some((head, query)) = url.split_once('?') else {
         return url.to_string();
     };
@@ -5111,7 +5128,7 @@ fn finding(class: &str, name: &str, severity: &str, site: &Site, detail: String)
         .build()
 }
 
-fn query_param_names(url: &str) -> Vec<String> {
+pub(crate) fn query_param_names(url: &str) -> Vec<String> {
     let q = match url.split_once('?') {
         Some((_, q)) => q.split('#').next().unwrap_or(q),
         None => return Vec::new(),

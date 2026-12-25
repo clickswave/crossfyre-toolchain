@@ -166,6 +166,19 @@ pub async fn run(mut params: DiscoverParams, tx: mpsc::UnboundedSender<Value>) {
             let _ = tx.send(json!({"type":"progress","processed": done, "total": total}));
             continue;
         }
+        if crate::inject::is_an_action(&ep.method, &ep.url, &tx) {
+            done += 1;
+            let _ = tx.send(json!({"type":"progress","processed": done, "total": total}));
+            continue;
+        }
+        // A password-change link carries the new password in its own query, which every
+        // probe keeps. The known fields are held back as they are rendered: see `sendable`.
+        let mut ep = ep.clone();
+        let mut names = crate::inject::query_param_names(&ep.url);
+        names.extend(ep.known_fields.iter().cloned());
+        for name in crate::inject::credential_change(&names) {
+            ep.url = crate::inject::drop_param(&ep.url, &name);
+        }
         let orig = ep.method.to_uppercase();
         if orig == "GET" || orig == "HEAD" {
             // A GET carries its parameters in the query string, so that is where
@@ -213,7 +226,7 @@ pub async fn run(mut params: DiscoverParams, tx: mpsc::UnboundedSender<Value>) {
                     if new_here >= MAX_NEW_PER_EP {
                         break;
                     }
-                    if known.contains(*cand) {
+                    if known.contains(*cand) || withheld(&known, cand) {
                         continue;
                     }
                     let mark = candidate_marker(cand);
@@ -403,7 +416,7 @@ pub async fn run(mut params: DiscoverParams, tx: mpsc::UnboundedSender<Value>) {
         if discovered.len() < MAX_NEW_PER_EP {
             if let Some(base) = calibrate(&client, &method, &ep.url, &known, is_json).await {
                 for cand in WORDLIST {
-                    if known.contains(*cand) {
+                    if known.contains(*cand) || withheld(&known, cand) {
                         continue;
                     }
                     let body = render_body_probe(&known, cand, is_json);
@@ -659,9 +672,9 @@ fn without_markers(body: &str, sent: &[String]) -> String {
 fn render_query_probe(url: &str, known: &HashSet<String>, candidate: &str, value: &str) -> String {
     let mut out = String::from(url);
     let mut sep = if url.contains('?') { '&' } else { '?' };
-    let mut names: Vec<&String> = known.iter().collect();
+    let mut names = sendable(known);
     names.sort();
-    for n in names {
+    for n in &names {
         out.push(sep);
         out.push_str(&pct(n));
         out.push_str("=1");
@@ -841,14 +854,14 @@ mod query_probe_tests {
 /// Render a JSON/form body from a set of field names, each with a benign placeholder. When `only`
 /// is given, only that single field is included (used nowhere yet but kept for targeted probes).
 fn render_body(fields: &HashSet<String>, is_json: bool, only: Option<&str>) -> String {
-    let names: Vec<&String> = match only {
-        Some(o) => fields.iter().filter(|f| f.as_str() == o).collect(),
-        None => fields.iter().collect(),
-    };
+    let mut names = sendable(fields);
+    if let Some(o) = only {
+        names.retain(|n| n == o);
+    }
     if is_json {
         let mut m = serde_json::Map::new();
         for n in &names {
-            m.insert((*n).clone(), Value::String("1".into()));
+            m.insert(n.clone(), Value::String("1".into()));
         }
         Value::Object(m).to_string()
     } else {
@@ -858,6 +871,24 @@ fn render_body(fields: &HashSet<String>, is_json: bool, only: Option<&str>) -> S
             .collect::<Vec<_>>()
             .join("&")
     }
+}
+
+/// Those of `names` a request may carry together: all of them, or, when they are a form that
+/// changes a credential, all but the fields that would set it. A name learned from an error
+/// is reported either way.
+fn sendable(names: &HashSet<String>) -> Vec<String> {
+    let mut names: Vec<String> = names.iter().cloned().collect();
+    let dropped = crate::inject::credential_change(&names);
+    names.retain(|n| !dropped.contains(n));
+    names
+}
+
+/// Whether `candidate` is one [`sendable`] leaves out beside the `known` fields, and so one
+/// that is not tried.
+fn withheld(known: &HashSet<String>, candidate: &str) -> bool {
+    let mut names = known.clone();
+    names.insert(candidate.to_string());
+    !sendable(&names).iter().any(|n| n == candidate)
 }
 
 /// Body = the known fields plus one extra candidate field.
