@@ -296,6 +296,29 @@ impl PendingOob {
     }
 }
 
+/// Send each finding `callbacks` prove, one for each bug, and return how many were sent.
+///
+/// Two payloads of one bug can come to different proofs, the same path sent once to check an
+/// address and once to fetch it. The stronger one is reported, whichever was sent first.
+fn report_proven(
+    mut pending: Vec<PendingOob>,
+    callbacks: &HashSet<Callback>,
+    found_seen: &SeenSet,
+    tx: &mpsc::UnboundedSender<Value>,
+) -> i64 {
+    pending.sort_by_key(|p| !p.answered(callbacks));
+    let mut found = 0;
+    for p in &pending {
+        if let Some(proven) = p.proven(callbacks)
+            && seen_once(found_seen, finding_identity(proven))
+        {
+            let _ = tx.send(json!({"type":"finding","data": proven}));
+            found += 1;
+        }
+    }
+    found
+}
+
 /// What `%OS%` is in every Windows command prompt, as the callback server writes it.
 const CMD_OS: &str = "windows_nt";
 
@@ -1074,14 +1097,7 @@ pub async fn run(mut params: InjectParams, tx: mpsc::UnboundedSender<Value>) {
             }));
         }
         let heard = listening.collect(&pending, &tx).await;
-        for p in &pending {
-            if let Some(proven) = p.proven(&heard.callbacks)
-                && seen_once(&found_seen, finding_identity(proven))
-            {
-                let _ = tx.send(json!({"type":"finding","data": proven}));
-                found += 1;
-            }
-        }
+        found += report_proven(pending, &heard.callbacks, &found_seen, &tx);
     }
 
     // The escalation pass. A file read that discloses a configuration file also
@@ -5731,6 +5747,30 @@ mod callback_tests {
             assert_eq!(fetched["vuln_class"], class);
             assert_eq!(fetched["confidence"], "confirmed", "{fetched}");
             assert_eq!(fetched["severity"], "high", "{fetched}");
+        }
+    }
+
+    /// Of two payloads for one bug, the one that was fetched is reported and not the one
+    /// that was only looked up, whichever was sent first.
+    #[tokio::test]
+    async fn a_lookup_does_not_stand_in_for_the_fetch_of_the_same_bug() {
+        for fetched in [0, 1] {
+            let pending = vec![ssrf_pending().await, ssrf_pending().await];
+            let callbacks = pending
+                .iter()
+                .enumerate()
+                .map(|(i, p)| Callback {
+                    host: format!("{}.oast.example", p.marker),
+                    requested: i == fetched,
+                })
+                .collect();
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let found = report_proven(pending, &callbacks, &SeenSet::default(), &tx);
+            assert_eq!(found, 1);
+            let sent = rx.try_recv().expect("the finding is sent");
+            assert_eq!(sent["data"]["confidence"], "confirmed", "{sent}");
+            assert_eq!(sent["data"]["severity"], "high", "{sent}");
+            assert!(rx.try_recv().is_err(), "one bug is reported once");
         }
     }
 }
