@@ -3320,7 +3320,7 @@ static SENSITIVE_PART: &[&str] = &[
     "authentic",
 ];
 /// These are also part of ordinary words (authors, presets, footprint, designing), so they name
-/// one only as a whole word.
+/// one only as a whole word or at the end of one, as in `/sendotp`.
 static SENSITIVE_WORD: &[&str] = &[
     "auth",
     "authorize",
@@ -3344,7 +3344,10 @@ fn names_a_sensitive_flow(url: &str) -> bool {
     path_only(url).split('/').any(|segment| {
         let words = path_words(segment);
         words.iter().any(|w| {
-            SENSITIVE_WORD.contains(&w.as_str()) || SENSITIVE_PART.iter().any(|p| w.contains(p))
+            // `bloginfo` and `blogindex` hold "login" across the end of another word.
+            let w = w.strip_prefix("blog").unwrap_or(w);
+            SENSITIVE_PART.iter().any(|p| w.contains(p))
+                || (!w.ends_with("preset") && SENSITIVE_WORD.iter().any(|s| w.ends_with(s)))
         }) || words
             .windows(2)
             .any(|w| matches!(w.concat().as_str(), "signin" | "signup" | "login"))
@@ -3352,7 +3355,8 @@ fn names_a_sensitive_flow(url: &str) -> bool {
 }
 
 /// The words of a path segment, lowercased: `resetPassword`, `reset-password` and
-/// `reset_password.php` all begin with `reset` and `password`.
+/// `reset_password.php` all begin with `reset` and `password`. A number at the end of a word
+/// is not part of it: `signin2` is `signin`.
 fn path_words(segment: &str) -> Vec<String> {
     let mut words = vec![String::new()];
     let chars: Vec<char> = segment.chars().collect();
@@ -3369,6 +3373,9 @@ fn path_words(segment: &str) -> Vec<String> {
         if c.is_ascii_alphanumeric() {
             words.last_mut().unwrap().push(c.to_ascii_lowercase());
         }
+    }
+    for w in &mut words {
+        w.truncate(w.trim_end_matches(|c: char| c.is_ascii_digit()).len());
     }
     words.retain(|w| !w.is_empty());
     words

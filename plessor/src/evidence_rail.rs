@@ -388,6 +388,9 @@ async fn only_a_path_that_names_a_sign_in_flow_gets_the_burst() {
         "/designing",
         "/go?next=/login",
         "?next=/login",
+        "/blogindex.php",
+        "/api/bloginfo",
+        "/preset",
     ] {
         let page = json!({"method": "GET", "url": format!("BASE{path}")});
         let (reported, seen) = unlimited(page, |_, _| said(200, "ok")).await;
@@ -408,6 +411,13 @@ async fn only_a_path_that_names_a_sign_in_flow_gets_the_burst() {
         "/forgot-password",
         "/verifyOTP",
         "/v1/2fa",
+        "/sendotp",
+        "/resendotp.php",
+        "/accesstoken",
+        "/userauth",
+        "/signin2",
+        "/weblogin",
+        "/bloglogin",
     ] {
         let page = json!({"method": "GET", "url": format!("BASE{path}")});
         // A fresh token and a clock in the page are not a change of answer.
