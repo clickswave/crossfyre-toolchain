@@ -350,7 +350,7 @@ const HOPS_MAX: usize = 5;
 /// `fence`, with the address its host is to be pinned to when that is a name.
 /// The checks are those crossfyre mcp makes of a hop it follows itself: an http or https
 /// URL with no user in it, a host and port the fence admits, and for a name, an address
-/// the fence lists or, short of that, one that is not cloud metadata nor, unless the op
+/// the fence does not exclude on that port, and lists or, short of that, one that is not cloud metadata nor, unless the op
 /// says `allow_private`, private. A name's pin answers for the port it was pinned for and
 /// no other. When it may not be followed, why.
 async fn next_hop(
@@ -406,9 +406,13 @@ async fn next_hop(
     if found.is_empty() {
         return Err("unresolvable");
     }
-    let mut metadata = false;
+    let (mut excluded, mut metadata) = (false, false);
     let kept = found.into_iter().find(|a| {
         let ip = a.ip();
+        if transport::guard::excluding(fence, &ip, Some(port)).is_some() {
+            excluded = true;
+            return false;
+        }
         if fence.admits(&ip.to_string(), Some(port)) {
             return true;
         }
@@ -420,6 +424,7 @@ async fn next_hop(
     });
     match kept {
         Some(addr) => Ok((next, Some((bare, addr)))),
+        None if excluded => Err("out_of_scope"),
         None if metadata => Err("metadata_address"),
         None => Err("private_address"),
     }
@@ -1441,6 +1446,42 @@ mod redirect_tests {
         let s = service(&events);
         assert_eq!(asked(&b_asked), 1, "{s}");
         assert_eq!(s["title"], "Inside", "{s}");
+    }
+
+    /// A hop to a name the fence admits is not sent to an address the fence excludes, when
+    /// the name is looked up here, or pinned for another port.
+    #[tokio::test]
+    async fn a_hop_to_a_name_at_an_excluded_address_is_not_sent() {
+        let (b, b_asked) = serve(|_, _| (200, String::new(), "<title>Inside</title>".into()));
+        for name in ["localhost", "pinned.test"] {
+            let (a, _) = serve(move |_, _| {
+                (
+                    302,
+                    format!("Location: http://{name}:{b}/\r\n"),
+                    String::new(),
+                )
+            });
+            let target = format!("http://pinned.test:{a}/");
+            let pins = json!([["pinned.test", format!("127.0.0.1:{a}")]]);
+            let fence = |exclude: &[String]| {
+                let mut f = vec!["pinned.test".to_string(), "localhost".to_string()];
+                f.extend_from_slice(exclude);
+                f
+            };
+            let out = [format!("!127.0.0.1:{b}"), format!("![::1]:{b}")];
+            let before = asked(&b_asked);
+            let events =
+                fenced_pinned(target.clone(), fence(&out), false, true, pins.clone()).await;
+            let s = service(&events);
+            assert_eq!(asked(&b_asked), before, "{name}: {s}");
+            assert_eq!(
+                s["redirect_stopped"]["reason"], "out_of_scope",
+                "{name}: {s}"
+            );
+            // Without the exclusions it is followed, so the fixture is sound.
+            let events = fenced_pinned(target, fence(&[]), false, true, pins).await;
+            assert_eq!(service(&events)["title"], "Inside", "{name}");
+        }
     }
 
     /// A list can pin one name once for each of its ports, http and https say, and a client

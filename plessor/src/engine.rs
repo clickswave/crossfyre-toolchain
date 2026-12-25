@@ -906,6 +906,7 @@ pub(crate) fn scan_client(
             resolve: params.resolve.clone(),
             block_internal: params.block_internal,
             block_metadata: false,
+            keep_out: None,
             // A template request goes to the target. Off its origin a 307 or
             // 308 would carry the payload to a host nobody listed, and the
             // matchers would read that host's answer as the target's.

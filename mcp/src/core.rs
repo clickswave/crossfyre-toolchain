@@ -853,6 +853,19 @@ impl Mcp {
         // The addresses are not named: which internal address a name points at is
         // worth something to whoever is mapping a network.
         let r = match e {
+            AddrRefusal::Excluded(by) => Refusal::new(
+                if at == "redirect_hop" {
+                    Reason::RedirectOutOfScope
+                } else {
+                    Reason::OutOfScope
+                },
+                format!(
+                    "Out of scope: {host}:{} resolves to an address the scope file {} excludes \
+                     (excluded by {by}) and to none that may be reached, so nothing was sent.",
+                    d.port,
+                    self.scope.path.display()
+                ),
+            ),
             AddrRefusal::Private => Refusal::new(
                 Reason::PrivateAddress,
                 format!(

@@ -152,6 +152,7 @@ impl Prober {
                 resolve: config.resolve.clone(),
                 block_internal: config.block_internal,
                 block_metadata: false,
+                keep_out: None,
                 // A redirect off the target's origin is reported as the 3xx it is,
                 // not followed to a host the run was not pointed at.
                 same_origin_redirects: true,

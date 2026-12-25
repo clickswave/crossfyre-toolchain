@@ -7,8 +7,8 @@
 //! name, and there is no HTTP. The addresses are what the name's zone says, so whoever
 //! runs it can point a name anywhere, a CNAME included, into a name only the network
 //! sending the queries can resolve. So an address is shown only where a send to it
-//! would be allowed, by the rule every send of the toolchain keeps: one the scope lists
-//! by itself is shown; otherwise a cloud metadata address never is, and a private,
+//! would be allowed, by the rule every send of the toolchain keeps: one the scope excludes
+//! is not shown, and one it lists by itself is; otherwise a cloud metadata address never is, and a private,
 //! loopback or link-local one is not when internal addresses are blocked. The addresses
 //! left out are counted, and still make the name one that resolves.
 
@@ -67,7 +67,8 @@ fn is_zero(n: &usize) -> bool {
 /// Which addresses may be shown: those a send could go to.
 pub struct Fence<'a> {
     /// The entries a send is admitted by, when there are any. One that lists an address
-    /// by itself, or a range it is in, shows it whatever it is.
+    /// by itself, or a range it is in, shows it whatever it is, unless an exclusion takes
+    /// the address in on every port.
     pub scope: Option<&'a cfx_scope::Scope>,
     /// Private, loopback and link-local addresses are refused.
     pub block_internal: bool,
@@ -75,8 +76,13 @@ pub struct Fence<'a> {
 
 impl Fence<'_> {
     fn shows(&self, ip: &IpAddr) -> bool {
-        if self.scope.is_some_and(|s| s.admits(&ip.to_string(), None)) {
-            return true;
+        if let Some(scope) = self.scope {
+            if transport::guard::excluding(scope, ip, None).is_some() {
+                return false;
+            }
+            if scope.admits(&ip.to_string(), None) {
+                return true;
+            }
         }
         if transport::guard::is_metadata(ip) {
             return false;
@@ -484,6 +490,28 @@ mod tests {
         assert_eq!(
             (r.a.as_slice(), r.withheld),
             (&["169.254.169.254".to_string()][..], 0)
+        );
+
+        // One the scope excludes is not, public or not, whatever lists it. One excluded on
+        // a single port still is.
+        let (scope, _) = cfx_scope::parse(
+            &[
+                "*.corp.test",
+                "10.0.0.0/24",
+                "!93.184.216.0/24",
+                "!10.0.0.5:22",
+            ]
+            .map(String::from),
+        );
+        let excluding = Fence {
+            scope: Some(&scope),
+            block_internal: true,
+        };
+        let r = resolve(&resolver, "in.corp.test", &excluding, by()).await;
+        assert_eq!(r.answer, Answer::Resolves, "{r:?}");
+        assert_eq!(
+            (r.a.as_slice(), r.withheld),
+            (&["10.0.0.5".to_string()][..], 1)
         );
         let r = resolve(&resolver, "in.corp.test", &listed, by()).await;
         assert_eq!(

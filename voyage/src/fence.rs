@@ -41,6 +41,23 @@ pub fn url_to(
     Some(url)
 }
 
+/// The addresses a client that fetches from names on `ports` refuses: those `scope`
+/// excludes, on every port or on one of these. The scope admits a name before anyone
+/// knows where it leads, and the client is the one that looks it up. A client is not told
+/// the port it looks a name up for, so an address excluded on one of `ports` is refused
+/// on them all.
+pub fn kept_out(
+    scope: Option<&cfx_scope::Scope>,
+    ports: Vec<u16>,
+) -> Option<transport::guard::Refused> {
+    let scope = scope?.clone();
+    Some(std::sync::Arc::new(move |ip| {
+        ports
+            .iter()
+            .any(|p| transport::guard::excluding(&scope, ip, Some(*p)).is_some())
+    }))
+}
+
 /// Whether `scope` excludes `name` itself, on every port. Such a name is not looked up.
 /// One the scope says nothing of is not excluded.
 ///

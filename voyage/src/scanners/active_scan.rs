@@ -311,6 +311,26 @@ mod tests {
         assert_eq!(fx.connections(), 2);
     }
 
+    /// A name the scope admits is not probed at an address it excludes, on every port or on
+    /// one the probes go to. An address excluded on another port is.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_name_is_not_probed_at_an_excluded_address() {
+        let fx = Fixture::http("text/html", "ok".into()).await;
+        let on = |port: u16| [format!("!127.0.0.1:{port}"), format!("![::1]:{port}")];
+        let probe = async |exclude: &[String]| {
+            let mut scope = vec!["localhost"];
+            scope.extend(exclude.iter().map(String::as_str));
+            probed(&config(fx.port, Some(&scope), true), "localhost").await
+        };
+        for exclude in [["!127.0.0.0/8", "!::1"].map(String::from), on(fx.port)] {
+            let r = probe(&exclude).await;
+            assert!(!r.found, "{exclude:?}");
+            assert_eq!(fx.connections(), 0, "{exclude:?} was probed");
+        }
+        assert!(probe(&on(1)).await.found);
+        assert_eq!(fx.connections(), 1);
+    }
+
     /// A probe told not to follow redirects follows none, and one left to follows it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_probe_follows_no_redirect_when_told_not_to() {

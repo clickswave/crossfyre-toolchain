@@ -155,6 +155,10 @@ pub struct ClientConfig {
     /// with a proxy or without. A request the caller itself sends to an address is not
     /// filtered: that destination is the caller's to check.
     pub block_metadata: bool,
+    /// Refuse the addresses this says yes to as well, such as those a scope excludes, for
+    /// a client asked for names nobody has looked up. Enforced as `block_metadata` is, at
+    /// the resolver and in the redirect policy, and through a proxy left to the proxy.
+    pub keep_out: Option<guard::Refused>,
     /// Follow a redirect only while it stays on the origin of the request that
     /// started it (the same host, port and scheme, or the same host moved from
     /// `http` to `https` on the default ports). A redirect anywhere else comes back
@@ -185,8 +189,25 @@ impl Default for ClientConfig {
             resolve: Vec::new(),
             block_internal: false,
             block_metadata: false,
+            keep_out: None,
             same_origin_redirects: false,
         }
+    }
+}
+
+impl ClientConfig {
+    /// The addresses its flags and `keep_out` refuse, or `None` when they refuse none.
+    fn refused(&self) -> Option<guard::Refused> {
+        let (internal, metadata) = (self.block_internal, self.block_metadata);
+        let keep_out = self.keep_out.clone();
+        if !internal && !metadata && keep_out.is_none() {
+            return None;
+        }
+        Some(std::sync::Arc::new(move |ip| {
+            internal && guard::is_internal(ip)
+                || metadata && guard::is_metadata(ip)
+                || keep_out.as_ref().is_some_and(|k| k(ip))
+        }))
     }
 }
 
@@ -267,12 +288,11 @@ pub fn build_client(cfg: ClientConfig, egress: &Egress) -> Result<Client, BuildE
     // Through a proxy no destination is resolved here, so the filter would only
     // ever be asked about the proxy itself.
     let proxied = matches!(route, egress::Route::Proxy { .. });
-    if cfg.block_internal && !proxied {
+    let refused = cfg.refused();
+    if let Some(refused) = refused.clone().filter(|_| !proxied) {
         // Both backends expose the same `dns_resolver` hook and an identical
         // `Resolve` trait, so one value serves whichever is compiled.
-        b = b.dns_resolver(std::sync::Arc::new(guard::PublicOnlyResolver));
-    } else if cfg.block_metadata && !proxied {
-        b = b.dns_resolver(std::sync::Arc::new(guard::NoMetadataResolver));
+        b = b.dns_resolver(std::sync::Arc::new(guard::FilteringResolver(refused)));
     }
     if let Some(t) = cfg.timeout {
         b = b.timeout(t);
@@ -280,18 +300,14 @@ pub fn build_client(cfg: ClientConfig, egress: &Egress) -> Result<Client, BuildE
     let same_origin = cfg.same_origin_redirects || !cfg.extra_headers.is_empty();
     b = match cfg.redirect {
         Redirect::None => b.redirect(redirect::Policy::none()),
-        Redirect::Limited(n) if cfg.block_internal || cfg.block_metadata || same_origin => {
+        Redirect::Limited(n) if refused.is_some() || same_origin => {
             let limit = redirect::Policy::limited(n);
-            let block_internal = cfg.block_internal;
-            let block_metadata = cfg.block_metadata;
             b.redirect(redirect::Policy::custom(move |attempt| {
                 // The resolver above is never asked about an address written into a
                 // URL, so a hop to `http://127.0.0.1/` or `http://169.254.169.254/`
                 // would get past it. Such a hop is refused here, before it is dialled.
-                let host = attempt.url().host_str();
-                if block_internal && host.is_some_and(guard::is_internal_literal)
-                    || block_metadata && host.is_some_and(guard::is_metadata_literal)
-                {
+                let to = attempt.url().host_str().and_then(guard::literal);
+                if to.is_some_and(|ip| refused.as_ref().is_some_and(|r| r(&ip))) {
                     return attempt.error(guard::NOT_PERMITTED);
                 }
                 // The first URL is the one the caller asked for. Every hop is held
@@ -506,6 +522,7 @@ pub fn build_scan_client_with(
             resolve: spec.resolve,
             block_internal: spec.block_internal,
             block_metadata: false,
+            keep_out: None,
             same_origin_redirects,
         },
         egress,
@@ -637,6 +654,43 @@ mod tests {
                 "{to}: {e:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn keep_out_stops_a_name_and_a_redirect_that_lead_to_its_addresses() {
+        let (inner, inner_seen) = counting_listener(
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".into(),
+        );
+        let (outer, _) = counting_listener(format!(
+            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{inner}/\r\n\
+             Content-Length: 0\r\nConnection: close\r\n\r\n"
+        ));
+        let client = |keep_out: Option<guard::Refused>| {
+            build_client(
+                ClientConfig {
+                    timeout: Some(Duration::from_secs(5)),
+                    redirect: Redirect::Limited(3),
+                    keep_out,
+                    ..Default::default()
+                },
+                &Egress::Direct,
+            )
+            .unwrap()
+        };
+        let named = format!("http://localhost:{inner}/");
+        let hop = format!("http://127.0.0.1:{outer}/");
+        let out = client(Some(std::sync::Arc::new(|ip| ip.is_loopback())));
+        for url in [&named, &hop] {
+            let r = out.get(url).send().await;
+            assert!(r.is_err(), "{url}: {:?}", r.map(|r| r.status()));
+        }
+        assert_eq!(inner_seen.load(std::sync::atomic::Ordering::SeqCst), 0);
+        // A rule that says yes to neither lets both through, so the fixture is sound.
+        let other = client(Some(std::sync::Arc::new(|ip| !ip.is_loopback())));
+        for url in [&named, &hop] {
+            assert_eq!(other.get(url).send().await.unwrap().status().as_u16(), 200);
+        }
+        assert_eq!(inner_seen.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
     #[test]

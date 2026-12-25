@@ -563,9 +563,11 @@ pub(crate) fn probe_client(
             extra_headers.insert(transport::HeaderName::from_static("x-bug-bounty"), val);
         }
     }
+    let ports = [&config.http_probing_ports[..], &config.https_probing_ports].concat();
     transport::build_client(
         transport::ClientConfig {
             block_internal: config.block_internal,
+            keep_out: crate::fence::kept_out(config.scope.as_ref(), ports),
             redirect: if config.follow_redirects {
                 transport::Redirect::Limited(5)
             } else {

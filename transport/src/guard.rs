@@ -46,6 +46,7 @@
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
 
 /// The one refusal message. Generic on purpose: the precise reason is a useful
 /// oracle for mapping an internal network, which is the thing being prevented.
@@ -70,7 +71,7 @@ pub fn is_metadata_literal(host: &str) -> bool {
 
 /// The address `host` spells out, if it is one. IPv6 may come with or without its
 /// brackets.
-fn literal(host: &str) -> Option<IpAddr> {
+pub(crate) fn literal(host: &str) -> Option<IpAddr> {
     host.strip_prefix('[')
         .and_then(|h| h.strip_suffix(']'))
         .unwrap_or(host)
@@ -101,12 +102,31 @@ pub fn is_metadata(ip: &IpAddr) -> bool {
         }
         IpAddr::V6(v6) => {
             *v6 == Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x254)
-                || cfx_tunnel::carried_v4(v6)
-                    .into_iter()
-                    .chain(local_nat64_v4(v6))
-                    .any(|m| is_metadata(&IpAddr::V4(m)))
+                || carried(v6).any(|m| is_metadata(&IpAddr::V4(m)))
         }
     }
+}
+
+/// The exclusion of `scope` that keeps `ip` out on `port`, or on every port when none is
+/// given, as [`cfx_scope::Scope::excluding`] names it. For an address a name resolved to:
+/// the scope admits the name without knowing where it leads. An IPv6 address that carries
+/// an IPv4 one, in the forms [`is_metadata`] reads, is kept out with it, since a connection
+/// to it ends at that address.
+pub fn excluding(scope: &cfx_scope::Scope, ip: &IpAddr, port: Option<u16>) -> Option<String> {
+    let inner = match ip {
+        IpAddr::V4(_) => None,
+        IpAddr::V6(v6) => Some(carried(v6).map(IpAddr::V4)),
+    };
+    std::iter::once(*ip)
+        .chain(inner.into_iter().flatten())
+        .find_map(|a| scope.excluding(&a.to_string(), port))
+}
+
+/// The IPv4 addresses `v6` stands for or may stand for.
+fn carried(v6: &Ipv6Addr) -> impl Iterator<Item = Ipv4Addr> + use<> {
+    cfx_tunnel::carried_v4(v6)
+        .into_iter()
+        .chain(local_nat64_v4(v6))
 }
 
 /// The IPv4 addresses an address in `64:ff9b:1::/48`, NAT64's prefix for use inside one
@@ -131,20 +151,17 @@ fn local_nat64_v4(v6: &Ipv6Addr) -> Vec<Ipv4Addr> {
 
 /// Resolve `host` and keep only the addresses that are safe to dial.
 ///
-/// Shared by both backend impls below and by [`crate::dial`], so the filtering
-/// logic exists once. The addresses come back on port 0, for the caller to set.
+/// For [`crate::dial`]. The addresses come back on port 0, for the caller to set.
 pub(crate) async fn resolve_public(host: &str) -> io::Result<Vec<SocketAddr>> {
     resolve_except(host, is_internal).await
 }
 
-/// Resolve `host` and keep every address but a cloud metadata one.
-pub(crate) async fn resolve_no_metadata(host: &str) -> io::Result<Vec<SocketAddr>> {
-    resolve_except(host, is_metadata).await
-}
-
 /// Resolve `host` and drop the addresses `refused` says no to, refusing it when none is
 /// left. The addresses come back on port 0.
-async fn resolve_except(host: &str, refused: fn(&IpAddr) -> bool) -> io::Result<Vec<SocketAddr>> {
+async fn resolve_except(
+    host: &str,
+    refused: impl Fn(&IpAddr) -> bool,
+) -> io::Result<Vec<SocketAddr>> {
     let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, 0))
         .await
         .map_err(|e| io::Error::new(e.kind(), format!("could not resolve {host}: {e}")))?
@@ -159,56 +176,34 @@ async fn resolve_except(host: &str, refused: fn(&IpAddr) -> bool) -> io::Result<
     Ok(addrs)
 }
 
-/// A DNS resolver that only ever returns publicly routable addresses.
+/// Says whether an address may not be connected to.
+pub type Refused = Arc<dyn Fn(&IpAddr) -> bool + Send + Sync>;
+
+/// A DNS resolver that leaves out the addresses its rule refuses.
 ///
 /// Implements the resolver trait of whichever backend(s) are compiled, so one
 /// value can be installed on a `reqwest` or a `wreq` client.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct PublicOnlyResolver;
+#[derive(Clone)]
+pub(crate) struct FilteringResolver(pub(crate) Refused);
 
-impl reqwest::dns::Resolve for PublicOnlyResolver {
+impl reqwest::dns::Resolve for FilteringResolver {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
         let host = name.as_str().to_string();
+        let refused = Arc::clone(&self.0);
         Box::pin(async move {
-            let addrs = resolve_public(&host).await?;
+            let addrs = resolve_except(&host, |ip| refused(ip)).await?;
             Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
         })
     }
 }
 
 #[cfg(feature = "impersonate")]
-impl wreq::dns::Resolve for PublicOnlyResolver {
+impl wreq::dns::Resolve for FilteringResolver {
     fn resolve(&self, name: wreq::dns::Name) -> wreq::dns::Resolving {
         let host = name.as_str().to_string();
+        let refused = Arc::clone(&self.0);
         Box::pin(async move {
-            let addrs = resolve_public(&host).await?;
-            Ok(Box::new(addrs.into_iter()) as wreq::dns::Addrs)
-        })
-    }
-}
-
-/// A DNS resolver that returns every address but a cloud metadata one, for a client
-/// that may reach private addresses. Installed on either backend, as
-/// [`PublicOnlyResolver`] is.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct NoMetadataResolver;
-
-impl reqwest::dns::Resolve for NoMetadataResolver {
-    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
-        let host = name.as_str().to_string();
-        Box::pin(async move {
-            let addrs = resolve_no_metadata(&host).await?;
-            Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
-        })
-    }
-}
-
-#[cfg(feature = "impersonate")]
-impl wreq::dns::Resolve for NoMetadataResolver {
-    fn resolve(&self, name: wreq::dns::Name) -> wreq::dns::Resolving {
-        let host = name.as_str().to_string();
-        Box::pin(async move {
-            let addrs = resolve_no_metadata(&host).await?;
+            let addrs = resolve_except(&host, |ip| refused(ip)).await?;
             Ok(Box::new(addrs.into_iter()) as wreq::dns::Addrs)
         })
     }
@@ -222,10 +217,46 @@ mod tests {
     /// literals, which resolve without a query.
     #[tokio::test]
     async fn only_a_metadata_address_is_refused_when_private_ones_are_allowed() {
-        assert!(resolve_no_metadata("169.254.169.254").await.is_err());
-        assert!(resolve_no_metadata("100.100.100.200").await.is_err());
-        let loopback = resolve_no_metadata("127.0.0.1").await.unwrap();
+        let resolve = |host| resolve_except(host, is_metadata);
+        assert!(resolve("169.254.169.254").await.is_err());
+        assert!(resolve("100.100.100.200").await.is_err());
+        let loopback = resolve("127.0.0.1").await.unwrap();
         assert_eq!(loopback[0].ip().to_string(), "127.0.0.1");
+    }
+
+    /// An exclusion takes in an address however a lookup gives it: as itself, or inside an
+    /// IPv6 one that leads to it. One written with a port holds on that port alone.
+    #[test]
+    fn an_excluded_address_is_named_by_the_exclusion_that_takes_it_in() {
+        let (scope, _) = cfx_scope::parse(&[
+            "*.example.test".to_string(),
+            "!203.0.113.0/24".to_string(),
+            "!198.51.100.7:22".to_string(),
+            "!2001:db8::/32".to_string(),
+        ]);
+        let ex = |ip: &str, port| excluding(&scope, &ip.parse().unwrap(), port);
+        for ip in [
+            "203.0.113.9",
+            "::ffff:203.0.113.9",
+            "64:ff9b::203.0.113.9",
+            "64:ff9b:1::203.0.113.9",
+            "2002:cb00:7109::1",
+        ] {
+            assert_eq!(ex(ip, Some(80)).as_deref(), Some("!203.0.113.0/24"), "{ip}");
+            assert_eq!(ex(ip, None).as_deref(), Some("!203.0.113.0/24"), "{ip}");
+        }
+        assert_eq!(
+            ex("2001:db8::1", Some(80)).as_deref(),
+            Some("!2001:db8::/32")
+        );
+        assert_eq!(
+            ex("198.51.100.7", Some(22)).as_deref(),
+            Some("!198.51.100.7:22")
+        );
+        assert_eq!(ex("198.51.100.7", Some(80)), None);
+        assert_eq!(ex("198.51.100.7", None), None);
+        assert_eq!(ex("93.184.216.34", Some(80)), None);
+        assert_eq!(ex("::ffff:93.184.216.34", Some(80)), None);
     }
 
     #[tokio::test]

@@ -1295,10 +1295,11 @@ async fn handle_stream_axfr(
 /// address. Without a wrapper it inherits, which with `block_internal` uses no proxy
 /// from the environment. Without `block_internal` it takes one from `HTTP_PROXY` and the
 /// like, as every client that inherits does, and whichever proxy it goes through looks
-/// the names up, where `block_metadata` cannot see what they resolve to. A redirect to a
-/// metadata address written as one is refused either way.
+/// the names up, where neither `block_metadata` nor `keep_out` can see what they resolve
+/// to. A redirect to an address either refuses, written as one, is refused either way.
 fn takeover_client(
     params: &TakeoverParams,
+    scope: Option<&cfx_scope::Scope>,
     ua: &str,
     egress: &transport::Egress,
 ) -> Result<transport::Client, transport::BuildError> {
@@ -1320,6 +1321,9 @@ fn takeover_client(
             // A name that resolves to a cloud metadata address is not fetched, also
             // where private addresses are allowed.
             block_metadata: true,
+            // Nor one that resolves to an address the scope excludes, on the ports of the
+            // URLs it is fetched from.
+            keep_out: crate::fence::kept_out(scope, vec![80, 443]),
             ..Default::default()
         },
         egress,
@@ -1418,7 +1422,7 @@ async fn handle_stream_takeover(
         params.user_agent.trim().to_string()
     };
 
-    let client = match takeover_client(&params, &ua, &req.egress) {
+    let client = match takeover_client(&params, scope.as_ref().as_ref(), &ua, &req.egress) {
         Ok(c) => c,
         Err(e) => {
             write_json(
@@ -2676,7 +2680,7 @@ mod egress_tests {
             "block_internal": true,
         }))
         .unwrap();
-        let client = takeover_client(&params, "voyage-test", &proxied(&proxy)).unwrap();
+        let client = takeover_client(&params, None, "voyage-test", &proxied(&proxy)).unwrap();
         let r = client
             .get(format!("http://{ONLY_THE_PROXY}:{}/", fx.port))
             .send()
@@ -2684,6 +2688,32 @@ mod egress_tests {
             .expect("through the proxy");
         assert_eq!(r.status().as_u16(), 200);
         assert_all_through(&fx, &proxy);
+    }
+
+    /// The scope admits a name to fetch from before anyone knows where it leads, and the
+    /// client keeps it off the addresses the scope excludes.
+    #[tokio::test]
+    async fn the_takeover_client_fetches_from_no_excluded_address() {
+        let fx = Fixture::http("text/html", "ok".into()).await;
+        let params: TakeoverParams =
+            serde_json::from_value(serde_json::json!({"hosts": ["localhost"]})).unwrap();
+        let get = async |entries: &[&str]| {
+            let entries: Vec<String> = entries.iter().map(|e| e.to_string()).collect();
+            let scope = probe_scope(&entries).unwrap();
+            takeover_client(
+                &params,
+                scope.as_ref(),
+                "voyage-test",
+                &transport::Egress::Direct,
+            )
+            .unwrap()
+            .get(format!("http://localhost:{}/", fx.port))
+            .send()
+            .await
+        };
+        assert!(get(&["localhost", "!127.0.0.0/8", "!::1"]).await.is_err());
+        assert_eq!(fx.connections(), 0, "an excluded address was fetched from");
+        assert!(get(&["localhost", "!10.0.0.0/8"]).await.is_ok());
     }
 
     /// The check's own client, as its default parameters build it, refuses a redirect to a
@@ -2722,7 +2752,7 @@ mod egress_tests {
                 Some(([127, 0, 0, 1], port).into())
             })
             .await;
-            let client = takeover_client(&params, "voyage-test", &proxied(&proxy)).unwrap();
+            let client = takeover_client(&params, None, "voyage-test", &proxied(&proxy)).unwrap();
             let got = client
                 .get(format!("http://{ONLY_THE_PROXY}:{first}/"))
                 .send()

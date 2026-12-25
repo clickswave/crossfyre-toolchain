@@ -125,6 +125,8 @@ impl Resolver for SystemResolver {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum AddrRefusal {
+    /// The exclusion that keeps one of its addresses out, as [`cfx_scope`] prints it.
+    Excluded(String),
     Private,
     Metadata,
     Unresolvable(String),
@@ -132,7 +134,8 @@ pub(crate) enum AddrRefusal {
 
 /// The addresses of `dest` that may be dialled.
 ///
-/// An address the scope lists, as itself or inside a listed range, is always kept:
+/// An address the scope excludes on the port is dropped first, whatever else is said of
+/// it. One the scope lists, as itself or inside a listed range, is then always kept:
 /// an explicit address entry is its own permission. Otherwise metadata addresses are
 /// dropped, and private, loopback and link-local ones are dropped unless the file
 /// sets `allow_private`. A name with a public and a private address keeps the public
@@ -154,8 +157,13 @@ pub(crate) async fn resolve_checked(
         return Err(AddrRefusal::Unresolvable("no addresses".into()));
     }
     let mut kept = Vec::new();
+    let mut excluded = None;
     let mut metadata = false;
     for ip in ips {
+        if let Some(by) = transport::guard::excluding(scope, &ip, Some(dest.port)) {
+            excluded.get_or_insert(by);
+            continue;
+        }
         let listed = scope.admits(&ip.to_string(), Some(dest.port));
         if listed {
             kept.push(ip);
@@ -168,10 +176,10 @@ pub(crate) async fn resolve_checked(
         }
     }
     if kept.is_empty() {
-        return Err(if metadata {
-            AddrRefusal::Metadata
-        } else {
-            AddrRefusal::Private
+        return Err(match excluded {
+            Some(by) => AddrRefusal::Excluded(by),
+            None if metadata => AddrRefusal::Metadata,
+            None => AddrRefusal::Private,
         });
     }
     Ok(kept
