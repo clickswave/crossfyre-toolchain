@@ -57,7 +57,7 @@ pub struct OastReg {
 }
 
 /// One thing that reached the server under a correlation, as far as the checks read it.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq, Hash)]
 pub struct Callback {
     /// The host that was called, lower case.
     pub host: String,
@@ -204,7 +204,8 @@ impl OastClient {
         (format!("{}{}.{}", reg.corr_id, marker, domain), marker)
     }
 
-    /// Poll once and return the callbacks the OAST server reports.
+    /// Poll once and return the callbacks the OAST server reports, or None when the poll
+    /// itself failed, which loses what it would have handed over.
     ///
     /// The sealed plaintext carries `full_host`, so a batched scan can match a
     /// callback to the payload that caused it. Only interactions that open with this
@@ -212,18 +213,18 @@ impl OastClient {
     /// from the server to this client, and proves no more than that: the server holds
     /// the public key and can seal anything, so a seal is not proof that the callback
     /// really happened.
-    pub async fn callbacks(&self, http: &Client, reg: &OastReg) -> Vec<Callback> {
-        self.poll(http, reg)
-            .await
-            .unwrap_or_default()
-            .iter()
-            .filter_map(|v| {
-                Some(Callback {
-                    host: v["full_host"].as_str()?.to_ascii_lowercase(),
-                    requested: v["protocol"] != "dns",
+    pub async fn callbacks(&self, http: &Client, reg: &OastReg) -> Option<Vec<Callback>> {
+        let came = self.poll(http, reg).await?;
+        Some(
+            came.iter()
+                .filter_map(|v| {
+                    Some(Callback {
+                        host: v["full_host"].as_str()?.to_ascii_lowercase(),
+                        requested: v["protocol"] != "dns",
+                    })
                 })
-            })
-            .collect()
+                .collect(),
+        )
     }
 
     /// Poll once and return every interaction that opened with this client's key, as the
@@ -306,71 +307,110 @@ impl OastClient {
 pub const CORR_LEN: usize = 20;
 
 /// The OAST server's API on loopback, for the tests of the checks that wait on callbacks.
-#[cfg(test)]
+#[cfg(all(test, feature = "daemon"))]
 pub(crate) mod fake {
     use super::*;
+    use crate::listen::Listening;
     use rsa::pkcs1::DecodeRsaPublicKey;
     use std::io::{Read, Write};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
     /// What called: the poll it is there for, counted from 0, the protocol and the host.
     pub(crate) type Calls = Arc<Mutex<Vec<(usize, &'static str, String)>>>;
 
-    /// A client, its registration and an HTTP client for an API that hands out `calls`,
-    /// each once and sealed to the key it was registered with.
-    pub(crate) async fn registered(calls: Calls) -> (OastClient, OastReg, Client) {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = l.local_addr().unwrap().port();
-        std::thread::spawn(move || {
-            let mut key = None;
-            let mut polls = 0;
-            for s in l.incoming() {
-                let Ok(mut s) = s else { return };
-                let mut got = Vec::new();
-                let mut buf = [0u8; 8192];
-                while !got.ends_with(b"}") {
-                    match s.read(&mut buf) {
-                        Ok(n) if n > 0 => got.extend_from_slice(&buf[..n]),
-                        _ => break,
-                    }
-                }
-                let text = String::from_utf8_lossy(&got).into_owned();
-                let (head, sent) = text.split_once("\r\n\r\n").unwrap_or_default();
-                let sent: Value = serde_json::from_str(sent).unwrap_or_default();
-                let mut interactions = Vec::new();
-                if head.starts_with("POST /register ") {
-                    let der = b64d(sent["pubkey"].as_str().unwrap()).unwrap();
-                    key = PublicKey::from_pkcs1_der(&der).ok();
-                } else if head.starts_with("POST /poll ") {
-                    let key = key.as_ref().unwrap();
-                    calls.lock().unwrap().retain(|(from, protocol, host)| {
-                        if *from <= polls {
-                            interactions.push(json!({"enc": seal(key, protocol, host)}));
+    /// An API that hands out `calls`, each once and sealed to the key it was registered
+    /// with.
+    #[derive(Clone, Default)]
+    pub(crate) struct Api {
+        pub calls: Calls,
+        /// Set, it refuses every poll, as a server that let the registration go does.
+        pub lost: Arc<AtomicBool>,
+        /// How many times it was registered with, and polled.
+        pub registered: Arc<AtomicUsize>,
+        pub polled: Arc<AtomicUsize>,
+    }
+
+    impl Api {
+        /// Serve it, at the address this gives.
+        pub(crate) fn serve(&self) -> String {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = l.local_addr().unwrap().port();
+            let api = self.clone();
+            std::thread::spawn(move || {
+                let mut key = None;
+                for s in l.incoming() {
+                    let Ok(mut s) = s else { return };
+                    let mut got = Vec::new();
+                    let mut buf = [0u8; 8192];
+                    while !got.ends_with(b"}") {
+                        match s.read(&mut buf) {
+                            Ok(n) if n > 0 => got.extend_from_slice(&buf[..n]),
+                            _ => break,
                         }
-                        *from > polls
-                    });
-                    polls += 1;
+                    }
+                    let text = String::from_utf8_lossy(&got).into_owned();
+                    let body = api.answer(&text, &mut key).to_string();
+                    let _ = s.write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                             Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    );
                 }
-                let body = json!({"ok": true, "interactions": interactions}).to_string();
-                let _ = s.write_all(
-                    format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
-                         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    )
-                    .as_bytes(),
-                );
+            });
+            format!("http://127.0.0.1:{port}")
+        }
+
+        fn answer(&self, request: &str, key: &mut Option<PublicKey>) -> Value {
+            let (head, sent) = request.split_once("\r\n\r\n").unwrap_or_default();
+            let sent: Value = serde_json::from_str(sent).unwrap_or_default();
+            let mut interactions = Vec::new();
+            if head.starts_with("POST /register ") {
+                let der = b64d(sent["pubkey"].as_str().unwrap()).unwrap();
+                *key = PublicKey::from_pkcs1_der(&der).ok();
+                self.registered.fetch_add(1, Ordering::SeqCst);
+            } else if head.starts_with("POST /poll ") {
+                let poll = self.polled.fetch_add(1, Ordering::SeqCst);
+                if self.lost.load(Ordering::SeqCst) {
+                    return json!({"ok": false, "error": "unknown correlation id or bad secret"});
+                }
+                let key = key.as_ref().unwrap();
+                self.calls.lock().unwrap().retain(|(from, protocol, host)| {
+                    if *from <= poll {
+                        interactions.push(json!({"enc": seal(key, protocol, host)}));
+                    }
+                    *from > poll
+                });
             }
-        });
-        let oc = OastClient::with_priv_key(
-            vec!["oast.example".into()],
-            &format!("http://127.0.0.1:{port}"),
-            PrivateKey::new(&mut getrandom::SysRng, 1024).unwrap(),
-        )
-        .unwrap();
-        let http = transport::build_client(Default::default(), &transport::Egress::Direct).unwrap();
-        let reg = oc.register(&http).await.expect("registered");
-        (oc, reg, http)
+            json!({"ok": true, "interactions": interactions})
+        }
+
+        /// A client of this API, and an HTTP client to reach it with.
+        pub(crate) fn client(&self) -> (Arc<OastClient>, Client) {
+            let oc = OastClient::with_priv_key(
+                vec!["oast.example".into()],
+                &self.serve(),
+                PrivateKey::new(&mut getrandom::SysRng, 1024).unwrap(),
+            )
+            .unwrap();
+            let http =
+                transport::build_client(Default::default(), &transport::Egress::Direct).unwrap();
+            (Arc::new(oc), http)
+        }
+    }
+
+    /// A client of an API that hands out `calls`, and a pass's correlation there.
+    pub(crate) async fn registered(calls: Calls) -> (Arc<OastClient>, Listening) {
+        let api = Api {
+            calls,
+            ..Api::default()
+        };
+        let (oc, http) = api.client();
+        let listening = Listening::start(&oc, &http).await.expect("registered");
+        (oc, listening)
     }
 
     fn seal(key: &PublicKey, protocol: &str, host: &str) -> String {
@@ -571,7 +611,7 @@ mod tests {
             secret: "the-poll-secret".into(),
         };
         let http = transport::build_client(Default::default(), &transport::Egress::Direct).unwrap();
-        assert!(oc.callbacks(&http, &reg).await.is_empty());
+        assert_eq!(oc.callbacks(&http, &reg).await, Some(Vec::new()));
 
         let sent = seen.lock().unwrap();
         let request = sent.first().expect("the poll reached the API");

@@ -58,6 +58,8 @@ mod leads;
 mod ledger;
 #[cfg(feature = "daemon")]
 pub mod libs;
+#[cfg(feature = "daemon")]
+mod listen;
 #[cfg(feature = "oast-client")]
 pub mod oast;
 #[cfg(feature = "daemon")]

@@ -627,7 +627,8 @@ pub async fn run<L: crate::ledger::Ledger>(
             .oast
             .as_ref()
             .and_then(|s| crate::oast::OastClient::from_spec(s.domains.clone(), &s.api_url))
-            .or_else(crate::oast::OastClient::from_env);
+            .or_else(crate::oast::OastClient::from_env)
+            .map(std::sync::Arc::new);
         // The out-of-band API gets a client of its own, so the session the scan carries
         // for the target does not go there.
         let oast_http = oast.as_ref().and_then(|_| {
@@ -643,27 +644,22 @@ pub async fn run<L: crate::ledger::Ledger>(
                 &tx,
             )
         });
-        // One correlation for the scan's out-of-band templates, polled once at
-        // the end rather than six seconds per template.
-        let mut oob_reg = None;
-        if let (Some(oc), Some(http)) = (oast.as_ref(), oast_http.as_ref()) {
-            for attempt in 0..3 {
-                if let Some(r) = oc.register(http).await {
-                    oob_reg = Some(r);
-                    break;
+        // One correlation for the scan's out-of-band templates, rather than one and six
+        // seconds of waiting per template.
+        let listening = match (&oast, &oast_http) {
+            (Some(oc), Some(http)) => {
+                let listening = crate::listen::Listening::start(oc, http).await;
+                if listening.is_none() {
+                    let _ = tx.send(json!({
+                        "type": "log",
+                        "message": "out-of-band callbacks are UNAVAILABLE (registration failed); \
+                                    out-of-band templates cannot be confirmed in this run."
+                    }));
                 }
-                if attempt < 2 {
-                    tokio::time::sleep(Duration::from_millis(500 << attempt)).await;
-                }
+                listening
             }
-            if oob_reg.is_none() {
-                let _ = tx.send(json!({
-                    "type": "log",
-                    "message": "out-of-band callbacks are UNAVAILABLE (registration failed); \
-                                out-of-band templates cannot be confirmed in this run."
-                }));
-            }
-        }
+            _ => None,
+        };
         let oob_queue: crate::inject::OobQueue = Default::default();
         // `unsafe` templates go out over raw sockets, the same way as everything else.
         let raw = crate::rawhttp::Route {
@@ -766,8 +762,8 @@ pub async fn run<L: crate::ledger::Ledger>(
                     &base,
                     &fence,
                     tmpl,
-                    oast.as_ref(),
-                    oob_reg.as_ref(),
+                    oast.as_deref(),
+                    listening.as_ref().map(|l| &*l.reg),
                     Some(&oob_queue),
                     params.evasive,
                     &raw,
@@ -819,7 +815,7 @@ pub async fn run<L: crate::ledger::Ledger>(
                         crate::leads::Outcome::NotRun(
                             "a request of it would have left the target".into(),
                         )
-                    } else if tmpl.needs_oob() && oob_reg.is_none() {
+                    } else if tmpl.needs_oob() && listening.is_none() {
                         crate::leads::Outcome::NotRun(
                             "out-of-band callbacks were unavailable".into(),
                         )
@@ -865,43 +861,43 @@ pub async fn run<L: crate::ledger::Ledger>(
             }));
         }
 
-        // Out-of-band template callbacks, collected once for the whole scan.
-        if let (Some(oc), Some(reg), Some(http)) =
-            (oast.as_ref(), oob_reg.as_ref(), oast_http.as_ref())
-        {
+        // Out-of-band template callbacks, for the whole scan.
+        if let Some(listening) = listening {
             let pending: Vec<crate::inject::PendingOob> = oob_queue
                 .lock()
                 .map(|mut v| std::mem::take(&mut *v))
                 .unwrap_or_default();
-            if !pending.is_empty() {
-                let callbacks = crate::inject::collect_callbacks(oc, http, reg, &pending).await;
-                // Each template waited on: confirmed when one of its callbacks came, and
-                // only sent when none did.
-                let mut waited: std::collections::BTreeMap<String, bool> = Default::default();
-                for p in &pending {
-                    let proven = p.proven(&callbacks);
-                    if let Some(id) = p.finding["template"].as_str() {
-                        *waited.entry(id.to_string()).or_default() |= proven.is_some();
-                    }
-                    if let Some(proven) = proven {
-                        found += 1;
-                        let _ = tx.send(json!({"type":"finding","data": proven}));
-                    }
+            let heard = listening.collect(&pending, &tx).await;
+            // Each template waited on: confirmed when one of its callbacks came, and only
+            // sent when none did. When one can be missing it is left as waiting, for a scan
+            // taken up again to run.
+            let mut waited: std::collections::BTreeMap<String, bool> = Default::default();
+            for p in &pending {
+                let proven = p.proven(&heard.callbacks);
+                if let Some(id) = p.finding["template"].as_str() {
+                    *waited.entry(id.to_string()).or_default() |= proven.is_some();
                 }
-                for (id, called_back) in waited {
-                    let state = if called_back {
-                        State::Confirmed
-                    } else {
-                        State::Sent
-                    };
-                    ledger.state(&id, state).await;
-                    if called_back {
-                        leads.update(&id, crate::leads::Outcome::Found);
-                        unanswered.retain(|t| *t != id);
-                    }
+                if let Some(proven) = proven {
+                    found += 1;
+                    let _ = tx.send(json!({"type":"finding","data": proven}));
                 }
             }
-            oc.deregister(http, reg).await;
+            for (id, called_back) in waited {
+                if called_back {
+                    ledger.state(&id, State::Confirmed).await;
+                    leads.update(&id, crate::leads::Outcome::Found);
+                    unanswered.retain(|t| *t != id);
+                } else if heard.missed {
+                    leads.update(
+                        &id,
+                        crate::leads::Outcome::NotRun(
+                            "not every out-of-band callback could be read".into(),
+                        ),
+                    );
+                } else {
+                    ledger.state(&id, State::Sent).await;
+                }
+            }
         }
         if !unanswered.is_empty() {
             let _ = tx.send(json!({"type": "log", "message": format!(
@@ -1669,6 +1665,50 @@ http:
               credential"
             ]
         );
+    }
+
+    /// A template waiting on a callback, when the callbacks could not all be read, is left
+    /// waiting for a scan taken up again to run, its lead is not checked, and the scan says
+    /// its out-of-band results are incomplete. With every read answered it ran.
+    #[tokio::test]
+    async fn a_template_whose_callback_can_be_missing_is_not_kept_as_run() {
+        let (port, _) = target().await;
+        let dir = std::env::temp_dir().join(format!("plessor-missed-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let blind = T1
+            .replace(
+                "http:",
+                "  classification:\n    cve-id: CVE-2099-0003\nhttp:",
+            )
+            .replace("/p/t1", "/?u=http://{{interactsh-url}}/")
+            .replace(
+                "type: word",
+                "type: word\n        part: interactsh_protocol",
+            )
+            .replace("WORD", "http");
+        std::fs::write(dir.join("blind.yaml"), blind).unwrap();
+        for (lost, state, answer) in [
+            (true, State::Matched, "not checked"),
+            (false, State::Sent, "checked, not found"),
+        ] {
+            let api = crate::oast::fake::Api::default();
+            api.lost.store(lost, Ordering::SeqCst);
+            let asked = json!({
+                "templates_dir": dir.to_string_lossy(),
+                "only": ["t1"],
+                "leads": [{"cve": "CVE-2099-0003", "product": "Widget", "severity": "high"}],
+                "oast": {"domains": ["oast.example"], "api_url": api.serve()},
+            });
+            let kept = Arc::new(Kept::default());
+            let said = scan_with(port, asked, kept.clone()).await;
+            let last = kept.states.lock().unwrap().last().cloned();
+            assert_eq!(last, Some(("t1".to_string(), state)), "{said:?}");
+            let event = said.iter().find(|e| e["type"] == "lead_answers").unwrap();
+            assert_eq!(event["answers"][0]["answer"], answer, "{event}");
+            let incomplete = logged(&said).iter().any(|m| m.contains("INCOMPLETE"));
+            assert_eq!(incomplete, lost, "{said:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A lead is checked and not found only by a template that was answered. One whose

@@ -14,6 +14,7 @@
 //! parsing / OpenAPI ingestion / JS analysis) and passed in per endpoint.
 
 use crate::engine::{AuthSpec, OastSpec};
+use crate::listen::Listening;
 use crate::oast::Callback;
 use crate::probe::{
     self, Resp, is_server_error, json_typed, pct_decode, pct_encode, send, send_with, typed_default,
@@ -266,7 +267,7 @@ pub enum Needs {
 
 impl PendingOob {
     /// The finding `callbacks` prove, if they prove one.
-    pub fn proven<'a>(&'a self, callbacks: &[Callback]) -> Option<&'a Value> {
+    pub fn proven<'a>(&'a self, callbacks: &HashSet<Callback>) -> Option<&'a Value> {
         if self.answered(callbacks) {
             return Some(&self.finding);
         }
@@ -276,11 +277,11 @@ impl PendingOob {
         }
     }
 
-    fn called(&self, callbacks: &[Callback]) -> bool {
+    pub fn called(&self, callbacks: &HashSet<Callback>) -> bool {
         callbacks.iter().any(|c| c.host.contains(&self.marker))
     }
 
-    fn answered(&self, callbacks: &[Callback]) -> bool {
+    pub fn answered(&self, callbacks: &HashSet<Callback>) -> bool {
         callbacks
             .iter()
             .filter(|c| c.host.contains(&self.marker))
@@ -293,33 +294,6 @@ impl PendingOob {
                 Needs::Request { .. } => c.requested,
             })
     }
-}
-
-/// The callbacks for what a pass parked, collected once at its end.
-///
-/// The waits are the grace period for a target that queues its outbound requests. They end
-/// with the first callback, unless one came that is not yet the proof its finding needs: a
-/// lookup arrives before the request it is made for.
-pub async fn collect_callbacks(
-    oc: &crate::oast::OastClient,
-    http: &Client,
-    reg: &crate::oast::OastReg,
-    pending: &[PendingOob],
-) -> Vec<Callback> {
-    let mut callbacks = Vec::new();
-    for wait in [0u64, 2000, 4000] {
-        if wait > 0 {
-            tokio::time::sleep(Duration::from_millis(wait)).await;
-        }
-        callbacks.extend(oc.callbacks(http, reg).await);
-        let more_to_come = pending
-            .iter()
-            .any(|p| p.called(&callbacks) && !p.answered(&callbacks));
-        if !callbacks.is_empty() && !more_to_come {
-            break;
-        }
-    }
-    callbacks
 }
 
 /// What `%OS%` is in every Windows command prompt, as the callback server writes it.
@@ -725,31 +699,24 @@ pub async fn run(mut params: InjectParams, tx: mpsc::UnboundedSender<Value>) {
     // waiting on it. Registering per injection point, then blocking on four
     // polls each, is what made a 45-endpoint scan take an hour while the target
     // sat idle at 0.09% CPU.
-    // Registration is now a single point of failure for the whole pass, where
-    // before every probe registered its own and a transient failure cost only
-    // that probe. So retry it, and if it still fails, SAY SO. A scanner that
-    // quietly stops testing a whole class is the worst failure mode there is:
-    // the report looks the same as a clean one.
-    let mut oob_reg: Option<Arc<crate::oast::OastReg>> = None;
-    if let (Some(oc), Some(http)) = (oast.as_ref(), oast_http.as_ref()) {
-        for attempt in 0..3 {
-            if let Some(r) = oc.register(http).await {
-                oob_reg = Some(Arc::new(r));
-                break;
+    // A registration that fails is a whole class untested, so SAY SO: the report looks the
+    // same as a clean one.
+    let oast = oast.map(Arc::new);
+    let listening = match (&oast, &oast_http) {
+        (Some(oc), Some(http)) => {
+            let listening = Listening::start(oc, http).await;
+            if listening.is_none() {
+                let _ = tx.send(json!({
+                    "type": "log",
+                    "message": "out-of-band callbacks are UNAVAILABLE (registration failed after 3 \
+                                attempts). Blind command injection, blind SSRF and blind XXE cannot be \
+                                confirmed in this run; their absence from the results is not evidence."
+                }));
             }
-            if attempt < 2 {
-                tokio::time::sleep(Duration::from_millis(500 << attempt)).await;
-            }
+            listening
         }
-        if oob_reg.is_none() {
-            let _ = tx.send(json!({
-                "type": "log",
-                "message": "out-of-band callbacks are UNAVAILABLE (registration failed after 3 \
-                            attempts). Blind command injection, blind SSRF and blind XXE cannot be \
-                            confirmed in this run; their absence from the results is not evidence."
-            }));
-        }
-    }
+        _ => None,
+    };
     let oob_queue: Arc<OobQueue> = Arc::new(OobQueue::default());
     crate::probe::meter::reset();
     let xml_seen: Arc<SeenSet> = Arc::new(SeenSet::default());
@@ -760,7 +727,6 @@ pub async fn run(mut params: InjectParams, tx: mpsc::UnboundedSender<Value>) {
             .map(|c| c.to_lowercase())
             .collect::<Vec<String>>(),
     );
-    let oast = oast.map(Arc::new);
     // Race conditions run only when named. Building the recipe here rather than
     // per endpoint keeps the identity fixed for the whole scan, which is what
     // makes the burst a race between one user's requests instead of eight
@@ -949,7 +915,7 @@ pub async fn run(mut params: InjectParams, tx: mpsc::UnboundedSender<Value>) {
                 client: worker_client,
                 client_nr: client_nr.clone(),
                 oast: oast.clone(),
-                oob_reg: oob_reg.clone(),
+                oob_reg: listening.as_ref().map(|l| l.reg.clone()),
                 oob_queue: Arc::clone(&oob_queue),
                 varying: Arc::clone(&varying),
                 classes: Arc::clone(&classes),
@@ -1060,11 +1026,9 @@ pub async fn run(mut params: InjectParams, tx: mpsc::UnboundedSender<Value>) {
         }
     }
 
-    // Out-of-band callbacks, collected once. Everything that was going to call
-    // back has had the whole pass to do it; this is the grace period for a
-    // target that queues its outbound requests, not a per-payload wait.
-    if let (Some(oc), Some(reg), Some(http)) = (oast.as_ref(), oob_reg.as_ref(), oast_http.as_ref())
-    {
+    // Out-of-band callbacks. Everything that was going to call back has had the whole pass
+    // to do it, so the wait here is once for all of them, not per payload.
+    if let Some(listening) = listening {
         let pending: Vec<PendingOob> = oob_queue
             .lock()
             .map(|mut v| std::mem::take(&mut *v))
@@ -1073,21 +1037,20 @@ pub async fn run(mut params: InjectParams, tx: mpsc::UnboundedSender<Value>) {
             let _ = tx.send(json!({
                 "type": "log",
                 "message": format!(
-                    "{} out-of-band payload(s) sent; polling once for callbacks",
+                    "{} out-of-band payload(s) sent; reading the last of their callbacks",
                     pending.len()
                 )
             }));
-            let callbacks = collect_callbacks(oc, http, reg, &pending).await;
-            for p in &pending {
-                if let Some(proven) = p.proven(&callbacks)
-                    && seen_once(&found_seen, finding_identity(proven))
-                {
-                    let _ = tx.send(json!({"type":"finding","data": proven}));
-                    found += 1;
-                }
+        }
+        let heard = listening.collect(&pending, &tx).await;
+        for p in &pending {
+            if let Some(proven) = p.proven(&heard.callbacks)
+                && seen_once(&found_seen, finding_identity(proven))
+            {
+                let _ = tx.send(json!({"type":"finding","data": proven}));
+                found += 1;
             }
         }
-        oc.deregister(http, reg).await;
     }
 
     // The escalation pass. A file read that discloses a configuration file also
@@ -5563,13 +5526,18 @@ mod callback_tests {
         transport::build_client(Default::default(), &transport::Egress::Direct).expect("a client")
     }
 
+    async fn heard(listening: Listening, pending: &[PendingOob]) -> HashSet<Callback> {
+        let (tx, _) = mpsc::unbounded_channel();
+        listening.collect(pending, &tx).await.callbacks
+    }
+
     /// Run the command check against a target that calls the hosts `calls_for` gives for a
     /// value, and return what the callbacks proved.
     async fn cmdi_on(
         calls_for: impl Fn(&str) -> Vec<(&'static str, String)> + Send + 'static,
     ) -> Option<Value> {
         let calls = Calls::default();
-        let (oc, reg, http) = registered(Arc::clone(&calls)).await;
+        let (oc, listening) = registered(Arc::clone(&calls)).await;
         let site = site_of(false, move |value, _| {
             let made = calls_for(value).into_iter().map(|(p, host)| (0, p, host));
             calls.lock().unwrap().extend(made);
@@ -5577,11 +5545,19 @@ mod callback_tests {
         });
         let q = OobQueue::default();
         let direct = direct();
-        let now = probe_cmdi(&direct, &site, true, Some(&oc), Some(&reg), Some(&q)).await;
+        let now = probe_cmdi(
+            &direct,
+            &site,
+            true,
+            Some(&oc),
+            Some(&listening.reg),
+            Some(&q),
+        )
+        .await;
         assert_eq!(now, None);
         let pending = q.into_inner().unwrap();
         assert_eq!(pending.len(), 1);
-        let callbacks = collect_callbacks(&oc, &http, &reg, &pending).await;
+        let callbacks = heard(listening, &pending).await;
         assert!(!callbacks.is_empty(), "the target called");
         pending[0].proven(&callbacks).cloned()
     }
@@ -5644,14 +5620,14 @@ mod callback_tests {
         if fetched {
             calls.lock().unwrap().push((1, "http", host));
         }
-        let (oc, reg, http) = registered(calls).await;
+        let (_, listening) = registered(calls).await;
         let pending = [pending];
-        let callbacks = collect_callbacks(&oc, &http, &reg, &pending).await;
+        let callbacks = heard(listening, &pending).await;
         pending[0].proven(&callbacks).cloned().unwrap_or_default()
     }
 
     async fn ssrf_pending() -> PendingOob {
-        let (oc, reg, _) = registered(Calls::default()).await;
+        let (oc, listening) = registered(Calls::default()).await;
         let mut site = site_of(false, |_, _| r(200, "saved"));
         site.param = "callback_url".into();
         let q = OobQueue::default();
@@ -5662,7 +5638,7 @@ mod callback_tests {
             None,
             &site,
             Some(&oc),
-            Some(&reg),
+            Some(&listening.reg),
             Some(&q),
             &[],
             &none,
@@ -5676,7 +5652,7 @@ mod callback_tests {
     }
 
     async fn xxe_pending() -> PendingOob {
-        let (oc, reg, _) = registered(Calls::default()).await;
+        let (oc, listening) = registered(Calls::default()).await;
         let site = site_of(false, |_, _| r(200, "<?xml version=\"1.0\"?><ok/>"));
         let q = OobQueue::default();
         let seen = SeenSet::default();
@@ -5686,7 +5662,7 @@ mod callback_tests {
             "POST",
             &site.url,
             Some(&oc),
-            Some(&reg),
+            Some(&listening.reg),
             Some(&q),
             &seen,
         )

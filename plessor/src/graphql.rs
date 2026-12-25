@@ -381,8 +381,20 @@ pub async fn run(params: GraphqlParams, tx: mpsc::UnboundedSender<Value>) {
             &tx,
         )
     });
-    let oob_reg = match (oast.as_ref(), oast_http.as_ref()) {
-        (Some(oc), Some(http)) => oc.register(http).await,
+    let oast = oast.map(std::sync::Arc::new);
+    let listening = match (&oast, &oast_http) {
+        (Some(oc), Some(http)) => {
+            let listening = crate::listen::Listening::start(oc, http).await;
+            if listening.is_none() {
+                let _ = tx.send(json!({
+                    "type": "log",
+                    "message": "out-of-band callbacks are UNAVAILABLE (registration failed); \
+                                blind injection cannot be confirmed in this run, and its absence \
+                                from the results is not evidence."
+                }));
+            }
+            listening
+        }
         _ => None,
     };
     let oob_queue: crate::inject::OobQueue = Default::default();
@@ -1121,8 +1133,8 @@ pub async fn run(params: GraphqlParams, tx: mpsc::UnboundedSender<Value>) {
                     &url,
                     f,
                     arg,
-                    oast.as_ref(),
-                    oob_reg.as_ref(),
+                    oast.as_deref(),
+                    listening.as_ref().map(|l| &*l.reg),
                     Some(&oob_queue),
                 )
                 .await
@@ -1146,23 +1158,19 @@ pub async fn run(params: GraphqlParams, tx: mpsc::UnboundedSender<Value>) {
         }
     }
 
-    // Out-of-band callbacks, collected once for the whole pass.
-    if let (Some(oc), Some(reg), Some(http)) = (oast.as_ref(), oob_reg.as_ref(), oast_http.as_ref())
-    {
+    // Out-of-band callbacks, for the whole pass.
+    if let Some(listening) = listening {
         let pending: Vec<crate::inject::PendingOob> = oob_queue
             .lock()
             .map(|mut v| std::mem::take(&mut *v))
             .unwrap_or_default();
-        if !pending.is_empty() {
-            let callbacks = crate::inject::collect_callbacks(oc, http, reg, &pending).await;
-            for p in &pending {
-                if let Some(proven) = p.proven(&callbacks) {
-                    let _ = tx.send(json!({"type":"finding","data": proven}));
-                    found += 1;
-                }
+        let heard = listening.collect(&pending, &tx).await;
+        for p in &pending {
+            if let Some(proven) = p.proven(&heard.callbacks) {
+                let _ = tx.send(json!({"type":"finding","data": proven}));
+                found += 1;
             }
         }
-        oc.deregister(http, reg).await;
     }
 
     let _ = tx.send(json!({"type":"done","found":found}));
@@ -2486,7 +2494,7 @@ mod tests {
     #[tokio::test]
     async fn a_callback_to_an_argument_needs_a_shell_behind_it() {
         use crate::oast::Callback;
-        let (oc, reg, _) = crate::oast::fake::registered(Default::default()).await;
+        let (oc, listening) = crate::oast::fake::registered(Default::default()).await;
         let q = crate::inject::OobQueue::default();
         let f = Field {
             ret_type_name: None,
@@ -2505,8 +2513,8 @@ mod tests {
             .expect("a client");
         // Nothing listens there: what is sent is not what this is about.
         let url = "http://127.0.0.1:1/graphql";
-        let now =
-            probe_field_injection(&client, url, &f, "arg", Some(&oc), Some(&reg), Some(&q)).await;
+        let reg = Some(&*listening.reg);
+        let now = probe_field_injection(&client, url, &f, "arg", Some(&oc), reg, Some(&q)).await;
         assert_eq!(now, None);
         let pending = q
             .into_inner()
@@ -2516,7 +2524,9 @@ mod tests {
         let host = format!("abcdefghij0123456789{}.oast.example", pending.marker);
         let called = |host: String| {
             let requested = true;
-            pending.proven(&[Callback { host, requested }]).is_some()
+            pending
+                .proven(&[Callback { host, requested }].into())
+                .is_some()
         };
         assert!(!called(host.clone()));
         assert!(!called(format!("$((199933*314573)).{host}")));

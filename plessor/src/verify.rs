@@ -341,17 +341,15 @@ async fn called_back(
     let fence = crate::template::Fence::to(&scan.target);
     let answered = crate::template::send_blind(client, raw, &fence, &marked).await;
     let mut came = false;
+    let mut missed = false;
     if answered {
         for wait in [0u64, 2000, 4000] {
             if wait > 0 {
                 tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
             }
-            if oc
-                .callbacks(&http, &reg)
-                .await
-                .iter()
-                .any(|c| c.host.contains(&marker))
-            {
+            let callbacks = oc.callbacks(&http, &reg).await;
+            missed |= callbacks.is_none();
+            if callbacks.iter().flatten().any(|c| c.host.contains(&marker)) {
                 came = true;
                 break;
             }
@@ -367,6 +365,8 @@ async fn called_back(
             evidence: "the target called back to the out-of-band host".into(),
         }];
         answer(Verdict::Reproduced, fired, None, "")
+    } else if missed {
+        failed("the out-of-band endpoint could not be read, so a callback can be missing".into())
     } else {
         answer(Verdict::NotReproduced, Vec::new(), None, "")
     }
@@ -503,6 +503,29 @@ mod tests {
         let mut old = proof(vec![get("http://h/a")], &[]);
         old.format = 2;
         assert!(refusal(&old, &none, None).unwrap().contains("format 2"));
+    }
+
+    /// A blind proof is not reproduced when nothing called back, and cannot be judged when
+    /// the callbacks could not be read.
+    #[tokio::test]
+    async fn a_callback_that_can_be_missing_is_not_one_that_did_not_come() {
+        let fx = cfx_tunnel::recorder::Fixture::http("text/html", "ok".into()).await;
+        let sent = get(&format!(
+            "http://127.0.0.1:{}/?u=http://{OAST_SLOT}/",
+            fx.port
+        ));
+        let blind = proof(vec![sent], &[]);
+        for lost in [false, true] {
+            let api = crate::oast::fake::Api::default();
+            api.lost.store(lost, std::sync::atomic::Ordering::SeqCst);
+            let oast = json!({"domains": ["oast.example"], "api_url": api.serve()});
+            let came = replay(&blind, &params(json!({"evasive": false, "oast": oast}))).await;
+            if lost {
+                assert_eq!(came["status"], "error", "{came}");
+            } else {
+                assert_eq!(came["answer"], "not reproduced", "{came}");
+            }
+        }
     }
 
     /// A slot is filled from the header of that name the caller gives, whatever its case.

@@ -2813,6 +2813,57 @@ mod session_tls_tests {
         assert!(carried_session(&seen) > 0, "the fixture was never reached");
     }
 
+    /// An injection pass and a GraphQL one whose callbacks could not be read say so, so that
+    /// no blind finding is not read as a clean target.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_pass_whose_callbacks_could_not_be_read_says_so() {
+        const SCHEMA: &str = r#"{"data": {"__schema": {"queryType": {"name": "Query",
+            "fields": [{"name": "paste", "args": [{"name": "id", "type": {"kind": "SCALAR",
+            "name": "String"}}], "type": {"kind": "SCALAR", "name": "String"}}]},
+            "types": []}}}"#;
+        let schema: &'static [u8] = Box::leak(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n\
+                 {SCHEMA}",
+                SCHEMA.len()
+            )
+            .into_bytes()
+            .into_boxed_slice(),
+        );
+        let (page, _) = plain(PAGE).await;
+        let (graphql, _) = plain(schema).await;
+        let dport = daemon().await;
+        let url = format!("http://127.0.0.1:{page}/p?callback_url=http://a.test/");
+        for lost in [true, false] {
+            for mut op in [
+                serde_json::json!({
+                    "operation": "inject", "target": url, "classes": ["ssrf"],
+                    "endpoints": [{"method": "GET", "url": url}],
+                }),
+                serde_json::json!({
+                    "operation": "graphql", "target": format!("http://127.0.0.1:{graphql}"),
+                    "classes": ["injection"],
+                }),
+            ] {
+                let api = crate::oast::fake::Api::default();
+                api.lost.store(lost, std::sync::atomic::Ordering::SeqCst);
+                op["response"] = "stream".into();
+                op["evasive"] = false.into();
+                op["oast"] = serde_json::json!({
+                    "domains": ["oast.example"], "api_url": api.serve(),
+                });
+                let events = run_to_done(dport, &op).await;
+                let polled = api.polled.load(std::sync::atomic::Ordering::SeqCst);
+                assert!(polled > 0, "nothing was waited for: {events:?}");
+                let said = events.iter().any(|e| {
+                    let message = e["message"].as_str().unwrap_or_default();
+                    e["type"] == "log" && message.contains("INCOMPLETE")
+                });
+                assert_eq!(said, lost, "{events:?}");
+            }
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn the_oast_api_is_not_sent_the_session() {
         let (tport, target_seen) = plain(PAGE).await;
