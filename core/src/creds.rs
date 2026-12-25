@@ -483,7 +483,8 @@ async fn login_flow(
     let resp = rb
         .send()
         .await
-        .map_err(|e| format!("login request failed: {e}"))?;
+        // Without the address, which a redirect can have put the secret in.
+        .map_err(|e| format!("login request failed: {}", e.without_url()))?;
     let status = resp.status();
     let resp_headers = resp.headers().clone();
     let final_url = resp.url().clone();
@@ -634,16 +635,16 @@ async fn oauth2_token(
         .body(body)
         .send()
         .await
-        .map_err(|e| format!("token request failed: {e}"))?;
+        // Without the address, as for a login.
+        .map_err(|e| format!("token request failed: {}", e.without_url()))?;
     let status = resp.status();
     let text = resp.text().await.unwrap_or_default();
     if !status.is_success() {
-        // Hidden before it is cut, as part of a secret cannot be found again.
-        let text = without_secrets(text, &cred.secret);
-        let snippet: String = text.chars().take(200).collect();
+        let code = token_error(&text).map(|c| format!(" ({c})"));
         return Err(format!(
-            "token endpoint returned {} ({snippet})",
-            status.as_u16()
+            "token endpoint returned {}{}",
+            status.as_u16(),
+            code.unwrap_or_default()
         ));
     }
     let token = extract_json_path(&text, "access_token")
@@ -803,9 +804,7 @@ pub async fn resolve_auth_scoped(
         match cache_get(credential_id, built_from) {
             Some(ctx) => ctx,
             None => {
-                let ctx = build_context(http, &cred, egress)
-                    .await
-                    .map_err(|e| without_secrets(e, &cred.secret))?;
+                let ctx = build_context(http, &cred, egress).await?;
                 cache_put(credential_id, built_from, &ctx);
                 ctx
             }
@@ -819,22 +818,21 @@ pub async fn resolve_auth_scoped(
 
 // --- helpers ---------------------------------------------------------------
 
-/// `why` a credential could not be used, with none of what it keeps secret in it: a
-/// server can say back what it was sent, and this is shown to whoever reads the scan.
-fn without_secrets(why: String, secret: &Value) -> String {
-    let mut kept: Vec<&str> = secret
-        .as_object()
-        .into_iter()
-        .flat_map(|o| o.values())
-        .filter_map(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .collect();
-    // One can be part of another, which is then hidden whole.
-    kept.sort_by_key(|s| std::cmp::Reverse(s.len()));
-    kept.into_iter().fold(why, |why, s| {
-        why.replace(s, "[hidden]")
-            .replace(&form_urlencode(s), "[hidden]")
-    })
+/// The error code of a token endpoint's answer, when it is one RFC 6749 section 5.2 names.
+/// Nothing else of the answer is shown to whoever reads the scan, as a server can say
+/// back what it was sent, the secret included, in any form.
+fn token_error(answer: &str) -> Option<&'static str> {
+    let said = extract_json_path(answer, "error")?;
+    [
+        "invalid_request",
+        "invalid_client",
+        "invalid_grant",
+        "unauthorized_client",
+        "unsupported_grant_type",
+        "invalid_scope",
+    ]
+    .into_iter()
+    .find(|code| *code == said)
 }
 
 /// Minimal application/x-www-form-urlencoded value encoder.
@@ -1151,44 +1149,89 @@ mod cache_tests {
         (format!("http://127.0.0.1:{port}/login"), seen)
     }
 
+    /// What resolving a credential of the platform's answer `data` fails with.
+    async fn refused(id: &str, data: Value) -> String {
+        let (api, _) = listener_with("127.0.0.1", move |_| {
+            reply_json(&json!({"status": 200, "data": data}))
+        });
+        let api = format!("http://127.0.0.1:{api}");
+        resolve_auth(
+            &reqwest::Client::new(),
+            &api,
+            "key",
+            id,
+            "app.victim.example",
+            None,
+        )
+        .await
+        .unwrap_err()
+    }
+
+    /// An oauth2 credential whose token comes from `token_url`.
+    fn oauth2(token_url: String, secret: &str) -> Value {
+        json!({
+            "name": "app", "auth_type": "oauth2", "scope_hosts": [],
+            "config": {"token_url": token_url, "client_id": "app"},
+            "secret": {"client_secret": secret},
+        })
+    }
+
     /// Why a credential could not be used is shown to whoever reads the scan, and a token
-    /// server can answer with what it was sent.
+    /// server can answer with what it was sent, in a form of its own. Of its answer only a
+    /// code the standard names is shown.
     #[tokio::test]
     async fn a_failed_sign_in_says_why_without_the_secret() {
-        let secret = "s3cret/of the app";
-        for before in [0, 185] {
-            let (port, _) = listener_with("127.0.0.1", move |req| {
-                let sent = req
-                    .rsplit("client_secret=")
-                    .next()
-                    .unwrap_or("")
-                    .to_string();
-                let body = format!("bad client {}{secret} {sent}", "x".repeat(before));
+        let secret = "s3cret/of the \"app";
+        for (n, (answer, shown)) in [
+            (
+                r#"{"error":"invalid_client","error_description":"no s3cret\/of the \"app"}"#,
+                "token endpoint returned 401 (invalid_client)",
+            ),
+            (r#"{"error":"s3cret"}"#, "token endpoint returned 401"),
+            (
+                "bad client s3cret%2fof%20the%20%22app",
+                "token endpoint returned 401",
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (port, _) = listener_with("127.0.0.1", move |_| {
                 format!(
                     "HTTP/1.1 401 Unauthorized\r\nContent-Length: {}\r\n\
-                     Connection: close\r\n\r\n{body}",
-                    body.len()
+                     Connection: close\r\n\r\n{answer}",
+                    answer.len()
                 )
             });
-            let token_url = format!("http://127.0.0.1:{port}/token");
-            let (api, _) = listener_with("127.0.0.1", move |_| {
-                reply_json(&json!({"status": 200, "data": {
-                    "name": "app", "auth_type": "oauth2", "scope_hosts": [],
-                    "config": {"token_url": token_url, "client_id": "app"},
-                    "secret": {"client_secret": secret},
-                }}))
-            });
-            let why = resolve_auth(
-                &reqwest::Client::new(),
-                &format!("http://127.0.0.1:{api}"),
-                "key",
-                &format!("cred-says-why-{before}"),
-                "app.victim.example",
-                None,
+            let data = oauth2(format!("http://127.0.0.1:{port}/token"), secret);
+            assert_eq!(refused(&format!("cred-says-why-{n}"), data).await, shown);
+        }
+    }
+
+    /// Nor is the secret shown when a sign-in's server sends it on, in a redirect's
+    /// address, to a server that does not answer.
+    #[tokio::test]
+    async fn a_sign_in_sent_on_to_a_server_that_is_gone_says_nothing_of_where() {
+        let gone = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let to = gone.local_addr().unwrap();
+        drop(gone);
+        let (port, _) = listener_with("127.0.0.1", move |_| {
+            format!(
+                "HTTP/1.1 303 See Other\r\nLocation: http://{to}/?was=s3cret%2fapp\r\n\
+                 Content-Length: 0\r\nConnection: close\r\n\r\n"
             )
-            .await
-            .unwrap_err();
-            assert!(why.contains("401 (bad client "), "{why}");
+        });
+        let url = format!("http://127.0.0.1:{port}/sign-in");
+        let form = json!({
+            "name": "app", "auth_type": "login_flow", "scope_hosts": [],
+            "config": {"login_url": url}, "secret": {"username": "a", "password": "s3cret/app"},
+        });
+        for (id, data) in [
+            ("cred-sent-on-token", oauth2(url.clone(), "s3cret/app")),
+            ("cred-sent-on-login", form),
+        ] {
+            let why = refused(id, data).await;
+            assert!(why.contains("request failed"), "{why}");
             assert!(!why.contains("s3cret"), "{why}");
         }
     }
