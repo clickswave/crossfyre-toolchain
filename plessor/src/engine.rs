@@ -1859,7 +1859,7 @@ http:
         type Case = (&'static str, bool, &'static str, fn(&str, usize) -> Answer);
         let plain = "/p/t1";
         let traversal = "/p/t1?f=../../x";
-        let unsettled: [Case; 9] = [
+        let unsettled: [Case; 10] = [
             ("throttled", false, plain, |_, _| THROTTLED),
             ("throttled, raw", false, "raw", |_, _| THROTTLED),
             ("out", false, plain, |_, _| OUT),
@@ -1881,19 +1881,14 @@ http:
                     if p.contains("../") { BLOCKED } else { None }
                 },
             ),
-            // One way of writing it has no answer, and the next gets past.
-            ("no answer to one way", true, traversal, |p, _| {
-                if p.contains("../") {
-                    BLOCKED
-                } else if p.contains("%252") {
+            // Only the form that is another request to a target that decodes once gets past.
+            ("answered when encoded twice", true, traversal, |p, _| {
+                if p.contains("%252") {
                     NOT_FOUND
                 } else {
-                    None
+                    BLOCKED
                 }
             }),
-        ];
-        let settled: [Case; 2] = [
-            ("answered", false, plain, |_, _| NOT_FOUND),
             (
                 "answered when written otherwise",
                 true,
@@ -1907,6 +1902,7 @@ http:
                 },
             ),
         ];
+        let settled: [Case; 1] = [("answered", false, plain, |_, _| NOT_FOUND)];
         let not_checked = (
             "not checked",
             "the target refused or did not answer a request of it",

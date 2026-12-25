@@ -620,8 +620,6 @@ pub async fn eval_template(
                     (v.clone(), false)
                 } else if evasive && !req.unsafe_raw && resp_is_blocked(&r1) {
                     let mut chosen: Option<ReqVariant> = None;
-                    // Nothing is settled until a variant gets past what blocked it.
-                    let mut got_past = false;
                     for (mu, mb) in
                         adaptive::evasion::variants(&v.url, v.body.as_deref(), MAX_EVASION_VARIANTS)
                     {
@@ -631,19 +629,19 @@ pub async fn eval_template(
                             body: mb,
                         };
                         let Some(rr) = fetch(client, fence, &method, &vv).await else {
-                            ran.unanswered = true;
                             continue;
                         };
                         if matches_all(req, &rr) {
                             chosen = Some(vv);
                             break;
                         }
-                        got_past |= !refused(&rr);
                     }
                     match chosen {
                         Some(vv) => (vv, true),
+                        // An answer to a variant settles nothing: the application may read
+                        // what is written there otherwise than what was blocked.
                         None => {
-                            ran.unanswered |= !got_past;
+                            ran.unanswered = true;
                             continue;
                         }
                     }
