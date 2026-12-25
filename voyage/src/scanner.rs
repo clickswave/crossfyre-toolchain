@@ -146,29 +146,15 @@ impl<S: Store> Scanner<S> {
         // The passive results first, which prepare_enum stored, each with its records
         // when they are asked for.
         let passive_results = self.store.passive_results(&self.config.scan_id).await?;
-        if self.config.words_excluded > 0 {
-            emit_log(
-                &Some(Arc::clone(&arc_tx)),
-                "info",
-                &format!(
-                    "words not tried, as the scope excludes their names: {}",
-                    self.config.words_excluded
-                ),
-            );
-        }
-        if self.config.names_dropped > 0 {
-            emit_log(
-                &Some(Arc::clone(&arc_tx)),
-                "warn",
-                &format!(
-                    "names the passive sources gave that are not host names, left out: {}",
-                    self.config.names_dropped
-                ),
-            );
-        }
+        let mut left_out = LeftOut {
+            words_excluded: self.config.words_excluded,
+            names_dropped: self.config.names_dropped,
+            ..Default::default()
+        };
         if self.config.resolve_names {
             let by = Instant::now() + PASSIVE_TIMEOUT;
-            resolve_passive(&self.config, passive_results, &arc_tx, by).await;
+            (left_out.names_excluded, left_out.names_late) =
+                resolve_passive(&self.config, passive_results, &arc_tx, by).await;
         } else {
             for r in passive_results {
                 let _ = arc_tx.send(passive_event(r, None));
@@ -258,6 +244,10 @@ impl<S: Store> Scanner<S> {
             ticker.abort();
         }
 
+        for (level, line) in left_out.lines() {
+            emit_log(&Some(Arc::clone(&arc_tx)), level, &line);
+        }
+
         // Get final totals and send "done"
         let (found, not_found) = self
             .store
@@ -281,6 +271,48 @@ impl<S: Store> Scanner<S> {
         });
 
         Ok(())
+    }
+}
+
+/// How many names an enum did not try or look up, by why. Said at its end: each word
+/// tried has lines of its own, and whoever reads a scan back is given only the latest.
+#[derive(Default)]
+struct LeftOut {
+    words_excluded: usize,
+    names_dropped: usize,
+    names_excluded: usize,
+    names_late: usize,
+}
+
+impl LeftOut {
+    /// A log line, with its level, for each count that is not zero.
+    fn lines(&self) -> Vec<(&'static str, String)> {
+        [
+            (
+                "info",
+                "words not tried, as the scope excludes their names",
+                self.words_excluded,
+            ),
+            (
+                "warn",
+                "names the passive sources gave that are not host names, left out",
+                self.names_dropped,
+            ),
+            (
+                "info",
+                "names the scope excludes, listed without being looked up",
+                self.names_excluded,
+            ),
+            (
+                "warn",
+                "names listed without being looked up, as the time for lookups ran out",
+                self.names_late,
+            ),
+        ]
+        .into_iter()
+        .filter(|(_, _, n)| *n > 0)
+        .map(|(level, what, n)| (level, format!("{what}: {n}")))
+        .collect()
     }
 }
 
@@ -337,28 +369,20 @@ async fn records_of(
 /// Send each of `found` with its records, asked of the enum's resolvers a few names at a
 /// time until `by`. A name is sent as soon as its records are in, so the order is not
 /// kept. A name the scope excludes, one not reached by `by`, and every name when no
-/// resolver can be built, is sent without records, with a line saying why.
+/// resolver can be built, is sent without records. Gives back how many the scope excludes
+/// and how many were not reached.
 async fn resolve_passive(
     config: &Arc<EnumConfig>,
     found: Vec<crate::store::PassiveResult>,
     tx: &Arc<mpsc::UnboundedSender<StreamEvent>>,
     by: Instant,
-) {
+) -> (usize, usize) {
     let (left_alone, found): (Vec<_>, Vec<_>) = found
         .into_iter()
         .partition(|r| crate::fence::excluded(&r.full_subdomain, config.scope.as_ref()));
-    if !left_alone.is_empty() {
-        emit_log(
-            &Some(Arc::clone(tx)),
-            "info",
-            &format!(
-                "names the scope excludes, listed without being looked up: {}",
-                left_alone.len()
-            ),
-        );
-        for r in left_alone {
-            let _ = tx.send(passive_event(r, None));
-        }
+    let excluded = left_alone.len();
+    for r in left_alone {
+        let _ = tx.send(passive_event(r, None));
     }
     // To a String before any await: the resolver's error is not Send.
     let built = crate::libs::dns::create_resolver(Some(config.dns_server.as_str()))
@@ -374,7 +398,7 @@ async fn resolve_passive(
             for r in found {
                 let _ = tx.send(passive_event(r, None));
             }
-            return;
+            return (excluded, 0);
         }
     };
     let mut left = found.into_iter();
@@ -403,18 +427,10 @@ async fn resolve_passive(
         }
     }
     let late = left.len();
-    if late > 0 {
-        emit_log(
-            &Some(Arc::clone(tx)),
-            "warn",
-            &format!(
-                "names listed without being looked up, as the time for lookups ran out: {late}"
-            ),
-        );
-        for r in left {
-            let _ = tx.send(passive_event(r, None));
-        }
+    for r in left {
+        let _ = tx.send(passive_event(r, None));
     }
+    (excluded, late)
 }
 
 async fn task_handle<S: Store>(
@@ -988,7 +1004,8 @@ mod tests {
             resolve_passive(&config, found, &Arc::new(tx), by),
         )
         .await;
-        assert!(ended.is_ok(), "still looking names up after their time");
+        let counts = ended.expect("still looking names up after their time");
+        assert_eq!(counts, (0, 4));
         let got: Vec<StreamEvent> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
         let expected: Vec<_> = names
             .iter()
@@ -996,13 +1013,46 @@ mod tests {
             .map(|(i, n)| (*n, (i < RESOLVING_AT_ONCE).then_some(Answer::Unanswered)))
             .collect();
         assert_eq!(answers(&got), expected);
-        assert!(
-            said(
-                &got,
-                "names listed without being looked up, as the time for lookups ran out: 4"
-            ),
-            "{got:?}"
+    }
+
+    /// The counts of what was left out are the last lines of an enum's log, after those
+    /// of every word it tried.
+    #[tokio::test]
+    async fn the_counts_of_names_left_out_end_the_log() {
+        let lab =
+            Lab::with_zone(&[("www.corp.test", Rec::A("93.184.216.34".parse().unwrap()))]).await;
+        let mut config = config(lab.dns_server(), true);
+        config.exclude_active_techniques = vec!["http_probing".into(), "https_probing".into()];
+        config.scope = Some(cfx_scope::parse(&["!admin.corp.test".to_string()]).0);
+        config.words_excluded = 2;
+        config.names_dropped = 3;
+        let words = Words {
+            passive: vec!["admin.corp.test"],
+            words: Mutex::new(vec!["nope.corp.test"; 30]),
+        };
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        Scanner::new(config, Arc::new(words))
+            .run_headless_stream(tx)
+            .await
+            .unwrap();
+        let log: Vec<String> = std::iter::from_fn(|| rx.try_recv().ok())
+            .filter_map(|e| e.message)
+            .collect();
+        assert!(log.len() > 30, "{log:?}");
+        assert_eq!(
+            log[log.len() - 3..],
+            [
+                "words not tried, as the scope excludes their names: 2",
+                "names the passive sources gave that are not host names, left out: 3",
+                "names the scope excludes, listed without being looked up: 1",
+            ]
         );
+        let late = LeftOut {
+            names_late: 4,
+            ..Default::default()
+        };
+        let line = "names listed without being looked up, as the time for lookups ran out: 4";
+        assert_eq!(late.lines(), [("warn", line.to_string())]);
     }
 
     #[tokio::test]
@@ -1067,15 +1117,18 @@ mod tests {
         assert!(line["dns"].get("withheld").is_none(), "{line}");
     }
 
-    /// A store whose names are all words to try.
-    struct Words(std::sync::Mutex<Vec<&'static str>>);
+    /// A store with words to try besides the names the passive sources found.
+    struct Words {
+        passive: Vec<&'static str>,
+        words: Mutex<Vec<&'static str>>,
+    }
 
     impl Store for Words {
-        async fn passive_results(&self, _: &str) -> Result<Vec<PassiveResult>, String> {
-            Ok(Vec::new())
+        async fn passive_results(&self, id: &str) -> Result<Vec<PassiveResult>, String> {
+            Passive(self.passive.clone()).passive_results(id).await
         }
         async fn claim(&self, _: &str) -> Result<Option<Work>, String> {
-            Ok(self.0.lock().unwrap().pop().map(|n| Work {
+            Ok(self.words.lock().unwrap().pop().map(|n| Work {
                 entry_id: 1,
                 full_subdomain: n.to_string(),
             }))
@@ -1106,10 +1159,10 @@ mod tests {
         config.exclude_active_techniques = vec!["http_probing".into(), "https_probing".into()];
         let scanner = Scanner::new(
             config,
-            Arc::new(Words(std::sync::Mutex::new(vec![
-                "nope.corp.test",
-                "www.corp.test",
-            ]))),
+            Arc::new(Words {
+                passive: Vec::new(),
+                words: Mutex::new(vec!["nope.corp.test", "www.corp.test"]),
+            }),
         );
         let (tx, mut rx) = mpsc::unbounded_channel();
         scanner.run_headless_stream(tx).await.unwrap();

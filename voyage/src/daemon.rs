@@ -1975,6 +1975,73 @@ mod kept_tests {
         scratch.done().await;
     }
 
+    /// The count of the words left out is among the lines a scan is read back with, after
+    /// more words not found than those lines hold.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs PostgreSQL's programs"]
+    async fn the_count_of_words_left_out_is_read_back_after_many_words() {
+        use crate::delegation::lab::{Lab, Rec};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let lab =
+            Lab::with_zone(&[("www.corp.test", Rec::A("93.184.216.34".parse().unwrap()))]).await;
+        let scratch = cfx_db::testing::Scratch::new(&crate::libs::voyage_db::ENGINE).await;
+        let db = Arc::new(VoyageDb::new(scratch.pool.clone()));
+        let dir = std::env::temp_dir().join(format!(
+            "{}voyage-counted-{}",
+            dguard::HANDOFF_PREFIX,
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wl = dir.join("wl.txt");
+        let words: String = (0..60).map(|i| format!("nope{i}\n")).collect();
+        std::fs::write(&wl, format!("admin\n{words}")).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(handle_connection(
+                    stream,
+                    dguard::Gate::default(),
+                    Arc::clone(&db),
+                ));
+            }
+        });
+        let stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let (r, mut w) = stream.into_split();
+        let op = serde_json::json!({
+            "operation": "enum", "response": "stream",
+            "domain": "corp.test", "wordlist": wl, "disable_passive": true,
+            "exclude_active_techniques": ["http_probing", "https_probing"],
+            "dns_server": lab.dns_server(), "scope": ["*.corp.test", "!admin.corp.test"],
+        });
+        w.write_all(format!("{op}\n").as_bytes()).await.unwrap();
+        let mut lines = BufReader::new(r).lines();
+        let ack: serde_json::Value =
+            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(ack["type"], "ack", "{ack}");
+        let mut said = 0;
+        while let Ok(Some(l)) = lines.next_line().await {
+            said += usize::from(l.contains("\"log\""));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(said > 60, "{said} lines");
+        let scan = answer(
+            port,
+            serde_json::json!({"operation": "scan_info", "id": ack["scan"]}),
+        )
+        .await;
+        let notes = scan["scan"]["notes"].as_array().expect("notes");
+        assert!(notes.len() < said, "{scan}");
+        assert_eq!(
+            notes.last().unwrap()["message"],
+            "words not tried, as the scope excludes their names: 1",
+            "{scan}"
+        );
+        scratch.done().await;
+    }
+
     /// A takeover check whose client goes away part way, as crossfyre mcp's does when its
     /// scan is cancelled, is kept as stopped, and not left running until the daemon next
     /// starts.
