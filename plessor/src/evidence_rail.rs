@@ -715,6 +715,15 @@ async fn a_request_that_tries_nothing_is_not_sent_in_a_burst() {
         post("/auth/google", &[("_token", "a1")]),
         post("/auth/google", &[("form[_token]", "a1")]),
         get("/auth/google?_token=a1"),
+        post(
+            "/Account/ExternalLogin",
+            &[("provider", "Google"), ("__RequestVerificationToken", "a1")],
+        ),
+        post(
+            "/auth/github",
+            &[("utf8", "\u{2713}"), ("authenticity_token", "a1")],
+        ),
+        post("/verify", &[("phone", "5550100"), ("csrf", "")]),
     ] {
         for status in [200, 302, 400, 401, 411, 422] {
             let page = move |_: &Asked, _: usize| said(status, "username, password");
@@ -734,6 +743,7 @@ async fn a_request_that_tries_nothing_is_not_sent_in_a_burst() {
         post("/verify", &[("phone", "5550100")]),
         post("/resend-otp", &[]),
         post("/resend-otp", &[("authenticity_token", "a1")]),
+        post("/resend-otp", &[("channel", "sms")]),
     ] {
         let (reported, _) = unlimited(endpoint.clone(), |_, _| said(200, "ok")).await;
         assert_eq!(reported, 1, "{endpoint}");
@@ -749,6 +759,9 @@ async fn a_request_turned_away_for_what_it_lacks_is_not_an_attempt() {
             {"name": "authenticity_token", "value": "a1"}]}),
         json!({"method": "POST", "url": "BASE/login", "body": [
             {"name": "tenant", "value": ""}, {"name": "password", "value": "x"}]}),
+        json!({"method": "GET", "url": "BASE/login?tenant=&password=x"}),
+        json!({"method": "POST", "url": "BASE/forgot-password", "body": [
+            {"name": "email", "value": "ann@corp.test"}, {"name": "csrf_token", "value": ""}]}),
     ];
     for endpoint in lacking {
         for status in [400, 411, 422] {
@@ -758,10 +771,24 @@ async fn a_request_turned_away_for_what_it_lacks_is_not_an_attempt() {
     }
     // A token endpoint answers a wrong password with a 400, and one that needs no field takes
     // an empty request.
-    let grant = json!({"method": "POST", "url": "BASE/oauth/token", "body": [
-        {"name": "username", "value": "ann"}, {"name": "password", "value": "x"}]});
-    let invalid = |_: &Asked, _: usize| said(400, r#"{"error":"invalid_grant"}"#);
-    assert_eq!(unlimited(grant, invalid).await.0, 1);
+    let grants = [
+        json!({"method": "POST", "url": "BASE/oauth/token", "body": [
+            {"name": "username", "value": "ann"}, {"name": "password", "value": "x"}]}),
+        json!({"method": "POST", "url": "BASE/oauth/token", "body": [
+            {"name": "username", "value": "ann"}, {"name": "password", "value": "x"},
+            {"name": "client_secret", "value": ""}, {"name": "scope", "value": ""}]}),
+        json!({"method": "POST",
+               "url": "BASE/oauth/token?grant_type=password&username=ann&password=x"}),
+    ];
+    for grant in grants {
+        let invalid = |_: &Asked, _: usize| said(400, r#"{"error":"invalid_grant"}"#);
+        let (reported, _) = unlimited(grant.clone(), invalid).await;
+        assert_eq!(reported, 1, "{grant}");
+    }
+    // Wherever the fields are, all of them filled in is a try.
+    let in_the_query = json!({"method": "POST", "url": "BASE/login?username=ann&password=x"});
+    let wrong = |_: &Asked, _: usize| said(400, "wrong password");
+    assert_eq!(unlimited(in_the_query, wrong).await.0, 1);
     let resend = json!({"method": "POST", "url": "BASE/resend-otp"});
     assert_eq!(unlimited(resend, |_, _| said(200, "sent")).await.0, 1);
 }

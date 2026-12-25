@@ -3628,16 +3628,9 @@ fn is_code_field(name: &str) -> bool {
 /// Does a request to `url` with the fields `body` try something a sign-in flow would count: a
 /// password or a code that is filled in, or, where the request `acts` and asks for neither, an
 /// account to act on? Loading the page of a form tries nothing, and neither does sending the
-/// form in empty or with no more than its own token.
+/// form in empty, with no more than its own token or with the name of a provider to sign in at.
 fn tries_something(url: &str, body: &[BodyField], acts: bool) -> bool {
-    let query = query_param_names(url).into_iter().map(|n| {
-        let value = current_value(url, &n).unwrap_or_default();
-        (n, value)
-    });
-    let fields: Vec<(String, String)> = query
-        .chain(body.iter().map(|f| (f.name.clone(), f.value.clone())))
-        .filter(|(n, _)| !is_anti_forgery(n))
-        .collect();
+    let fields = fields_asked(url, body);
     let filled = |(_, value): &&(String, String)| !value.is_empty();
     if fields.iter().any(|(n, _)| is_credential_field(n)) {
         return fields
@@ -3656,21 +3649,48 @@ fn tries_something(url: &str, body: &[BodyField], acts: bool) -> bool {
         .iter()
         .filter(filled)
         .any(|(n, value)| is_identity_field(n, value));
+    let to_a_phone = || {
+        body.iter().any(|f| {
+            path_words(&f.name)
+                .iter()
+                .any(|w| PHONE.contains(&w.as_str()))
+        })
+    };
     // `/resend-otp` takes the account from the session, so an empty request to it sends one.
     let sends = || {
         path_only(url)
             .split('/')
             .any(|s| path_words(s).iter().any(|w| w.contains("send")))
     };
-    acts && (on_an_account || all_filled(body).unwrap_or_else(sends))
+    acts && (on_an_account || (all_filled("", body).unwrap_or(true) && (to_a_phone() || sends())))
 }
 
-/// Whether every field of `body` is filled in, or `None` where it has none besides the form's
-/// own token.
-fn all_filled(body: &[BodyField]) -> Option<bool> {
-    let mut asked = body.iter().filter(|f| !is_anti_forgery(&f.name)).peekable();
-    asked.peek()?;
-    Some(asked.all(|f| !f.value.is_empty()))
+/// The words of a field's name that say it holds the number of a phone.
+const PHONE: &[&str] = &["phone", "mobile", "msisdn", "tel", "telephone", "cell"];
+
+/// The fields a request to `url` with the fields `body` has, by name and value, besides the
+/// form's own token.
+fn fields_asked(url: &str, body: &[BodyField]) -> Vec<(String, String)> {
+    let mut fields = every_field(url, body);
+    fields.retain(|(n, _)| !is_anti_forgery(n));
+    fields
+}
+
+fn every_field(url: &str, body: &[BodyField]) -> Vec<(String, String)> {
+    let query = query_param_names(url).into_iter().map(|n| {
+        let value = current_value(url, &n).unwrap_or_default();
+        (n, value)
+    });
+    query
+        .chain(body.iter().map(|f| (f.name.clone(), f.value.clone())))
+        .collect()
+}
+
+/// Whether every field of a request to `url` with the fields `body` is filled in, the form's
+/// own token included, or `None` where it has no other.
+fn all_filled(url: &str, body: &[BodyField]) -> Option<bool> {
+    let filled = || every_field(url, body).iter().all(|(_, v)| !v.is_empty());
+    (!fields_asked(url, body).is_empty()).then(filled)
 }
 
 /// Replace identity fields in a query string with one that belongs to nobody.
@@ -3748,7 +3768,7 @@ async fn probe_ratelimit(
         return None;
     }
     // Whether the request has everything it was recorded with a field for.
-    let complete = !acts || all_filled(&asked.body).unwrap_or(false);
+    let complete = all_filled(&burst_url, &asked.body).unwrap_or(false);
     // The body in the endpoint's own encoding: a form handler that is sent JSON sees no
     // fields, and never counts an attempt.
     let body_owned = crate::race::baseline_body(&asked);
@@ -3769,8 +3789,10 @@ async fn probe_ratelimit(
         if r.header("retry-after").is_some()
             || matches!(r.status, 403 | 404 | 405 | 410 | 415 | 423 | 429 | 500..)
             // Turned away for what is missing from it. With a form filled in, a 400 can be
-            // the answer to a wrong password.
-            || (!complete && matches!(r.status, 400 | 411 | 422))
+            // the answer to a wrong password, and an OAuth endpoint says by name when it is.
+            || (!complete
+                && matches!(r.status, 400 | 411 | 422)
+                && !r.body.contains("invalid_grant"))
         {
             return None;
         }
