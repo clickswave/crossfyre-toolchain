@@ -412,6 +412,55 @@ pub fn root_may_run(path: &std::path::Path) -> Result<(), String> {
     Ok(())
 }
 
+/// [`root_may_run`] for everything in the folder `top`, a canonical path that has itself
+/// been judged with the directories above it. A link is judged by where it leads as well,
+/// and one to a folder outside `top`, whose contents are not looked at, is refused.
+#[cfg(unix)]
+pub fn root_may_run_all_in(top: &std::path::Path) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    for path in everything_in(top)? {
+        let failed = |e: std::io::Error| format!("{}: {e}", path.display());
+        let m = std::fs::symlink_metadata(&path).map_err(failed)?;
+        if m.is_symlink() {
+            root_may_run(&path)?;
+            let real = std::fs::canonicalize(&path).map_err(failed)?;
+            if real.is_dir() && !real.starts_with(top) {
+                return Err(format!(
+                    "{} leads to a folder outside {}",
+                    path.display(),
+                    top.display()
+                ));
+            }
+            continue;
+        }
+        judge_root_run(&[PathOwner {
+            path,
+            uid: m.uid(),
+            gid: m.gid(),
+            mode: m.mode(),
+        }])?;
+    }
+    Ok(())
+}
+
+/// The path of everything in the folder `top` and the folders below it, following no link.
+#[cfg(unix)]
+fn everything_in(top: &std::path::Path) -> Result<Vec<std::path::PathBuf>, String> {
+    let mut found = Vec::new();
+    let mut folders = vec![top.to_path_buf()];
+    while let Some(dir) = folders.pop() {
+        let failed = |e: std::io::Error| format!("{}: {e}", dir.display());
+        for entry in std::fs::read_dir(&dir).map_err(failed)? {
+            let entry = entry.map_err(failed)?;
+            if entry.file_type().map_err(failed)?.is_dir() {
+                folders.push(entry.path());
+            }
+            found.push(entry.path());
+        }
+    }
+    Ok(found)
+}
+
 /// The owner of a file or directory on Windows and who its access list lets do what, as
 /// SID strings and access masks. `allows` is `None` for an object with no access list
 /// at all, which lets everyone do everything.
@@ -2048,6 +2097,50 @@ mod tests {
         let err = admin_only_along(given, real, security_of)
             .expect_err("a path through a junction the user owns");
         assert!(err.contains(USER), "{err}");
+    }
+
+    /// Everything below the folder is looked at, however deep. Whether root's own files then
+    /// pass, and only they, shows when the tests run as root.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_root_loads_code_from_is_judged_with_all_that_is_in_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let top = std::env::temp_dir().join(format!("cfx-judged-folder-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&top);
+        let site = top.join("python/lib/site-packages");
+        std::fs::create_dir_all(&site).expect("mkdir");
+        std::fs::create_dir_all(top.join("elsewhere")).expect("mkdir");
+        std::fs::write(top.join("elsewhere/theirs.py"), "").expect("write");
+        let top = std::fs::canonicalize(&top).expect("canonicalize");
+        let (python, site) = (top.join("python"), top.join("python/lib/site-packages"));
+        let pth = site.join("some.pth");
+        std::fs::write(&pth, "").expect("write");
+        let link = python.join("linked");
+        std::os::unix::fs::symlink("lib", &link).expect("symlink");
+        let mode = |mode| {
+            std::fs::set_permissions(&pth, std::fs::Permissions::from_mode(mode)).expect("chmod")
+        };
+
+        let mut found = everything_in(&python).expect("read");
+        found.sort();
+        assert_eq!(
+            found,
+            [python.join("lib"), site.clone(), pth.clone(), link.clone()]
+        );
+
+        if crate::os::is_elevated() {
+            mode(0o644);
+            root_may_run_all_in(&python).expect("all of it is root's");
+            mode(0o666);
+            let refused = root_may_run_all_in(&python).expect_err("open to others");
+            assert!(refused.contains("some.pth may be written"), "{refused}");
+            mode(0o644);
+            std::fs::remove_file(&link).expect("remove");
+            std::os::unix::fs::symlink("../elsewhere", &link).expect("symlink");
+            let refused = root_may_run_all_in(&python).expect_err("leads outside");
+            assert!(refused.contains("leads to a folder outside"), "{refused}");
+        }
+        let _ = std::fs::remove_dir_all(&top);
     }
 
     fn owned(path: &str, uid: u32, gid: u32, mode: u32) -> PathOwner {

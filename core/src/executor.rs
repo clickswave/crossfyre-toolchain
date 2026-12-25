@@ -101,6 +101,7 @@ pub const BUNDLED_PYTHON_DIR: &str = "python";
 
 /// The Python a release's helper loads on macOS: the first of these that is there, by the
 /// rpaths the release build gives it (.github/workflows/release.yml).
+#[cfg(unix)]
 const MACOS_PYTHONS: [&str; 3] = [
     "/Library/Frameworks/Python.framework/Versions/Current/Python",
     "/opt/homebrew/opt/python3/Frameworks/Python.framework/Versions/Current/Python",
@@ -108,12 +109,26 @@ const MACOS_PYTHONS: [&str; 3] = [
 ];
 
 /// The Pythons outside its own folder that the helper loads by itself. None on Linux,
-/// where it brings its own, nor on Windows, where `python_env` chooses one.
-const HOST_PYTHONS: &[&str] = if cfg!(target_os = "macos") {
-    &MACOS_PYTHONS
-} else {
-    &[]
-};
+/// where it brings its own. On Windows `python_env` chooses one.
+#[cfg(unix)]
+fn host_pythons() -> &'static [&'static str] {
+    #[cfg(test)]
+    if let Some(pythons) = TEST_PYTHONS.get() {
+        return pythons;
+    }
+    if cfg!(target_os = "macos") {
+        &MACOS_PYTHONS
+    } else {
+        &[]
+    }
+}
+
+#[cfg(all(test, unix))]
+thread_local! {
+    /// What [`host_pythons`] gives on the thread of a test, for what a Mac does as root.
+    pub(crate) static TEST_PYTHONS: std::cell::Cell<Option<&'static [&'static str]>> =
+        const { std::cell::Cell::new(None) };
+}
 
 /// The variable that names the directory the caller was in. The helper starts in a
 /// folder of its own (see `start_command`) and moves to this one once its libraries
@@ -122,26 +137,34 @@ pub const WORKING_DIR_ENV: &str = "CFX_SCRIPT_WORKING_DIR";
 
 /// A command that starts the helper at `helper`, with what it needs to find a Python. As
 /// root, an error that says why when the Python it would load is one another user could
-/// change: see `root_may_load`.
+/// change: see `root_python`.
 pub fn helper_command(helper: &Path) -> Result<std::process::Command, String> {
-    helper_command_for(
+    #[cfg(unix)]
+    return helper_command_for(
         helper,
         crate::toolchain::sudo_user::root_guards(),
-        HOST_PYTHONS,
-    )
+        host_pythons(),
+        root_alone_changes,
+    );
+    #[cfg(not(unix))]
+    Ok(start_command(helper))
 }
 
 /// [`helper_command`] for a process that is `root` or not, where the helper loads the
-/// first of `pythons` that is there.
+/// first of `pythons` that is there, and `judge` refuses one that root may not load.
+#[cfg(unix)]
 fn helper_command_for(
     helper: &Path,
     root: bool,
     pythons: &[&str],
+    judge: impl Fn(&Path) -> Result<(), String>,
 ) -> Result<std::process::Command, String> {
-    if root {
-        root_may_load(pythons)?;
+    let mut command = start_command(helper);
+    if root && !pythons.is_empty() {
+        let bin = root_python(pythons, judge)?;
+        load_only_the_python_of(&mut command, &bin)?;
     }
-    Ok(start_command(helper))
+    Ok(command)
 }
 
 /// [`helper_command`] for the installer, which only asks the helper for its version or
@@ -168,25 +191,83 @@ fn command_as(
     command
 }
 
-/// Refuse to start the helper as root when a user other than root could change the Python
-/// it would load, the first of `pythons` that is there: whatever that user put in it would
-/// run as root. Homebrew's belongs to the user who installed Homebrew.
-fn root_may_load(pythons: &[&str]) -> Result<(), String> {
-    if pythons.is_empty() {
-        return Ok(());
+/// The `bin` folder of the Python the helper loads as root, the first of `pythons` that is
+/// there. An error when `judge` refuses that Python, because a user other than root could
+/// change it: whatever that user put in it would run as root. Homebrew's belongs to the
+/// user who installed Homebrew.
+#[cfg(unix)]
+fn root_python(
+    pythons: &[&str],
+    judge: impl Fn(&Path) -> Result<(), String>,
+) -> Result<PathBuf, String> {
+    let refused = |why: String| {
+        format!(
+            "cfx-script was not started: {why}. As root, cfx-script needs python.org's Python \
+             3.10 or later, changeable by root alone: once it is installed, run `sudo chown -R \
+             root:wheel /Library/Frameworks/Python.framework` and `sudo chmod -R go-w \
+             /Library/Frameworks/Python.framework`"
+        )
+    };
+    let python = pythons
+        .iter()
+        .map(Path::new)
+        .find(|p| p.exists())
+        .ok_or_else(|| refused("no Python was found for it".to_string()))?;
+    judge(python).map_err(refused)?;
+    let bin = python_folder(python).map_err(refused)?.join("bin");
+    if !bin.join("python3").is_file() {
+        return Err(refused(format!("{} has no python3", bin.display())));
     }
-    let fix = "As root, cfx-script needs python.org's Python 3.10 or later, changeable by root \
-               alone: once it is installed, run `sudo chown -R root:wheel \
-               /Library/Frameworks/Python.framework` and `sudo chmod -R go-w \
-               /Library/Frameworks/Python.framework`";
-    match pythons.iter().map(Path::new).find(|p| p.exists()) {
-        Some(python) => crate::toolchain::service::root_may_run(python)
-            .map_err(|why| format!("cfx-script was not started: {why}. {fix}")),
-        None => Err(format!(
-            "cfx-script was not started: no Python was found for it. {fix}"
-        )),
-    }
+    Ok(bin)
 }
+
+/// The folder of the framework version whose library is `python`, with the standard
+/// library, site-packages and `bin` in it.
+#[cfg(unix)]
+fn python_folder(python: &Path) -> Result<PathBuf, String> {
+    let real = std::fs::canonicalize(python).map_err(|e| format!("{}: {e}", python.display()))?;
+    real.parent()
+        .map(Path::to_path_buf)
+        .ok_or_else(|| format!("{} is in no folder", python.display()))
+}
+
+/// Refuse the Python whose library is `python` when anyone but root could change the
+/// library or anything else in its folder. Python runs the standard library, and what a
+/// `.pth` file in site-packages names, before the script.
+#[cfg(unix)]
+fn root_alone_changes(python: &Path) -> Result<(), String> {
+    crate::toolchain::service::root_may_run(python)?;
+    crate::toolchain::service::root_may_run_all_in(&python_folder(python)?)
+}
+
+/// Have the helper `command` starts load Python code from nowhere but the Python that `bin`
+/// belongs to. The user's own site-packages are left out: sudo on macOS keeps HOME, so they
+/// would be the operator's. So are the places the environment names. `bin` goes first on
+/// PATH, because Python takes the first python3 there for its own and loads the
+/// site-packages of the virtual environment that one is in.
+#[cfg(unix)]
+fn load_only_the_python_of(command: &mut std::process::Command, bin: &Path) -> Result<(), String> {
+    let inherited = std::env::var_os("PATH").unwrap_or_default();
+    let path = std::iter::once(bin.to_path_buf()).chain(std::env::split_paths(&inherited));
+    let path = std::env::join_paths(path).map_err(|e| format!("{}: {e}", bin.display()))?;
+    command.env("PATH", path).env("PYTHONNOUSERSITE", "1");
+    for name in PYTHON_LOCATIONS {
+        command.env_remove(name);
+    }
+    Ok(())
+}
+
+/// The variables that tell Python where to load code from.
+#[cfg(unix)]
+const PYTHON_LOCATIONS: [&str; 7] = [
+    "PYTHONHOME",
+    "PYTHONPATH",
+    "PYTHONPLATLIBDIR",
+    "PYTHONPYCACHEPREFIX",
+    "PYTHONSTARTUP",
+    "PYTHONEXECUTABLE",
+    "__PYVENV_LAUNCHER__",
+];
 
 /// The command [`helper_command`] and [`probe_command`] give.
 ///
@@ -703,18 +784,93 @@ mod tests {
         // Refused whoever the tests run as, root included.
         std::fs::set_permissions(&theirs, std::fs::Permissions::from_mode(0o666)).unwrap();
         let theirs = theirs.to_str().unwrap();
-        let (absent, roots) = ("/nonexistent/Python", "/bin/sh");
+        // A file of root's in a small folder where everything is root's.
+        let (absent, roots) = ("/nonexistent/Python", "/etc/pam.d/su");
+        let command =
+            |root, pythons: &[&str]| helper_command_for(&helper, root, pythons, root_alone_changes);
 
         for pythons in [vec![theirs], vec![absent, theirs], vec![theirs, roots]] {
-            let refused = helper_command_for(&helper, true, &pythons)
-                .expect_err("a Python another user could change was accepted");
+            let refused = command(true, &pythons).expect_err("a Python another user could change");
             assert!(refused.contains(theirs), "{refused}");
         }
-        let refused = helper_command_for(&helper, true, &[absent]).expect_err("no Python");
+        let refused = command(true, &[absent]).expect_err("no Python");
         assert!(refused.contains("no Python was found"), "{refused}");
-        helper_command_for(&helper, true, &[absent, roots, theirs]).expect("root's own Python");
-        helper_command_for(&helper, false, &[theirs]).expect("not root");
-        helper_command_for(&helper, true, &[]).expect("a helper with a Python of its own");
+        root_alone_changes(Path::new(roots)).expect("root's own Python");
+        // Judged fit, and refused only because no python3 comes with it: Python would
+        // take one from PATH for its own.
+        let refused = command(true, &[absent, roots, theirs]).expect_err("no python3");
+        assert!(
+            refused.contains("/etc/pam.d/bin has no python3"),
+            "{refused}"
+        );
+        command(false, &[theirs]).expect("not root");
+        command(true, &[]).expect("a helper with a Python of its own");
+
+        // The helper as it is started here is held to the same.
+        let _root = crate::toolchain::sudo_user::act_as_root();
+        TEST_PYTHONS.set(Some(vec![&*theirs.to_string().leak()].leak()));
+        let refused = helper_command(&helper).expect_err("a Python another user could change");
+        TEST_PYTHONS.set(None);
+        assert!(refused.contains(theirs), "{refused}");
+    }
+
+    /// A library only root can change is not enough: Python runs what is in its folder as
+    /// it starts. /dev stands in for one where the rest is open to others.
+    #[test]
+    fn as_root_the_folder_of_the_python_is_judged_with_its_library() {
+        let judge = crate::toolchain::service::root_may_run;
+        let roots = std::fs::read_dir("/dev")
+            .expect("/dev")
+            .filter_map(|entry| Some(entry.ok()?.path()))
+            .find(|p| !p.is_symlink() && !p.is_dir() && judge(p).is_ok());
+        let Some(roots) = roots else {
+            return; // a container's /dev may have nothing that is root's alone
+        };
+        let refused = root_alone_changes(&roots).expect_err("/dev/null is open to all");
+        assert!(refused.contains("/dev/"), "{refused}");
+    }
+
+    /// As root, Python loads nothing from the home of the operator, whose HOME sudo keeps
+    /// on macOS, nor from where the environment or a python3 on PATH points.
+    #[test]
+    fn as_root_python_loads_code_from_its_own_folder_alone() {
+        let helper = fake_helper("isolated", "exit 0");
+        let version = helper.with_file_name("Versions").join("3.12");
+        std::fs::create_dir_all(version.join("bin")).unwrap();
+        let python = version.join("Python");
+        std::fs::write(&python, "").unwrap();
+        std::fs::write(version.join("bin/python3"), "").unwrap();
+        let current = helper.with_file_name("Versions").join("Current");
+        let _ = std::fs::remove_file(&current);
+        std::os::unix::fs::symlink("3.12", &current).unwrap();
+        let named = current.join("Python");
+        let pythons = [named.to_str().unwrap()];
+
+        let command = helper_command_for(&helper, true, &pythons, |_| Ok(())).expect("root");
+        let env: std::collections::HashMap<_, _> = command.get_envs().collect();
+        let set = |name: &str| env.get(std::ffi::OsStr::new(name)).copied();
+        assert_eq!(set("PYTHONNOUSERSITE"), Some(Some("1".as_ref())));
+        for name in [
+            "PYTHONHOME",
+            "PYTHONPATH",
+            "PYTHONPLATLIBDIR",
+            "PYTHONPYCACHEPREFIX",
+            "PYTHONSTARTUP",
+            "PYTHONEXECUTABLE",
+            "__PYVENV_LAUNCHER__",
+        ] {
+            assert_eq!(set(name), Some(None), "{name} is inherited");
+        }
+        let path = set("PATH").flatten().expect("PATH is set");
+        let bin = std::fs::canonicalize(version.join("bin")).unwrap();
+        let mut dirs = std::env::split_paths(path);
+        assert_eq!(dirs.next(), Some(bin));
+        let inherited = std::env::var_os("PATH").unwrap();
+        assert!(dirs.eq(std::env::split_paths(&inherited)));
+
+        // Anyone else starts it with the environment they have.
+        let command = helper_command_for(&helper, false, &pythons, |_| Ok(())).expect("user");
+        assert!(command.get_envs().all(|(name, _)| name == WORKING_DIR_ENV));
     }
 
     /// The installer starts the helper as the user sudo was run by. A process that is not
