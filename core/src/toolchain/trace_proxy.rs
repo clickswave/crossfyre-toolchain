@@ -187,6 +187,15 @@ const AUTH_HEADERS: &[&str] = &[
     "x-session-token",
 ];
 
+/// The origin a CONNECT names, as the base URL of every request on its tunnel: the port stays unless
+/// it is 443, the default of https.
+fn tunnel_base(authority: &hyper::http::uri::Authority) -> String {
+    match authority.port_u16() {
+        Some(port) if port != 443 => format!("https://{}:{port}", authority.host()),
+        _ => format!("https://{}", authority.host()),
+    }
+}
+
 /// The host[:port] a request targets, keeping a non-default port so it matches the asset graph's
 /// host convention (and so two apps on the same host but different ports do not share a credential).
 fn target_authority(base: &str, uri: &hyper::Uri) -> String {
@@ -204,7 +213,7 @@ fn target_authority(base: &str, uri: &hyper::Uri) -> String {
             _ => host.to_string(),
         }
     } else {
-        // MITM https: base is already "https://host" (default :443 elided upstream).
+        // MITM https: `tunnel_base` has already left the default :443 out.
         base.trim_start_matches("https://")
             .trim_start_matches("http://")
             .to_string()
@@ -277,14 +286,18 @@ fn build_seed_creds(store: &SeedStore) -> Vec<serde_json::Value> {
     out
 }
 
-/// Magic hostnames the proxy answers itself (Burp-style) to hand out the CA,
-/// instead of forwarding upstream. Reached because the browser sends proxied
-/// requests by name without resolving DNS.
-fn is_portal_host(host: &str) -> bool {
-    matches!(
-        host.trim().to_ascii_lowercase().as_str(),
-        "cfx" | "crossfyre" | "cfx.trace" | "crossfyre.trace"
-    )
+/// Whether `target` (host[:port]) is one of the magic hostnames the proxy answers
+/// itself (Burp-style) to hand out the CA, instead of forwarding upstream. Reached
+/// because the browser sends proxied requests by name without resolving DNS.
+fn is_portal(target: &str) -> bool {
+    target
+        .parse::<hyper::http::uri::Authority>()
+        .is_ok_and(|a| {
+            matches!(
+                a.host().to_ascii_lowercase().as_str(),
+                "cfx" | "crossfyre" | "cfx.trace" | "crossfyre.trace"
+            )
+        })
 }
 
 /// The cert portal: a download endpoint for the CA (any `*ca.pem` / `*ca.crt` /
@@ -317,8 +330,8 @@ fn portal_response(path: &str, ca_pem: &str) -> Response<Body> {
 }
 
 /// Forward one request to its origin, relay the response back, and emit a shape. `base` is empty for
-/// a plain-HTTP request (the URI is already absolute) or `https://host` for a request read off a
-/// MITM-terminated CONNECT tunnel (the URI is origin-form).
+/// a plain-HTTP request (the URI is already absolute) or the tunnel's [`tunnel_base`] for a request
+/// read off a MITM-terminated CONNECT tunnel (the URI is origin-form).
 async fn forward(req: Request<Incoming>, base: &str, ctx: &Ctx) -> Response<Body> {
     let method = req.method().clone();
     let uri = req.uri().clone();
@@ -326,14 +339,8 @@ async fn forward(req: Request<Incoming>, base: &str, ctx: &Ctx) -> Response<Body
     // Built-in cert portal (Burp-style). A request whose host is one of the magic
     // names is answered here - the CA download + install page - and never
     // forwarded upstream or recorded as a captured endpoint.
-    let portal_host = if base.is_empty() {
-        uri.host().unwrap_or("").to_string()
-    } else {
-        base.trim_start_matches("https://")
-            .trim_start_matches("http://")
-            .to_string()
-    };
-    if is_portal_host(&portal_host) {
+    let target = target_authority(base, &uri);
+    if is_portal(&target) {
         return portal_response(uri.path(), &ctx.ca_pem);
     }
 
@@ -349,7 +356,7 @@ async fn forward(req: Request<Incoming>, base: &str, ctx: &Ctx) -> Response<Body
 
     // Opt-in credential capture (never runs unless --seed-credentials armed the store).
     if let Some(store) = &ctx.seed {
-        capture_auth(store, &target_authority(base, &uri), &parts.headers);
+        capture_auth(store, &target, &parts.headers);
     }
 
     // Content-Type is a structural, non-secret header describing the request contract; keep it.
@@ -562,7 +569,7 @@ async fn handle(req: Request<Incoming>, ctx: Ctx) -> Result<Response<Body>, Infa
         let Some(authority) = req.uri().authority().cloned() else {
             return Ok(Response::builder().status(400).body(empty()).unwrap());
         };
-        let host = authority.host().to_string();
+        let base = tunnel_base(&authority);
         let ctx2 = ctx.clone();
         tokio::spawn(async move {
             if let Ok(upgraded) = hyper::upgrade::on(req).await {
@@ -570,7 +577,6 @@ async fn handle(req: Request<Incoming>, ctx: Ctx) -> Result<Response<Body>, Infa
                     Ok(t) => t,
                     Err(_) => return, // browser rejected the cert (CA not trusted) or handshake failed
                 };
-                let base = format!("https://{host}");
                 let inner = ctx2.clone();
                 let svc = service_fn(move |r| {
                     let inner = inner.clone();
@@ -1007,6 +1013,109 @@ mod root_link_tests {
             "kept\n"
         );
         assert!(!elsewhere.join("ca-cert.pem").exists());
+    }
+}
+
+#[cfg(test)]
+mod forward_tests {
+    use super::*;
+
+    /// A trace proxy on loopback, which accepts any certificate of the origins it reaches.
+    struct Proxy {
+        port: u16,
+        ca: Arc<SessionCa>,
+        events: mpsc::Receiver<TraceEvent>,
+    }
+
+    async fn start_proxy() -> Proxy {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let ca = Arc::new(capture::generate_ca().unwrap());
+        let (tx, events) = mpsc::channel(16);
+        let ctx = Ctx {
+            client: reqwest::Client::builder()
+                .no_proxy()
+                .danger_accept_invalid_certs(true)
+                .build()
+                .unwrap(),
+            acceptor: capture::mitm_acceptor(ca.clone()),
+            tx,
+            scope: None,
+            ca_pem: Arc::new(ca.pem.clone()),
+            seed: None,
+            capture: Arc::new(cfx_capture::CaptureConfig::default()),
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(serve(listener, ctx));
+        Proxy { port, ca, events }
+    }
+
+    /// A client that sends everything through the proxy, as the traced browser does.
+    fn browser(proxy: &Proxy) -> reqwest::Client {
+        reqwest::Client::builder()
+            .proxy(reqwest::Proxy::all(format!("http://127.0.0.1:{}", proxy.port)).unwrap())
+            .danger_accept_invalid_certs(true)
+            .timeout(std::time::Duration::from_secs(20))
+            .build()
+            .unwrap()
+    }
+
+    /// An https origin on a port of its own that answers every request with "origin".
+    async fn https_origin(ca: Arc<SessionCa>) -> u16 {
+        let acceptor = capture::mitm_acceptor(ca);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let Ok(tls) = acceptor.accept(stream).await else {
+                    continue;
+                };
+                let svc = service_fn(|_req| async {
+                    Ok::<_, Infallible>(Response::new(full(Bytes::from("origin"))))
+                });
+                tokio::spawn(http1::Builder::new().serve_connection(TokioIo::new(tls), svc));
+            }
+        });
+        port
+    }
+
+    #[tokio::test]
+    async fn https_on_another_port_reaches_that_port() {
+        let mut proxy = start_proxy().await;
+        let port = https_origin(proxy.ca.clone()).await;
+        let url = format!("https://localhost:{port}/in");
+
+        let answer = browser(&proxy).get(&url).send().await.unwrap();
+
+        assert_eq!(answer.status(), 200);
+        assert_eq!(answer.text().await.unwrap(), "origin");
+        assert_eq!(proxy.events.recv().await.unwrap().url, url);
+    }
+
+    #[tokio::test]
+    async fn the_certificate_page_answers_on_any_port() {
+        let proxy = start_proxy().await;
+        for url in ["http://cfx:8080/ca.pem", "https://cfx:8443/ca.pem"] {
+            let answer = browser(&proxy).get(url).send().await.unwrap();
+            assert_eq!(answer.text().await.unwrap(), proxy.ca.pem, "{url}");
+        }
+    }
+
+    #[test]
+    fn a_tunnel_keeps_its_port_unless_it_is_the_default() {
+        for (connect, base, target) in [
+            (
+                "staging.example.com:8443",
+                "https://staging.example.com:8443",
+                "staging.example.com:8443",
+            ),
+            ("example.com:443", "https://example.com", "example.com"),
+            ("[::1]:8443", "https://[::1]:8443", "[::1]:8443"),
+        ] {
+            let made = tunnel_base(&connect.parse().unwrap());
+            assert_eq!(made, base);
+            assert_eq!(target_authority(&made, &"/x".parse().unwrap()), target);
+        }
     }
 }
 
