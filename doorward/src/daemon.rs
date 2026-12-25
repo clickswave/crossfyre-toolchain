@@ -218,7 +218,7 @@ async fn handle_stream_scan(
             Err(e) => Err(format!("Invalid scan params: {e}")),
         },
     };
-    let (scan_params, scan) = match begun {
+    let (mut scan_params, scan) = match begun {
         Ok(begun) => begun,
         Err(message) => {
             write_json(&mut writer, &StreamEvent::error(&message)).await?;
@@ -253,7 +253,12 @@ async fn handle_stream_scan(
     let db_c = Arc::clone(&db);
     // What the scan found, said and how far it got, as every engine keeps it: an open port
     // is a finding, a filtered one is not.
-    let mut keeper = cfx_db::found::Keeper::new(&db.pool, scan.as_ref().map(|s| s.id.as_str()));
+    // A capped scan counts the connections it starts, kept on its row.
+    scan_params.sends = scan_params
+        .rate_cap
+        .map(|_| Arc::new(std::sync::atomic::AtomicU64::new(0)));
+    let mut keeper = cfx_db::found::Keeper::new(&db.pool, scan.as_ref().map(|s| s.id.as_str()))
+        .counting(scan_params.sends.clone());
 
     dguard::spawn_busy(async move {
         scanner::run_connect_scan(&scan_params, tx).await;
@@ -424,6 +429,7 @@ async fn dispatch(req: DaemonRequest, db: Arc<DoorwardDb>) -> serde_json::Value 
                 resolve: Vec::new(),
                 block_internal: false,
                 rate_cap: None,
+                sends: None,
             };
 
             let (tx, mut rx) = mpsc::unbounded_channel::<StreamEvent>();
@@ -571,6 +577,66 @@ mod kept_tests {
         )
         .await[0];
         assert_eq!(scan["scan"]["findings"], 1, "{scan}");
+        scratch.done().await;
+    }
+
+    /// A capped scan keeps on its row how many connections it started.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs PostgreSQL's programs"]
+    async fn a_capped_scan_keeps_its_connection_count_on_its_row() {
+        let scratch = cfx_db::testing::Scratch::new(&crate::libs::doorward_db::ENGINE).await;
+        let db = Arc::new(DoorwardDb::new(scratch.pool.clone()));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dport = listener.local_addr().unwrap().port();
+        let serving = Arc::clone(&db);
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(handle_connection(
+                    stream,
+                    dguard::Gate::default(),
+                    Arc::clone(&serving),
+                ));
+            }
+        });
+        let mut ports = Vec::new();
+        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        for _ in 0..3 {
+            let open = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            ports.push(open.local_addr().unwrap().port());
+            let accepted = Arc::clone(&accepted);
+            tokio::spawn(async move {
+                while open.accept().await.is_ok() {
+                    accepted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            });
+        }
+        let events = ask(
+            dport,
+            &serde_json::json!({"operation": "scan", "response": "stream",
+                "targets": ["127.0.0.1"], "ports": ports, "adaptive": false,
+                "timeout": 2000,
+                "rate_cap": {"per_second": 50, "parallel": 2, "hosts": ["127.0.0.1"]}}),
+        )
+        .await;
+        let ack = events.iter().find(|e| e["type"] == "ack").expect("an ack");
+        let id = ack["scan"].as_str().expect("the scan id").to_string();
+        let mut row = serde_json::Value::Null;
+        for _ in 0..50 {
+            let scans = &ask(dport, &serde_json::json!({"operation": "scans"})).await[0];
+            row = scans["scans"]
+                .as_array()
+                .and_then(|a| a.iter().find(|r| r["id"] == id.as_str()))
+                .cloned()
+                .unwrap_or(serde_json::Value::Null);
+            if row["status"] == "completed" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert_eq!(row["status"], "completed", "{row}");
+        let sent = accepted.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(sent, 3, "{row}");
+        assert_eq!(row["progress"]["requests"], sent, "{row}");
         scratch.done().await;
     }
 

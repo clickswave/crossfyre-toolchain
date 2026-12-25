@@ -11,6 +11,8 @@
 use crate::scans::{safe_stream, safe_text};
 use serde_json::{Value, json};
 use sqlx::PgPool;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// How often a scan's progress is written at most.
@@ -26,6 +28,11 @@ pub struct Keeper {
     /// When progress was last written, and the progress said since and not written.
     written: Option<Instant>,
     pending: Option<Value>,
+    /// The sends the scan's cap let through, kept as `requests` in its progress.
+    sends: Option<Arc<AtomicU64>>,
+    /// The requests the scan's row already held when this run first wrote, from an
+    /// earlier run of a scan taken up again, which this run's count adds to.
+    before: Option<u64>,
 }
 
 impl Keeper {
@@ -36,7 +43,18 @@ impl Keeper {
             scan: scan.map(str::to_string),
             written: None,
             pending: None,
+            sends: None,
+            before: None,
         }
+    }
+
+    /// Keep `sends`, the count of a capped scan's requests (see `transport::limit`), as
+    /// `requests` in the scan's progress, so whoever reads the row back knows what the
+    /// scan cost its target. A scan taken up again adds its count to the one its row
+    /// kept. A scan with no cap has no count.
+    pub fn counting(mut self, sends: Option<Arc<AtomicU64>>) -> Self {
+        self.sends = sends;
+        self
     }
 
     /// Keep what `event` says. A failure is only said: a scan goes on whether or not what
@@ -97,9 +115,49 @@ impl Keeper {
 
     /// Write the progress said and not yet written, as a scan's end does.
     pub async fn flush(&mut self) -> Result<(), sqlx::Error> {
-        let (Some(scan), Some(progress)) = (self.scan.as_deref(), self.pending.take()) else {
+        let Some(scan) = self.scan.as_deref() else {
             return Ok(());
         };
+        let requests = match &self.sends {
+            None => None,
+            Some(sends) => {
+                let before = match self.before {
+                    Some(before) => before,
+                    None => {
+                        let kept: Option<Option<i64>> = sqlx::query_scalar(
+                            "SELECT CASE WHEN jsonb_typeof(progress->'requests') = 'number' \
+                             THEN (progress->>'requests')::bigint END FROM scans WHERE id = $1",
+                        )
+                        .bind(scan)
+                        .fetch_optional(&self.pool)
+                        .await?;
+                        let before = kept.flatten().unwrap_or(0).max(0) as u64;
+                        self.before = Some(before);
+                        before
+                    }
+                };
+                Some(before + sends.load(Ordering::Relaxed))
+            }
+        };
+        let Some(mut progress) = self.pending.take() else {
+            // Nothing new said, and still the count to keep, as at a scan's end.
+            let Some(n) = requests else {
+                return Ok(());
+            };
+            return sqlx::query(
+                "UPDATE scans SET progress = (CASE WHEN jsonb_typeof(progress) = 'object' \
+                 THEN progress ELSE '{}'::jsonb END) || jsonb_build_object('requests', $2::bigint), \
+                 updated_at = now() WHERE id = $1",
+            )
+            .bind(scan)
+            .bind(i64::try_from(n).unwrap_or(i64::MAX))
+            .execute(&self.pool)
+            .await
+            .map(|_| ());
+        };
+        if let (Some(n), Some(o)) = (requests, progress.as_object_mut()) {
+            o.insert("requests".into(), json!(n));
+        }
         self.written = Some(Instant::now());
         sqlx::query("UPDATE scans SET progress = $2::jsonb, updated_at = now() WHERE id = $1")
             .bind(scan)
@@ -400,6 +458,43 @@ mod tests {
         );
         keeper.flush().await.unwrap();
         assert_eq!(read().await, json!({"processed": 49}));
+        crate::scans::finish(running, Status::Completed)
+            .await
+            .unwrap();
+        scratch.done().await;
+    }
+
+    /// A capped scan's requests are on its row with its progress, and a scan taken up
+    /// again adds what it sends to what its earlier run kept.
+    #[tokio::test]
+    #[ignore = "needs PostgreSQL's programs"]
+    async fn a_scan_taken_up_again_adds_to_the_requests_it_kept() {
+        let scratch = crate::testing::Scratch::new(&ENGINE).await;
+        let pool = scratch.pool.clone();
+        let running = started(&pool).await;
+        let read = || async {
+            sqlx::query_scalar::<_, Value>("SELECT progress FROM scans")
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        };
+        let first = Arc::new(AtomicU64::new(0));
+        let mut keeper = Keeper::new(&pool, Some(&running.id)).counting(Some(Arc::clone(&first)));
+        first.store(3, Ordering::Relaxed);
+        keeper
+            .event(&json!({"type": "progress", "processed": 1}))
+            .await;
+        keeper.flush().await.unwrap();
+        assert_eq!(read().await, json!({"processed": 1, "requests": 3}));
+        let again = Arc::new(AtomicU64::new(0));
+        let mut keeper = Keeper::new(&pool, Some(&running.id)).counting(Some(Arc::clone(&again)));
+        again.store(2, Ordering::Relaxed);
+        keeper
+            .event(&json!({"type": "progress", "processed": 2}))
+            .await;
+        again.store(4, Ordering::Relaxed);
+        keeper.flush().await.unwrap();
+        assert_eq!(read().await, json!({"processed": 2, "requests": 7}));
         crate::scans::finish(running, Status::Completed)
             .await
             .unwrap();

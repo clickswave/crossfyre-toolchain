@@ -4,6 +4,7 @@
 
 mod address_rail;
 mod audit_rail;
+mod budget_rail;
 mod cancel_rail;
 mod cloud_approval_rail;
 mod cloud_key_rail;

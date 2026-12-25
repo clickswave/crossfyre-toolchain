@@ -319,11 +319,12 @@ async fn handle_fingerprint(
     let scan = db.start("fingerprint", &target, &params).await;
     let observer = std::sync::Arc::new(db.observer(scan.as_ref(), &params));
     let (tx, rx) = mpsc::unbounded_channel::<Value>();
+    let sends = held.as_ref().map(transport::limit::Held::sends);
     let op = dguard::spawn_busy(async move {
         let _held = held;
         fingerprint::run(fp, tx, observer, known).await;
     });
-    forward(op, rx, to, db, scan).await
+    forward(op, rx, to, db, scan, sends).await
 }
 
 /// Run the signatures toolmark has now over the pages it kept, and keep what is new as
@@ -341,7 +342,7 @@ async fn handle_rematch(
     let op = dguard::spawn_busy(async move {
         crate::rematch::run(&kept, &known, tx).await;
     });
-    forward(op, rx, to, db, scan).await
+    forward(op, rx, to, db, scan, None).await
 }
 
 /// Whether `line` asks for the operation running to stop, from a client the gate allows.
@@ -365,6 +366,7 @@ async fn forward(
     to: Client<'_>,
     db: &ToolmarkDb,
     scan: Option<cfx_db::scans::Running>,
+    sends: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let (out, mut written) = mpsc::unbounded_channel::<Value>();
     let keeping = db.clone();
@@ -375,7 +377,7 @@ async fn forward(
         let id = scan.as_ref().map(|s| s.id.clone());
         // What the scan found, said and how far it got, as every engine keeps it, beside
         // the inventory toolmark keeps of its own.
-        let mut keeper = cfx_db::found::Keeper::new(keeping.pool(), id.as_deref());
+        let mut keeper = cfx_db::found::Keeper::new(keeping.pool(), id.as_deref()).counting(sends);
         while let Some(mut ev) = rx.recv().await {
             keeping.event(id.as_deref(), &ev).await;
             keeper.event(&ev).await;
@@ -460,7 +462,7 @@ async fn handle_services(
     let op = dguard::spawn_busy(async move {
         crate::services::run(sp, tx, known).await;
     });
-    forward(op, rx, to, db, scan).await
+    forward(op, rx, to, db, scan, None).await
 }
 
 /// Send `v` to the client, made safe to leave the engine (see
@@ -1096,6 +1098,74 @@ mod tests {
         }
         assert_eq!(scan["scan"]["status"], "completed", "{scan}");
         assert_eq!(scan["scan"]["findings"], rows.len(), "{scan}");
+        scratch.done().await;
+    }
+
+    /// A capped fingerprint keeps on its row how many requests its cap let through, which
+    /// is what the target was sent.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs PostgreSQL's programs"]
+    async fn a_capped_fingerprint_keeps_its_request_count_on_its_row() {
+        let scratch = cfx_db::testing::Scratch::new(&crate::libs::toolmark_db::ENGINE).await;
+        let db = ToolmarkDb::new(scratch.pool.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let dport = listener.local_addr().expect("addr").port();
+        let serving = db.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(handle_connection(
+                    stream,
+                    dguard::Gate::default(),
+                    serving.clone(),
+                    std::sync::Arc::new(Knowledge::load(None)),
+                ));
+            }
+        });
+        let (tport, seen) = recording_page().await;
+        let (_, events) = ask_then_run(
+            dport,
+            serde_json::json!({"operation": "fingerprint",
+                "target": format!("http://127.0.0.1:{tport}/"), "evasive": false,
+                "rate_cap": {"per_second": 50, "parallel": 2,
+                             "hosts": [format!("127.0.0.1:{tport}")]}}),
+        )
+        .await;
+        let ack = events.iter().find(|e| e["type"] == "ack").expect("an ack");
+        let id = ack["scan"].as_str().expect("the scan id").to_string();
+        let answer = |op: Value| async move {
+            let stream = TcpStream::connect(("127.0.0.1", dport)).await.unwrap();
+            let (r, mut w) = stream.into_split();
+            w.write_all(format!("{op}\n").as_bytes()).await.unwrap();
+            let line = BufReader::new(r)
+                .lines()
+                .next_line()
+                .await
+                .unwrap()
+                .unwrap();
+            serde_json::from_str::<Value>(&line).unwrap()
+        };
+        let mut row = Value::Null;
+        for _ in 0..50 {
+            let scans = answer(serde_json::json!({"operation": "scans"})).await;
+            row = scans["scans"]
+                .as_array()
+                .and_then(|a| a.iter().find(|r| r["id"] == id.as_str()))
+                .cloned()
+                .unwrap_or(Value::Null);
+            if row["status"] == "completed" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert_eq!(row["status"], "completed", "{row}");
+        let sent = seen
+            .lock()
+            .unwrap()
+            .join("")
+            .matches(" HTTP/1.1\r\n")
+            .count();
+        assert!(sent >= 1, "the target was sent nothing");
+        assert_eq!(row["progress"]["requests"], sent, "{row}");
         scratch.done().await;
     }
 
