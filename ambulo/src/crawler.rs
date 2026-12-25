@@ -1204,15 +1204,12 @@ pub async fn run_stream(params: CrawlParams, tx: mpsc::UnboundedSender<CrawlEven
     }
 
     // Budget exhausted: surface the remaining known-but-unfetched URLs as candidates.
-    frontier.retain(|(u, _, _)| !read.contains_key(u.as_str()));
-    while let Some((u, d, parent)) = frontier.pop_front() {
-        let _ = tx.send(CrawlEvent::url_candidate(&u, parent, d));
-    }
     // Values still held when the crawl ended (their parameter never got its
     // third probe) are reported as candidates rather than dropped: undecided is
     // not the same as uninteresting.
-    for (_, held) in std::mem::take(&mut routes.held) {
-        for (u, d, parent) in held {
+    let held = routes.held.into_values().flatten();
+    for (u, d, parent) in frontier.into_iter().chain(held) {
+        if !read.contains_key(u.as_str()) {
             let _ = tx.send(CrawlEvent::url_candidate(&u, parent, d));
         }
     }
@@ -2770,6 +2767,28 @@ mod redirect_tests {
             let want = got("GET", &format!("/i?p={n}"), Some(200));
             assert!(urls.contains(&want), "{want:?} is not in {urls:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_held_value_a_redirect_already_read_is_reported_once() {
+        let (port, _) = listener("127.0.0.1", |path| match path {
+            "/" => {
+                let links = (1..=5).map(|n| format!(r#"<a href="/i?p={n}">{n}</a>"#));
+                let links = links.collect::<String>();
+                html(&format!(r#"<a href="/old">o</a>{links}"#))
+            }
+            "/old" => moved("/i?p=5"),
+            _ => html("page"),
+        });
+        // The crawl ends at /old, before any value of the parameter has been asked for.
+        let urls = paths_from(port, "/", serde_json::json!({"tasks": 1, "max_pages": 2})).await;
+        let of = |path: &str| -> Vec<Option<u16>> {
+            let it = urls.iter().filter(|(_, p, _)| p == path);
+            it.map(|(_, _, status)| *status).collect()
+        };
+        assert_eq!(of("/i?p=5"), [Some(200)], "{urls:?}");
+        // The other one held was not read, and is still reported.
+        assert_eq!(of("/i?p=4"), [None], "{urls:?}");
     }
 
     #[tokio::test]
