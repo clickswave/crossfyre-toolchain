@@ -671,8 +671,8 @@ pub async fn run<L: crate::ledger::Ledger>(
         // Templates held back because their method changes the target. Named
         // rather than dropped, so a shorter run is not mistaken for a clean one.
         let mut write_templates: Vec<String> = Vec::new();
-        // Templates that found nothing and had a request with no answer, named for the
-        // same reason.
+        // Templates that found nothing and had a request refused or with no answer, named
+        // for the same reason.
         let mut unanswered: Vec<String> = Vec::new();
         // How many were sent without the scan's credential.
         let mut as_anyone = 0usize;
@@ -791,13 +791,15 @@ pub async fn run<L: crate::ledger::Ledger>(
                     )}));
                 }
                 let pending = oob_queue.lock().map(|q| q.len()).unwrap_or_default();
+                // What it checks by a callback was not sent.
+                let no_callbacks = tmpl.needs_oob() && listening.is_none();
                 let state = if confirmed {
                     State::Confirmed
                 } else if pending > pending_before {
                     State::Matched
                 } else if fence.refused().is_some() {
                     State::Skipped
-                } else if ran.unanswered {
+                } else if no_callbacks || ran.unanswered {
                     // Left for a scan taken up again to run.
                     State::Queued
                 } else {
@@ -816,13 +818,13 @@ pub async fn run<L: crate::ledger::Ledger>(
                         crate::leads::Outcome::NotRun(
                             "a request of it would have left the target".into(),
                         )
-                    } else if tmpl.needs_oob() && listening.is_none() {
+                    } else if no_callbacks {
                         crate::leads::Outcome::NotRun(
                             "out-of-band callbacks were unavailable".into(),
                         )
                     } else if ran.unanswered {
                         crate::leads::Outcome::NotRun(
-                            "the target did not answer a request of it".into(),
+                            "the target refused or did not answer a request of it".into(),
                         )
                     } else {
                         crate::leads::Outcome::Ran
@@ -870,8 +872,9 @@ pub async fn run<L: crate::ledger::Ledger>(
                 .unwrap_or_default();
             let heard = listening.collect(&pending, &tx).await;
             // Each template waited on: confirmed when one of its callbacks came, and only
-            // sent when none did. When one can be missing it is left as waiting, for a scan
-            // taken up again to run.
+            // sent when none did. When a callback can be missing it is left as waiting, and
+            // when a request of it was refused or not answered it is queued, for a scan taken
+            // up again to run.
             let mut waited: std::collections::BTreeMap<String, bool> = Default::default();
             for p in &pending {
                 let proven = p.proven(&heard.callbacks);
@@ -895,6 +898,8 @@ pub async fn run<L: crate::ledger::Ledger>(
                             "not every out-of-band callback could be read".into(),
                         ),
                     );
+                } else if unanswered.contains(&id) {
+                    ledger.state(&id, State::Queued).await;
                 } else {
                     ledger.state(&id, State::Sent).await;
                 }
@@ -902,8 +907,8 @@ pub async fn run<L: crate::ledger::Ledger>(
         }
         if !unanswered.is_empty() {
             let _ = tx.send(json!({"type": "log", "message": format!(
-                "{} template(s) found nothing and had a request the target did not answer, so \
-                 what they check is not settled: {}",
+                "{} template(s) found nothing and had a request the target refused or did not \
+                 answer, so what they check is not settled: {}",
                 unanswered.len(),
                 unanswered.join(", ")
             )}));
@@ -1409,22 +1414,45 @@ mod ledger_tests {
         (port, hits)
     }
 
-    /// A target that answers 404 to its root and hangs up on every other path.
-    async fn target_that_goes_quiet() -> u16 {
+    /// What a target of [`answering`] answers: the status, any headers after it, and the
+    /// body. None hangs up.
+    type Answer = Option<(&'static str, &'static str)>;
+
+    /// A target that answers 404 to its root and, to anything else, what `answer` gives for
+    /// the path and how many times that path was asked for before.
+    async fn answering(answer: impl Fn(&str, usize) -> Answer + Send + Sync + 'static) -> u16 {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
+        let shared = Arc::new((answer, Mutex::new(Vec::<String>::new())));
         tokio::spawn(async move {
             while let Ok((mut s, _)) = listener.accept().await {
+                let shared = shared.clone();
                 tokio::spawn(async move {
+                    let (answer, asked) = &*shared;
                     let mut buf = vec![0u8; 8192];
                     while let Ok(n) = s.read(&mut buf).await {
-                        if !buf[..n].starts_with(b"GET / ") {
+                        let head = String::from_utf8_lossy(&buf[..n]).into_owned();
+                        let Some(path) = head.split(' ').nth(1) else {
                             return;
-                        }
-                        let _ = s
-                            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
-                            .await;
+                        };
+                        let before = {
+                            let mut asked = asked.lock().unwrap();
+                            asked.push(path.to_string());
+                            asked.iter().filter(|p| *p == path).count() - 1
+                        };
+                        let answer = match path {
+                            "/" => Some(("404 Not Found", "")),
+                            _ => answer(path, before),
+                        };
+                        let Some((status, body)) = answer else {
+                            return;
+                        };
+                        let answer = format!(
+                            "HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = s.write_all(answer.as_bytes()).await;
                     }
                 });
             }
@@ -1521,7 +1549,7 @@ mod ledger_tests {
     /// up again, and is named as not settled.
     #[tokio::test]
     async fn a_template_that_got_no_answer_is_not_kept_as_run() {
-        let port = target_that_goes_quiet().await;
+        let port = answering(|_, _| None).await;
         let kept = Arc::new(Kept::default());
         let said = scan(port, kept.clone()).await;
         assert_eq!(
@@ -1531,8 +1559,8 @@ mod ledger_tests {
         assert_eq!(
             logged(&said),
             [
-                "2 template(s) found nothing and had a request the target did not answer, so what \
-              they check is not settled: git-config-exposure, dotenv-exposure"
+                "2 template(s) found nothing and had a request the target refused or did not \
+                 answer, so what they check is not settled: git-config-exposure, dotenv-exposure"
             ]
         );
     }
@@ -1733,44 +1761,208 @@ http:
         );
     }
 
+    /// [`T1`] in a folder of its own named for `test`, with `edit` made to it and a CVE that
+    /// a lead names, and the settings of a scan for it.
+    fn asked_for_t1(test: &str, edit: impl Fn(String) -> String) -> (std::path::PathBuf, Value) {
+        let dir = std::env::temp_dir().join(format!("plessor-{test}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let checks = "  classification:\n    cve-id: CVE-2099-0003\nhttp:";
+        let text = edit(T1.replace("http:", checks));
+        std::fs::write(dir.join("t1.yaml"), text).unwrap();
+        let asked = json!({
+            "templates_dir": dir.to_string_lossy(),
+            "only": ["t1"],
+            "leads": [{"cve": "CVE-2099-0003", "product": "Widget", "severity": "high"}],
+        });
+        (dir, asked)
+    }
+
+    /// [`T1`] made to wait on a callback to a URL it sends.
+    fn blind(text: String) -> String {
+        text.replace("/p/t1", "/?u=http://{{interactsh-url}}/")
+            .replace(
+                "type: word",
+                "type: word\n        part: interactsh_protocol",
+            )
+            .replace("WORD", "http")
+    }
+
+    /// The answer a scan gave its one lead, and why.
+    fn answer_of(said: &[Value]) -> (&str, &str) {
+        let event = said.iter().find(|e| e["type"] == "lead_answers").unwrap();
+        let answer = &event["answers"][0];
+        let text = |v| Value::as_str(v).unwrap_or_default();
+        (text(&answer["answer"]), text(&answer["reason"]))
+    }
+
+    /// A template whose requests were throttled, met an outage or were blocked before the
+    /// application, or that got no answer to one of them, is not settled: it is left to run
+    /// again and its lead is not checked. One the application answered is.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_template_the_target_refused_is_not_kept_as_run() {
+        const THROTTLED: Answer = Some(("429 Too Many Requests\r\nRetry-After: 0", "slow"));
+        const OUT: Answer = Some(("503 Service Unavailable\r\nRetry-After: 0", "down"));
+        const BLOCKED: Answer = Some(("403 Forbidden", "<h1>Access Denied</h1>"));
+        const FOUND: Answer = Some(("200 OK", "WORD"));
+        const NOT_FOUND: Answer = Some(("404 Not Found", "nothing"));
+        type Case = (&'static str, bool, &'static str, fn(&str, usize) -> Answer);
+        let plain = "/p/t1";
+        let traversal = "/p/t1?f=../../x";
+        let unsettled: [Case; 9] = [
+            ("throttled", false, plain, |_, _| THROTTLED),
+            ("throttled, raw", false, "raw", |_, _| THROTTLED),
+            ("out", false, plain, |_, _| OUT),
+            ("blocked", false, plain, |_, _| BLOCKED),
+            ("no answer to the second request", false, plain, |_, n| {
+                if n == 0 { FOUND } else { None }
+            }),
+            ("throttled at the second request", false, plain, |_, n| {
+                if n == 0 { FOUND } else { THROTTLED }
+            }),
+            ("blocked however it is written", true, traversal, |_, _| {
+                BLOCKED
+            }),
+            (
+                "no answer when written otherwise",
+                true,
+                traversal,
+                |p, _| {
+                    if p.contains("../") { BLOCKED } else { None }
+                },
+            ),
+            // One way of writing it has no answer, and the next gets past.
+            ("no answer to one way", true, traversal, |p, _| {
+                if p.contains("../") {
+                    BLOCKED
+                } else if p.contains("%252") {
+                    NOT_FOUND
+                } else {
+                    None
+                }
+            }),
+        ];
+        let settled: [Case; 2] = [
+            ("answered", false, plain, |_, _| NOT_FOUND),
+            (
+                "answered when written otherwise",
+                true,
+                traversal,
+                |p, _| {
+                    if p.contains("../") {
+                        BLOCKED
+                    } else {
+                        NOT_FOUND
+                    }
+                },
+            ),
+        ];
+        let not_checked = (
+            "not checked",
+            "the target refused or did not answer a request of it",
+        );
+        let unsettled = unsettled.map(|c| (c, State::Queued, not_checked));
+        let settled = settled.map(|c| (c, State::Sent, ("checked, not found", "")));
+        for ((name, evasive, path, answer), state, lead) in unsettled.into_iter().chain(settled) {
+            let port = answering(answer).await;
+            let (dir, mut asked) = asked_for_t1("refused", |t| match path {
+                "raw" => t.replace("    path:", "    unsafe: true\n    path:"),
+                _ => t.replace(plain, path),
+            });
+            asked["evasive"] = json!(evasive);
+            let kept = Arc::new(Kept::default());
+            let said = scan_with(port, asked, kept.clone()).await;
+            let _ = std::fs::remove_dir_all(&dir);
+            let last = kept.states.lock().unwrap().last().cloned();
+            assert_eq!(last, Some(("t1".to_string(), state)), "{name}: {said:?}");
+            assert_eq!(answer_of(&said), lead, "{name}");
+            let named = logged(&said).iter().any(|m| m.contains("not settled: t1"));
+            assert_eq!(named, state == State::Queued, "{name}: {said:?}");
+        }
+    }
+
+    /// A template that waits on a callback sends nothing when there are none to be had, so
+    /// it is left to run, and taken up again its lead is still not checked.
+    #[tokio::test]
+    async fn a_template_that_had_no_callbacks_to_wait_on_is_not_kept_as_run() {
+        let (port, _) = target().await;
+        let (dir, asked) = asked_for_t1("no-callbacks", blind);
+        let first = Arc::new(Kept::default());
+        scan_with(port, asked.clone(), first.clone()).await;
+        let states = first.states.lock().unwrap().clone();
+        let ran = |s: &State| matches!(s, State::Sent | State::Confirmed);
+        let done = states.iter().filter(|(_, s)| ran(s));
+        let again = Arc::new(Kept {
+            done: done.map(|(id, _)| id.clone()).collect(),
+            ..Kept::default()
+        });
+        let said = scan_with(port, asked, again).await;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(states, [("t1".to_string(), State::Queued)]);
+        assert_eq!(
+            answer_of(&said),
+            ("not checked", "out-of-band callbacks were unavailable")
+        );
+    }
+
+    /// A template that waits on a callback and had no answer to its request, or a block for
+    /// one, is left to run when no callback came. When one came it is confirmed, and is not
+    /// named as unsettled.
+    #[tokio::test]
+    async fn a_callback_settles_a_request_that_had_no_answer() {
+        for (answer, calls_back, state, lead) in [
+            (None, false, State::Queued, "not checked"),
+            (
+                Some(("403 Forbidden", "Access Denied")),
+                false,
+                State::Queued,
+                "not checked",
+            ),
+            (None, true, State::Confirmed, "confirmed"),
+        ] {
+            let api = crate::oast::fake::Api::default();
+            let calls = api.calls.clone();
+            let port = answering(move |path, _| {
+                if let Some(host) = path.strip_prefix("/?u=http://")
+                    && calls_back
+                {
+                    let host = host.trim_end_matches('/').to_string();
+                    calls.lock().unwrap().push((0, "http", host));
+                }
+                answer
+            })
+            .await;
+            let (dir, mut asked) = asked_for_t1("called-back", blind);
+            asked["oast"] = json!({"domains": ["oast.example"], "api_url": api.serve()});
+            let kept = Arc::new(Kept::default());
+            let said = scan_with(port, asked, kept.clone()).await;
+            let _ = std::fs::remove_dir_all(&dir);
+            let last = kept.states.lock().unwrap().last().cloned();
+            assert_eq!(last, Some(("t1".to_string(), state)), "{said:?}");
+            assert_eq!(answer_of(&said).0, lead);
+            let named = logged(&said).iter().any(|m| m.contains("not settled"));
+            assert_eq!(named, !calls_back, "{said:?}");
+        }
+    }
+
     /// A template waiting on a callback, when the callbacks could not all be read, is left
     /// waiting for a scan taken up again to run, its lead is not checked, and the scan says
     /// its out-of-band results are incomplete. With every read answered it ran.
     #[tokio::test]
     async fn a_template_whose_callback_can_be_missing_is_not_kept_as_run() {
         let (port, _) = target().await;
-        let dir = std::env::temp_dir().join(format!("plessor-missed-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let blind = T1
-            .replace(
-                "http:",
-                "  classification:\n    cve-id: CVE-2099-0003\nhttp:",
-            )
-            .replace("/p/t1", "/?u=http://{{interactsh-url}}/")
-            .replace(
-                "type: word",
-                "type: word\n        part: interactsh_protocol",
-            )
-            .replace("WORD", "http");
-        std::fs::write(dir.join("blind.yaml"), blind).unwrap();
+        let (dir, mut asked) = asked_for_t1("missed", blind);
         for (lost, state, answer) in [
             (true, State::Matched, "not checked"),
             (false, State::Sent, "checked, not found"),
         ] {
             let api = crate::oast::fake::Api::default();
             api.lost.store(lost, Ordering::SeqCst);
-            let asked = json!({
-                "templates_dir": dir.to_string_lossy(),
-                "only": ["t1"],
-                "leads": [{"cve": "CVE-2099-0003", "product": "Widget", "severity": "high"}],
-                "oast": {"domains": ["oast.example"], "api_url": api.serve()},
-            });
+            asked["oast"] = json!({"domains": ["oast.example"], "api_url": api.serve()});
             let kept = Arc::new(Kept::default());
-            let said = scan_with(port, asked, kept.clone()).await;
+            let said = scan_with(port, asked.clone(), kept.clone()).await;
             let last = kept.states.lock().unwrap().last().cloned();
             assert_eq!(last, Some(("t1".to_string(), state)), "{said:?}");
-            let event = said.iter().find(|e| e["type"] == "lead_answers").unwrap();
-            assert_eq!(event["answers"][0]["answer"], answer, "{event}");
+            assert_eq!(answer_of(&said).0, answer);
             let incomplete = logged(&said).iter().any(|m| m.contains("INCOMPLETE"));
             assert_eq!(incomplete, lost, "{said:?}");
         }
@@ -1782,7 +1974,7 @@ http:
     /// checked, and the second is named with why.
     #[tokio::test]
     async fn a_lead_nothing_was_answered_about_is_not_checked() {
-        let quiet = target_that_goes_quiet().await;
+        let quiet = answering(|_, _| None).await;
         let (answering, _) = target().await;
         let dir = std::env::temp_dir().join(format!("plessor-unasked-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1813,7 +2005,10 @@ http:
         assert_eq!(
             answers(&said),
             [
-                pair("not checked", "the target did not answer a request of it"),
+                pair(
+                    "not checked",
+                    "the target refused or did not answer a request of it"
+                ),
                 unasked.clone()
             ]
         );

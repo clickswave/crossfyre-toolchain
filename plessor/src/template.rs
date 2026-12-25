@@ -309,7 +309,8 @@ impl Fence {
 #[derive(Default)]
 pub struct Ran {
     pub matches: Vec<Match>,
-    /// A request of it got no answer, so finding nothing says nothing of the target.
+    /// A request of it got no answer, or was refused by what stands before the target, so
+    /// finding nothing says nothing of the target.
     pub unanswered: bool,
 }
 
@@ -355,7 +356,8 @@ pub async fn eval_template(
                     if !fence.admits(&v.url) {
                         continue;
                     }
-                    ran.unanswered |= fetch(client, fence, &method, &v).await.is_none();
+                    let answer = fetch(client, fence, &method, &v).await;
+                    ran.unanswered |= answer.is_none_or(|r| refused(&r));
                     sent.push(sent_as(&method, &kept, false));
                 }
             }
@@ -441,6 +443,8 @@ pub async fn eval_template(
                     (v.clone(), false)
                 } else if evasive && !req.unsafe_raw && resp_is_blocked(&r1) {
                     let mut chosen: Option<ReqVariant> = None;
+                    // Nothing is settled until a variant gets past what blocked it.
+                    let mut got_past = false;
                     for (mu, mb) in
                         adaptive::evasion::variants(&v.url, v.body.as_deref(), MAX_EVASION_VARIANTS)
                     {
@@ -449,18 +453,25 @@ pub async fn eval_template(
                             headers: v.headers.clone(),
                             body: mb,
                         };
-                        if let Some(rr) = fetch(client, fence, &method, &vv).await
-                            && matches_all(req, &rr)
-                        {
+                        let Some(rr) = fetch(client, fence, &method, &vv).await else {
+                            ran.unanswered = true;
+                            continue;
+                        };
+                        if matches_all(req, &rr) {
                             chosen = Some(vv);
                             break;
                         }
+                        got_past |= !refused(&rr);
                     }
                     match chosen {
                         Some(vv) => (vv, true),
-                        None => continue,
+                        None => {
+                            ran.unanswered |= !got_past;
+                            continue;
+                        }
                     }
                 } else {
+                    ran.unanswered |= refused(&r1);
                     continue;
                 };
 
@@ -472,6 +483,7 @@ pub async fn eval_template(
                     continue;
                 };
                 let Some(fired) = fired(req, &r2) else {
+                    ran.unanswered |= refused(&r2);
                     continue;
                 };
 
@@ -728,6 +740,12 @@ fn resp_is_blocked(r: &Resp) -> bool {
         &r.body,
     )
     .is_challenge()
+}
+
+/// True when `r`, which did not match, is not the application's answer to what was asked:
+/// a rate limit or an outage that outlasted the retries, or a WAF's block.
+fn refused(r: &Resp) -> bool {
+    matches!(r.status, 429 | 503) || resp_is_blocked(r)
 }
 
 async fn fetch_raw(
