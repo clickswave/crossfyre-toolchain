@@ -1,10 +1,11 @@
+use crate::libs::dns::Asked;
 use crate::scanners::active_scan::NegativeResult;
 
 pub async fn execute(
     resolver: &hickory_resolver::TokioResolver,
     domain: &String,
 ) -> Result<(), NegativeResult> {
-    let ipv4_lookup = resolver.ipv4_lookup(domain).await;
+    let ipv4_lookup = resolver.ipv4_lookup(Asked(domain)).await;
     match ipv4_lookup {
         Ok(_) => Ok(()),
         Err(e) => match e.is_no_records_found() {

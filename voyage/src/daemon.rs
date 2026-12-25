@@ -1024,7 +1024,10 @@ async fn run_probe(params: ProbeParams, db: Arc<VoyageDb>) -> DaemonResponse {
     };
 
     // ipv4 lookup is the fastest check for subdomain existence
-    let found = resolver.ipv4_lookup(&params.domain).await.is_ok();
+    let found = resolver
+        .ipv4_lookup(crate::libs::dns::Asked(&params.domain))
+        .await
+        .is_ok();
 
     let volatility = params.volatility.min(8766);
     if volatility > 0 {
@@ -2471,6 +2474,22 @@ mod egress_tests {
             }
         });
         port
+    }
+
+    /// A probe of a name with an underscore inside a label looks it up.
+    #[tokio::test]
+    async fn a_probe_looks_up_a_name_with_an_underscore_inside_a_label() {
+        use crate::delegation::lab::{Lab, Rec};
+        let at = Rec::A("203.0.113.7".parse().unwrap());
+        let lab = Lab::with_zone(&[("my_app.corp.test", at)]).await;
+        let params = ProbeParams {
+            operation_id: "p".into(),
+            domain: "my_app.corp.test".into(),
+            volatility: 0,
+            dns_server: lab.dns_server(),
+        };
+        let said = run_probe(params, Arc::new(VoyageDb::unconnected())).await;
+        assert_eq!(said.status, "found");
     }
 
     /// A DNS server on loopback that answers every query "no such name", so a

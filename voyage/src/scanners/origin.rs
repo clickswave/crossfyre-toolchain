@@ -14,7 +14,8 @@
 //! A direct response that is byte-identical to the fronted one is a confirmed
 //! origin; one that serves the same app on the same status is a likely origin.
 
-use crate::libs::dns::create_resolver;
+use crate::libs::dns::{Asked, create_resolver};
+use hickory_resolver::TokioResolver;
 use ipnet::IpNet;
 use serde::Deserialize;
 use std::collections::HashSet;
@@ -243,14 +244,7 @@ pub async fn discover(
             return vec![];
         }
     };
-    let mut ip_hosts: Vec<(IpAddr, String)> = Vec::new();
-    for h in &hosts {
-        if let Ok(lookup) = resolver.lookup_ip(h.as_str()).await {
-            for ip in lookup.iter() {
-                ip_hosts.push((ip, h.clone()));
-            }
-        }
-    }
+    let mut ip_hosts = addresses(&resolver, &hosts).await;
     // Fallback: if public-resolver DNS returned nothing at all (raw DNS blocked,
     // e.g. an egress that only allows 443), resolve via the OS resolver instead so
     // discovery still works wherever the HTTP client can reach the network.
@@ -334,9 +328,33 @@ pub async fn discover(
     findings
 }
 
+/// Every address `resolver` gives for `hosts`, each with the host it is for.
+async fn addresses(resolver: &TokioResolver, hosts: &[String]) -> Vec<(IpAddr, String)> {
+    let mut out = Vec::new();
+    for h in hosts {
+        if let Ok(lookup) = resolver.lookup_ip(Asked(h)).await {
+            out.extend(lookup.iter().map(|ip| (ip, h.clone())));
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A candidate with an underscore inside a label is looked up like any other.
+    #[tokio::test]
+    async fn a_candidate_with_an_underscore_inside_a_label_is_looked_up() {
+        use crate::delegation::lab::{Lab, Rec};
+        let at = "203.0.113.7".parse().unwrap();
+        let lab = Lab::with_zone(&[("my_app.corp.test", Rec::A(at))]).await;
+        let host = "my_app.corp.test".to_string();
+        assert_eq!(
+            addresses(&lab.resolver(), std::slice::from_ref(&host)).await,
+            [(IpAddr::V4(at), host)]
+        );
+    }
 
     /// Only the host names a certificate lists under the domain are candidates.
     #[test]

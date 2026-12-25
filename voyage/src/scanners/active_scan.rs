@@ -183,6 +183,39 @@ mod tests {
         }
     }
 
+    /// A guess with an underscore inside a label is looked up like any other: found by
+    /// either address, and said not to exist, rather than to have failed, when it does not.
+    #[tokio::test]
+    async fn a_guess_with_an_underscore_inside_a_label_is_looked_up() {
+        use crate::delegation::lab::{Lab, Rec};
+        let lab = Lab::with_zone(&[
+            ("my_app.corp.test", Rec::A("203.0.113.7".parse().unwrap())),
+            (
+                "my_six.corp.test",
+                Rec::Aaaa("2001:db8::7".parse().unwrap()),
+            ),
+        ])
+        .await;
+        let mut config = config(1, None, false);
+        config.exclude_active_techniques = vec![HTTP_PROBING.into(), HTTPS_PROBING.into()];
+        let client = crate::scanner::probe_client(&config, "voyage-test").unwrap();
+        let mut got = Vec::new();
+        for name in ["my_app.corp.test", "my_six.corp.test", "no_app.corp.test"] {
+            let r = execute(&lab.resolver(), &client, &config, name).await;
+            let levels: Vec<String> = r.negatives.into_iter().map(|n| n.level).collect();
+            got.push((r.source, levels));
+        }
+        let info = || "info".to_string();
+        assert_eq!(
+            got,
+            [
+                (IPV4_LOOKUP.to_string(), vec![]),
+                (IPV6_LOOKUP.to_string(), vec![info()]),
+                (String::new(), vec![info(), info()]),
+            ]
+        );
+    }
+
     /// Probes of a host a rate cap holds start no closer than the cap allows, however
     /// many workers probe it at once.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

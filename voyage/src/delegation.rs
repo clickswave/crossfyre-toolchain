@@ -29,9 +29,11 @@ use std::time::Duration;
 use hickory_resolver::TokioResolver;
 use hickory_resolver::net::{DnsError, NetError};
 use hickory_resolver::proto::op::{Message, Query, ResponseCode};
-use hickory_resolver::proto::rr::{Name, RData, Record, RecordType};
+use hickory_resolver::proto::rr::{IntoName, Name, RData, Record, RecordType};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::OnceCell;
+
+use crate::libs::dns::Asked;
 
 /// The most labels the check climbs from a name looking for the zone above it.
 const MAX_CLIMB: usize = 8;
@@ -255,7 +257,7 @@ impl Probe {
         zone: &str,
         named: Vec<(String, Vec<IpAddr>)>,
     ) -> Vec<NsAnswer> {
-        let Ok(qname) = Name::from_utf8(zone) else {
+        let Ok(qname) = Asked(zone).into_name() else {
             return Vec::new();
         };
         let mut asking = named
@@ -366,7 +368,7 @@ fn preferred(addrs: &[IpAddr]) -> Option<IpAddr> {
 }
 
 async fn address(resolver: &TokioResolver, name: &str) -> Option<IpAddr> {
-    let ips: Vec<IpAddr> = resolver.lookup_ip(name).await.ok()?.iter().collect();
+    let ips: Vec<IpAddr> = resolver.lookup_ip(Asked(name)).await.ok()?.iter().collect();
     preferred(&ips)
 }
 
@@ -397,7 +399,7 @@ async fn zone_above(resolver: &TokioResolver, host: &str) -> Result<(String, Vec
         if name.is_empty() {
             break;
         }
-        match resolver.lookup(name.to_string(), RecordType::NS).await {
+        match resolver.lookup(Asked(name), RecordType::NS).await {
             Ok(found) => {
                 let ns = ns_names(found.answers());
                 if !ns.is_empty() {
@@ -423,7 +425,8 @@ async fn referral(
     parent_ns: &[String],
     host: &str,
 ) -> Result<Referral, Unfound> {
-    let qname = Name::from_utf8(host)
+    let qname = Asked(host)
+        .into_name()
         .map_err(|_| Unfound::Unknown(format!("{host} is not a name to query")))?;
     let mut tried: Vec<String> = Vec::new();
     for ns in parent_ns.iter().take(PARENT_SERVERS) {
@@ -552,6 +555,7 @@ pub(crate) mod lab {
         A(Ipv4Addr),
         Aaaa(Ipv6Addr),
         Cname(&'static str),
+        Ns(&'static str),
         /// A record of another type: the name exists, with no address.
         Other,
         /// No answer ever comes to a query for the name's records of this type.
@@ -768,7 +772,7 @@ pub(crate) mod lab {
     }
 
     fn name(n: &str) -> Name {
-        Name::from_utf8(n).unwrap()
+        Asked(n).into_name().unwrap()
     }
 
     /// What a recursive resolver holding `zone` answers for `qname`'s `qtype` records.
@@ -800,6 +804,7 @@ pub(crate) mod lab {
                 let data = match (r, qtype) {
                     (Rec::A(a), RecordType::A) => RData::A(A(*a)),
                     (Rec::Aaaa(a), RecordType::AAAA) => RData::AAAA(AAAA(*a)),
+                    (Rec::Ns(n), RecordType::NS) => RData::NS(NS(name(n))),
                     _ => continue,
                 };
                 resp.add_answer(Record::from_rdata(name(&current), 300, data));
@@ -938,7 +943,7 @@ pub(crate) mod lab {
 
 #[cfg(test)]
 mod tests {
-    use super::lab::{DELEGATED, Delegated, Lab, PARENT};
+    use super::lab::{DELEGATED, Delegated, Lab, PARENT, Rec};
     use super::*;
 
     const HOST: &str = "api.sea.corp.test";
@@ -980,6 +985,35 @@ mod tests {
         assert!(!d.lame(), "{d:?}");
         assert_eq!(d.servers.len(), 1, "{d:?}");
         assert_eq!(soa_asked(&lab), 1);
+    }
+
+    /// A host, a zone and a name server with an underscore inside a label are each asked
+    /// about like any other.
+    #[tokio::test]
+    async fn names_with_an_underscore_inside_a_label_are_asked_about() {
+        let lab = Lab::start(&["ns1.dns.test"], Delegated::Serve, true).await;
+        let d = find(&lab.resolver(), &lab.probe(), "my_app.sea.corp.test").await;
+        assert_eq!(d.unwrap().zone, DELEGATED);
+
+        let at = "127.0.0.1".parse().unwrap();
+        let lab = Lab::with_zone(&[
+            ("my_zone.test", Rec::Ns("my_ns.corp.test")),
+            ("my_ns.corp.test", Rec::A(at)),
+        ])
+        .await;
+        let resolver = lab.resolver();
+        assert_eq!(
+            zone_above(&resolver, "www.my_zone.test").await,
+            Ok(("my_zone.test".into(), vec!["my_ns.corp.test".into()]))
+        );
+        let named = vec![("my_ns.corp.test".to_string(), vec![])];
+        let said = lab
+            .probe()
+            .servers_of(&resolver, "my_zone.test", named)
+            .await;
+        assert_eq!(said.len(), 1);
+        assert_eq!(said[0].addr, Some(IpAddr::V4(at)));
+        assert_eq!(lab.asked(), [("my_zone.test".into(), RecordType::SOA)]);
     }
 
     /// A server that never answers is asked twice and then left: no answer is not a

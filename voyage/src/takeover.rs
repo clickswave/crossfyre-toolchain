@@ -42,6 +42,7 @@
 use std::collections::HashSet;
 
 use crate::delegation::{Delegation, Probe, Said, Unfound};
+use crate::libs::dns::Asked;
 use hickory_resolver::TokioResolver;
 use hickory_resolver::proto::op::ResponseCode;
 use hickory_resolver::proto::rr::{RData, RecordType};
@@ -900,7 +901,8 @@ pub(crate) async fn cname_chain(
     let mut current = host.to_string();
 
     loop {
-        let lookup = match resolver.lookup(absolute(&current), RecordType::CNAME).await {
+        let asked = absolute(&current);
+        let lookup = match resolver.lookup(Asked(&asked), RecordType::CNAME).await {
             Ok(l) => l,
             // NXDOMAIN, or no record of the type.
             Err(e) if e.is_no_records_found() => return Walked::End,
@@ -934,7 +936,7 @@ pub(crate) async fn cname_chain(
 /// ask for the specific NXDOMAIN condition rather than treating any lookup
 /// failure as proof, which would flag every host behind a timing-out resolver.
 pub(crate) async fn is_nxdomain(resolver: &TokioResolver, name: &str) -> bool {
-    match resolver.lookup_ip(absolute(name)).await {
+    match resolver.lookup_ip(Asked(&absolute(name))).await {
         Ok(_) => false,
         // `is_nx_domain` is specifically ResponseCode::NXDomain, not "the lookup
         // failed". A timeout, SERVFAIL or a NOERROR-with-no-A answer all return
@@ -1483,6 +1485,24 @@ mod tests {
         let r = report(&zone, "c0.corp.test").await;
         assert_eq!(r.verdict, Verdict::DanglingNxdomain, "{}", r.detail);
         assert_eq!((r.service, r.status), (None, None), "{}", r.detail);
+    }
+
+    /// A name with an underscore inside a label is checked like any other, as is a CNAME
+    /// into one.
+    #[tokio::test]
+    async fn a_name_with_an_underscore_inside_a_label_is_checked() {
+        let zone = [
+            ("my_app.corp.test", Rec::Cname("gone.cdn.test")),
+            ("www.corp.test", Rec::Cname("my_gone.cdn.test")),
+        ];
+        for (host, target) in [
+            ("my_app.corp.test", "gone.cdn.test"),
+            ("www.corp.test", "my_gone.cdn.test"),
+        ] {
+            let r = report(&zone, host).await;
+            assert_eq!(r.verdict, Verdict::DanglingNxdomain, "{host}: {}", r.detail);
+            assert_eq!(r.chain, [target]);
+        }
     }
 
     /// A name whose CNAMEs could not be followed to their end is not clean.

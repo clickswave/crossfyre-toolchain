@@ -26,8 +26,11 @@ mod takeover;
 mod delegation;
 
 #[allow(dead_code)]
-#[path = "../src/libs/dns.rs"]
-mod dns;
+#[path = "../src/libs"]
+mod libs {
+    pub mod dns;
+}
+use libs::dns;
 
 async fn no_fetch(_host: String) -> Option<String> {
     // DNS-only: these cases must be decided without an HTTP request at all.

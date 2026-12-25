@@ -200,13 +200,7 @@ fn merge<'a>(given: impl Iterator<Item = (String, &'a str)>) -> Found {
 /// Letters, digits, '-' and '_' in labels of 1 to 63 characters, 253 in all. DNS names
 /// such as `_dmarc.example.com` carry an underscore, which a URL's host may hold too.
 pub fn is_host_name(name: &str) -> bool {
-    name.len() <= 253
-        && name.split('.').all(|label| {
-            (1..=63).contains(&label.len())
-                && label
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        })
+    name.len() <= 253 && name.split('.').all(crate::libs::dns::is_host_label)
 }
 
 #[cfg(test)]

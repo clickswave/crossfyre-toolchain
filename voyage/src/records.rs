@@ -21,6 +21,7 @@ use hickory_resolver::proto::rr::{RData, Record};
 use serde::{Deserialize, Serialize};
 use tokio::time::{Instant, timeout_at};
 
+use crate::libs::dns::Asked;
 use crate::takeover::Walked;
 
 /// The longest one name is asked about, all of its queries together.
@@ -135,8 +136,8 @@ pub async fn resolve(
     let mut cname = Vec::new();
     let (walked, v4, v6) = tokio::join!(
         timeout_at(by, crate::takeover::cname_chain(resolver, name, &mut cname)),
-        timeout_at(by, resolver.ipv4_lookup(name)),
-        timeout_at(by, resolver.ipv6_lookup(name)),
+        timeout_at(by, resolver.ipv4_lookup(Asked(name))),
+        timeout_at(by, resolver.ipv6_lookup(Asked(name))),
     );
     let v4 = v4.map_or(Looked::Failed, |l| {
         looked(l.map(|l| addresses(l.answers())))
@@ -253,6 +254,34 @@ mod tests {
         // Under the delegation whose name servers fail.
         let r = resolve(&resolver, "api.sea.corp.test", &open(), by()).await;
         assert_eq!(r.answer, Answer::Servfail, "{r:?}");
+    }
+
+    /// A name with an underscore inside a label is looked up like any other, as is a CNAME
+    /// into one.
+    #[tokio::test]
+    async fn a_name_with_an_underscore_inside_a_label_is_looked_up() {
+        let lab = Lab::with_zone(&[
+            ("my_app.corp.test", Rec::Cname("gone.cdn.test")),
+            ("www.corp.test", Rec::Cname("my_edge.cdn.test")),
+            ("my_edge.cdn.test", Rec::A("203.0.113.7".parse().unwrap())),
+            (
+                "my_edge.cdn.test",
+                Rec::Aaaa("2001:db8::7".parse().unwrap()),
+            ),
+        ])
+        .await;
+        let resolver = lab.resolver();
+        let r = resolve(&resolver, "my_app.corp.test", &open(), by()).await;
+        assert_eq!(r.answer, Answer::Dangling, "{r:?}");
+        assert_eq!(r.cname, ["gone.cdn.test"]);
+        let r = resolve(&resolver, "old_app.corp.test", &open(), by()).await;
+        assert_eq!(r.answer, Answer::Nxdomain, "{r:?}");
+        let r = resolve(&resolver, "my_edge.cdn.test", &open(), by()).await;
+        assert_eq!(r.answer, Answer::Resolves, "{r:?}");
+        assert_eq!(
+            (r.a, r.aaaa),
+            (owned(&["203.0.113.7"]), owned(&["2001:db8::7"]))
+        );
     }
 
     /// A query for a name that is never answered costs its own records, and none of the

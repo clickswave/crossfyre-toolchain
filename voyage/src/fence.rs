@@ -7,6 +7,8 @@
 //! rest as a path. So every URL built from a name is checked here, by the host and port
 //! the parsed URL holds.
 
+use hickory_resolver::proto::rr::IntoName;
+
 /// The URL `scheme://host[:port]/`, when the parsed URL goes to `host` itself, on `port`
 /// when one is given, and `scope`, if there is one, admits the host and port it goes to.
 pub fn url_to(
@@ -46,8 +48,15 @@ pub fn url_to(
 /// the only one an exclusion is written in. A name with no such form is asked of nobody.
 pub fn excluded(name: &str, scope: Option<&cfx_scope::Scope>) -> bool {
     let name = name.trim().trim_end_matches('.');
-    let asked = hickory_resolver::proto::rr::Name::from_utf8(name);
-    let asked = asked.map_or_else(|_| name.to_string(), |n| n.to_ascii());
+    let asked = crate::libs::dns::Asked(name).into_name();
+    let asked = asked.map_or_else(
+        |_| name.to_string(),
+        // Its labels as they are sent, as the text form of a name escapes some of them.
+        |n| {
+            let labels: Vec<_> = n.iter().map(String::from_utf8_lossy).collect();
+            labels.join(".")
+        },
+    );
     scope.is_some_and(|s| s.excluding(&asked, None).is_some())
 }
 
@@ -101,12 +110,16 @@ mod tests {
             "*.corp.test",
             "!xn--bcher-kva.corp.test",
             "!*.dev.corp.test",
+            "!my_app.xn--bcher-kva.test",
+            "!-app.corp.test",
         ]);
         for name in [
             "xn--bcher-kva.corp.test",
             "b\u{fc}cher.corp.test",
             " B\u{dc}CHER.corp.test. ",
             "b\u{fc}cher.dev.corp.test",
+            "my_app.b\u{fc}cher.test",
+            "-app.corp.test",
         ] {
             assert!(excluded(name, Some(&s)), "{name}");
         }
