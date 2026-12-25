@@ -32,9 +32,9 @@ use serde_json::{Map, Value};
 const RECURSION_LIMIT: usize = 64;
 const TOKEN_LIMIT: usize = 70_000;
 
-/// How many lines of a multipart body are read as the start of a part. Each is parsed up
-/// to the end of its part, which can be the end of the body.
-const PART_STARTS_LIMIT: usize = 100;
+/// How many blank lines of a multipart body are read as the end of a part's headers. What
+/// follows each is parsed, up to the end of the body.
+const BLANK_LINES_LIMIT: usize = 100;
 
 /// The last path segment of a GraphQL endpoint, ignoring case.
 const ENDPOINTS: [&str; 3] = ["graphql", "graphql.json", "gql"];
@@ -280,24 +280,14 @@ fn in_body(url: &str, headers: &[(String, String)], body: &str) -> Option<&'stat
 }
 
 /// Whether a part of a multipart body holds a mutation or a subscription, or the body has
-/// more lines a part could start at than are read. Servers differ on which parameter of
-/// the Content-Type they take the boundary from, so every line that starts with `--` is
-/// taken as one: the part is what follows its headers, up to the next line that starts
-/// the same.
+/// more blank lines than are read. Servers differ on what they take as the boundary, on
+/// where one may stand and on which blank line ends a part's headers, so a part is taken
+/// to start after every blank line. It is read to the end of the body, as what follows a
+/// mutation does not hide it.
 fn part_writes(body: &str) -> bool {
-    let body = format!("\n{}", body.replace("\r\n", "\n").replace('\r', "\n"));
-    let starts: Vec<usize> = body.match_indices("\n--").map(|(i, _)| i).collect();
-    starts.len() > PART_STARTS_LIMIT
-        || starts.into_iter().any(|i| {
-            let (start, rest) = body[i + 1..].split_once('\n').unwrap_or_default();
-            let boundary = format!("\n{}", start.trim_end());
-            // A part with no headers has its empty line right after the boundary.
-            let content = match rest.strip_prefix('\n') {
-                Some(content) => content,
-                None => rest.split_once("\n\n").map_or("", |(_, content)| content),
-            };
-            content.split(&boundary).next().is_some_and(value_writes)
-        })
+    let body = body.replace("\r\n", "\n").replace('\r', "\n");
+    let blanks: Vec<usize> = body.match_indices("\n\n").map(|(i, _)| i).collect();
+    blanks.len() > BLANK_LINES_LIMIT || blanks.into_iter().any(|i| value_writes(&body[i..]))
 }
 
 const MUTATION: &str = "a GraphQL mutation or subscription";
@@ -512,7 +502,7 @@ mod unit {
             assert_eq!(sent("/api", t, &body), Some(MUTATION), "{t}");
         }
         let t = "multipart/form-data; boundary=xy";
-        for b in [
+        let writes = [
             // A line before the first part that looks like a boundary and is not one.
             format!(
                 "--zz\r\n--xy\r\n{headers}\r\n\r\n1\r\n--xy\r\n{headers}\r\n\r\n{json}\r\n--xy--"
@@ -521,18 +511,27 @@ mod unit {
             format!("--xy \t\r\n{headers}\r\n\r\n{json}\r\n--xy--"),
             format!("--xy\r\n\r\n{json}\r\n--xy--"),
             format!("--xy\r{headers}\r\r{json}\r--xy--"),
-            "--a\n".repeat(PART_STARTS_LIMIT + 1),
-        ] {
-            assert_eq!(sent("/api", t, &b), Some(MUTATION), "{b}");
-        }
+            // The boundary is not at the start of its line.
+            format!("x--xy\r\n{headers}\r\n\r\n{json}\r\n--xy--"),
+            // Two kinds of line end that make no blank line for a server that asks for
+            // two of the same.
+            format!("--xy\r\n{headers}\n\r\nX-A: b\r\n\r\n{json}\r\n--xy--"),
+            // A line that only begins as the boundary does, inside a quoted argument.
+            "--xy\r\nContent-Disposition: form-data; name=a\r\n\r\n\"\"\"\r\n\
+             --xy\r\nContent-Disposition: form-data; name=query;\r\n\r\n\
+             query q{a(x:\"\"\"\r\n--xyz\r\n\"\"\")} mutation m{b}\r\n\
+             --xy\r\nContent-Disposition: form-data; name=operationName\r\n\r\nm\r\n--xy--"
+                .to_string(),
+            "a\n\n".repeat(BLANK_LINES_LIMIT + 1),
+        ];
+        let missed = writes.iter().filter(|b| sent("/api", t, b).is_none());
+        assert_eq!(missed.collect::<Vec<_>>(), [""; 0]);
         for b in [
             format!("--xy\r\n{headers}\r\n\r\n{{\"query\":\"{{a}}\"}}\r\n--xy--\r\n"),
-            // A query whose argument quotes a mutation, with another part after it.
-            format!(
-                "--xy\r\n{headers}\r\n\r\n{{a(x:\"mutation{{b}}\")}}\r\n--xy\r\n{headers}\r\n\r\n1\r\n--xy--"
-            ),
+            // A query whose argument quotes a mutation.
+            format!("--xy\r\n{headers}\r\n\r\n{{a(x:\"mutation{{b}}\")}}\r\n"),
             "--xy".to_string(),
-            "--a\n".repeat(PART_STARTS_LIMIT),
+            "a\n\n".repeat(BLANK_LINES_LIMIT),
         ] {
             assert_eq!(sent("/api", t, &b), None, "{b}");
         }
