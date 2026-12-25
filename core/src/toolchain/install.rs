@@ -82,13 +82,18 @@ fn installed_ext_version(ext: &str) -> Option<String> {
 /// The version in `sidecar`, or when there is none, the version the binary at `bin`
 /// reports. The installer places the CLI, the node and cfx-script without a sidecar, and
 /// an update that read the missing record as an old binary downloaded the same version
-/// again and counted it as updated.
-fn recorded_or_reported(sidecar: &Path, name: &str, command: Command) -> Option<String> {
+/// again and counted it as updated. `command` gives what starts the binary, or `None`
+/// when it may not be started, which does not matter to one with a record.
+fn recorded_or_reported(
+    sidecar: &Path,
+    name: &str,
+    command: impl FnOnce() -> Option<Command>,
+) -> Option<String> {
     let recorded = fs::read_to_string(sidecar)
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    recorded.or_else(|| reported_version(command, name))
+    recorded.or_else(|| reported_version(command()?, name))
 }
 
 /// What `command --version` says the version is, when it answers `<name> <version>` and
@@ -153,11 +158,9 @@ fn installed_node_version() -> Option<String> {
     if !bin.exists() {
         return None;
     }
-    recorded_or_reported(
-        &get_bin_dir().join("node.version"),
-        "node",
-        Command::new(&bin),
-    )
+    recorded_or_reported(&get_bin_dir().join("node.version"), "node", || {
+        Some(Command::new(&bin))
+    })
 }
 
 /// The version of the cfx-script in the bin directory, if there is one.
@@ -166,8 +169,9 @@ fn installed_helper_version() -> Option<String> {
     if !bin.exists() {
         return None;
     }
-    let command = crate::executor::probe_command(&bin).ok()?;
-    recorded_or_reported(&ext_version_file(CFX_SCRIPT), CFX_SCRIPT, command)
+    recorded_or_reported(&ext_version_file(CFX_SCRIPT), CFX_SCRIPT, || {
+        crate::executor::probe_command(&bin).ok()
+    })
 }
 
 /// The record of a cfx-script release that was downloaded and could not start on this
@@ -2005,11 +2009,9 @@ fn cli_targets(exe: &Path, stable: &Path) -> Vec<PathBuf> {
 pub fn installed_cli_version() -> String {
     let dir = get_bin_dir();
     let bin = dir.join(file_name("crossfyre"));
-    recorded_or_reported(
-        &dir.join("crossfyre.version"),
-        "crossfyre",
-        Command::new(&bin),
-    )
+    recorded_or_reported(&dir.join("crossfyre.version"), "crossfyre", || {
+        Some(Command::new(&bin))
+    })
     .unwrap_or_default()
 }
 
@@ -3425,6 +3427,47 @@ exit 127"#;
         .expect("write");
         fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).expect("chmod");
         assert_eq!(installed_helper_version().as_deref(), Some("9.9.8"));
+    }
+
+    /// Have this test's thread be root on a Mac whose first Python is one another user could
+    /// change, which the file at `python` becomes. Until what is returned is dropped.
+    #[cfg(unix)]
+    fn refuse_the_python(python: &Path) -> impl Drop + use<> {
+        use crate::executor::TEST_PYTHONS;
+        use std::os::unix::fs::PermissionsExt;
+        struct Undo {
+            _root: crate::toolchain::sudo_user::ActAsRoot,
+        }
+        impl Drop for Undo {
+            fn drop(&mut self) {
+                TEST_PYTHONS.set(None);
+            }
+        }
+        fs::write(python, "").expect("write");
+        fs::set_permissions(python, fs::Permissions::from_mode(0o666)).expect("chmod");
+        let path: &'static str = python.display().to_string().leak();
+        TEST_PYTHONS.set(Some(vec![path].leak()));
+        Undo {
+            _root: crate::toolchain::sudo_user::act_as_root(),
+        }
+    }
+
+    /// The version recorded for the installed cfx-script needs no start of it. An update
+    /// took one that could not be started for one with no version.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_recorded_version_of_a_helper_that_may_not_start_is_known() {
+        let s = Scratch::new("refused-version");
+        bin_dir_at(&s.0);
+        old_helper(&s.0);
+        fs::write(s.join("cfx-script.version"), "9.9.9").expect("write");
+        let _refused = refuse_the_python(&s.join("Python"));
+        assert_eq!(installed_helper_version().as_deref(), Some("9.9.9"));
+        let outcome = install_cfx_script(&full_manifest("9.9.9"), false).await;
+        assert!(
+            matches!(&outcome, Ok(HelperOutcome::Current { version }) if version == "9.9.9"),
+            "{outcome:?}"
+        );
     }
 
     #[cfg(unix)]
