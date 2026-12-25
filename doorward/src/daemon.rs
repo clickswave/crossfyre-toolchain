@@ -590,6 +590,48 @@ mod kept_tests {
         scratch.done().await;
     }
 
+    /// A database server's greeting holds NUL bytes, and its port is kept with what the
+    /// greeting says.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs PostgreSQL's programs"]
+    async fn a_port_whose_banner_holds_a_nul_is_kept() {
+        let scratch = cfx_db::testing::Scratch::new(&crate::libs::doorward_db::ENGINE).await;
+        let db = Arc::new(DoorwardDb::new(scratch.pool.clone()));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dport = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(handle_connection(
+                    stream,
+                    dguard::Gate::default(),
+                    Arc::clone(&db),
+                ));
+            }
+        });
+        let open = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let oport = open.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = open.accept().await {
+                let _ = stream.write_all(b"\x4a\0\0\0\x0a8.0.36\0\x08").await;
+                // Open until the scan has read it and closed.
+                let _ = stream.readable().await;
+            }
+        });
+        let events = ask(
+            dport,
+            &serde_json::json!({"operation": "scan", "response": "stream",
+                "targets": ["127.0.0.1"], "ports": [oport], "service_detection": true,
+                "timeout": 4000}),
+        )
+        .await;
+        assert!(events.iter().any(|e| e["type"] == "done"), "{events:?}");
+        let found = &ask(dport, &serde_json::json!({"operation": "findings"})).await[0];
+        assert_eq!(found["findings"][0]["data"]["port"], oport, "{found}");
+        let banner = &found["findings"][0]["data"]["banner"];
+        assert_eq!(banner, "J...\n8.0.36..", "{found}");
+        scratch.done().await;
+    }
+
     /// A capped scan keeps on its row how many connections it started.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore = "needs PostgreSQL's programs"]

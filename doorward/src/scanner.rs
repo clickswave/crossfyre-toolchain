@@ -847,10 +847,17 @@ async fn grab_banner(stream: &TcpStream, timeout_dur: Duration) -> Option<String
     {
         Ok(Ok(())) => match stream.try_read(&mut buf) {
             Ok(n) if n > 0 => {
+                // A greeting in a binary protocol, such as MySQL's, has control characters
+                // in it, NUL among them, which no text that is kept can hold.
                 let banner = String::from_utf8_lossy(&buf[..n])
                     .trim()
                     .chars()
                     .take(200)
+                    .map(|c| match c {
+                        '\t' | '\r' | '\n' => c,
+                        c if c.is_control() => '.',
+                        c => c,
+                    })
                     .collect::<String>();
                 if banner.is_empty() {
                     None

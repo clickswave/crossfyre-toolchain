@@ -909,7 +909,8 @@ pub async fn log(
     sqlx::query("INSERT INTO logs (scan_id, level, message) VALUES ($1, $2, $3)")
         .bind(scan)
         .bind(level)
-        .bind(safe_text(message))
+        // PostgreSQL keeps no text that holds a NUL, which a line said of a target can.
+        .bind(safe_text(message).replace('\0', "\u{FFFD}"))
         .execute(pool)
         .await?;
     Ok(())

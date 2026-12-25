@@ -113,6 +113,7 @@ impl Keeper {
                     o.remove("type");
                     o.remove("operation_id");
                 }
+                without_nul(&mut progress);
                 self.pending = Some(progress);
                 if self.written.is_none_or(|at| at.elapsed() >= PROGRESS_EVERY) {
                     self.flush().await
@@ -219,7 +220,8 @@ impl Keeper {
     /// its name and not its value. One kept already takes what this one learned (see
     /// [`Learned`]).
     async fn found(&self, scan: &str, data: &Value) -> Result<(), sqlx::Error> {
-        let kept = safe_stream(data);
+        let mut kept = safe_stream(data);
+        without_nul(&mut kept);
         let kind = kept["type"].as_str().unwrap_or_default().to_string();
         let check = kept["template"]
             .as_str()
@@ -240,6 +242,25 @@ impl Keeper {
         .execute(&self.pool)
         .await
         .map(|_| ())
+    }
+}
+
+/// `value` with U+FFFD in place of each U+0000 in its text, as PostgreSQL keeps no text that
+/// holds one: a finding that says what its target sent would not be kept for one byte of it.
+fn without_nul(value: &mut Value) {
+    match value {
+        Value::String(text) if text.contains('\0') => *text = text.replace('\0', "\u{FFFD}"),
+        Value::Array(items) => items.iter_mut().for_each(without_nul),
+        Value::Object(map) => {
+            if map.keys().any(|key| key.contains('\0')) {
+                *map = std::mem::take(map)
+                    .into_iter()
+                    .map(|(key, v)| (key.replace('\0', "\u{FFFD}"), v))
+                    .collect();
+            }
+            map.values_mut().for_each(without_nul);
+        }
+        _ => {}
     }
 }
 
@@ -398,6 +419,46 @@ mod tests {
         )
         .await
         .expect("started")
+    }
+
+    /// What a target sent is kept whatever it holds: a NUL, which PostgreSQL keeps in no
+    /// text, is kept as U+FFFD, in a finding, its keys, a log line and the progress.
+    #[tokio::test]
+    #[ignore = "needs PostgreSQL's programs"]
+    async fn what_holds_a_nul_is_kept() {
+        let scratch = crate::testing::Scratch::new(&ENGINE).await;
+        let pool = scratch.pool.clone();
+        let running = started(&pool).await;
+        let mut keeper = Keeper::new(&pool, Some(&running.id));
+        for event in [
+            json!({"type": "result", "port": 3306, "banner": "J\0\0", "seen": [{"a\0": "\0b"}]}),
+            json!({"type": "log", "level": "warn", "message": "it said \0"}),
+            json!({"type": "progress", "at": "x\0"}),
+        ] {
+            keeper.event(&event).await;
+        }
+        let rows = answer_findings(&pool, Some(&running.id), None, 10).await;
+        assert_eq!(
+            rows["findings"][0]["data"],
+            json!({"type": "result", "port": 3306, "banner": "J\u{FFFD}\u{FFFD}",
+                "seen": [{"a\u{FFFD}": "\u{FFFD}b"}]}),
+            "{rows}"
+        );
+        let scan = answer_scan(&pool, &running.id).await;
+        assert_eq!(
+            scan["scan"]["notes"],
+            json!([{"level": "warn", "message": "it said \u{FFFD}"}]),
+            "{scan}"
+        );
+        assert_eq!(
+            scan["scan"]["progress"],
+            json!({"at": "x\u{FFFD}"}),
+            "{scan}"
+        );
+        crate::scans::finish(running, Status::Completed)
+            .await
+            .expect("finished");
+        scratch.done().await;
     }
 
     /// A scan's findings are kept once each, with no credential, under their kind and
