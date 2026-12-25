@@ -370,8 +370,11 @@ pub struct ApiCall {
 
 /// What the call sends, read from the window of code after it.
 fn body_shape(body: &str, after: usize) -> (Option<String>, Vec<String>) {
-    let end = body.len().min(after + CALL_WINDOW);
-    let win = &body[after.min(body.len())..end];
+    let mut end = body.len().min(after + CALL_WINDOW);
+    while !body.is_char_boundary(end) {
+        end -= 1;
+    }
+    let win = &body[after..end];
     if !RE_JSON_BODY.is_match(win) {
         return (None, Vec::new());
     }
@@ -839,7 +842,7 @@ pub async fn run_stream(params: CrawlParams, tx: mpsc::UnboundedSender<CrawlEven
     // gave them away, so the crawl can say what it declined to touch.
     let mut state_skipped: u32 = 0;
     let mut state_verbs: Vec<String> = Vec::new();
-    // Fetches that came back with no response at all, by reason. A transport
+    // Fetches that gave nothing to read, by reason. A transport
     // error is not an empty page, and a crawl that cannot tell the two apart
     // reports a clean, confident, wrong result.
     let mut fetch_errors: HashMap<String, u32> = HashMap::new();
@@ -897,7 +900,12 @@ pub async fn run_stream(params: CrawlParams, tx: mpsc::UnboundedSender<CrawlEven
         while let Some(joined) = set.join_next().await {
             let page = match joined {
                 Ok(p) => p,
-                Err(_) => continue,
+                Err(_) => {
+                    pages_crawled += 1;
+                    let reason = "lost while the crawler read the page".to_string();
+                    *fetch_errors.entry(reason).or_insert(0) += 1;
+                    continue;
+                }
             };
             pages_crawled += 1;
             if let Some(reason) = &page.error {
@@ -1074,7 +1082,7 @@ pub async fn run_stream(params: CrawlParams, tx: mpsc::UnboundedSender<CrawlEven
             .join(", ");
         let share = (failed as f64 / pages_crawled.max(1) as f64 * 100.0).round() as u32;
         let _ = tx.send(CrawlEvent::note(format!(
-            "{failed} of {pages_crawled} fetch(es) returned no response at all ({share}%): {detail}. \
+            "{failed} of {pages_crawled} fetch(es) gave the crawl nothing to read ({share}%): {detail}. \
              Those pages contributed no links, no forms and no parameters, so treat this crawl's \
              coverage as that much short of what it looks like.",
         )));
@@ -2281,6 +2289,24 @@ mod template_tests {
         assert_eq!(second.body_type.as_deref(), Some("json"));
         assert_eq!(second.body_params, vec!["note".to_string()]);
     }
+
+    #[test]
+    fn a_call_is_read_whatever_character_its_window_ends_in() {
+        // A bundle with strings in another script: the end of the window falls inside
+        // a character of two, three or four bytes, at every offset it can.
+        for call in ["api.post('/api/x'", "x.open('POST','/api/x'"] {
+            for letter in ["\u{0436}", "\u{0939}", "\u{1f600}"] {
+                for ahead in 0..letter.len() {
+                    let filler = " ".repeat(CALL_WINDOW - ahead);
+                    let js = format!("{call}{filler}{}", letter.repeat(4));
+                    let mut out = Vec::new();
+                    extract_js_calls(&js, &mut out);
+                    assert_eq!(out.len(), 1, "{call} {letter} {ahead}: {out:?}");
+                    assert_eq!(out[0].url, "/api/x");
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2378,6 +2404,31 @@ mod redirect_tests {
             out.push(ev);
         }
         out
+    }
+
+    #[tokio::test]
+    async fn a_page_in_another_script_beside_a_call_is_crawled() {
+        let page = format!(
+            r#"<a href="/next">n</a><script>api.post('/api/x')</script>{}{}"#,
+            " ".repeat(CALL_WINDOW - "</script>)".len() - 1),
+            "\u{0436}".repeat(10)
+        );
+        let (a, seen) = listener("127.0.0.1", move |path| match path {
+            "/" => html(&page),
+            _ => html("next"),
+        });
+        let events = run(serde_json::json!({
+            "seed": format!("http://127.0.0.1:{a}/"),
+            "evasive": false,
+            "timeout_ms": 3000,
+        }))
+        .await;
+        let done = events.iter().find(|e| e.kind == "done").expect("done");
+        // The page, its link and the call's address.
+        assert_eq!(done.processed, Some(3), "{:?}", urls(&events));
+        assert!(events.iter().any(|e| e.method.as_deref() == Some("POST")));
+        let asked_next = |h: &String| h.starts_with("get /next ");
+        assert!(seen.lock().unwrap().iter().any(asked_next));
     }
 
     #[tokio::test]
