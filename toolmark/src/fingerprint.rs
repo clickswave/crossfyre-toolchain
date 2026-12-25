@@ -868,6 +868,18 @@ fn cve_lead(lead: &cfx_cve::Lead, from: &str, s: &Subject) -> Value {
     } else {
         ""
     };
+    let affected = if lead.short {
+        format!(
+            "{} affects some {} versions that start with {}, and what was read may be only \
+             the start of one{exploited}.",
+            lead.cve, s.product, s.version
+        )
+    } else {
+        format!(
+            "{} {} is in a version range {} affects{exploited}.",
+            s.product, s.version, lead.cve
+        )
+    };
     json!({
         "type": "finding",
         "data": {
@@ -890,9 +902,8 @@ fn cve_lead(lead: &cfx_cve::Lead, from: &str, s: &Subject) -> Value {
             "cve_data": from,
             "reference": reference,
             "description": format!(
-                "{} {} is in a version range {} affects{exploited}. A version match, not \
-                 a confirmed finding: check the exact build.{backport}",
-                s.product, s.version, lead.cve
+                "{affected} A version match, not a confirmed finding: check the exact \
+                 build.{backport}"
             ),
         }
     })
@@ -2078,6 +2089,11 @@ mod cve_lead_tests {
 
     /// A server whose every answer carries the header lines `head`.
     fn answering(head: String) -> u16 {
+        page(head, String::new())
+    }
+
+    /// A server whose every answer is `body`, with the header lines `head`.
+    fn page(head: String, body: String) -> u16 {
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
         std::thread::spawn(move || {
@@ -2087,8 +2103,9 @@ mod cve_lead_tests {
                 let _ = stream.read(&mut buf);
                 let _ = stream.write_all(
                     format!(
-                        "HTTP/1.1 200 OK\r\n{head}Content-Length: 0\r\n\
-                         Connection: close\r\n\r\n"
+                        "HTTP/1.1 200 OK\r\n{head}Content-Length: {}\r\n\
+                         Connection: close\r\n\r\n{body}",
+                        body.len()
                     )
                     .as_bytes(),
                 );
@@ -2159,6 +2176,40 @@ mod cve_lead_tests {
         );
         let later = leads(server("Apache/2.4.51 (Unix)"), &cves).await;
         assert!(!named(&later, "CVE-2021-41773") && !named(&later, "CVE-2021-42013"));
+    }
+
+    /// A site that shows only the start of its version, as Drupal's generator does and
+    /// Apache told to be brief, gets the CVEs of some of the versions it may be as possible
+    /// leads that say so, and those of all of them as before.
+    #[tokio::test]
+    async fn a_version_shown_in_part_gives_possible_leads() {
+        let cves = crate::knowledge::compiled_for_tests();
+        let drupal = |major: &str| {
+            let tag = format!(
+                "<meta name=\"Generator\" content=\"Drupal {major} (https://www.drupal.org)\">"
+            );
+            page("Content-Type: text/html\r\n".into(), tag)
+        };
+        for (port, version, cve, possible) in [
+            (drupal("10"), "10", "CVE-2026-9082", true),
+            (drupal("9"), "9", "CVE-2026-9082", false),
+            (drupal("8"), "8", "CVE-2019-6340", true),
+            (server("Apache/2.4"), "2.4", "CVE-2024-38475", true),
+            (server("Apache/2.4.59"), "2.4.59", "CVE-2024-38475", false),
+        ] {
+            let found = leads(port, &cves).await;
+            let lead = found.iter().find(|l| l["cve"] == cve);
+            let lead = lead.unwrap_or_else(|| panic!("{version}: no {cve} in {found:?}"));
+            assert_eq!(lead["version"], version);
+            assert_eq!(lead["possible"], possible, "{lead}");
+            let said = lead["description"].as_str().unwrap();
+            assert_eq!(
+                said.contains("may be only the start of one"),
+                possible,
+                "{said}"
+            );
+            assert!(said.contains("not a confirmed finding"), "{said}");
+        }
     }
 
     /// Apache that a distribution built names the distribution in Server, and each of its

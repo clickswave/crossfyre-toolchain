@@ -114,9 +114,12 @@ pub struct Lead {
     pub known: Known,
     /// The products asked about that it affects at the version.
     pub affects: Vec<Cpe>,
-    /// It affects some of the products asked about and not others, so whether it applies
-    /// depends on which of them this is.
+    /// It affects some of the products asked about and not others, or some of the versions
+    /// a short one may be, so whether it applies depends on which of them this is.
     pub possible: bool,
+    /// The version is short, as 10 is of 10.4.10, and it affects some of the versions that
+    /// may be and not others.
+    pub short: bool,
     /// A distribution built the version, and its build may carry a fix for it.
     pub backport: bool,
 }
@@ -127,13 +130,17 @@ pub struct Lead {
 pub struct Asked {
     pub names: Vec<Cpe>,
     pub version: String,
+    /// The version is all of it. One read off a product may be only its start.
+    pub whole: bool,
 }
 
 impl Asked {
+    /// A product at the version read off it.
     pub fn new(names: Vec<Cpe>, version: &str) -> Self {
         Self {
             names,
             version: version.to_string(),
+            whole: false,
         }
     }
 }
@@ -177,13 +184,35 @@ struct Range {
 }
 
 impl Range {
-    fn holds(&self, v: &Version) -> bool {
-        self.eq.as_ref().is_none_or(|b| v == b)
-            && self.ge.as_ref().is_none_or(|b| v >= b)
-            && self.gt.as_ref().is_none_or(|b| v > b)
-            && self.le.as_ref().is_none_or(|b| v <= b)
-            && self.lt.as_ref().is_none_or(|b| v < b)
+    /// How much of what `v` may be is in it: `v` itself when `whole`, and otherwise any
+    /// version `v` starts. Only a bound `v` starts tells those apart, the lowest being
+    /// `v` and the highest past the bound.
+    fn holds(&self, v: &Version, whole: bool) -> Held {
+        let of = |bound: &Option<Version>, meets: fn(&Version, &Version) -> bool, short| {
+            let Some(b) = bound else { return Held::Wholly };
+            let (met, not_met) = match !whole && v.starts(b) {
+                true => short,
+                false => (Held::Wholly, Held::No),
+            };
+            if meets(v, b) { met } else { not_met }
+        };
+        let least = (Held::Wholly, Held::Partly);
+        let most = (Held::Partly, Held::No);
+        of(&self.eq, |v, b| v == b, (Held::Partly, Held::Partly))
+            .min(of(&self.ge, |v, b| v >= b, least))
+            .min(of(&self.gt, |v, b| v > b, least))
+            .min(of(&self.le, |v, b| v <= b, most))
+            .min(of(&self.lt, |v, b| v < b, most))
     }
+}
+
+/// How much of what a version may be is in a range.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+enum Held {
+    #[default]
+    No,
+    Partly,
+    Wholly,
 }
 
 #[derive(Deserialize)]
@@ -299,39 +328,51 @@ impl Dataset {
     /// package in a registry), and the version as the CVE data numbers it. Several
     /// products are a product the CPE dictionary splits in
     /// several, or a base whose candidates are each a product: the leads are those of any
-    /// of them, and one that affects only some of them is possible. With `distro`, the tag
+    /// of them, and one that affects only some of them is possible. So is one that affects
+    /// only some of the versions a product's may be, when it is shorter than those the CVE
+    /// data names: 10 may be any 10.x. With `distro`, the tag
     /// of the distribution that built it, or a distribution's suffix on the version, each
     /// lead says the build may carry a backported fix. Known-exploited first, then by
     /// score.
     pub fn leads(&self, products: &[Asked], distro: Option<&str>) -> Vec<Lead> {
         let mut backport = distro.is_some_and(|d| !d.trim().is_empty());
-        // Each CVE: the names it affects, and how many of the products.
-        let mut found: BTreeMap<&str, (Vec<Cpe>, usize)> = BTreeMap::new();
+        // Each CVE: the names it affects, how many of the products at every version they
+        // may be, and whether any only at some.
+        let mut found: BTreeMap<&str, (Vec<Cpe>, usize, bool)> = BTreeMap::new();
         for product in products {
             let Some(version) = Version::parse(&product.version) else {
                 continue;
             };
             backport |= version.distro();
-            let mut this: BTreeMap<&str, Vec<Cpe>> = BTreeMap::new();
+            let mut this: BTreeMap<&str, (Vec<Cpe>, Held)> = BTreeMap::new();
             for name in &product.names {
                 for a in self.products.get(name).into_iter().flatten() {
-                    if a.ranges.iter().any(|r| r.holds(&version)) {
-                        this.entry(&a.cve).or_default().push(name.clone());
+                    let held = a.ranges.iter().map(|r| r.holds(&version, product.whole));
+                    let held = held.max().unwrap_or_default();
+                    if held != Held::No {
+                        let (names, most) = this.entry(&a.cve).or_default();
+                        names.push(name.clone());
+                        *most = held.max(*most);
                     }
                 }
             }
-            for (cve, names) in this {
-                let (affects, products) = found.entry(cve).or_default();
+            for (cve, (names, held)) in this {
+                let (affects, products, short) = found.entry(cve).or_default();
                 affects.extend(names);
-                *products += 1;
+                if held == Held::Wholly {
+                    *products += 1;
+                } else {
+                    *short = true;
+                }
             }
         }
         let mut leads: Vec<Lead> = found
             .into_iter()
-            .map(|(cve, (affects, count))| Lead {
+            .map(|(cve, (affects, count, short))| Lead {
                 cve: cve.to_string(),
                 known: self.cves.get(cve).cloned().unwrap_or_default(),
                 possible: count < products.len(),
+                short,
                 affects,
                 backport,
             })
@@ -730,6 +771,64 @@ mod tests {
             )
             .is_empty()
         );
+    }
+
+    /// A product that shows only the start of its version may be any version that starts
+    /// so: a CVE of all of them is a lead, one of some of them a possible one, and one of
+    /// none gives nothing.
+    #[test]
+    fn a_short_version_is_every_version_it_may_be() {
+        let ask = |ranges: &str, version: &str, whole: bool| {
+            let d = Dataset::from_bytes(
+                format!(
+                    r#"{{"format": 1, "sequence": 1, "made": "x", "cves": {{"CVE-1": {{}}}},
+                    "products": [{{"part": "a", "vendor": "v", "product": "p",
+                    "affected": [{{"cve": "CVE-1", "ranges": {ranges}}}]}}]}}"#
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+            let mut asked = Asked::new(vec![Cpe::new("a", "v", "p")], version);
+            asked.whole = whole;
+            let leads = d.leads(&[asked], None);
+            assert!(leads.iter().all(|l| l.possible == l.short));
+            leads.first().map(|l| l.possible)
+        };
+        const LEAD: Option<bool> = Some(false);
+        const POSSIBLE: Option<bool> = Some(true);
+        let one = r#"[{"ge": "8.9.0", "lt": "10.4.10"}]"#;
+        let two = r#"[{"ge": "8.5.0", "lt": "8.5.11"}, {"ge": "8.6.0", "lt": "8.6.10"}]"#;
+        for (ranges, version, want) in [
+            (one, "10", POSSIBLE),
+            (one, "10.4", POSSIBLE),
+            (one, "10.3", LEAD),
+            (one, "10.4.9", LEAD),
+            (one, "10.4.10", None),
+            (one, "9", LEAD),
+            (one, "8", POSSIBLE),
+            (one, "8.9", LEAD),
+            (one, "7", None),
+            (one, "11", None),
+            (two, "8", POSSIBLE),
+            (two, "8.5", POSSIBLE),
+            (two, "8.7", None),
+            (r#"[{"le": "2.4.48"}]"#, "2.4", POSSIBLE),
+            (r#"[{"le": "2.4"}]"#, "2.4", LEAD),
+            (r#"[{"lt": "2.4.0"}]"#, "2.4", None),
+            (r#"[{"gt": "7.0", "lt": "7.4"}]"#, "7", POSSIBLE),
+            (r#"[{"eq": "2.4.49"}]"#, "2.4", POSSIBLE),
+            (r#"[{"eq": "2.4.49"}]"#, "2.4.49", LEAD),
+            (r#"[{"eq": "2.4.49"}]"#, "2.4.5", None),
+            // A portable release is not a longer number: 8.5 is none of them.
+            (r#"[{"ge": "8.5p1", "lt": "9.8p1"}]"#, "8.5", None),
+        ] {
+            assert_eq!(ask(ranges, version, false), want, "{version} in {ranges}");
+        }
+        // Known to be all of it, a version is itself alone.
+        let otp = r#"[{"ge": "27.0", "lt": "27.3.3"}]"#;
+        assert_eq!(ask(otp, "27.3", true), LEAD);
+        assert_eq!(ask(otp, "27.3", false), POSSIBLE);
+        assert_eq!(ask(r#"[{"eq": "27.3.1"}]"#, "27.3", true), None);
     }
 
     #[test]

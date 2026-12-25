@@ -197,8 +197,8 @@ impl Known {
 
     /// The leads at `version` for what `products` name, each under its own name and its
     /// aliases, built by the distribution `distro` names when one is known, and the data
-    /// they come from. A lead that affects some of several products and not others is
-    /// possible.
+    /// they come from. A lead that affects some of several products and not others, or some
+    /// of the versions a short one may be, is possible.
     pub fn leads(
         &self,
         products: &[Cpe],
@@ -207,10 +207,7 @@ impl Known {
     ) -> (Vec<Lead>, String) {
         let asked: Vec<Asked> = products
             .iter()
-            .filter_map(|p| {
-                let filed = self.mappings.as_filed(p, version)?;
-                Some(Asked::new(self.mappings.with_aliases(p), &filed))
-            })
+            .filter_map(|p| self.mappings.asked(p, version))
             .collect();
         (self.dataset.leads(&asked, distro), self.cves_from.clone())
     }
@@ -505,6 +502,12 @@ mod tests {
             "ssh 5.2.9 shipped with OTP 27.3.1"
         );
         assert!(ask(&otp, "5.2.10").is_empty(), "ssh 5.2.10 is OTP 27.3.3's");
+        let (leads, _) = cves.leads(std::slice::from_ref(&otp), "5.2.8", None);
+        assert_eq!(ids(&leads), ["CVE-2099-0042"]);
+        assert!(
+            !leads[0].possible,
+            "ssh 5.2.8 is OTP 27.3 and no later 27.3"
+        );
     }
 
     /// FortiOS, NetScaler and Exchange, each at a version with known-exploited CVEs, give

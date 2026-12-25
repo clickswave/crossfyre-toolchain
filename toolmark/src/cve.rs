@@ -6,7 +6,7 @@
 //! never a confirmed finding: a version can be read wrong, and a build may carry a fix
 //! its version does not show.
 
-use cfx_cve::{Cpe, Dataset, Version};
+use cfx_cve::{Asked, Cpe, Dataset, Version};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
@@ -94,15 +94,22 @@ impl Mappings {
         })
     }
 
-    /// `version` of `cpe` as the CVE data numbers it: itself, or for a product whose CVEs
-    /// are filed under other numbering, what its map gives, and none when the map has
-    /// nothing for it.
-    pub(crate) fn as_filed(&self, cpe: &Cpe, version: &str) -> Option<String> {
+    /// What to ask the CVE data for `cpe` at `version`: its names, and the version as the
+    /// data numbers it, which is `version` itself or, for a product whose CVEs are filed
+    /// under other numbering, what its map gives, which is all of a version and not the
+    /// start of one. None when the map has nothing for it.
+    pub(crate) fn asked(&self, cpe: &Cpe, version: &str) -> Option<Asked> {
+        let names = self.with_aliases(cpe);
         let Some(map) = self.versions.get(cpe) else {
-            return Some(version.to_string());
+            return Some(Asked::new(names, version));
         };
         let v = Version::parse(version)?;
-        map.iter().find(|f| f.holds(&v)).map(|f| f.filed.clone())
+        let filed = map.iter().find(|f| f.holds(&v))?;
+        Some(Asked {
+            names,
+            version: filed.filed.clone(),
+            whole: true,
+        })
     }
 
     /// `cpe` and its other names.

@@ -63,7 +63,9 @@ folder (`cve-dataset.json.gz` in the `toolmark` folder of the toolchain director
 built into toolmark. toolmark fetches nothing itself: the daemon reads what is there as
 it starts, and again when `crossfyre update` tells it to. Each lead says which data it
 came from, and one for a build a distribution made says the fix may have been
-backported.
+backported. A product that shows only the start of its version, as Drupal's `10` or an
+Apache told to say `2.4`, may be any version that starts so: a CVE that affects some of
+them and not others is marked possible.
 
 ## Signatures
 
