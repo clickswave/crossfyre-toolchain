@@ -201,14 +201,17 @@ pub async fn replay(proof: &Proof, params: &VerifyParams) -> Value {
     };
     let scan = crate::engine::ScanParams {
         egress: params.egress.clone(),
-        auth: params.auth.clone(),
         resolve: params.resolve.clone(),
         ..scan
     };
     let mode = adaptive::identity::Mode::from_flags(scan.evasive, scan.identify.clone());
     let mut ident = adaptive::identity::resolve(&mode, Some(origin.as_str()));
     crate::engine::announce_as(&mut ident, scan.user_agent.as_deref());
-    let client = match crate::engine::scan_client(&scan, &mode, &ident, None) {
+    // The credential goes only with a proof that names a slot of it: what was found without
+    // one is not reproduced by what a session is let see.
+    let names_one = proof.slots.iter().any(|s| s.starts_with("auth."));
+    let auth = params.auth.as_ref().filter(|_| names_one);
+    let client = match crate::engine::scan_client(&scan, auth, &mode, &ident, None) {
         Ok(client) => client,
         Err(e) => return failed(format!("client build failed: {e}")),
     };

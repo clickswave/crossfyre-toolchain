@@ -1918,6 +1918,37 @@ mod tests {
         assert!(seen.lock().unwrap().is_empty(), "a refused proof was sent");
     }
 
+    /// A replay sends the credential it is given only with a proof that names a slot of it:
+    /// what was found without one is not reproduced by what a session is let see.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_proof_found_without_a_credential_is_replayed_without_one() {
+        let (tport, seen) = recording_target().await;
+        let dport = daemon().await;
+        for (slots, carried) in [(vec![], 0), (vec!["auth.cookie"], 1)] {
+            seen.lock().unwrap().clear();
+            let proof = serde_json::json!({"format": 1, "engine": "plessor", "pack": "built in",
+                "kind": "template", "check": "t",
+                "requests": [{"method": "GET", "url": format!("http://127.0.0.1:{tport}/a"),
+                              "fields": []}],
+                "matchers": [{"type": "word", "words": ["ok"]}],
+                "fired": [], "status": 200, "response_sha256": "", "slots": slots});
+            let answer = verified(
+                dport,
+                &serde_json::json!({"operation": "verify", "response": "instant", "proof": proof,
+                    "auth": {"cookies": "session=s1"}, "evasive": false}),
+            )
+            .await;
+            assert_eq!(answer["status"], "completed", "{answer}");
+            let sent = seen.lock().unwrap().join("");
+            assert!(sent.contains("GET /a "), "{sent}");
+            assert_eq!(
+                sent.matches("session=s1").count(),
+                carried,
+                "{slots:?}: {sent}"
+            );
+        }
+    }
+
     /// A template scan and a verify given a name pinned to an address dial that address,
     /// for the HTTP client's requests and a raw template's alike. The name is under
     /// `.invalid`, which never resolves, so whatever arrives came through the pin.

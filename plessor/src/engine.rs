@@ -260,10 +260,12 @@ pub async fn run<L: crate::ledger::Ledger>(
     let mode = adaptive::identity::Mode::from_flags(params.evasive, params.identify.clone());
 
     // Builds an outbound client for a resolved identity, again with a rotated one when a
-    // challenge retry asks.
-    let build_client = |ident: &adaptive::identity::Identity,
+    // challenge retry asks, and without the scan's credential when a template asks.
+    let auth = params.auth.as_ref().filter(|a| a.is_meaningful());
+    let build_client = |auth: Option<&AuthSpec>,
+                        ident: &adaptive::identity::Identity,
                         clearance: Option<&crate::solver::Solved>| {
-        scan_client(&params, &mode, ident, clearance)
+        scan_client(&params, auth, &mode, ident, clearance)
     };
 
     let _ = tx.send(json!({"type":"ack","target": base}));
@@ -291,7 +293,7 @@ pub async fn run<L: crate::ledger::Ledger>(
     // Set once the challenge solver returns a clearance cookie; every subsequent
     // client build then rides that cookie + the solver's UA.
     let mut clearance: Option<crate::solver::Solved> = None;
-    let (client, base_resp) = loop {
+    let (client, ident, base_resp) = loop {
         let seed = if rotations == 0 {
             params.target.clone()
         } else {
@@ -299,7 +301,7 @@ pub async fn run<L: crate::ledger::Ledger>(
         };
         let mut ident = adaptive::identity::resolve(&mode, Some(seed.as_str()));
         announce_as(&mut ident, params.user_agent.as_deref());
-        let client = match build_client(&ident, clearance.as_ref()) {
+        let client = match build_client(auth, &ident, clearance.as_ref()) {
             Ok(c) => c,
             Err(e) => {
                 let _ =
@@ -396,18 +398,18 @@ pub async fn run<L: crate::ledger::Ledger>(
                         }
                         blocked = true;
                         block_label = ch.label();
-                        break (client, base_resp);
+                        break (client, ident, base_resp);
                     }
                     adaptive::challenge::Reaction::Abort => {
                         blocked = true;
                         block_label = ch.label();
-                        break (client, base_resp);
+                        break (client, ident, base_resp);
                     }
                     adaptive::challenge::Reaction::Proceed => {}
                 }
             }
         }
-        break (client, base_resp);
+        break (client, ident, base_resp);
     };
 
     // A persistent WAF challenge on the base is itself reportable and a reason to
@@ -439,7 +441,7 @@ pub async fn run<L: crate::ledger::Ledger>(
     let mut found: i64 = 0;
     // Each finding is kept with its proof, which names the slots the scan's credential
     // fills and never what is in them.
-    let proof_ctx = crate::proof::Ctx::new(params.auth.as_ref());
+    let proof_ctx = crate::proof::Ctx::new(auth);
 
     // --- Passive header checks on the base response (deterministic) ---
     // fetch_base returns None only on a transport-level failure (connection
@@ -664,6 +666,8 @@ pub async fn run<L: crate::ledger::Ledger>(
         // Templates that found nothing and had a request with no answer, named for the
         // same reason.
         let mut unanswered: Vec<String> = Vec::new();
+        // How many were sent without the scan's credential.
+        let mut as_anyone = 0usize;
 
         for tmpl in template::BUILTIN
             .iter()
@@ -725,8 +729,29 @@ pub async fn run<L: crate::ledger::Ledger>(
                     "a templates folder"
                 };
                 let fence = template::Fence::to(&base);
+                // One that reports what anyone can reach is sent as anyone, by a client of
+                // its own: with the scan's credential, or a session another template was
+                // given, it would report what that is let see. Its proof needs none either.
+                let anyone = match auth {
+                    Some(_) if tmpl.reports_what_anyone_reaches() => {
+                        match build_client(None, &ident, clearance.as_ref()) {
+                            Ok(c) => Some((c, crate::proof::Ctx::new(None))),
+                            Err(e) => {
+                                let _ = tx.send(json!({"type":"error","message":format!(
+                                    "client build failed: {e}"
+                                )}));
+                                return;
+                            }
+                        }
+                    }
+                    _ => None,
+                };
+                as_anyone += usize::from(anyone.is_some());
+                let (client, proof_ctx) = anyone
+                    .as_ref()
+                    .map_or((&client, &proof_ctx), |(client, ctx)| (client, ctx));
                 let ran = template::eval_template(
-                    &client,
+                    client,
                     &base,
                     &fence,
                     tmpl,
@@ -735,7 +760,7 @@ pub async fn run<L: crate::ledger::Ledger>(
                     Some(&oob_queue),
                     params.evasive,
                     &raw,
-                    &proof_ctx,
+                    proof_ctx,
                     origin,
                 )
                 .await;
@@ -803,6 +828,12 @@ pub async fn run<L: crate::ledger::Ledger>(
             }
             done += 1;
             let _ = tx.send(json!({"type":"progress","processed": done, "total": total}));
+        }
+        if as_anyone > 0 {
+            let _ = tx.send(json!({"type": "log", "message": format!(
+                "{as_anyone} template(s) report what anyone can reach, so they were sent without \
+                 the scan's credential"
+            )}));
         }
         if !write_templates.is_empty() {
             write_templates.sort();
@@ -887,11 +918,12 @@ pub async fn run<L: crate::ledger::Ledger>(
 }
 
 /// The outbound client of a scan asked for with `params`, for the identity `ident` of
-/// posture `mode` and any challenge `clearance`: the scan's credential on every request,
-/// its timeout, redirects and refusal of internal addresses, through its egress. A replay
-/// of a finding's proof goes through the same client.
+/// posture `mode` and any challenge `clearance`: the credential `auth` on every request,
+/// the scan's timeout, redirects and refusal of internal addresses, through its egress. A
+/// replay of a finding's proof goes through the same client.
 pub(crate) fn scan_client(
     params: &ScanParams,
+    auth: Option<&AuthSpec>,
     mode: &adaptive::identity::Mode,
     ident: &adaptive::identity::Identity,
     clearance: Option<&crate::solver::Solved>,
@@ -906,7 +938,7 @@ pub(crate) fn scan_client(
         }
     }
     let mut extra_headers = transport::HeaderMap::new();
-    if let Some(auth) = params.auth.as_ref().filter(|a| a.is_meaningful()) {
+    if let Some(auth) = auth.filter(|a| a.is_meaningful()) {
         for (k, v) in auth.to_header_map().iter() {
             extra_headers.insert(k.clone(), v.clone());
         }
@@ -1528,6 +1560,93 @@ http:
         words:
           - "WORD"
 "#;
+
+    /// An application that shows its settings and its admin account to the session `s1` and
+    /// refuses anyone else, gives that session to whoever logs in, and shows its search to
+    /// the session alone.
+    async fn application() -> u16 {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    while let Ok(n) = s.read(&mut buf).await {
+                        if n == 0 {
+                            return;
+                        }
+                        let asked = String::from_utf8_lossy(&buf[..n]).to_lowercase();
+                        let signed_in = asked.contains("session=s1");
+                        let (status, body) = match asked.split(' ').nth(1).unwrap_or_default() {
+                            "/login" => ("200 OK", r#"{"message":"Logged in"}"#),
+                            _ if !signed_in => ("401 Unauthorized", ""),
+                            "/actuator/env" => ("200 OK", r#"{"propertySources":[]}"#),
+                            "/api/v1/account" => ("200 OK", r#"{"role":"admin"}"#),
+                            "/p/t1" => ("200 OK", "WORD"),
+                            _ => ("404 Not Found", ""),
+                        };
+                        let answer = format!(
+                            "HTTP/1.1 {status}\r\nSet-Cookie: {}\r\n\
+                             Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                            if asked.contains(" /login ") {
+                                "session=s1; Path=/"
+                            } else {
+                                "seen=1"
+                            },
+                            body.len()
+                        );
+                        let _ = s.write_all(answer.as_bytes()).await;
+                    }
+                });
+            }
+        });
+        port
+    }
+
+    /// A template that reports what anyone can reach is sent without the scan's session,
+    /// nor one that another template's login was given, so what only a session is let see
+    /// is not reported as open to anyone. Any other template keeps the session, and the
+    /// proof of each names a credential only where one went.
+    #[tokio::test]
+    async fn what_only_the_scans_session_reaches_is_not_reported_as_open() {
+        let port = application().await;
+        let dir = std::env::temp_dir().join(format!("plessor-anyone-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("t1.yaml"), T1).unwrap();
+        let asked = json!({
+            "pack": true,
+            "templates_dir": dir.to_string_lossy(),
+            "only": ["grafana-default-admin", "spring-actuator-env-exposure", "jwt-alg-none-signature-bypass", "t1"],
+            "auth": {"cookies": "session=s1"},
+        });
+        let said = scan_with(port, asked, Arc::default()).await;
+        let _ = std::fs::remove_dir_all(&dir);
+        let found: Vec<(&str, &Value)> = said
+            .iter()
+            .filter(|e| e["type"] == "finding")
+            .map(|e| {
+                (
+                    e["data"]["template"].as_str().unwrap(),
+                    &e["data"]["proof"]["slots"],
+                )
+            })
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("grafana-default-admin", &Value::Null),
+                ("t1", &json!(["auth.cookie"]))
+            ]
+        );
+        assert_eq!(
+            logged(&said),
+            [
+                "3 template(s) report what anyone can reach, so they were sent without the scan's \
+              credential"
+            ]
+        );
+    }
 
     /// A lead is checked and not found only by a template that was answered. One whose
     /// requests got no answer, and one in a form plessor does not send, leave it not

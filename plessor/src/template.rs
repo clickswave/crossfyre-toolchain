@@ -89,6 +89,24 @@ impl Template {
             .map(String::as_str)
     }
 
+    /// What it reports is what anyone can reach: an exposed file or service, a panel, a
+    /// misconfiguration, a default login, or a way past the login. A session of the scan's
+    /// own would make that true of what only the session reaches.
+    pub fn reports_what_anyone_reaches(&self) -> bool {
+        let info = &self.info;
+        let class = class_from_tags(&info.tags, &self.id, &info.metadata.category);
+        [
+            "exposure",
+            "panel",
+            "misconfig",
+            "default_login",
+            "auth_bypass",
+        ]
+        .contains(&class.as_str())
+            || (info.tags.split(','))
+                .any(|t| ["auth-bypass", "unauth"].contains(&t.trim().to_lowercase().as_str()))
+    }
+
     /// Some of what it checks is confirmed only by an out-of-band callback.
     pub fn needs_oob(&self) -> bool {
         self.http.iter().any(references_oob)

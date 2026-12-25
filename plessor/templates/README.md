@@ -82,5 +82,11 @@ Templates may use:
   the client.
 
 Extractors, matcher types or parts not in the lists above, and multi-document files
-are not loaded. `info.tags`, `info.classification` and the rest of `info.metadata` are
-kept for readability and ignored when running.
+are not loaded. `info.classification` and the rest of `info.metadata` are kept for
+readability and ignored when running.
+
+`info.tags` gives a finding its class, and says who a template asks as. One about what
+anyone can reach (`exposure`, `disclosure`, `misconfig`, `panel`, `default-login`,
+`auth-bypass` or `unauth`) is sent without the credential of a scan that has one, so that it
+does not report what only that credential reaches. A tag that names a bug, as `cors` or
+`redirect` does, goes before `misconfig`, and such a template keeps the credential.
