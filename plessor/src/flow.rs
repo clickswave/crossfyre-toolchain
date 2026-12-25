@@ -1260,6 +1260,22 @@ pub async fn run(p: FlowParams, tx: mpsc::UnboundedSender<Value>) {
                 }));
                 continue;
             }
+            // A thank-you page, or the shell of a single-page application, is the same
+            // for everybody: that it was shown does not say the step was needed for it.
+            After::Same if p.steps[k + 1..].iter().all(|s| only_reads(&s.method)) => {
+                let _ = tx.send(json!({
+                    "type": "log",
+                    "message": format!(
+                        "{label}: without step {} every later step showed the same page as in \
+                         the full flow, but all of them only read a page, and a page anyone may \
+                         see would do the same. Not reported as a finding, and worth a look by \
+                         hand if one of them should need step {}.",
+                        k + 1,
+                        k + 1
+                    )
+                }));
+                continue;
+            }
             After::Same => {}
         }
         let f = Finding::new(
@@ -1792,6 +1808,31 @@ mod replay_tests {
             assert!(said.contains("UNTESTABLE"), "{said}");
             assert!(skipped.is_empty() && repeated.is_empty(), "{said}");
         }
+    }
+
+    /// A form that redirects to a page anyone may see: the page is the same without it, which
+    /// does not say that the charge could be left out.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_thank_you_page_shown_without_the_payment_is_not_a_step_that_worked() {
+        let (port, _) = app(|head| {
+            if head.starts_with("post ") {
+                redirect("/thanks")
+            } else {
+                reply("200 OK", "", "<p>thank you</p>")
+            }
+        });
+        let none = json!([]);
+        let cart = ("GET", "/cart", none.clone(), 200, "<p>your cart</p>");
+        let pay = ("POST", "/pay", none.clone(), 302, "");
+        let thanks = ("GET", "/thanks", none.clone(), 200, "<p>thank you</p>");
+        let (skipped, _, said) = run_steps(port, &[cart, pay.clone(), thanks.clone()]).await;
+        assert_eq!(skipped, [] as [u64; 0], "{said}");
+        assert!(said.contains("only read a page"), "{said}");
+
+        // A later step that changes something and is accepted is what says so.
+        let address = ("POST", "/address", none, 302, "");
+        let (skipped, _, said) = run_steps(port, &[address, pay, thanks]).await;
+        assert_eq!(skipped, [1], "{said}");
     }
 
     /// A bearer token is the recorded session. Without the step that hands one out, the
