@@ -332,6 +332,22 @@ mod tests {
         );
     }
 
+    /// The word shown for each answer is the one its JSON uses.
+    #[test]
+    fn an_answer_is_shown_in_the_word_its_json_uses() {
+        for said in [
+            Answer::Resolves,
+            Answer::Dangling,
+            Answer::Nxdomain,
+            Answer::NoAddress,
+            Answer::Servfail,
+            Answer::Unanswered,
+        ] {
+            let shown = answer(&records(said, &[], &[], &[], 0)).text;
+            assert_eq!(serde_json::json!(said), shown);
+        }
+    }
+
     /// In a terminal of 80 columns, a name of 33 characters is shown whole beside its
     /// answer and an IPv4 address of any length.
     #[test]
