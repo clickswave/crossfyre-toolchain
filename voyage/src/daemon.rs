@@ -479,10 +479,35 @@ async fn handle_stream_enum(
     ack["scan"] = serde_json::json!(running.id);
     write_json(&mut writer, &ack).await?;
 
-    let (tx, mut rx) = mpsc::unbounded_channel::<StreamEvent>();
+    let ran = run_kept(scanner, running, &db, &operation_id, Some(&mut writer)).await;
+    if req.save {
+        let why = ran.result.as_ref().err().map(String::as_str);
+        let _ = cfx_db::scans::finish_operation(db.pool(), &operation_id, ran.status, why).await;
+    }
+    ran.served
+}
 
-    // What the enumeration found, said and how far it got, as every engine keeps it: a
-    // name found is a finding, one tried and not found is not.
+/// How an enumeration that was run and kept ended.
+struct Ran {
+    /// Why it broke off, when it did.
+    result: Result<(), String>,
+    /// How its row says it ended.
+    status: cfx_db::scans::Status,
+    /// Whether the client got all of it.
+    served: Result<(), Box<dyn std::error::Error + Send + Sync>>,
+}
+
+/// Run `scanner` as the enumeration `running` and keep what it finds, says and how far it
+/// got, as every engine does: a name found is a finding, one tried and not found is not.
+/// Each event goes to `writer` too, when somebody waits for them.
+async fn run_kept(
+    scanner: Scanner<VoyageDb>,
+    running: cfx_db::scans::Running,
+    db: &Arc<VoyageDb>,
+    operation_id: &str,
+    mut writer: Option<&mut OwnedWriteHalf>,
+) -> Ran {
+    let (tx, mut rx) = mpsc::unbounded_channel::<StreamEvent>();
     // The scanner holds its cap itself. This hold of the same cap only counts what the
     // enumeration sends, for its row, and ends with it.
     let counted = scanner.rate_cap().cloned().map(transport::limit::hold);
@@ -495,15 +520,15 @@ async fn handle_stream_enum(
         scanner.run_headless_stream(tx).await
     });
 
-    // Forward all events to the TCP stream. A client that went away closes the channel,
-    // which stops the enumeration, and what it still says is kept.
+    // Forward all events to the client. One that went away closes the channel, which stops
+    // the enumeration, and what it still says is kept.
     let mut served = Ok(());
     while let Some(event) = keeper.next(&mut rx).await {
         if kept(&event) {
             keeper.event(&serde_json::json!(event)).await;
         }
-        if served.is_ok() {
-            served = write_json(&mut writer, &event).await;
+        if let (Some(writer), Ok(())) = (&mut writer, &served) {
+            served = write_json(writer, &event).await;
             if served.is_err() {
                 rx.close();
             }
@@ -519,26 +544,27 @@ async fn handle_stream_enum(
             "message": why,
         });
         keeper.event(&error).await;
-        if served.is_ok() {
-            served = write_json(&mut writer, &error).await;
+        if let (Some(writer), Ok(())) = (&mut writer, &served) {
+            served = write_json(writer, &error).await;
         }
     }
     // Once nothing more is sent, and before the enumeration can be taken up again, which
     // adds to the count its row has.
     let _ = keeper.flush().await;
-    let _ = match ran {
+    let ended = match ran {
         // Every word tried, and the names the passive sources gave not all looked up.
-        Ok(false) => cfx_db::scans::finish(running, cfx_db::scans::Status::Stopped).await,
+        Ok(false) => {
+            let stopped = cfx_db::scans::Status::Stopped;
+            let done = cfx_db::scans::finish(running, stopped).await;
+            done.map(|()| stopped)
+        }
         _ => db.end_scan(running, ran.is_err()).await,
     };
-    if req.save {
-        let (status, result) = match &ran {
-            Ok(_) => (cfx_db::scans::Status::Completed, None),
-            Err(e) => (cfx_db::scans::Status::Failed, Some(e.as_str())),
-        };
-        let _ = cfx_db::scans::finish_operation(db.pool(), &operation_id, status, result).await;
+    Ran {
+        result: ran.map(|_| ()),
+        status: ended.unwrap_or(cfx_db::scans::Status::Failed),
+        served,
     }
-    served
 }
 
 /// What the resolvers said of a name found, and its grade by that. An enumeration taken up
@@ -594,15 +620,15 @@ async fn dispatch(req: DaemonRequest, db: Arc<VoyageDb>) -> DaemonResponse {
             }
 
             match req.response.as_str() {
-                "instant" => match run_enum_instant(&params, &db).await {
-                    Ok(found) => {
+                "instant" => match run_enum_instant(&params, &db, &operation_id).await {
+                    Ok((found, ended)) => {
                         let result_json = serde_json::to_value(&found).unwrap_or(Value::Null);
                         if req.save {
                             let s = serde_json::to_string(&result_json).unwrap_or_default();
                             let _ = cfx_db::scans::finish_operation(
                                 db.pool(),
                                 &operation_id,
-                                cfx_db::scans::Status::Completed,
+                                ended,
                                 Some(&s),
                             )
                             .await;
@@ -636,12 +662,17 @@ async fn dispatch(req: DaemonRequest, db: Arc<VoyageDb>) -> DaemonResponse {
                     let oid = operation_id.clone();
                     let db2 = Arc::clone(&db);
                     dguard::spawn_busy(async move {
-                        let status = match run_enum_instant(&params, &db2).await {
-                            Ok(_) => cfx_db::scans::Status::Completed,
-                            Err(_) => cfx_db::scans::Status::Failed,
+                        let (status, why) = match run_enum_instant(&params, &db2, &oid).await {
+                            Ok((_, ended)) => (ended, None),
+                            Err(e) => (cfx_db::scans::Status::Failed, Some(e.to_string())),
                         };
-                        let _ =
-                            cfx_db::scans::finish_operation(db2.pool(), &oid, status, None).await;
+                        let _ = cfx_db::scans::finish_operation(
+                            db2.pool(),
+                            &oid,
+                            status,
+                            why.as_deref(),
+                        )
+                        .await;
                     });
                     DaemonResponse {
                         operation_id,
@@ -1002,34 +1033,22 @@ async fn prepare_enum(
     }
 }
 
+/// Run an enumeration nobody reads as it goes: the names it found, and how it ended.
 async fn run_enum_instant(
     params: &EnumParams,
     db: &Arc<VoyageDb>,
-) -> Result<Vec<String>, Box<dyn std::error::Error + Send + Sync>> {
+    operation_id: &str,
+) -> Result<(Vec<String>, cfx_db::scans::Status), Box<dyn std::error::Error + Send + Sync>> {
     if params.wordlist_follows.is_some() {
         return Err("words can follow only a stream enum's request".into());
     }
     let (scanner, _, running) = prepare_enum(params, db, None, None).await?;
     let scan_id = running.id.clone();
-    let db2 = Arc::clone(&scanner.store);
-
-    let (tx, mut rx) = mpsc::unbounded_channel::<StreamEvent>();
-
-    let ending = Arc::clone(&db2);
-    let scan = dguard::spawn_busy(async move {
-        let ran = scanner.run_headless_stream(tx).await;
-        let _ = ending.end_scan(running, ran.is_err()).await;
-        ran
-    });
-
-    // Drain until channel closes (after "done" is sent)
-    while rx.recv().await.is_some() {}
+    let ran = run_kept(scanner, running, db, operation_id, None).await;
     // What an enumeration that broke off had found is not the answer to it.
-    scan.await.unwrap_or_else(|e| Err(e.to_string()))?;
-
-    db2.get_found_subdomains(&scan_id)
-        .await
-        .map_err(|e| format!("{e}").into())
+    ran.result?;
+    let found = db.get_found_subdomains(&scan_id).await?;
+    Ok((found, ran.status))
 }
 
 // ---------------------------------------------------------------------------
@@ -3387,25 +3406,6 @@ mod egress_tests {
         scratch.done().await;
     }
 
-    /// An enumeration that cannot look a name up, as its DNS server is not one, tried
-    /// nothing: it is a failed one, streamed or answered at once.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[ignore = "needs PostgreSQL's programs"]
-    async fn an_enumeration_with_no_dns_server_to_ask_fails() {
-        let scratch = cfx_db::testing::Scratch::new(&crate::libs::voyage_db::ENGINE).await;
-        let dport = daemon_on(&scratch.pool).await;
-        let dir = std::env::temp_dir().join(format!(
-            "{}voyage-nodns-{}",
-            dguard::HANDOFF_PREFIX,
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let wl = dir.join("wl.txt");
-        std::fs::write(&wl, "www\nmail\n").unwrap();
-        for response in ["stream", "instant"] {
-            let ask = serde_json::json!({
-                "operation": "enum", "response": response, "domain": "nodns.test",
-                "dns_server": "not-an-ip", "disable_passive": true, "fresh_start": true,
     /// Records that may not be all a name has do not take the place of ones that resolve,
     /// and do of anything less.
     #[test]
@@ -3438,15 +3438,61 @@ mod egress_tests {
         }
     }
 
+    /// An enumeration that cannot look a name up, as its DNS server is not one, tried
+    /// nothing: it is a failed one, streamed, answered at once or asked for in the
+    /// background, and its row and its operation keep why.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs PostgreSQL's programs"]
+    async fn an_enumeration_with_no_dns_server_to_ask_fails() {
+        let scratch = cfx_db::testing::Scratch::new(&crate::libs::voyage_db::ENGINE).await;
+        let dport = daemon_on(&scratch.pool).await;
+        let dir = std::env::temp_dir().join(format!(
+            "{}voyage-nodns-{}",
+            dguard::HANDOFF_PREFIX,
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wl = dir.join("wl.txt");
+        std::fs::write(&wl, "www\nmail\n").unwrap();
+        for response in ["stream", "instant", "queue"] {
+            let ask = serde_json::json!({
+                "operation": "enum", "response": response, "save": true, "domain": "nodns.test",
+                "dns_server": "not-an-ip", "disable_passive": true, "fresh_start": true,
                 "wordlist": wl,
             });
             let said = exchange(dport, &ask).await;
             let last = said.last().unwrap();
             // A stream's events have a type, an answer given at once a status.
             let ended = last.get("type").unwrap_or(&last["status"]);
+            if response == "queue" {
+                assert_eq!(ended, "queued", "{said:?}");
+                continue;
+            }
             assert_eq!(ended, "error", "{response}: {said:?}");
             let why = last["message"].as_str().unwrap_or_default();
             assert!(why.contains("invalid DNS server"), "{response}: {said:?}");
+        }
+        let kept = async |of: &str| -> i64 {
+            sqlx::query_scalar(of)
+                .fetch_one(&scratch.pool)
+                .await
+                .unwrap()
+        };
+        // The last of them answered before it ran.
+        tokio::time::timeout(Duration::from_secs(20), async {
+            let failed = "SELECT count(*) FROM operations WHERE status = 'failed'";
+            while kept(failed).await < 3 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("each ends as failed");
+        for of in [
+            "SELECT count(*) FROM operations WHERE result LIKE '%invalid DNS server%'",
+            "SELECT count(DISTINCT scan_id) FROM logs WHERE level = 'error' \
+             AND message LIKE '%invalid DNS server%'",
+        ] {
+            assert_eq!(kept(of).await, 3, "{of}");
         }
         std::fs::remove_dir_all(dir).unwrap();
         scratch.done().await;
@@ -3471,7 +3517,7 @@ mod egress_tests {
         let scratch = cfx_db::testing::Scratch::new(&crate::libs::voyage_db::ENGINE).await;
         let dport = daemon_on(&scratch.pool).await;
         let op = serde_json::json!({
-            "operation": "enum", "response": "stream", "domain": "left.test",
+            "operation": "enum", "response": "stream", "save": true, "domain": "left.test",
             "dns_server": lab.dns_server(), "disable_passive": true,
             "wordlist_follows": "words", "http_probing_ports": [to],
             "https_probing_ports": [], "scope": ["*.left.test"], "evasive": false,
@@ -3501,6 +3547,12 @@ mod egress_tests {
         let sent = fx.requests().len();
         assert!((5..NAMES).contains(&sent), "{sent} requests, {scan}");
         assert_eq!(scan["progress"]["requests"], sent, "{scan}");
+        // The operation that asked for it is kept as ended the same way.
+        let operation: String = sqlx::query_scalar("SELECT status FROM operations")
+            .fetch_one(&scratch.pool)
+            .await
+            .unwrap();
+        assert_eq!(operation, "stopped");
         scratch.done().await;
     }
 
