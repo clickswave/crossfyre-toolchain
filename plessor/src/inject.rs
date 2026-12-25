@@ -2288,7 +2288,7 @@ pub(crate) fn drop_param(url: &str, name: &str) -> String {
         .split('&')
         .filter(|pair| {
             let k = pair.split_once('=').map(|(k, _)| k).unwrap_or(pair);
-            !k.eq_ignore_ascii_case(name)
+            !pct_decode(k).eq_ignore_ascii_case(name)
         })
         .collect();
     if kept.is_empty() {
@@ -5984,6 +5984,7 @@ mod callback_tests {
     }
 }
 
+/// The names in the query of `url`, decoded.
 pub(crate) fn query_param_names(url: &str) -> Vec<String> {
     let q = match url.split_once('?') {
         Some((_, q)) => q.split('#').next().unwrap_or(q),
@@ -5992,8 +5993,9 @@ pub(crate) fn query_param_names(url: &str) -> Vec<String> {
     let mut out = Vec::new();
     for pair in q.split('&').filter(|s| !s.is_empty()) {
         let k = pair.split_once('=').map(|(k, _)| k).unwrap_or(pair);
-        if !k.is_empty() && !out.contains(&k.to_string()) {
-            out.push(k.to_string());
+        let k = pct_decode(k);
+        if !k.is_empty() && !out.contains(&k) {
+            out.push(k);
         }
     }
     out
@@ -6005,10 +6007,10 @@ fn current_value(url: &str, param: &str) -> Option<String> {
         .map(|(_, q)| q.split('#').next().unwrap_or(q))?;
     for pair in q.split('&') {
         if let Some((k, v)) = pair.split_once('=') {
-            if k == param {
+            if pct_decode(k) == param {
                 return Some(pct_decode(v));
             }
-        } else if pair == param {
+        } else if pct_decode(pair) == param {
             return Some(String::new());
         }
     }
@@ -6029,8 +6031,8 @@ fn set_param(url: &str, param: &str, value: &str) -> String {
     let mut replaced = false;
     for pair in query.split('&').filter(|s| !s.is_empty()) {
         let k = pair.split_once('=').map(|(k, _)| k).unwrap_or(pair);
-        if k == param {
-            parts.push(format!("{param}={enc}"));
+        if pct_decode(k) == param {
+            parts.push(format!("{k}={enc}"));
             replaced = true;
         } else {
             parts.push(pair.to_string());

@@ -289,9 +289,19 @@ async fn a_password_change_link_never_carries_its_password_fields() {
         {"method": "GET",
          "url": "BASE/vulnerabilities/csrf/?password_new=x1&password_conf=x1&Change=Change",
          "params": ["password_new", "password_conf", "Change"]},
+        // The brackets of Drupal's names as a browser writes them in a query.
+        {"method": "GET", "url": "BASE/account?mail=a&pass%5Bpass1%5D=x1&pass%5Bpass2%5D=x1",
+         "params": ["mail", "pass[pass1]", "pass[pass2]"]},
+        {"method": "GET", "url": "BASE/profile?mail=a&pass%5Bpass1%5D=x1&pass%5Bpass2%5D=x1"},
     ]))
     .await;
-    let carried: Vec<&String> = seen.iter().filter(|l| l.contains("password_new")).collect();
+    let carried: Vec<&String> = seen
+        .iter()
+        .filter(|l| l.contains("password_new") || l.contains("pass%5B") || l.contains("pass[p"))
+        .collect();
+    for path in ["/account?mail=", "/profile?mail="] {
+        assert!(seen.iter().any(|l| l.contains(path)), "{path}: {seen:?}");
+    }
     assert!(
         carried.is_empty(),
         "a request carried the password field {} time(s): {carried:?}",
