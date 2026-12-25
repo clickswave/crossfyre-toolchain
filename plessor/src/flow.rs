@@ -571,6 +571,17 @@ pub fn only_in_a(
     out
 }
 
+/// Is `value` only another way of writing `sent`, the value the swap put in the request?
+///
+/// An application that ignores the id it was given still prints it back, on its own, in a
+/// link, or as the part it read out of it, and none of those came from the first user's
+/// object.
+fn restates(value: &str, sent: &str) -> bool {
+    let plain = |s: &str| probe::pct_decode(&s.replace("&amp;", "&"));
+    let (value, sent) = (plain(value), plain(sent));
+    value.contains(&sent) || sent.contains(&value)
+}
+
 /// How many per-identity values are worth testing in one run.
 ///
 /// Each is a full replay of the flow, so this is the same quadratic cost the
@@ -1402,23 +1413,32 @@ async fn cross_identity(p: &FlowParams, label: &str, tx: &mpsc::UnboundedSender<
         }));
         return 0;
     }
-    let (b_status, b_vals, _) = match replay_values(p, &p.other_steps, None).await {
-        Ok(ran) => ran,
-        Err(stopped) => {
-            not_run("second", stopped);
+    // The second user's twice. What either of their own runs shows is not the first user's
+    // alone, and one run would miss a value that comes and goes, such as the name of the
+    // server that answered.
+    let mut b_vals = HashMap::new();
+    let mut b_bodies = Vec::new();
+    for _ in 0..2 {
+        let (status, vals, bodies) = match replay_values(p, &p.other_steps, None).await {
+            Ok(ran) => ran,
+            Err(stopped) => {
+                not_run("second", stopped);
+                return 0;
+            }
+        };
+        if let Err(bad) = reproduced(&p.other_steps, &status) {
+            let _ = tx.send(json!({
+                "type": "log",
+                "message": format!(
+                    "{label}: the second user's recording did not replay (diverged at step {}), \
+                     so the cross-identity experiment was not run.",
+                    bad.step + 1
+                )
+            }));
             return 0;
         }
-    };
-    if let Err(bad) = reproduced(&p.other_steps, &b_status) {
-        let _ = tx.send(json!({
-            "type": "log",
-            "message": format!(
-                "{label}: the second user's recording did not replay (diverged at step {}), so \
-                 the cross-identity experiment was not run.",
-                bad.step + 1
-            )
-        }));
-        return 0;
+        b_vals = vals;
+        b_bodies.extend(bodies);
     }
 
     // Only values a later step actually reads. Swapping anything else is a
@@ -1427,7 +1447,8 @@ async fn cross_identity(p: &FlowParams, label: &str, tx: &mpsc::UnboundedSender<
         .into_iter()
         .filter(|(step, key, _, _)| is_consumed(&p.other_steps, *step, key))
         .collect();
-    let a_only = only_in_a(&a_vals, &b_vals);
+    let mut a_only = only_in_a(&a_vals, &b_vals);
+    a_only.retain(|v| !b_bodies.iter().any(|b| b.contains(v)));
     if candidates.is_empty() {
         let _ = tx.send(json!({
             "type": "log",
@@ -1466,10 +1487,23 @@ async fn cross_identity(p: &FlowParams, label: &str, tx: &mpsc::UnboundedSender<
         // And the answer has to carry something that belongs to the first user.
         // Acceptance alone proves only acceptance: the application may have
         // ignored the id, or quietly fallen back to the caller's own object.
-        let corroboration = sw_bodies
-            .iter()
-            .skip(step)
-            .find_map(|b| a_only.iter().find(|v| b.contains(*v)).cloned());
+        // The id itself is no such thing, since this replay sent it.
+        let mut corroboration = sw_bodies.iter().skip(step + 1).find_map(|b| {
+            a_only
+                .iter()
+                .find(|v| !restates(v, &a_val) && b.contains(*v))
+                .cloned()
+        });
+        // Once more, so that a value which came up by chance is not reported. Being turned
+        // away the second time does not count against it: an order can be placed only once.
+        if let Some(v) = &corroboration
+            && let Ok((status, _, bodies)) =
+                replay_values(p, &p.other_steps, Some((step, &key, &a_val))).await
+            && reproduced(&p.other_steps, &status).is_ok()
+            && !bodies.iter().skip(step + 1).any(|b| b.contains(v))
+        {
+            corroboration = None;
+        }
         let Some(evidence) = corroboration else {
             // Accepted, but nothing in the answer belonged to the first user.
             // Not reported, and not silent either: this is the shape a real
@@ -1493,8 +1527,9 @@ async fn cross_identity(p: &FlowParams, label: &str, tx: &mpsc::UnboundedSender<
              different `{key}` ({} and {}), which is what an object reference looks like. \
              Replaying the second user's flow while carrying the FIRST user's `{key}` was \
              accepted exactly as their own run was, and the response came back carrying `{}` - a \
-             value that appeared only in the first user's run. So the second user did not merely \
-             have their request accepted, they were handed the first user's object. The flow \
+             value that appeared only in the first user's run and that the replay did not send. \
+             So the second user did not merely have their request accepted, they were handed the \
+             first user's object. The flow \
              creates the object a moment earlier, so an attacker needs no id from anywhere: they \
              run the flow themselves and then change one field. Authorize the object against the \
              caller at the point it is used, not at the point it is issued.",
@@ -1914,5 +1949,114 @@ mod replay_tests {
         let answers = replay(&p, None).await.unwrap();
         assert_eq!([answers[0].status, answers[1].status], [200, 200]);
         assert!(a_seen.lock().unwrap()[1].starts_with("post /fresh2"));
+    }
+
+    /// Run a two step flow recorded as alice and as bob: `/start/<user>` hands out a cart,
+    /// and `/pay` takes it. `pay` answers `/pay` from who is signed in, the cart asked for
+    /// and how many times it was asked before. Returns what the pass found and said.
+    async fn as_two_users(
+        pay: impl Fn(&str, &str, usize) -> String + Send + 'static,
+    ) -> (Vec<Value>, String) {
+        let paid = std::sync::atomic::AtomicUsize::new(0);
+        let start = |who: &str| format!("<input name=cart_id value=\"cart-{who}-11\">");
+        let (port, _) = app(move |head| {
+            let path = head.split(' ').nth(1).unwrap_or_default();
+            if let Some(who) = path.strip_prefix("/start/") {
+                let cookie = format!("Set-Cookie: sid={who}; Path=/\r\n");
+                return reply("200 OK", &cookie, &start(who));
+            }
+            let who = header(head, "cookie")
+                .and_then(|c| c.strip_prefix("sid="))
+                .unwrap_or_default();
+            let cart = path.strip_prefix("/pay?cart=").unwrap_or_default();
+            let n = paid.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            pay(who, cart, n)
+        });
+        let at = format!("http://127.0.0.1:{port}");
+        let steps = |who: &str| {
+            json!([
+                {"method": "GET", "url": format!("{at}/start/{who}"), "status": 200,
+                 "response": start(who)},
+                {"method": "GET", "url": format!("{at}/pay?cart=cart-{who}-11"), "status": 200},
+            ])
+        };
+        let mut p: FlowParams = serde_json::from_value(json!({
+            "target": at, "timeout_ms": 5000,
+            "steps": steps("alice"), "other_steps": steps("bob"),
+        }))
+        .unwrap();
+        p.egress = transport::Egress::Direct;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        run(p, tx).await;
+        let (mut found, mut said) = (Vec::new(), String::new());
+        while let Ok(event) = rx.try_recv() {
+            said.push_str(event["message"].as_str().unwrap_or_default());
+            if event["type"] == "finding" {
+                found.push(event["data"].clone());
+            }
+        }
+        (found, said)
+    }
+
+    const NOTHING_CAME_BACK: &str = "nothing belonging to the first user came back";
+
+    /// An application that pays the caller's own cart and prints the submitted id, on its
+    /// own and in a link, has handed out nothing of the first user's.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_swapped_id_printed_back_is_not_another_users_object() {
+        let (found, said) = as_two_users(|who, cart, _| {
+            let page = format!(
+                "<input name=cart value=\"{cart}\">\
+                 <input name=next value=\"/done?cart={cart}&amp;step=3\">\
+                 <input name=owner value=\"owner-of-{who}\">"
+            );
+            reply("200 OK", "", &page)
+        })
+        .await;
+        assert_eq!(found, [] as [Value; 0], "{said}");
+        assert!(said.contains(NOTHING_CAME_BACK), "{said}");
+    }
+
+    /// A value that comes and goes by itself, here the name of the server that answered, is
+    /// not the first user's: a second clean run as the second user shows it, or a second
+    /// swap does not.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_value_that_comes_and_goes_is_not_another_users_object() {
+        // The control, alice, bob, bob, the swap, the swap again.
+        for servers in [
+            ["one", "one", "two", "one", "one", "one"],
+            ["one", "one", "two", "two", "one", "two"],
+        ] {
+            let (found, said) = as_two_users(move |_, _, n| {
+                let page = format!("<input name=server value=\"server-{}\">", servers[n]);
+                reply("200 OK", "", &page)
+            })
+            .await;
+            assert_eq!(found, [] as [Value; 0], "{servers:?}: {said}");
+            assert!(said.contains(NOTHING_CAME_BACK), "{servers:?}: {said}");
+        }
+    }
+
+    /// An application that opens whichever cart it is asked for is still reported, whether
+    /// or not the cart can be paid a second time.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn another_users_object_that_comes_back_is_reported() {
+        for paid_once in [false, true] {
+            let (found, said) = as_two_users(move |_, cart, n| {
+                if paid_once && n == 5 {
+                    return reply("409 Conflict", "", "already paid");
+                }
+                let owner = cart.split('-').nth(1).unwrap_or_default();
+                let page = format!(
+                    "<input name=cart value=\"{cart}\">\
+                     <input name=owner value=\"owner-of-{owner}\">"
+                );
+                reply("200 OK", "", &page)
+            })
+            .await;
+            assert_eq!(found.len(), 1, "paid once: {paid_once}: {said}");
+            assert_eq!(found[0]["vuln_class"], "bola");
+            assert_eq!(found[0]["evidence"], "owner-of-alice");
+        }
     }
 }
