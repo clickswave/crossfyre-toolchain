@@ -2239,7 +2239,7 @@ pub(crate) fn is_an_action(
 /// Of `names`, the fields of one request, those to leave out of it: every one that could set
 /// a credential when together they are a form that changes one, and none otherwise.
 pub(crate) fn credential_change(names: &[String]) -> Vec<String> {
-    if changes_a_credential(names).is_none() {
+    if !changes_a_credential(names) {
         return Vec::new();
     }
     names
@@ -2252,18 +2252,29 @@ pub(crate) fn credential_change(names: &[String]) -> Vec<String> {
 /// A field that could SET a credential if it rides in the request.
 pub(crate) fn is_credential_field(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
-    if ["password", "passwd", "passphrase", "pwd", "secret"]
-        .iter()
-        .any(|w| n.contains(w))
-    {
+    if SECRETS.iter().any(|w| n.contains(w)) {
         return true;
     }
     // These two are inside ordinary names as well (`passenger`, `pwa`), so they count only
     // where a word ends, with or without a number: `pass1`, `user_pass`, `newPass`, `pw2`.
     action::words(name).iter().any(|w| {
-        let w = w.trim_end_matches(|c: char| c.is_ascii_digit());
+        let w = copied(w);
         w == "pw" || (w.ends_with("pass") && !matches!(w, "bypass" | "compass"))
     })
+}
+
+/// What a credential is called wherever it stands in a field's name.
+const SECRETS: &[&str] = &["password", "passwd", "passphrase", "pwd", "secret"];
+
+/// The word that `word` is a second copy of, or `word`: forms number their two passwords
+/// (`pass2`) or put a letter or two before one of them (`repwd`, `cpassword`).
+fn copied(word: &str) -> &str {
+    let word = word.trim_end_matches(|c: char| c.is_ascii_digit());
+    ["re", "c", "r"]
+        .iter()
+        .filter_map(|mark| word.strip_prefix(mark))
+        .find(|w| SECRETS.contains(w) || matches!(*w, "pass" | "pw"))
+        .unwrap_or(word)
 }
 
 /// Remove one parameter from a URL's query entirely.
@@ -2297,31 +2308,40 @@ pub(crate) fn drop_param(url: &str, name: &str) -> String {
 ///
 /// The distinction that matters is between authenticating and changing. A login
 /// form's `password` is one of the best SQL injection targets there is and must
-/// stay testable. A form carrying a password AND a confirmation of it, or a
+/// stay testable. A form carrying a password AND a confirmation of it, the same
+/// password twice under names that differ by a number or a prefix, or a
 /// `new_password`/`password_new` pair, is not a login form. That pairing is the
 /// whole rule, and it is deliberately narrow: nothing here guesses from a verb
 /// or a path, because a guess that skips an endpoint costs a real finding.
-fn changes_a_credential(names: &[String]) -> Option<String> {
-    let is_confirm = |n: &str| {
-        n.contains("conf")
-            || n.contains("confirm")
-            || n.contains("repeat")
-            || n.contains("retype")
-            || n.contains("again")
-            || n.contains("verify")
-            || n.ends_with("2")
-    };
-    let secret: Vec<String> = names
-        .iter()
-        .filter(|n| is_credential_field(n))
-        .map(|n| n.to_ascii_lowercase())
-        .collect();
-    // A secret paired with a confirmation of it: a change form, not a login.
-    if secret.iter().any(|n| is_confirm(n)) {
-        return secret.first().cloned();
-    }
-    // `new_password` / `password_new` says so on its own.
-    secret.into_iter().find(|n| n.contains("new"))
+fn changes_a_credential(names: &[String]) -> bool {
+    // The secrets met so far, by what is left of their names without a number or a prefix.
+    let mut seen: HashMap<Vec<String>, String> = HashMap::new();
+    names.iter().filter(|n| is_credential_field(n)).any(|name| {
+        let n = name.to_ascii_lowercase();
+        if ["conf", "repeat", "retype", "again", "verify", "new"]
+            .iter()
+            .any(|w| n.contains(w))
+        {
+            return true;
+        }
+        let words = action::words(name);
+        // A second one says that there is a first, whatever that is called.
+        if words.last().is_some_and(|w| w.ends_with('2'))
+            || words
+                .iter()
+                .any(|w| w.ends_with('2') && is_credential_field(w))
+        {
+            return true;
+        }
+        let bare = words
+            .iter()
+            .filter(|w| !matches!(w.as_str(), "re" | "c" | "r"))
+            .filter(|w| !w.chars().all(|c| c.is_ascii_digit()))
+            .map(|w| if is_credential_field(w) { copied(w) } else { w })
+            .map(str::to_string)
+            .collect();
+        seen.insert(bare, n.clone()).is_some_and(|first| first != n)
+    })
 }
 
 fn sites_for(ep: &InjEndpoint, varying: &VaryingPaths) -> Vec<Site> {
@@ -6545,13 +6565,17 @@ mod hint_tests {
             ],
             vec!["user".to_string(), "pwd".to_string()],
             vec!["log".to_string(), "pass".to_string()],
+            // The same field in the query and in the body is one field.
+            vec!["pwd".to_string(), "pwd".to_string()],
+            vec!["client_secret".to_string(), "password".to_string()],
+            vec!["oauth2[client_secret]".to_string()],
             vec![
                 "email".to_string(),
                 "password".to_string(),
                 "remember".to_string(),
             ],
         ] {
-            assert_eq!(changes_a_credential(&names), None, "{names:?}");
+            assert!(!changes_a_credential(&names), "{names:?}");
         }
     }
 
@@ -6938,16 +6962,29 @@ mod hint_tests {
             vec!["pw1".to_string(), "pw2".to_string()],
             vec!["newPass".to_string()],
             vec!["passphrase".to_string(), "passphrase_again".to_string()],
+            // Drupal's account form, and pairs that differ by a prefix or a number alone.
+            vec![
+                "mail".to_string(),
+                "pass[pass1]".to_string(),
+                "pass[pass2]".to_string(),
+            ],
+            vec!["user[pass2]".to_string()],
+            vec!["pass1".to_string(), "pass3".to_string()],
+            vec!["pwd".to_string(), "repwd".to_string()],
+            vec!["user[pass]".to_string(), "user[repass]".to_string()],
+            vec!["password".to_string(), "cpassword".to_string()],
+            vec!["password".to_string(), "re_password".to_string()],
+            vec!["userPw".to_string(), "userRpw".to_string()],
         ];
         for names in cases {
-            assert!(changes_a_credential(&names).is_some(), "{names:?}");
+            assert!(changes_a_credential(&names), "{names:?}");
         }
     }
 
     #[test]
     fn an_endpoint_with_no_secret_is_never_skipped() {
         let names = vec!["id".to_string(), "Submit".to_string(), "page".to_string()];
-        assert_eq!(changes_a_credential(&names), None);
+        assert!(!changes_a_credential(&names));
     }
 
     #[test]
@@ -7051,6 +7088,7 @@ mod hint_tests {
             "passConfirm",
             "confirmpass",
             "new_pw",
+            "cpw",
         ] {
             assert!(is_credential_field(n), "{n}");
         }
