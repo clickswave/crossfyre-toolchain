@@ -3521,6 +3521,83 @@ fn is_identity_field(name: &str, value: &str) -> bool {
     )
 }
 
+/// What a `code` or a `token` that is meant for one person is called after.
+static CODE_FOR: &[&str] = &[
+    "otp",
+    "totp",
+    "mfa",
+    "2fa",
+    "sms",
+    "email",
+    "auth",
+    "login",
+    "security",
+    "verify",
+    "verification",
+    "confirm",
+    "confirmation",
+    "activation",
+    "reset",
+    "recovery",
+    "backup",
+];
+
+/// Is this field a code someone was sent, as `otp`, `pin2` and `reset_token` are? A bare
+/// `code` or `token` counts, and not one of another kind: a `csrf_token`, a `country_code`.
+fn is_code_field(name: &str) -> bool {
+    let words = path_words(name);
+    match words.last().map(String::as_str) {
+        Some("pin" | "passcode" | "mfa" | "2fa") => true,
+        Some("code" | "token") => {
+            words.len() == 1 || CODE_FOR.contains(&words[words.len() - 2].as_str())
+        }
+        last => last.is_some_and(|w| w.ends_with("otp")),
+    }
+}
+
+/// Does a request to `url` with the fields `body` try something a sign-in flow would count: a
+/// password or a code that is filled in, or, where the request `acts` and asks for neither, an
+/// account to act on? Loading the page of a form tries nothing, and neither does sending the
+/// form in empty.
+fn tries_something(url: &str, body: &[BodyField], acts: bool) -> bool {
+    let query = query_param_names(url).into_iter().map(|n| {
+        let value = current_value(url, &n).unwrap_or_default();
+        (n, value)
+    });
+    let fields: Vec<(String, String)> = query
+        .chain(body.iter().map(|f| (f.name.clone(), f.value.clone())))
+        .collect();
+    let filled = |(_, value): &&(String, String)| !value.is_empty();
+    if fields.iter().any(|(n, _)| is_credential_field(n)) {
+        return fields
+            .iter()
+            .filter(filled)
+            .any(|(n, _)| is_credential_field(n));
+    }
+    // All of them, since a `token` beside a code is most often the form's own.
+    if fields.iter().any(|(n, _)| is_code_field(n)) {
+        return fields
+            .iter()
+            .filter(|(n, _)| is_code_field(n))
+            .all(|f| filled(&f));
+    }
+    let on_an_account = fields
+        .iter()
+        .filter(filled)
+        .any(|(n, value)| is_identity_field(n, value));
+    // `/resend-otp` takes the account from the session, so an empty request to it sends one.
+    let sends = || {
+        path_only(url)
+            .split('/')
+            .any(|s| path_words(s).iter().any(|w| w.contains("send")))
+    };
+    acts && (on_an_account
+        || match body {
+            [] => sends(),
+            fields => fields.iter().all(|f| !f.value.is_empty()),
+        })
+}
+
 /// Replace identity fields in a query string with one that belongs to nobody.
 fn anonymise_query(url: &str) -> String {
     let Some((head, query)) = url.split_once('?') else {
@@ -3563,10 +3640,7 @@ async fn probe_ratelimit(
         }
         return None;
     }
-    let method = ep.method.to_uppercase();
-    if !seen_once(seen, format!("{method} {host}{}", path_only(&ep.url))) {
-        return None;
-    }
+    let method = ep.method_with_body();
     // Twenty rapid attempts against a login form is what this measures, and it is
     // also how an account gets locked. The endpoints that reach here are exactly
     // the ones that count failures: login, OTP, password reset. So the burst goes
@@ -3574,25 +3648,36 @@ async fn probe_ratelimit(
     // Rate limiting is nearly always per-IP or per-endpoint, which is what the
     // finding claims, so the measurement is unchanged.
     let burst_url = anonymise_query(&ep.url);
+    let acts = matches!(method.as_str(), "POST" | "PUT" | "PATCH");
+    let mut asked = ep.clone();
+    let ident = probe_identity();
+    for f in &mut asked.body {
+        if is_identity_field(&f.name, &f.value) {
+            f.value = ident.clone();
+        }
+    }
+    if !acts {
+        asked.body.clear();
+    }
+    if !tries_something(&burst_url, &asked.body, acts) {
+        if seen_once(seen, format!("nothing to try {host}")) {
+            let _ = tx.send(json!({"type":"log","message": format!(
+                "rate limit check on {host}: not run on {method} {}, nor on any other sign-in \
+                 address found without a password or a code filled in, because a request that \
+                 tries nothing says nothing about a limit on tries", path_only(&ep.url)
+            )}));
+        }
+        return None;
+    }
+    if !seen_once(seen, format!("{method} {host}{}", path_only(&ep.url))) {
+        return None;
+    }
+    // Whether the request has everything it was recorded with a field for.
+    let complete =
+        !acts || (!asked.body.is_empty() && asked.body.iter().all(|f| !f.value.is_empty()));
     // The body in the endpoint's own encoding: a form handler that is sent JSON sees no
     // fields, and never counts an attempt.
-    // `attempt` is whether the request carries something to try: every field filled in, or for
-    // a method without a body a query.
-    let (body_owned, attempt) = if matches!(method.as_str(), "POST" | "PUT" | "PATCH") {
-        let mut asked = ep.clone();
-        let ident = probe_identity();
-        for f in &mut asked.body {
-            if is_identity_field(&f.name, &f.value) {
-                f.value = ident.clone();
-            }
-        }
-        let filled = asked.body.iter().all(|f| !f.value.is_empty());
-        let body = crate::race::baseline_body(&asked);
-        let attempt = body.is_some() && filled;
-        (body, attempt)
-    } else {
-        (None, burst_url.contains('?'))
-    };
+    let body_owned = crate::race::baseline_body(&asked);
     const BURST: usize = 20;
     let mut first: Option<Shape> = None;
     // How often each wording was the answer.
@@ -3609,9 +3694,9 @@ async fn probe_ratelimit(
         // method or encoding, a server error). None of these is an attempt let through.
         if r.header("retry-after").is_some()
             || matches!(r.status, 403 | 404 | 405 | 410 | 415 | 423 | 429 | 500..)
-            // Turned away for what is missing from it, when nothing was there to try. With a
-            // form filled in, a 400 can be the answer to a wrong password.
-            || (!attempt && matches!(r.status, 400 | 411 | 422))
+            // Turned away for what is missing from it. With a form filled in, a 400 can be
+            // the answer to a wrong password.
+            || (!complete && matches!(r.status, 400 | 411 | 422))
         {
             return None;
         }

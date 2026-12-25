@@ -468,7 +468,8 @@ async fn only_a_path_that_names_a_sign_in_flow_gets_the_burst() {
         "/weblogin",
         "/bloglogin",
     ] {
-        let page = json!({"method": "GET", "url": format!("BASE{path}")});
+        let join = if path.contains('?') { '&' } else { '?' };
+        let page = json!({"method": "GET", "url": format!("BASE{path}{join}password=x")});
         // A fresh token and a clock in the page are not a change of answer.
         let form = |_: &Asked, n: usize| {
             let token = token(n, |n| n == 7 || n == 12);
@@ -543,16 +544,62 @@ async fn a_limiter_that_starts_late_or_early_or_hangs_up_is_one() {
     assert_eq!(unlimited(login, lost).await.0, 1);
 }
 
+/// A page that was only loaded, and a form handed in empty, are answered the same way however
+/// often, also where the sign-in itself is locked after three tries.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_that_tries_nothing_is_not_sent_in_a_burst() {
+    let get = |path: &str| json!({"method": "GET", "url": format!("BASE{path}")});
+    let post = |path: &str, fields: &[(&str, &str)]| {
+        let body: Vec<Value> = fields
+            .iter()
+            .map(|(name, value)| json!({"name": name, "value": value}))
+            .collect();
+        json!({"method": "POST", "url": format!("BASE{path}"), "body": body})
+    };
+    for endpoint in [
+        get("/login"),
+        get("/login.php?next=/home"),
+        get("/login?username=ann&password="),
+        get("/verify?csrf_token=a1&country_code=IN"),
+        post("/login", &[]),
+        post("/login?next=/home", &[]),
+        post("/login", &[("username", "ann"), ("password", "")]),
+        post("/login", &[("password", ""), ("token", "a1")]),
+        post("/verify", &[("otp", ""), ("token", "a1")]),
+        post("/send-otp", &[("phone", ""), ("csrf", "a1")]),
+    ] {
+        for status in [200, 302, 400, 401, 411, 422] {
+            let page = move |_: &Asked, _: usize| said(status, "username, password");
+            let (reported, seen) = unlimited(endpoint.clone(), page).await;
+            assert_eq!(reported, 0, "HTTP {status} to {endpoint}");
+            assert!(seen.len() < FAR_FEWER_THAN_THE_BURST, "{endpoint}");
+        }
+    }
+    let bodiless = json!({"url": "BASE/login", "body": [{"name": "password", "value": "x"}]});
+    for endpoint in [
+        bodiless,
+        get("/verify?otp=123456"),
+        get("/verify?activation_token=a1"),
+        post("/login", &[("password", "x"), ("remember", "")]),
+        post("/verify", &[("smsCode", "123456"), ("next", "")]),
+        post("/forgot-password", &[("email", ""), ("next", "")]),
+        post("/verify", &[("phone", "5550100")]),
+        post("/resend-otp", &[]),
+    ] {
+        let (reported, _) = unlimited(endpoint.clone(), |_, _| said(200, "ok")).await;
+        assert_eq!(reported, 1, "{endpoint}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_request_turned_away_for_what_it_lacks_is_not_an_attempt() {
     let refuses = |status: u16| move |_: &Asked, _: usize| said(status, "username is required");
-    let nothing_to_try = [
-        json!({"method": "POST", "url": "BASE/login"}),
-        json!({"method": "GET", "url": "BASE/login"}),
+    let lacking = [
+        json!({"method": "POST", "url": "BASE/resend-otp"}),
         json!({"method": "POST", "url": "BASE/login", "body": [
-            {"name": "username", "value": "ann"}, {"name": "password", "value": ""}]}),
+            {"name": "tenant", "value": ""}, {"name": "password", "value": "x"}]}),
     ];
-    for endpoint in nothing_to_try {
+    for endpoint in lacking {
         for status in [400, 411, 422] {
             let (reported, _) = unlimited(endpoint.clone(), refuses(status)).await;
             assert_eq!(reported, 0, "HTTP {status} to {endpoint}");
