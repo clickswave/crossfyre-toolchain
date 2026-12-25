@@ -187,11 +187,13 @@ impl Record<'_> {
         }
         // In plain text nothing tells `letmein` from a label in another language, except that
         // it stands in the record of an account. A sample address is what a form shows before
-        // it is filled in, and the account of a test system when the record has a key.
+        // it is filled in, and the account of a test system when the record has a key or the
+        // password a digit.
         if self.has(EMAIL, |v| is_email(v) && (self.keyed || !is_sample(v))) {
             return true;
         }
         let known_by = self.keyed
+            || self.has(EMAIL, is_email)
             || self.has(LOGIN, |v| {
                 is_filled(v) && !v.contains(|c: char| c.is_whitespace() || ":|".contains(c))
             });
@@ -778,6 +780,7 @@ mod tests {
             json!({"email": "ann@corp.test", "password": "letmein"}),
             json!({"id": 2, "email": "ann@example.com", "password": "letmein"}),
             json!({"username": "admin", "password": "admin123"}),
+            json!({"users": [{"email": "ann@example.com", "password": "Summer24!"}]}),
             json!({"data": [{"id": "7", "attributes": {"passwd": "summer24"}}]}),
             json!({"ssn": "123-45-6780"}),
             json!({"passport_number": "K1234567"}),
