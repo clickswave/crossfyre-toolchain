@@ -286,6 +286,30 @@ pub fn process_alive(pid: u32) -> bool {
     }
 }
 
+/// What the process `pid` was started with: its program and arguments, and nothing when
+/// there is none, when it has ended and waits for its parent, or when this account may
+/// not see it.
+pub fn process_args(pid: u32) -> Vec<std::ffi::OsString> {
+    // Linux answers for the id of a thread as it does for a process.
+    #[cfg(target_os = "linux")]
+    if !std::fs::read_to_string(format!("/proc/{pid}/status")).is_ok_and(|status| {
+        let of = status.lines().find_map(|l| l.strip_prefix("Tgid:"));
+        of.is_some_and(|of| of.trim() == pid.to_string())
+    }) {
+        return Vec::new();
+    }
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, UpdateKind};
+    let mut sys = sysinfo::System::new();
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[Pid::from_u32(pid)]),
+        true,
+        ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always),
+    );
+    sys.process(Pid::from_u32(pid))
+        .map(|p| p.cmd().to_vec())
+        .unwrap_or_default()
+}
+
 /// Ask the process `pid` to stop. On Unix that is SIGTERM, which it may catch to tidy up.
 /// Windows has no signal one process can send another's handler, so there it is ended.
 #[cfg(unix)]

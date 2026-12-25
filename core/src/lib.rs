@@ -2814,6 +2814,20 @@ fn engine_listening(port: u16) -> bool {
     .is_ok()
 }
 
+/// The process id of the daemon of `node_id` that the PID file at `path` names, while it
+/// runs. The number alone does not say that: a node that was killed leaves its file, and
+/// its number goes to another process, which can be the one asking.
+fn running_daemon(path: &std::path::Path, node_id: &str) -> Option<u32> {
+    let pid: u32 = toolchain::sudo_user::read_to_string(path)
+        .ok()?
+        .trim()
+        .parse()
+        .ok()?;
+    let args = os::process_args(pid);
+    let given = |what: &str| args.iter().any(|a| a == what);
+    (pid != std::process::id() && given("daemon") && given(node_id)).then_some(pid)
+}
+
 /// Run the registered node at `paths` until it is stopped. `node_version` is the node
 /// binary's own version, which the heartbeat reports.
 pub async fn run_daemon(
@@ -2853,26 +2867,22 @@ pub async fn run_daemon(
     toolchain::sudo_user::create_dir_all_for_invoking_user(&nodes_dir(&paths.base))?;
     let pid_path = paths.pid.clone();
 
-    if pid_path.exists() {
-        let existing_pid_str = toolchain::sudo_user::read_to_string(&pid_path).unwrap_or_default();
-        let existing_pid: u32 = existing_pid_str.trim().parse().unwrap_or(0);
-        if existing_pid > 0 && os::process_alive(existing_pid) {
-            if force {
-                println!("  --force: Terminating existing daemon (PID {existing_pid})...");
-                // SIGTERM the old process
-                os::terminate(existing_pid);
-                // Give it a moment to exit
-                tokio::time::sleep(tokio::time::Duration::from_millis(800)).await;
-            } else {
-                eprintln!(
-                    "\n  A daemon is already running for node {}.",
-                    paths.node_id
-                );
-                eprintln!("  PID            : {existing_pid}");
-                eprintln!("\n  Take it over with:");
-                eprintln!("  crossfyre node daemon {} --force\n", paths.node_id);
-                std::process::exit(1);
-            }
+    if let Some(existing_pid) = running_daemon(&pid_path, &paths.node_id) {
+        if force {
+            println!("  --force: Terminating existing daemon (PID {existing_pid})...");
+            // SIGTERM the old process
+            os::terminate(existing_pid);
+            // Give it a moment to exit
+            tokio::time::sleep(tokio::time::Duration::from_millis(800)).await;
+        } else {
+            eprintln!(
+                "\n  A daemon is already running for node {}.",
+                paths.node_id
+            );
+            eprintln!("  PID            : {existing_pid}");
+            eprintln!("\n  Take it over with:");
+            eprintln!("  crossfyre node daemon {} --force\n", paths.node_id);
+            std::process::exit(1);
         }
     }
     // Write our own PID
@@ -6291,6 +6301,89 @@ mod op_failure_tests {
             !types.iter().any(|t| t == "operation_completed"),
             "{types:?}"
         );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod pid_file_tests {
+    use super::*;
+
+    /// Set for this test's own process when it is started again as a daemon.
+    const AS_DAEMON: &str = "CFX_TEST_AS_DAEMON";
+
+    /// A PID file is left by a node that was killed, and its number can be anything's by
+    /// the next start. The node took any live process for its daemon: it refused to start,
+    /// or with --force ended that process.
+    #[test]
+    fn only_this_node_s_daemon_is_taken_for_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("alpha.pid");
+        let names = |pid: u32| {
+            std::fs::write(&file, pid.to_string()).unwrap();
+            running_daemon(&file, "alpha")
+        };
+        let start = |args: &[&str]| {
+            std::process::Command::new("sh")
+                .args(["-c", "echo; read _", "node"])
+                .args(args)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap()
+        };
+        let mut daemon = start(&["daemon", "alpha", "--data-dir", "/x"]);
+        let mut other_node = start(&["daemon", "beta", "--data-dir", "/x"]);
+        let mut unrelated = start(&["alpha"]);
+        for child in [&mut daemon, &mut other_node, &mut unrelated] {
+            // Its line says it is past the exec, so it has the arguments it was given.
+            let mut line = [0u8; 1];
+            std::io::Read::read_exact(child.stdout.as_mut().unwrap(), &mut line).unwrap();
+        }
+        assert_eq!(names(daemon.id()), Some(daemon.id()));
+        assert_eq!(names(other_node.id()), None, "the daemon of another node");
+        assert_eq!(names(unrelated.id()), None, "an unrelated process");
+
+        daemon.kill().unwrap();
+        // Ended, and not yet waited for.
+        let ended = std::time::Instant::now();
+        while names(daemon.id()).is_some() {
+            assert!(ended.elapsed().as_secs() < 10, "a daemon that has ended");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        for mut child in [daemon, other_node, unrelated] {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        std::fs::write(&file, "x").unwrap();
+        assert_eq!(running_daemon(&file, "alpha"), None);
+        assert_eq!(running_daemon(&dir.path().join("none.pid"), "alpha"), None);
+    }
+
+    /// In a container the new daemon is often given the number the old one had, and after
+    /// a restart one of its threads can have it.
+    #[test]
+    fn a_daemon_does_not_take_itself_for_the_one_before_it() {
+        if std::env::var_os(AS_DAEMON).is_none() {
+            let me = "pid_file_tests::a_daemon_does_not_take_itself_for_the_one_before_it";
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", me, "daemon", "alpha"])
+                .env(AS_DAEMON, "1")
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(said.contains("1 passed"), "{said}");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("alpha.pid");
+        std::fs::write(&file, std::process::id().to_string()).unwrap();
+        assert_eq!(running_daemon(&file, "alpha"), None, "itself");
+        #[cfg(target_os = "linux")]
+        for thread in std::fs::read_dir("/proc/self/task").unwrap() {
+            let id = thread.unwrap().file_name();
+            std::fs::write(&file, id.to_str().unwrap()).unwrap();
+            assert_eq!(running_daemon(&file, "alpha"), None, "its thread {id:?}");
+        }
     }
 }
 
