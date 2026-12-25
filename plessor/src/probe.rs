@@ -1013,7 +1013,7 @@ mod clock_tests {
     /// time-based check would read the cap as a delay.
     #[tokio::test]
     async fn the_wait_for_the_rate_cap_is_not_the_targets_time() {
-        let l = std::net::TcpListener::bind("127.0.0.8:0").unwrap();
+        let l = std::net::TcpListener::bind("127.0.0.21:0").unwrap();
         let port = l.local_addr().unwrap().port();
         std::thread::spawn(move || {
             for s in l.incoming() {
@@ -1026,11 +1026,11 @@ mod clock_tests {
             }
         });
         // A loopback address of its own: a cap holds a host for the whole process.
-        let cap = transport::limit::Cap::new(1, 4, &["127.0.0.8".to_string()]).unwrap();
+        let cap = transport::limit::Cap::new(1, 4, &["127.0.0.21".to_string()]).unwrap();
         let _held = transport::limit::hold(cap);
         let client = transport::build_client(Default::default(), &transport::Egress::Direct)
             .expect("a client");
-        let url = format!("http://127.0.0.8:{port}/");
+        let url = format!("http://127.0.0.21:{port}/");
         let started = Instant::now();
         let (a, b, c) = tokio::join!(
             send(&client, "GET", &url, None),
