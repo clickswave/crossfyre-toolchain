@@ -245,7 +245,8 @@ fn strip(value: &mut serde_json::Value, placeholder: Option<&str>) -> bool {
 /// it made safe as [`safe_text`] makes it, so each URL loses its userinfo and its
 /// credentials' values and a header line that carries a credential loses its value, and
 /// the value of a key or of a `[name, value]` pair whose name marks a credential replaced
-/// with `[not kept]`. What the node relays to Cloud is what an engine sends, so this is
+/// with `[not kept]`. A pair is one of a list of them, as headers are: two texts right
+/// under a key are a list of their own, such as the names of a form's fields. What the node relays to Cloud is what an engine sends, so this is
 /// what keeps a secret in a target's URL, or in a header a scan sent, off the stream. A
 /// slot a proof names in place of a value (`{{slot:...}}`) is kept, as it is none.
 pub fn safe_stream(event: &serde_json::Value) -> serde_json::Value {
@@ -253,11 +254,12 @@ pub fn safe_stream(event: &serde_json::Value) -> serde_json::Value {
     fn hidden(value: &str) -> bool {
         value.is_empty() || value.starts_with("{{slot:") || value == NOT_KEPT
     }
-    fn clean(value: &mut Value) {
+    fn clean(value: &mut Value, listed: bool) {
         match value {
             Value::String(text) => *text = safe_text(text),
             Value::Array(items) => {
-                if let [Value::String(name), Value::String(held)] = items.as_mut_slice()
+                if listed
+                    && let [Value::String(name), Value::String(held)] = items.as_mut_slice()
                     && !name.contains([' ', ':'])
                     && secret_name(name)
                     && !hidden(held)
@@ -265,7 +267,7 @@ pub fn safe_stream(event: &serde_json::Value) -> serde_json::Value {
                     *held = NOT_KEPT.to_string();
                     return;
                 }
-                items.iter_mut().for_each(clean);
+                items.iter_mut().for_each(|v| clean(v, true));
             }
             Value::Object(map) => {
                 for (key, v) in map.iter_mut() {
@@ -273,7 +275,7 @@ pub fn safe_stream(event: &serde_json::Value) -> serde_json::Value {
                         Value::String(held) if secret_name(key) && !hidden(held) => {
                             *held = NOT_KEPT.to_string();
                         }
-                        _ => clean(v),
+                        _ => clean(v, false),
                     }
                 }
             }
@@ -281,7 +283,7 @@ pub fn safe_stream(event: &serde_json::Value) -> serde_json::Value {
         }
     }
     let mut event = event.clone();
-    clean(&mut event);
+    clean(&mut event, false);
     event
 }
 
@@ -1064,6 +1066,17 @@ mod tests {
         assert_eq!(safe["data"]["auth_checks"], false);
         let plain = serde_json::json!({"type": "progress", "processed": 2, "total": 9});
         assert_eq!(safe_stream(&plain), plain);
+    }
+
+    /// The names of a form's fields and of a URL's parameters are names, and leave the
+    /// engine whole when there are two of them and the first is named as a credential is.
+    #[test]
+    fn two_field_names_are_not_a_name_and_its_value() {
+        let event = serde_json::json!({
+            "type": "url", "url": "https://app.test/comments",
+            "params": ["csrf", "q"], "body_params": ["_token", "comment"],
+        });
+        assert_eq!(safe_stream(&event), event);
     }
 
     use super::*;
