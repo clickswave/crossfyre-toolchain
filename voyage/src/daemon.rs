@@ -2586,7 +2586,7 @@ mod egress_tests {
     }
 
     /// That one warning among `events` names every passive source as one that did not
-    /// answer.
+    /// answer, in the 300 characters MCP shows of it, and says why.
     fn assert_names_every_source(events: &[Value]) {
         let said: Vec<&str> = events
             .iter()
@@ -2595,10 +2595,10 @@ mod egress_tests {
             .filter(|m| m.starts_with("passive sources that did not answer"))
             .collect();
         assert_eq!(said.len(), 1, "{events:?}");
-        for source in crate::scanners::passive_scan::SOURCES {
-            let failed = format!("{source} (it could not be reached)");
-            assert!(said[0].contains(&failed), "{failed}: {said:?}");
-        }
+        let shown: String = said[0].chars().take(300).collect();
+        let every = crate::scanners::passive_scan::SOURCES.join(", ");
+        let why = format!("{every}. Why: it could not be reached ({every})");
+        assert!(shown.ends_with(&why), "{shown}");
     }
 
     /// The passive providers, as the sources name their hosts.
@@ -3370,7 +3370,9 @@ mod egress_tests {
         let id = events[0]["scan"].as_str().expect("the scan is kept");
         let scan = scan_when(dport, id, |s| s["status"] != "running").await;
         assert!(
-            scan["notes"].to_string().contains("crt.sh (it could not"),
+            scan["notes"]
+                .to_string()
+                .contains("it could not be reached (crt.sh"),
             "{scan}"
         );
         // One left out was not asked, so it did not fail.

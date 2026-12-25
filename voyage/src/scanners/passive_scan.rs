@@ -32,19 +32,41 @@ pub struct Found {
     pub names: HashMap<String, String>,
     /// How many names were left out, as they are not host names.
     pub dropped: usize,
-    /// The sources that did not answer, each with why, such as `crt.sh (it answered 502)`.
-    pub failed: Vec<String>,
+    /// The sources that did not answer.
+    pub failed: Vec<Unanswered>,
+}
+
+/// A source that did not answer, and why, such as `it answered 502`.
+#[derive(Clone)]
+pub struct Unanswered {
+    pub source: &'static str,
+    pub why: String,
 }
 
 /// What to say of the sources that did not answer, if any did not: that a scan went on
-/// without them, as one that found no names would read the same.
-pub fn without(failed: &[String]) -> Option<String> {
-    (!failed.is_empty()).then(|| {
-        format!(
-            "passive sources that did not answer, so names only they know are missing: {}",
-            failed.join(", ")
-        )
-    })
+/// without them, as one that found no names would read the same. Every source is named
+/// before any reason, as MCP shows the first 300 characters of a scan's note.
+pub fn without(failed: &[Unanswered]) -> Option<String> {
+    if failed.is_empty() {
+        return None;
+    }
+    let mut by_reason: Vec<(&str, Vec<&str>)> = Vec::new();
+    for Unanswered { source, why } in failed {
+        match by_reason.iter_mut().find(|(reason, _)| reason == why) {
+            Some((_, sources)) => sources.push(source),
+            None => by_reason.push((why, vec![source])),
+        }
+    }
+    let sources: Vec<&str> = failed.iter().map(|f| f.source).collect();
+    let reasons: Vec<String> = by_reason
+        .iter()
+        .map(|(why, sources)| format!("{why} ({})", sources.join(", ")))
+        .collect();
+    Some(format!(
+        "passive sources that did not answer, so names only they know are missing: {}. Why: {}",
+        sources.join(", "),
+        reasons.join("; ")
+    ))
 }
 
 /// Query every passive source and union the results.
@@ -83,12 +105,15 @@ pub async fn execute(
     ) {
         Ok(client) => client,
         Err(e) => {
-            let asked = SOURCES.iter().filter(|source| !skipped(source));
+            let asked = SOURCES.into_iter().filter(|source| !skipped(source));
             return Found {
                 names: HashMap::new(),
                 dropped: 0,
                 failed: asked
-                    .map(|source| format!("{source} (no client to ask it with: {e})"))
+                    .map(|source| Unanswered {
+                        source,
+                        why: format!("no client to ask it with: {e}"),
+                    })
                     .collect(),
             };
         }
@@ -109,10 +134,10 @@ pub async fn execute(
         unless(skipped(ANUBISDB), anubisdb::fetch(&client, domain)),
     );
     let mut failed = Vec::new();
-    let mut names = |source: &str, answer: Result<Vec<String>, String>| {
+    let mut names = |source: &'static str, answer: Result<Vec<String>, String>| {
         answer.unwrap_or_else(|why| {
             eprintln!("[WARN] {source}: {why}");
-            failed.push(format!("{source} ({why})"));
+            failed.push(Unanswered { source, why });
             vec![]
         })
     };
@@ -228,6 +253,41 @@ mod tests {
         let found = merge(given.iter().map(|(n, s)| (n.to_string(), *s)));
         assert_eq!(found.dropped, 2);
         assert_eq!(found.names.len(), 1);
+    }
+
+    /// However long the reasons, each source is named in what MCP shows of the line, and
+    /// sources that failed alike share one reason.
+    #[test]
+    fn every_source_that_did_not_answer_is_named_before_the_reasons() {
+        let failed: Vec<Unanswered> = SOURCES
+            .iter()
+            .enumerate()
+            .map(|(n, source)| Unanswered {
+                source,
+                why: format!("it answered: {n}{}", "x".repeat(99)),
+            })
+            .collect();
+        let shown: String = without(&failed).unwrap().chars().take(300).collect();
+        for source in SOURCES {
+            assert!(shown.contains(source), "{source}: {shown}");
+        }
+
+        let failed = [
+            (CRT_SH, "it answered 502"),
+            (URLSCAN, "it did not answer in time"),
+            (ANUBISDB, "it answered 502"),
+        ]
+        .map(|(source, why)| Unanswered {
+            source,
+            why: why.to_string(),
+        });
+        assert_eq!(
+            without(&failed).unwrap(),
+            "passive sources that did not answer, so names only they know are missing: \
+             crt.sh, urlscan, anubisdb. Why: it answered 502 (crt.sh, anubisdb); \
+             it did not answer in time (urlscan)"
+        );
+        assert_eq!(without(&[]), None);
     }
 
     #[test]

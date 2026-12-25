@@ -49,8 +49,8 @@ pub struct EnumConfig {
     /// How many names the passive sources gave were left out, as they are not host names,
     /// for the scan's log.
     pub names_dropped: usize,
-    /// The passive sources that did not answer, each with why, for the scan's log.
-    pub sources_failed: Vec<String>,
+    /// The passive sources that did not answer, for the scan's log.
+    pub sources_failed: Vec<crate::scanners::passive_scan::Unanswered>,
     /// Follow a probe's redirects. A caller that checks each destination itself sets it
     /// false, as a hop followed here is one that caller never sees.
     pub follow_redirects: bool,
@@ -314,7 +314,7 @@ impl<S: Store> Scanner<S> {
 struct LeftOut {
     words_excluded: usize,
     names_dropped: usize,
-    sources_failed: Vec<String>,
+    sources_failed: Vec<crate::scanners::passive_scan::Unanswered>,
     names_excluded: usize,
     names_late: usize,
     /// Names not listed for each wildcard, by the name it is under, the most first.

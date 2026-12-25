@@ -1,4 +1,4 @@
-use super::ask;
+use super::{ask, quoted};
 use std::collections::HashSet;
 use transport::Client;
 
@@ -17,8 +17,7 @@ fn parse(body: &str, domain: &str) -> Result<Vec<String>, String> {
             .iter()
             .any(|said| first.to_ascii_lowercase().starts_with(said))
     {
-        let said: String = first.chars().take(100).collect();
-        return Err(format!("it answered: {said}"));
+        return Err(format!("it answered: {}", quoted(first)));
     }
     let dot_suffix = format!(".{domain}");
     let mut unique_subdomains = HashSet::new();

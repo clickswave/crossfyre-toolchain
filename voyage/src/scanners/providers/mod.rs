@@ -31,12 +31,17 @@ pub(crate) async fn ask(request: transport::RequestBuilder) -> Result<String, St
 
 /// Why an answer that is not what the source's API gives has no names.
 pub(crate) fn unread(e: serde_json::Error) -> String {
-    format!("its answer does not read: {e}")
+    format!("its answer does not read: {}", quoted(&e.to_string()))
+}
+
+/// As much of `said`, which holds a source's own words, as a reason quotes.
+fn quoted(said: &str) -> String {
+    said.chars().take(100).collect()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::ask;
+    use super::{ask, unread};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     /// A listener that gives every connection `answer` and closes it, and its URL.
@@ -51,6 +56,19 @@ mod tests {
             }
         });
         url
+    }
+
+    /// The error of an answer that is one long text holds all of it.
+    #[test]
+    fn a_reason_does_not_hold_a_whole_answer() {
+        let body = format!("\"{}\"", "x".repeat(5000));
+        let e = serde_json::from_str::<Vec<String>>(&body).unwrap_err();
+        let why = unread(e);
+        assert!(
+            why.starts_with("its answer does not read: invalid type"),
+            "{why}"
+        );
+        assert!(why.len() < 150, "{} long", why.len());
     }
 
     #[tokio::test]
