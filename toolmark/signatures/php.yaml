@@ -9,6 +9,10 @@ detect:
   any:
     - header: { name: x-powered-by, regex: '(?i)php' }
     - cookie: { name: '(?i)^PHPSESSID$' }
+    - header: { name: server, regex: '(?i)\bphp/[0-9]' }
 version:
-  - header: { name: server, regex: '(?i)php/([0-9.]+)' }
+  - header: { name: server, regex: '(?i)\bphp/([0-9.]+)' }
   - header: { name: x-powered-by, regex: '(?i)php/([0-9.]+)' }
+distro:
+  - header: { name: server, regex: '(?i)\bphp/[0-9.]+-([0-9][^\s,;()]*)' }
+  - header: { name: x-powered-by, regex: '(?i)php/[0-9.]+-([0-9][^\s,;()]*)' }
