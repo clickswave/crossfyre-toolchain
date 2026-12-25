@@ -1128,8 +1128,8 @@ pub async fn run(params: GraphqlParams, tx: mpsc::UnboundedSender<Value>) {
     }
 
     // --- 7. Argument injection (SQLi error-based, cmdi OAST-confirmed) -------------------------
-    // Runs LAST: it is the slow phase (a blind-cmdi OAST poll per string arg), so the fast
-    // schema-level checks above always emit even if a per-field OAST wait runs long.
+    // Runs LAST, as it sends the most requests: what the schema-level checks above found is
+    // out before it starts.
     if want("injection") && !fields.is_empty() {
         // The same gate the authorization probe has, for the same reason, and it
         // was missing here. This loop put payloads into every argument of every

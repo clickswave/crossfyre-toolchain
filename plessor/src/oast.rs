@@ -4,8 +4,9 @@
 //! Zero-knowledge: plessor generates an RSA keypair per scan and registers the
 //! PUBLIC key with the OAST server; the server seals every interaction to it, so
 //! neither the server nor Crossfyre can read the contents, only plessor, holding the
-//! private key, decrypts on poll. Each template gets a fresh correlation id (bound
-//! to the same scan keypair) so callbacks stay attributable per check.
+//! private key, decrypts on poll. A scan registers one correlation id, and each payload
+//! puts a marker of its own before it in the host name, so callbacks stay attributable per
+//! check.
 //!
 //! Enabled only when PLESSOR_OAST_DOMAIN + PLESSOR_OAST_API_URL are set.
 
@@ -49,7 +50,7 @@ pub struct OastClient {
     pubkey_b64: String,
 }
 
-/// A registered correlation (per template): the id embedded in payloads and the
+/// A registered correlation, one for a scan: the id embedded in payloads and the
 /// secret that authorizes polling it.
 pub struct OastReg {
     corr_id: String,
