@@ -233,12 +233,20 @@ fn names_host(named: &str, target: &str) -> bool {
     let (Ok(named), Ok(target)) = (named.parse::<Authority>(), target.parse::<Authority>()) else {
         return false;
     };
-    let host = named.host().trim_start_matches('.');
-    let (listed, _) = cfx_scope::parse(&[host.to_string(), format!("*.{host}")]);
+    let bare = |host: &str| host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase();
+    let (host, to) = (
+        bare(named.host().trim_start_matches('.')),
+        bare(target.host()),
+    );
+    let below = || {
+        !host.is_empty()
+            && to.ends_with(&format!(".{host}"))
+            && to.parse::<std::net::Ipv4Addr>().is_err()
+    };
     named
         .port_u16()
         .is_none_or(|p| target.port_u16() == Some(p))
-        && listed.admits(target.host(), None)
+        && (to == host || below())
 }
 
 /// Record the auth material on one request against its host. No-op when nothing auth-bearing is present.
@@ -1194,6 +1202,8 @@ mod forward_tests {
             ("https://example.com/api/", "example.com"),
             ("[::1]:8443", "[::1]:8443"),
             ("jenkins", "jenkins:8080"),
+            ("localhost", "app.localhost:3000"),
+            ("corp", "wiki.corp."),
         ] {
             assert!(saved(scope, target), "{scope} {target}");
         }
@@ -1205,6 +1215,7 @@ mod forward_tests {
             ("example.com", "example.com.other.net"),
             ("example.com:844", "example.com:8443"),
             ("example", "www.example.com"),
+            ("host", "localhost"),
         ] {
             assert!(!saved(scope, target), "{scope} {target}");
         }
