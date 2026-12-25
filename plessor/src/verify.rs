@@ -97,13 +97,17 @@ pub fn refusal(proof: &Proof, params: &VerifyParams, target: Option<&str>) -> Op
                     "a value in its {slot} was not kept, so it cannot be sent as it was"
                 ));
             }
-            other => match other
-                .strip_prefix("auth.header.")
-                .or_else(|| other.strip_prefix("header."))
-            {
-                Some(name) => header(name),
-                None => false,
-            },
+            other => {
+                // The check's own header, as a forged token or a default login is. One given
+                // in its place would be what the target is asked about instead.
+                if let Some(name) = other.strip_prefix("header.") {
+                    return Some(format!(
+                        "the {name} header of the check itself was not kept, so it cannot be \
+                         sent as it was"
+                    ));
+                }
+                other.strip_prefix("auth.header.").is_some_and(header)
+            }
         };
         if !filled {
             return Some(format!("it needs {slot}, which was not given"));
@@ -154,38 +158,10 @@ pub(crate) fn origin_of(url: &str) -> Option<String> {
     Some(url.origin().ascii_serialization())
 }
 
-/// `proof`'s requests with each slot filled from `params`: a credential header's value
-/// from the headers given. The client carries the rest of the credential.
-fn filled(proof: &Proof, params: &VerifyParams) -> Vec<crate::proof::Sent> {
-    let given = |name: &str| {
-        params.auth.as_ref().and_then(|a| {
-            a.headers
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case(name))
-                .map(|(_, v)| v.clone())
-        })
-    };
-    proof
-        .requests
-        .iter()
-        .cloned()
-        .map(|mut sent| {
-            for (name, value) in &mut sent.fields {
-                if value.starts_with("{{slot:")
-                    && let Some(v) = given(name)
-                {
-                    *value = v;
-                }
-            }
-            sent
-        })
-        .collect()
-}
-
 /// Replay `proof` with `params`, which [`refusal`] has passed: the verdict, the evidence
 /// the matchers held on, and the answer's status and body hash.
 pub async fn replay(proof: &Proof, params: &VerifyParams) -> Value {
-    let requests = filled(proof, params);
+    let requests = &proof.requests;
     let origin = origin_of(&requests[0].url).unwrap_or_default();
     let scan: crate::engine::ScanParams = match serde_json::from_value(json!({
         "target": origin,
@@ -247,14 +223,14 @@ pub async fn replay(proof: &Proof, params: &VerifyParams) -> Value {
             }
         }
         Kind::Template if requests.iter().any(|r| mentions(r, OAST_SLOT)) => {
-            called_back(params, &scan, &client, &raw, &requests).await
+            called_back(params, &scan, &client, &raw, requests).await
         }
         Kind::Template => {
             match crate::template::send_again(
                 &client,
                 &raw,
                 &crate::template::Fence::to(&origin),
-                &requests,
+                requests,
                 &proof.matchers,
                 &proof.condition,
             )
@@ -435,23 +411,25 @@ mod tests {
         );
         let needs = proof(
             vec![get("http://h/a")],
-            &[
-                "auth.cookie",
-                "auth.header.Authorization",
-                "header.X-Api-Token",
-            ],
+            &["auth.cookie", "auth.header.Authorization"],
         );
         assert_eq!(
             refusal(&needs, &none, None).as_deref(),
             Some("it needs auth.cookie, which was not given")
         );
-        let given = params(json!({"auth": {"cookies": "s=1",
-            "headers": {"authorization": "Bearer x", "X-Api-Token": "t"}}}));
+        let given = params(json!({"auth": {"cookies": "s=1", "headers": {"authorization": "x"}}}));
         assert_eq!(refusal(&needs, &given, None), None);
-        let partly = params(json!({"auth": {"cookies": "s=1", "headers": {"authorization": "x"}}}));
+        let partly = params(json!({"auth": {"cookies": "s=1"}}));
         assert_eq!(
             refusal(&needs, &partly, None).as_deref(),
-            Some("it needs header.X-Api-Token, which was not given")
+            Some("it needs auth.header.Authorization, which was not given")
+        );
+        // The check's own header is not one the caller's can stand in for.
+        let forged = proof(vec![get("http://h/a")], &["header.Authorization"]);
+        assert!(
+            refusal(&forged, &given, None)
+                .unwrap()
+                .contains("Authorization header of the check itself was not kept")
         );
         assert!(
             refusal(
@@ -526,16 +504,6 @@ mod tests {
                 assert_eq!(came["answer"], "not reproduced", "{came}");
             }
         }
-    }
-
-    /// A slot is filled from the header of that name the caller gives, whatever its case.
-    #[test]
-    fn a_header_slot_is_filled_from_what_is_given() {
-        let mut sent = get("http://h/a");
-        sent.fields = vec![("X-Api-Token".into(), "{{slot:header.X-Api-Token}}".into())];
-        let p = proof(vec![sent], &["header.X-Api-Token"]);
-        let given = params(json!({"auth": {"headers": {"x-api-token": "t0"}}}));
-        assert_eq!(filled(&p, &given)[0].fields[0].1, "t0");
     }
 
     /// The same evidence reproduces a finding, and other evidence says it changed.

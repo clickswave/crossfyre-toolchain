@@ -1884,7 +1884,8 @@ mod tests {
     }
 
     /// A proof that needs what was not given, or would change the target, is not sent at
-    /// all, and the answer says why.
+    /// all, and the answer says why. Nor is one whose check had an Authorization header of
+    /// its own, as a forged token is: the caller's would be let see what the forged one was.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_proof_that_cannot_be_sent_is_refused_unsent() {
         let (tport, seen) = recording_target().await;
@@ -1897,16 +1898,24 @@ mod tests {
                 "matchers": [{"type": "word", "words": ["ok"]}],
                 "fired": [], "status": 200, "response_sha256": "", "slots": slots})
         };
+        let mut forged = proof("GET", serde_json::json!(["header.Authorization"]));
+        forged["requests"][0]["fields"] =
+            serde_json::json!([["Authorization", "{{slot:header.Authorization}}"]]);
         for (p, why) in [
             (
                 proof("GET", serde_json::json!(["auth.cookie"])),
                 "it needs auth.cookie",
             ),
             (proof("DELETE", serde_json::json!([])), "test_writes"),
+            (
+                forged,
+                "the Authorization header of the check itself was not kept",
+            ),
         ] {
             let answer = verified(
                 dport,
-                &serde_json::json!({"operation": "verify", "response": "instant", "proof": p}),
+                &serde_json::json!({"operation": "verify", "response": "instant", "proof": p,
+                    "auth": {"headers": {"Authorization": "Bearer admin-session"}}}),
             )
             .await;
             assert_eq!(answer["status"], "error", "{answer}");

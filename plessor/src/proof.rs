@@ -4,10 +4,10 @@
 //!
 //! A proof keeps no secret. The scan's own credential goes on the client, not in the
 //! requests, and the proof names only the slots it fills (`auth.cookie`,
-//! `auth.header.<name>`). A header whose name marks a credential is a slot too, every
-//! URL is made safe as a finding's are, and so is the evidence, so that the proof can
-//! travel with the finding to Cloud. A replay fills the slots from what it is given and
-//! refuses a proof with one it cannot fill.
+//! `auth.header.<name>`). A header of the check's own whose name marks a credential is
+//! left out too (`header.<name>`), every URL is made safe as a finding's are, and so is
+//! the evidence, so that the proof can travel with the finding to Cloud. A replay is given
+//! the scan's credential, and refuses a proof that lacks anything else.
 
 use crate::template::Matcher;
 use serde::{Deserialize, Serialize};
