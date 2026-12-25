@@ -19,13 +19,15 @@
 //!      happens to quote the string.
 //!
 //!   3. **The name is delegated to name servers that will not answer for it.** The
-//!      resolver answers SERVFAIL for a host with no CNAME, and asked directly, every
-//!      name server its parent zone delegates it to answers REFUSED or SERVFAIL: the
-//!      zone was deleted at its DNS host and the NS records were left behind (see
-//!      `delegation` for how they are asked). On AWS Route 53 that is claimable, since
-//!      any account can create a hosted zone for any name, and one given any of those
-//!      name servers answers for the whole zone. Anywhere else it is graded as
-//!      possible and left to be checked by hand, never as a confirmed takeover.
+//!      resolver answers SERVFAIL for a host with no CNAME, and asked directly, the
+//!      name servers its parent zone delegates it to answer REFUSED or SERVFAIL and
+//!      none answers for it: the zone was deleted at its DNS host and the NS records
+//!      were left behind (see `delegation` for how they are asked). On AWS Route 53
+//!      that is claimable when every one answers REFUSED, since any account can create a
+//!      hosted zone for any name, and one given any of those name servers answers for
+//!      the whole zone. Anywhere else, or when some of them refuse and the others say
+//!      nothing, it is graded as possible and left to be checked by hand, never as a
+//!      confirmed takeover.
 //!
 //! `Status` records what a match actually means today, which is the part that
 //! rots. Many providers added domain verification precisely to kill this class,
@@ -725,7 +727,7 @@ pub enum Verdict {
     DanglingNxdomain,
     /// A known provider is serving its unclaimed-host page.
     UnclaimedService,
-    /// The name is delegated to name servers that all refuse it.
+    /// The name is delegated to name servers that refuse it, and none answers for it.
     LameDelegation,
     /// Points at a known provider and the provider is serving it normally.
     Claimed,
@@ -1051,7 +1053,8 @@ where
 }
 
 /// Signal 3 for `host`, which the resolver answered SERVFAIL for: whether the name
-/// servers it is delegated to all refuse it, graded by who runs them.
+/// servers it is delegated to refuse it, graded by who runs them and by whether every
+/// one was heard from.
 async fn delegated(resolver: &TokioResolver, probe: &Probe, host: String) -> Report {
     let clean = |detail: String, delegation: Option<Delegation>| Report {
         host: host.clone(),
@@ -1084,24 +1087,26 @@ async fn delegated(resolver: &TokioResolver, probe: &Probe, host: String) -> Rep
             );
         }
     };
-    // Asking stops at the first server that does not refuse. When that one gave no
-    // answer at all, nothing is shown either way.
-    if let Some(s) = d.servers.last()
-        && !matches!(s.said, Said::Code { .. })
-    {
+    let quiet = d.quiet().count();
+    // When none of them gave an answer at all, nothing is shown either way.
+    if quiet > 0 && quiet == d.servers.len() {
+        let said: Vec<String> = d
+            .servers
+            .iter()
+            .map(|s| format!("{}: {}", s.name, s.said.text()))
+            .collect();
         return unknown(
             format!(
-                "The resolver answered SERVFAIL for {host}, and {} gave {} for {}, so whether \
-                 the delegation is left behind is not known.",
-                s.name,
-                s.said.text(),
-                d.zone
+                "The resolver answered SERVFAIL for {host}, and no name server of {} said \
+                 anything about it ({}), so whether the delegation is left behind is not known.",
+                d.zone,
+                said.join("; ")
             ),
             Some(d),
         );
     }
     if !d.lame() {
-        let why = match d.servers.last() {
+        let why = match d.answered() {
             Some(s) => format!("{} answered {} for {}", s.name, s.said.text(), d.zone),
             None => format!("{} names no name server to ask", d.zone),
         };
@@ -1116,7 +1121,8 @@ async fn delegated(resolver: &TokioResolver, probe: &Probe, host: String) -> Rep
 
     let dns_host = dns_host_of_all(d.servers.iter().map(|s| s.name.as_str()));
     // A host that answers REFUSED for a zone it does not hold says so only with
-    // REFUSED: a SERVFAIL can be a zone it holds and cannot serve, so it is a lead.
+    // REFUSED: a SERVFAIL can be a zone it holds and cannot serve, and a server that said
+    // nothing may serve it, so either makes it a lead.
     let refused = d.servers.iter().all(|s| {
         matches!(
             s.said,
@@ -1133,7 +1139,12 @@ async fn delegated(resolver: &TokioResolver, probe: &Probe, host: String) -> Rep
     };
     let n = d.servers.len();
     let said = {
-        let mut codes: Vec<String> = d.servers.iter().map(|s| s.said.text()).collect();
+        let mut codes: Vec<String> = d
+            .servers
+            .iter()
+            .filter(|s| s.said.refuses())
+            .map(|s| s.said.text())
+            .collect();
         codes.sort();
         codes.dedup();
         codes.join(" or ")
@@ -1146,11 +1157,19 @@ async fn delegated(resolver: &TokioResolver, probe: &Probe, host: String) -> Rep
             format!("{n} name servers ({})", names.join(", "))
         }
     };
+    let answers = match quiet {
+        0 => format!("every one answered {said} for it"),
+        q => format!("{} answered {said} for it and {q} gave no answer", n - q),
+    };
     let seen = format!(
-        "{parent} delegates {zone} to {at}, and asked directly, every one answered {said} \
-         for it, while the resolver answered SERVFAIL for {host}."
+        "{parent} delegates {zone} to {at}, and asked directly, {answers}, while the resolver \
+         answered SERVFAIL for {host}."
     );
     let detail = match (status, dns_host) {
+        _ if quiet > 0 => format!(
+            "{seen} A name server that gave no answer may still serve the zone, so it is not \
+             shown to be left behind; check it by hand before calling it a takeover."
+        ),
         (Status::Vulnerable, Some(h)) => format!(
             "{seen} The zone was deleted at {} and the delegation left behind. Anyone can \
              create a hosted zone for {zone} in their own account, and one given any of these \
@@ -1445,6 +1464,52 @@ mod tests {
             assert_eq!((r.severity(), r.confidence()), ("medium", "tentative"));
             assert!(r.detail.contains("check it by hand"), "{}", r.detail);
             assert!(!r.detail.contains("Anyone can create"), "{}", r.detail);
+        }
+
+        /// One silent server among servers that refuse does not hide the delegation, and
+        /// does not let it be graded as if every one had refused.
+        #[tokio::test]
+        async fn a_silent_server_among_refusing_ones_makes_a_lead() {
+            let lab = Lab::start(
+                &[
+                    "ns-1.awsdns-01.org",
+                    "ns-2.awsdns-02.net",
+                    "ns-3.awsdns-03.com",
+                    "ns-4.awsdns-04.co.uk",
+                ],
+                Delegated::FirstSilent(ResponseCode::Refused),
+                true,
+            )
+            .await;
+            let r = checked(&lab).await;
+            assert_eq!(r.verdict, Verdict::LameDelegation, "{}", r.detail);
+            assert_eq!(r.status, Some(Status::Unverified));
+            assert_eq!((r.severity(), r.confidence()), ("medium", "tentative"));
+            assert!(
+                r.detail
+                    .contains("3 answered REFUSED for it and 1 gave no answer"),
+                "{}",
+                r.detail
+            );
+            assert!(r.detail.contains("check it by hand"), "{}", r.detail);
+            let evidence = r.evidence().unwrap();
+            for line in [
+                "ns-1.awsdns-01.org (127.0.0.1), asked for sea.corp.test SOA: no answer",
+                "ns-4.awsdns-04.co.uk (127.0.0.1), asked for sea.corp.test SOA: REFUSED",
+            ] {
+                assert!(evidence.contains(line), "{evidence}");
+            }
+
+            // One that answers after the silent one shows the delegation works.
+            let lab = Lab::start(
+                &["ns-1.awsdns-01.org", "ns-2.awsdns-02.net"],
+                Delegated::FirstSilent(ResponseCode::NoError),
+                true,
+            )
+            .await;
+            let r = checked(&lab).await;
+            assert_eq!(r.verdict, Verdict::Clean, "{}", r.detail);
+            assert!(r.detail.contains("ns-2.awsdns-02.net"), "{}", r.detail);
         }
 
         #[tokio::test]

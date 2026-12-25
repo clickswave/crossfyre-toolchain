@@ -16,8 +16,10 @@
 //! come from the proxy, and with `block_internal` none goes to a private or reserved
 //! address. Each query has a timeout and is sent once more when nothing came back.
 //! What a delegation's servers said is kept for the run, so the names under one
-//! delegation ask its servers once between them, and the asking stops at the first
-//! server that does not refuse, since one is enough to show the delegation works.
+//! delegation ask its servers once between them. The first server is asked alone, since
+//! one that answers is enough to show the delegation works. When it refuses or says
+//! nothing the rest are asked, all at once, so that a server that is down hides neither
+//! an answer nor a refusal, and several that are down cost one wait between them.
 
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -69,6 +71,11 @@ impl Said {
         )
     }
 
+    /// An answer that is not a refusal.
+    pub fn answers(&self) -> bool {
+        matches!(self, Said::Code { .. }) && !self.refuses()
+    }
+
     pub fn text(&self) -> String {
         match self {
             Said::Code {
@@ -114,15 +121,27 @@ pub struct Delegation {
     pub parent: String,
     /// The parent's name server that gave the referral, with the address asked.
     pub referred_by: String,
-    /// What each delegated name server said about `zone`, in the referral's order, up
-    /// to the first that did not refuse.
+    /// What each delegated name server said about `zone`, in the referral's order: the
+    /// first alone when it answered, and all of them otherwise.
     pub servers: Vec<NsAnswer>,
 }
 
 impl Delegation {
-    /// Every name server it names refuses the zone.
+    /// The first name server that answered for the zone rather than refusing it.
+    pub fn answered(&self) -> Option<&NsAnswer> {
+        self.servers.iter().find(|s| s.said.answers())
+    }
+
+    /// The name servers that gave no answer at all.
+    pub fn quiet(&self) -> impl Iterator<Item = &NsAnswer> {
+        self.servers
+            .iter()
+            .filter(|s| !matches!(s.said, Said::Code { .. }))
+    }
+
+    /// At least one name server refuses the zone, and none answers for it.
     pub fn lame(&self) -> bool {
-        !self.servers.is_empty() && self.servers.iter().all(|s| s.said.refuses())
+        self.answered().is_none() && self.servers.iter().any(|s| s.said.refuses())
     }
 }
 
@@ -239,29 +258,43 @@ impl Probe {
         let Ok(qname) = Name::from_utf8(zone) else {
             return Vec::new();
         };
-        let mut out = Vec::new();
-        for (name, glue) in named {
-            let addr = match preferred(&glue) {
-                Some(a) => Some(a),
-                None => address(resolver, &name).await,
-            };
-            let said = match addr {
-                None => Said::NoAddress,
-                Some(a) => match self.ask(a, &qname, RecordType::SOA).await {
-                    Ok(reply) => Said::Code {
-                        code: reply.metadata.response_code,
-                        authoritative: reply.metadata.authoritative,
-                    },
-                    Err(said) => said,
-                },
-            };
-            let refused = said.refuses();
-            out.push(NsAnswer { name, addr, said });
-            if !refused {
-                break;
-            }
+        let mut asking = named
+            .into_iter()
+            .map(|(name, glue)| self.ask_server(resolver, &qname, name, glue));
+        let Some(first) = asking.next() else {
+            return Vec::new();
+        };
+        let mut out = vec![first.await];
+        if !out[0].said.answers() {
+            out.extend(futures_util::future::join_all(asking).await);
         }
         out
+    }
+
+    /// What the name server `name` says about the zone `qname`, asked at an address of
+    /// `glue`, or at the one the resolver gives when there is none.
+    async fn ask_server(
+        &self,
+        resolver: &TokioResolver,
+        qname: &Name,
+        name: String,
+        glue: Vec<IpAddr>,
+    ) -> NsAnswer {
+        let addr = match preferred(&glue) {
+            Some(a) => Some(a),
+            None => address(resolver, &name).await,
+        };
+        let said = match addr {
+            None => Said::NoAddress,
+            Some(a) => match self.ask(a, qname, RecordType::SOA).await {
+                Ok(reply) => Said::Code {
+                    code: reply.metadata.response_code,
+                    authoritative: reply.metadata.authoritative,
+                },
+                Err(said) => said,
+            },
+        };
+        NsAnswer { name, addr, said }
     }
 }
 
@@ -494,6 +527,8 @@ pub(crate) mod lab {
         Answer(ResponseCode),
         Serve,
         Silent,
+        /// The first server asked never answers, and the rest answer with this code.
+        FirstSilent(ResponseCode),
     }
 
     #[derive(Clone)]
@@ -858,6 +893,14 @@ pub(crate) mod lab {
         } else if qtype == RecordType::SOA && qname == DELEGATED {
             match setup.delegated {
                 Delegated::Silent => return None,
+                Delegated::FirstSilent(code) => {
+                    // The first server is asked alone, `SENDS` times, before any other.
+                    let soa = (qname, qtype);
+                    if asked.lock().unwrap().iter().filter(|q| **q == soa).count() <= SENDS {
+                        return None;
+                    }
+                    resp.metadata.response_code = code;
+                }
                 Delegated::Answer(code) => resp.metadata.response_code = code,
                 Delegated::Serve => {
                     resp.metadata.authoritative = true;
@@ -930,17 +973,53 @@ mod tests {
     }
 
     /// A server that never answers is asked twice and then left: no answer is not a
-    /// refusal, so the delegation is not called lame on it.
+    /// refusal, so a delegation whose servers are all silent is not called lame.
     #[tokio::test]
     async fn a_silent_server_is_asked_once_more_and_is_not_a_refusal() {
         let lab = Lab::start(&["ns1.dns.test", "ns2.dns.test"], Delegated::Silent, true).await;
         let started = std::time::Instant::now();
         let d = find(&lab.resolver(), &lab.probe(), HOST).await.unwrap();
         assert!(!d.lame(), "{d:?}");
-        assert_eq!(d.servers[0].said, Said::Nothing);
-        assert_eq!(soa_asked(&lab), SENDS, "{:?}", lab.asked());
-        // Two sends of 300 ms each, and nothing else waited on.
+        let said: Vec<&Said> = d.servers.iter().map(|s| &s.said).collect();
+        assert_eq!(said, [&Said::Nothing, &Said::Nothing]);
+        assert_eq!(soa_asked(&lab), 2 * SENDS, "{:?}", lab.asked());
+        // Two sends of 300 ms each a server, and nothing else waited on.
         assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    /// A first server that never answers does not end the asking: the others are asked,
+    /// and what they say settles it either way. They are asked at once, so seven more
+    /// that are silent cost one server's wait and not seven.
+    #[tokio::test]
+    async fn the_servers_after_a_silent_one_are_asked_at_once() {
+        let ns: Vec<String> = (1..=MAX_SERVERS)
+            .map(|n| format!("ns{n}.dns.test"))
+            .collect();
+        let ns: Vec<&str> = ns.iter().map(String::as_str).collect();
+
+        let lab = Lab::start(&ns, Delegated::FirstSilent(ResponseCode::Refused), true).await;
+        let d = find(&lab.resolver(), &lab.probe(), HOST).await.unwrap();
+        let names: Vec<&str> = d.servers.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ns);
+        assert_eq!(d.quiet().map(|s| &s.name).collect::<Vec<_>>(), [ns[0]]);
+        assert!(d.lame(), "{d:?}");
+
+        let lab = Lab::start(&ns, Delegated::FirstSilent(ResponseCode::NoError), true).await;
+        let d = find(&lab.resolver(), &lab.probe(), HOST).await.unwrap();
+        assert_eq!(d.answered().map(|s| s.name.as_str()), Some(ns[1]), "{d:?}");
+        assert!(!d.lame(), "{d:?}");
+
+        let lab = Lab::start(&ns, Delegated::Silent, true).await;
+        let started = std::time::Instant::now();
+        let d = find(&lab.resolver(), &lab.probe(), HOST).await.unwrap();
+        assert_eq!(d.quiet().count(), MAX_SERVERS, "{d:?}");
+        assert!(!d.lame(), "{d:?}");
+        // One after another they take 300 ms a send, 4.8 s in all.
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "{:?}",
+            started.elapsed()
+        );
     }
 
     #[tokio::test]
