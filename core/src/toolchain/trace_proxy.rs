@@ -25,7 +25,7 @@ use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tokio_rustls::TlsAcceptor;
 
-use super::trace::{Batcher, RawCapture, TraceConfig, TraceEvent, post_batch, shape};
+use super::trace::{Batcher, RawCapture, TraceConfig, TraceEvent, host_part, post_batch, shape};
 
 type BoxErr = Box<dyn Error + Send + Sync>;
 type Body = BoxBody<Bytes, Infallible>;
@@ -220,18 +220,10 @@ fn target_authority(base: &str, uri: &hyper::Uri) -> String {
     }
 }
 
-/// The host part of a `--scope` value, which may be a host, a host with a path, or a whole URL.
-/// `None` when the scope names no host, as `/api/` does not.
-fn scope_host(scope: &str) -> Option<&str> {
-    let rest = scope.split_once("://").map_or(scope, |(_, rest)| rest);
-    rest.split(['/', '?', '#']).next().filter(|h| !h.is_empty())
-}
-
 /// Whether the auth on a request to `target` may be saved. The scope has to be in the URL, as for a
-/// capture, and its host in the host the request goes to: a sign-in page elsewhere often carries the
-/// scope in its own URL, as the address to come back to.
+/// capture, and its host in the host the request goes to.
 fn seeds(scope: Option<&str>, target: &str, url: &str) -> bool {
-    scope.is_none_or(|s| url.contains(s) && scope_host(s).is_some_and(|h| target.contains(h)))
+    scope.is_none_or(|s| url.contains(s) && host_part(s).is_some_and(|h| target.contains(h)))
 }
 
 /// Record the auth material on one request against its host. No-op when nothing auth-bearing is present.
@@ -699,7 +691,7 @@ pub async fn run_proxy(cfg: TraceConfig) -> Result<(), BoxErr> {
             None => println!(
                 "  --seed-credentials: session auth for the hosts you browse will be saved to the arsenal"
             ),
-            Some(scope) if scope_host(scope).is_some() => println!(
+            Some(scope) if host_part(scope).is_some() => println!(
                 "  --seed-credentials: session auth for the hosts in scope ({scope}) will be saved to the arsenal"
             ),
             Some(scope) => println!(
@@ -1090,6 +1082,7 @@ mod forward_tests {
 
     /// An https origin on a port of its own that answers every request with "origin".
     async fn https_origin(ca: Arc<SessionCa>) -> u16 {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let acceptor = capture::mitm_acceptor(ca);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -1167,6 +1160,26 @@ mod forward_tests {
         // A scope without a host cannot say whose auth to save.
         assert!(seeded_hosts(Some("/api/")).await.is_empty());
         assert_eq!(seeded_hosts(None).await, ["127.0.0.1:1", "localhost:1"]);
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_page_that_names_the_scope_is_not_captured() {
+        let origin_ca = Arc::new(capture::generate_ca().unwrap());
+        let port = https_origin(origin_ca).await;
+        let mut proxy = start_proxy_seeding(Some(format!("localhost:{port}")), None).await;
+        let browser = browser(&proxy);
+        let back = format!("https://localhost:{port}/cb");
+        let sign_in = format!("https://127.0.0.1:{port}/authorize?redirect_uri={back}");
+
+        for url in [&sign_in, &back] {
+            let answer = browser.get(url).header("cookie", "session=1").send().await;
+            assert_eq!(answer.unwrap().status(), 200);
+        }
+
+        // An event is sent before its answer, so both would be here by now.
+        let event = proxy.events.try_recv().unwrap();
+        assert_eq!(event.full_url.as_ref(), Some(&back));
+        assert!(proxy.events.try_recv().is_err());
     }
 
     #[test]

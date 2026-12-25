@@ -141,7 +141,9 @@ enum Commands {
         #[arg(long)]
         browser: Option<String>,
 
-        /// Only capture URLs containing this substring (keep out-of-scope hosts out).
+        /// Only capture URLs containing this substring. When it starts with a host, as
+        /// `example.com` or `https://example.com/api/`, the host a request goes to has to contain
+        /// that host too. Start a path on any host with a slash, as `/api/`.
         #[arg(long)]
         scope: Option<String>,
 

@@ -114,17 +114,32 @@ pub fn parse_ek_line(line: &str) -> Option<RawCapture> {
     }
 }
 
+/// The host[:port] of a URL, or of a `--scope` value, which may be a host, a host with a path, or a
+/// whole URL. `None` when there is none, as in `/api/`.
+pub fn host_part(s: &str) -> Option<&str> {
+    let rest = s.split_once("://").map_or(s, |(_, rest)| rest);
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host = authority.rsplit('@').next()?;
+    (!host.is_empty()).then_some(host)
+}
+
+/// Whether a request to `url` may be captured under `--scope`. The scope has to be in the URL, and
+/// the host it names in the host the request goes to: a sign-in page elsewhere often carries the
+/// scope in its own URL, as the address to come back to.
+fn in_scope(scope: &str, url: &str) -> bool {
+    url.contains(scope)
+        && host_part(scope).is_none_or(|h| host_part(url).is_some_and(|u| u.contains(h)))
+}
+
 /// Turn a raw capture into a wire [`TraceEvent`], applying redaction. Returns `None` for a capture
 /// that is neither a usable request (needs a method+uri) nor carries a status we can attach.
-pub fn shape(raw: &RawCapture, host_filter: Option<&str>) -> Option<TraceEvent> {
+pub fn shape(raw: &RawCapture, scope: Option<&str>) -> Option<TraceEvent> {
     if !raw.is_request() {
         return None;
     }
     let uri = raw.uri.as_deref()?;
-    if let Some(f) = host_filter {
-        if !uri.contains(f) {
-            return None;
-        }
+    if !scope.is_none_or(|s| in_scope(s, uri)) {
+        return None;
     }
     Some(TraceEvent {
         method: raw
@@ -277,7 +292,8 @@ pub struct TraceConfig {
     pub interface: String,
     /// Browser to launch (`chrome`/`chromium`/`firefox`), or None to let the user drive their own.
     pub browser: Option<String>,
-    /// Only send shapes whose URL contains this substring (keeps out-of-scope hosts out).
+    /// Only send requests whose URL contains this substring, and whose host contains the host it
+    /// names, if it names one.
     pub host_filter: Option<String>,
     pub batch_size: usize,
     pub flush_secs: u64,
@@ -387,6 +403,12 @@ pub fn tshark_args(interface: &str, keylog_path: &str) -> Vec<String> {
 /// drives is unit tested. Streams `tshark -T ek`, shapes each packet, batches, and POSTs; flushes
 /// on a timer and on shutdown (Ctrl-C or browser exit) with `ended=true`.
 pub async fn run(cfg: TraceConfig) -> Result<(), BoxErr> {
+    if let Some(host) = cfg.host_filter.as_deref().and_then(host_part) {
+        println!(
+            "Web Tracer: --scope keeps only requests to a host with {host} in its name. A path on any host starts with a slash, as /api/."
+        );
+    }
+
     // Method 2 (local proxy) is the default, minimal-prerequisite path.
     if cfg.method == CaptureMethod::Proxy {
         return super::trace_proxy::run_proxy(cfg)
@@ -660,6 +682,47 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn a_scope_that_names_a_host_keeps_out_other_hosts_whose_url_holds_it() {
+        let kept = |scope: &str, url: &str| {
+            let raw = RawCapture {
+                method: Some("GET".into()),
+                uri: Some(url.into()),
+                ..Default::default()
+            };
+            shape(&raw, Some(scope)).is_some()
+        };
+        for (scope, url) in [
+            ("app.example.com", "https://app.example.com/cb?code=1"),
+            ("app.example.com", "https://user:pw@app.example.com:8443/"),
+            ("example.com/api/", "https://example.com/api/me"),
+            ("https://app.example.com/", "https://app.example.com/in"),
+            ("example", "https://www.example.com/"),
+            // No host in the scope, so any host will do.
+            ("/api/", "https://other.example/api/me"),
+        ] {
+            assert!(kept(scope, url), "{scope} {url}");
+        }
+        for (scope, url) in [
+            (
+                "app.example.com",
+                "https://login.idp.example/authorize?redirect_uri=https%3A%2F%2Fapp.example.com%2Fcb",
+            ),
+            (
+                "https://app.example.com/",
+                "https://login.idp.example/authorize?next=https://app.example.com/",
+            ),
+            (
+                "example.com",
+                "https://login.idp.example/example.com/authorize",
+            ),
+            ("example.com", "https://example.com@login.idp.example/"),
+            ("example.com/api/", "https://example.com/other"),
+        ] {
+            assert!(!kept(scope, url), "{scope} {url}");
+        }
     }
 
     #[test]
