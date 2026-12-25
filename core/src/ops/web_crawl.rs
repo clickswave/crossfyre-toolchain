@@ -5,6 +5,36 @@
 use super::{OpEnv, Relay};
 use crate::*;
 
+/// What the asset graph is given for one URL of the crawl, from ambulo's `url` event.
+fn endpoint(event: &serde_json::Value, op_id: &str) -> serde_json::Value {
+    let mut data = serde_json::json!({
+        "target": event["url"],
+        "url": event["url"],
+        "type": "endpoint",
+        "source": "crawl",
+        "status_code": event["status_code"],
+        "method": event["method"],
+        "content_type": event["content_type"],
+        "params": event["params"],
+        // Body field names for a form/API endpoint (POST form inputs). The
+        // asset graph turns these into location=body params so the injection
+        // engine fuzzes the body, reaching SQLi/cmdi behind form submissions.
+        "body_params": event["body_params"],
+        "discovered_from": event["discovered_from"],
+        "depth": event["depth"],
+        "operation_id": op_id,
+    });
+    // How that body is encoded, and the hash a script or a document is watched for
+    // changes by. Left out when the crawler gave none: a call with no body_type is form
+    // encoded.
+    for key in ["body_type", "content_hash"] {
+        if let Some(v) = event.get(key).filter(|v| !v.is_null()) {
+            data[key] = v.clone();
+        }
+    }
+    data
+}
+
 pub async fn handle(env: OpEnv) {
     let OpEnv {
         op_id,
@@ -134,23 +164,7 @@ pub async fn handle(env: OpEnv) {
                             "type": "result",
                             "job_id": format!("{}-{}", workflow_id, op_id),
                             "workflow_id": workflow_id,
-                            "data": {
-                                "target": url,
-                                "url": url,
-                                "type": "endpoint",
-                                "source": "crawl",
-                                "status_code": event["status_code"],
-                                "method": event["method"],
-                                "content_type": event["content_type"],
-                                "params": event["params"],
-                                // Body field names for a form/API endpoint (POST form inputs). The
-                                // asset graph turns these into location=body params so the injection
-                                // engine fuzzes the body, reaching SQLi/cmdi behind form submissions.
-                                "body_params": event["body_params"],
-                                "discovered_from": event["discovered_from"],
-                                "depth": event["depth"],
-                                "operation_id": op_id,
-                            }
+                            "data": endpoint(&event, &op_id),
                         });
                         let _ = pub_clone
                             .publish(result_subj.clone(), result_msg.to_string().into())
@@ -218,4 +232,44 @@ pub async fn handle(env: OpEnv) {
             )),
         )
         .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A JSON call the crawler mined from a script goes on as one: sent on as a form,
+    /// its fields would be tested in an encoding its handler never reads.
+    #[test]
+    fn a_crawled_calls_encoding_and_a_files_hash_are_passed_on() {
+        let event = serde_json::json!({
+            "type": "url", "url": "http://app.test/api/login", "method": "POST",
+            "body_type": "json", "body_params": ["user", "pass"],
+            "discovered_from": "http://app.test/app.js", "depth": 1,
+        });
+        let data = endpoint(&event, "op-1");
+        assert_eq!(data["target"], "http://app.test/api/login");
+        assert_eq!(data["operation_id"], "op-1");
+        assert_eq!(data["body_params"], serde_json::json!(["user", "pass"]));
+        assert_eq!(data["body_type"], "json");
+
+        let event = serde_json::json!({
+            "type": "url", "url": "http://app.test/app.js", "method": "GET",
+            "status_code": 200, "content_hash": "ab12",
+        });
+        assert_eq!(endpoint(&event, "op-1")["content_hash"], "ab12");
+    }
+
+    /// An HTML form names no encoding, and nothing is said of it: the field is left out,
+    /// as a null is not the form encoding to whoever reads it.
+    #[test]
+    fn a_form_is_passed_on_without_an_encoding() {
+        let event = serde_json::json!({
+            "type": "url", "url": "http://app.test/save", "method": "POST",
+            "body_params": ["name"],
+        });
+        let data = endpoint(&event, "op-1");
+        assert!(data.get("body_type").is_none(), "{data}");
+        assert!(data.get("content_hash").is_none(), "{data}");
+    }
 }
