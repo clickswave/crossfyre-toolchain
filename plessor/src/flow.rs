@@ -1953,11 +1953,17 @@ async fn cross_identity(p: &FlowParams, label: &str, tx: &mpsc::UnboundedSender<
         found += 1;
     }
     if found == 0 && untested < tried {
-        let msg = if accepted_without_evidence.is_empty() {
+        let msg = if accepted_without_evidence.is_empty() && untested > 0 {
             format!(
                 "{label}: {} per-identity value(s) were swapped between the two users and \
-                 every one was refused. Object authorization holds inside this flow.",
+                 refused, and {untested} could not be settled, as said above. Whether object \
+                 authorization holds inside this flow is not known.",
                 tried - untested
+            )
+        } else if accepted_without_evidence.is_empty() {
+            format!(
+                "{label}: {tried} per-identity value(s) were swapped between the two users and \
+                 every one was refused. Object authorization holds inside this flow."
             )
         } else {
             format!(
@@ -2929,6 +2935,57 @@ mod replay_tests {
         assert!(said.contains("could not be done a second time"), "{said}");
         assert!(said.contains("the target stopped answering"), "{said}");
         assert!(!said.contains(NOTHING_CAME_BACK), "{said}");
+    }
+
+    /// One value refused does not say that authorization holds when another was accepted and
+    /// could not be confirmed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refused_swap_beside_an_unconfirmed_one_settles_nothing() {
+        let swaps = std::sync::atomic::AtomicUsize::new(0);
+        let start = |who: &str| {
+            format!(
+                "<input name=cart_id value=\"cart-{who}-1234\">\
+                 <input name=order_id value=\"order-{who}-1234\">"
+            )
+        };
+        let (port, _) = app(move |head| {
+            let path = head.split(' ').nth(1).unwrap_or_default();
+            if let Some(who) = path.strip_prefix("/start/") {
+                let cookie = format!("Set-Cookie: sid={who}; Path=/\r\n");
+                return reply("200 OK", &cookie, &start(who));
+            }
+            let who = header(head, "cookie")
+                .and_then(|c| c.strip_prefix("sid="))
+                .unwrap_or_default();
+            if !path.contains(&format!("order-{who}-")) {
+                return reply("403 Forbidden", "", "");
+            }
+            let own = path.contains(&format!("cart-{who}-"));
+            if !own && swaps.fetch_add(1, std::sync::atomic::Ordering::Relaxed) > 0 {
+                return String::new();
+            }
+            let owner = if own { who } else { "alice" };
+            let page = format!("<input name=owner value=\"owner-of-{owner}\">");
+            reply("200 OK", "", &page)
+        });
+        let at = format!("http://127.0.0.1:{port}");
+        let steps = |who: &str| {
+            json!([
+                {"method": "GET", "url": format!("{at}/start/{who}"), "status": 200,
+                 "response": start(who)},
+                {"method": "GET", "status": 200,
+                 "url": format!("{at}/pay?cart=cart-{who}-1234&order=order-{who}-1234")},
+            ])
+        };
+        let (found, said) = compared(&at, steps("alice"), steps("bob")).await;
+        assert_eq!(found, [] as [Value; 0], "{said}");
+        assert!(said.contains("could not be done a second time"), "{said}");
+        assert!(!said.contains("Object authorization holds"), "{said}");
+        assert!(
+            said.contains("1 per-identity value(s) were swapped"),
+            "{said}"
+        );
+        assert!(said.contains("1 could not be settled"), "{said}");
     }
 
     /// An application that opens whichever cart it is asked for is still reported, whether
