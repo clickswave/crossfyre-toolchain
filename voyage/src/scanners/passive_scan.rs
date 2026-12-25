@@ -1,3 +1,6 @@
+use crate::scanners::providers::{
+    alienvault, anubisdb, certspotter, crt_sh, hackertarget, subdomain_center, urlscan,
+};
 use std::collections::{HashMap, HashSet};
 
 /// The names `--exclude-passive-source` takes. They live next to the scan that
@@ -29,6 +32,19 @@ pub struct Found {
     pub names: HashMap<String, String>,
     /// How many names were left out, as they are not host names.
     pub dropped: usize,
+    /// The sources that did not answer, each with why, such as `crt.sh (it answered 502)`.
+    pub failed: Vec<String>,
+}
+
+/// What to say of the sources that did not answer, if any did not: that a scan went on
+/// without them, as one that found no names would read the same.
+pub fn without(failed: &[String]) -> Option<String> {
+    (!failed.is_empty()).then(|| {
+        format!(
+            "passive sources that did not answer, so names only they know are missing: {}",
+            failed.join(", ")
+        )
+    })
 }
 
 /// Query every passive source and union the results.
@@ -41,7 +57,8 @@ pub struct Found {
 /// passive enum viable behind an interactive request.
 ///
 /// Every source is best-effort. One failing or timing out costs its results and
-/// nothing else, so the merge below runs over whatever came back.
+/// nothing else, so the merge below runs over whatever came back, and says which
+/// sources gave nothing because they did not answer.
 ///
 /// The sources are third parties, not the target, but they are asked about the
 /// target, so the questions go out the way the rest of the op's traffic does.
@@ -50,9 +67,11 @@ pub async fn execute(
     user_agent: &str,
     exclude_sources: &[String],
     egress: &transport::Egress,
-) -> Result<Found, Box<dyn std::error::Error + Send + Sync>> {
+) -> Found {
+    let skipped = |name: &str| exclude_sources.iter().any(|s| s == name);
+
     // A plain client that says who it is: no browser emulation for a provider's API.
-    let client = transport::build_client(
+    let client = match transport::build_client(
         transport::ClientConfig {
             timeout: Some(std::time::Duration::from_secs(15)),
             redirect: transport::Redirect::Limited(10),
@@ -61,99 +80,49 @@ pub async fn execute(
             ..Default::default()
         },
         egress,
-    )?;
+    ) {
+        Ok(client) => client,
+        Err(e) => {
+            let asked = SOURCES.iter().filter(|source| !skipped(source));
+            return Found {
+                names: HashMap::new(),
+                dropped: 0,
+                failed: asked
+                    .map(|source| format!("{source} (no client to ask it with: {e})"))
+                    .collect(),
+            };
+        }
+    };
 
-    let skipped = |name: &str| exclude_sources.iter().any(|s| s == name);
-
-    // Each arm resolves to the source's names, or an empty vec if it was
-    // excluded or errored. `join!` polls them on one task, so this needs no
-    // spawning and no 'static bounds on the borrowed client.
-    let (crtsh, certspotter, hackertarget, alienvault, urlscan, subdomain_center, anubisdb) = tokio::join!(
-        async {
-            if skipped(CRT_SH) {
-                return vec![];
-            }
-            match crate::scanners::providers::crt_sh::fetch(&client, domain).await {
-                Ok(v) => v,
-                Err(e) => {
-                    eprintln!("[WARN] crt.sh error: {e}");
-                    vec![]
-                }
-            }
-        },
-        async {
-            if skipped(CERTSPOTTER) {
-                return vec![];
-            }
-            match crate::scanners::providers::certspotter::fetch(&client, domain).await {
-                Ok(v) => v,
-                Err(e) => {
-                    eprintln!("[WARN] certspotter error: {e}");
-                    vec![]
-                }
-            }
-        },
-        async {
-            if skipped(HACKERTARGET) {
-                return vec![];
-            }
-            match crate::scanners::providers::hackertarget::fetch(&client, domain).await {
-                Ok(v) => v,
-                Err(e) => {
-                    eprintln!("[WARN] hackertarget error: {e}");
-                    vec![]
-                }
-            }
-        },
-        async {
-            if skipped(ALIENVAULT) {
-                return vec![];
-            }
-            match crate::scanners::providers::alienvault::fetch(&client, domain).await {
-                Ok(v) => v,
-                Err(e) => {
-                    eprintln!("[WARN] alienvault error: {e}");
-                    vec![]
-                }
-            }
-        },
-        async {
-            if skipped(URLSCAN) {
-                return vec![];
-            }
-            match crate::scanners::providers::urlscan::fetch(&client, domain).await {
-                Ok(v) => v,
-                Err(e) => {
-                    eprintln!("[WARN] urlscan error: {e}");
-                    vec![]
-                }
-            }
-        },
-        async {
-            if skipped(SUBDOMAIN_CENTER) {
-                return vec![];
-            }
-            match crate::scanners::providers::subdomain_center::fetch(&client, domain).await {
-                Ok(v) => v,
-                Err(e) => {
-                    eprintln!("[WARN] subdomain.center error: {e}");
-                    vec![]
-                }
-            }
-        },
-        async {
-            if skipped(ANUBISDB) {
-                return vec![];
-            }
-            match crate::scanners::providers::anubisdb::fetch(&client, domain).await {
-                Ok(v) => v,
-                Err(e) => {
-                    eprintln!("[WARN] anubisdb error: {e}");
-                    vec![]
-                }
-            }
-        },
+    // `join!` polls them on one task, so this needs no spawning and no 'static bounds
+    // on the borrowed client.
+    let answers = tokio::join!(
+        unless(skipped(CRT_SH), crt_sh::fetch(&client, domain)),
+        unless(skipped(CERTSPOTTER), certspotter::fetch(&client, domain)),
+        unless(skipped(HACKERTARGET), hackertarget::fetch(&client, domain)),
+        unless(skipped(ALIENVAULT), alienvault::fetch(&client, domain)),
+        unless(skipped(URLSCAN), urlscan::fetch(&client, domain)),
+        unless(
+            skipped(SUBDOMAIN_CENTER),
+            subdomain_center::fetch(&client, domain)
+        ),
+        unless(skipped(ANUBISDB), anubisdb::fetch(&client, domain)),
     );
+    let mut failed = Vec::new();
+    let mut names = |source: &str, answer: Result<Vec<String>, String>| {
+        answer.unwrap_or_else(|why| {
+            eprintln!("[WARN] {source}: {why}");
+            failed.push(format!("{source} ({why})"));
+            vec![]
+        })
+    };
+    let crtsh = names(CRT_SH, answers.0);
+    let certspotter = names(CERTSPOTTER, answers.1);
+    let hackertarget = names(HACKERTARGET, answers.2);
+    let alienvault = names(ALIENVAULT, answers.3);
+    let urlscan = names(URLSCAN, answers.4);
+    let subdomain_center = names(SUBDOMAIN_CENTER, answers.5);
+    let anubisdb = names(ANUBISDB, answers.6);
 
     // Merged in a fixed order so the recorded `source` for a name found by more
     // than one provider is deterministic (last writer wins), regardless of which
@@ -173,7 +142,18 @@ pub async fn execute(
     // alienvault returns fully-qualified names already.
     let named = alienvault.into_iter().map(|n| (n, ALIENVAULT));
 
-    Ok(merge(prefixed.chain(named)))
+    Found {
+        failed,
+        ..merge(prefixed.chain(named))
+    }
+}
+
+/// What `asked` gives, or nothing, without asking, when its source is `skipped`.
+async fn unless(
+    skipped: bool,
+    asked: impl Future<Output = Result<Vec<String>, String>>,
+) -> Result<Vec<String>, String> {
+    if skipped { Ok(vec![]) } else { asked.await }
 }
 
 /// Every passive name enters the scan here. A name is later put in a probe URL
@@ -194,6 +174,7 @@ fn merge<'a>(given: impl Iterator<Item = (String, &'a str)>) -> Found {
     Found {
         names,
         dropped: dropped.len(),
+        failed: Vec::new(),
     }
 }
 

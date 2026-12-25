@@ -902,35 +902,32 @@ async fn prepare_enum(
     let scan_id = running.id.clone();
     // What fails from here on ends the scan as failed, rather than leaving it running.
     let ready = async {
-        let mut names_dropped = 0;
+        let (mut names_dropped, mut sources_failed) = (0, Vec::new());
         // Passive scan - insert results with status="found"
         if !params.disable_passive {
-            match crate::scanners::passive_scan::execute(
+            let found = crate::scanners::passive_scan::execute(
                 &params.domain,
                 &params.passive_user_agent,
                 &params.exclude_passive_sources,
                 &params.egress,
             )
-            .await
-            {
-                Ok(found) => {
-                    names_dropped = found.dropped;
-                    let entries: Vec<(String, String, String, String)> = found
-                        .names
-                        .iter()
-                        .map(|(subdomain, source)| {
-                            (
-                                subdomain.clone(),
-                                "passive".to_string(),
-                                source.clone(),
-                                "found".to_string(),
-                            )
-                        })
-                        .collect();
-                    let _ = db.insert_entries_batch(&scan_id, &entries).await;
-                }
-                Err(e) => eprintln!("[WARN] Passive scan error: {e}"),
-            }
+            .await;
+            (names_dropped, sources_failed) = (found.dropped, found.failed);
+            let entries: Vec<(String, String, String, String)> = found
+                .names
+                .into_iter()
+                .map(|(subdomain, source)| {
+                    (
+                        subdomain,
+                        "passive".to_string(),
+                        source,
+                        "found".to_string(),
+                    )
+                })
+                .collect();
+            db.insert_entries_batch(&scan_id, &entries)
+                .await
+                .map_err(|e| format!("DB error: {e}"))?;
         }
 
         // Active wordlist - insert entries with status="queued", a batch at a time, so the
@@ -973,6 +970,7 @@ async fn prepare_enum(
             scope,
             words_excluded,
             names_dropped,
+            sources_failed,
             follow_redirects: params.follow_redirects,
             http_probing_ports: params.http_probing_ports.clone(),
             https_probing_ports: params.https_probing_ports.clone(),
@@ -1528,22 +1526,15 @@ async fn handle_stream_takeover(
         // Resolve the host list. An explicit list wins; otherwise enumerate the
         // domain passively, which is what makes "check my whole domain" one call.
         let mut dropped = 0usize;
+        let mut sources_failed = Vec::new();
         let mut hosts: Vec<String> = if !params.hosts.is_empty() {
             params.hosts.clone()
         } else {
             let domain = crate::takeover::plain_name(&params.domain);
             let passive =
                 crate::scanners::passive_scan::execute(&domain, &ua, &[], &req.egress).await;
-            let mut found: Vec<String> = match passive {
-                Ok(found) => {
-                    dropped = found.dropped;
-                    found.names.into_keys().collect()
-                }
-                Err(e) => {
-                    eprintln!("[takeover] passive enum failed for {domain}: {e}");
-                    vec![]
-                }
-            };
+            (dropped, sources_failed) = (passive.dropped, passive.failed);
+            let mut found: Vec<String> = passive.names.into_keys().collect();
             // The apex is checked too: a dangling CNAME on the apex is rarer but
             // strictly worse than one on a subdomain.
             found.push(domain);
@@ -1626,6 +1617,19 @@ async fn handle_stream_takeover(
                         "not checked, as they are not host names: {dropped} of the names \
                          the passive sources gave"
                     ),
+                }),
+            )
+            .await?;
+        }
+        if let Some(line) = crate::scanners::passive_scan::without(&sources_failed) {
+            relay(
+                &mut writer,
+                &mut keeper,
+                serde_json::json!({
+                    "type": "log",
+                    "operation_id": operation_id,
+                    "log_level": "warn",
+                    "message": line,
                 }),
             )
             .await?;
@@ -2379,6 +2383,7 @@ mod wordlist_tests {
             scope,
             words_excluded: 0,
             names_dropped: 0,
+            sources_failed: Vec::new(),
             follow_redirects: false,
             egress: transport::Egress::Direct,
             rate_cap: None,
@@ -2580,6 +2585,22 @@ mod egress_tests {
         );
     }
 
+    /// That one warning among `events` names every passive source as one that did not
+    /// answer.
+    fn assert_names_every_source(events: &[Value]) {
+        let said: Vec<&str> = events
+            .iter()
+            .filter(|e| e["type"] == "log" && e["log_level"] == "warn")
+            .filter_map(|e| e["message"].as_str())
+            .filter(|m| m.starts_with("passive sources that did not answer"))
+            .collect();
+        assert_eq!(said.len(), 1, "{events:?}");
+        for source in crate::scanners::passive_scan::SOURCES {
+            let failed = format!("{source} (it could not be reached)");
+            assert!(said[0].contains(&failed), "{failed}: {said:?}");
+        }
+    }
+
     /// The passive providers, as the sources name their hosts.
     fn providers(proxy: &Recorder) -> Vec<String> {
         let mut v: Vec<String> = proxy
@@ -2616,6 +2637,8 @@ mod egress_tests {
         assert!(asked.iter().any(|h| h == "crt.sh"), "{asked:?}");
         assert!(asked.len() >= 5, "{asked:?}");
         assert_all_through(&fx, &proxy);
+        // Only the domain itself was checked, and the check says which sources failed it.
+        assert_names_every_source(&events);
     }
 
     #[tokio::test]
@@ -2629,8 +2652,7 @@ mod egress_tests {
             &[],
             &proxied(&proxy),
         )
-        .await
-        .unwrap();
+        .await;
         assert!(found.names.is_empty());
         assert!(providers(&proxy).iter().any(|h| h == "crt.sh"));
         assert_all_through(&fx, &proxy);
@@ -2659,6 +2681,7 @@ mod egress_tests {
             scope: None,
             words_excluded: 0,
             names_dropped: 0,
+            sources_failed: Vec::new(),
             follow_redirects: true,
             egress: proxied(&proxy),
             rate_cap: None,
@@ -3319,6 +3342,42 @@ mod egress_tests {
             scan["notes"].to_string().contains("unexpected null"),
             "{scan}"
         );
+        scratch.done().await;
+    }
+
+    /// An enumeration whose passive sources all failed is told from one of a domain that
+    /// has no names: its log, streamed and kept, says which did not answer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs PostgreSQL's programs"]
+    async fn an_enumeration_says_which_passive_sources_did_not_answer() {
+        // Every source is joined to a listener that hangs up.
+        let fx = Fixture::banner(b"").await;
+        let to = fx.port;
+        let proxy = Recorder::start(move |_| Some(([127, 0, 0, 1], to).into())).await;
+        let scratch = cfx_db::testing::Scratch::new(&crate::libs::voyage_db::ENGINE).await;
+        let dport = daemon_on(&scratch.pool).await;
+        let ask = |left_out: &[&str]| {
+            let op = serde_json::json!({
+                "operation": "enum", "response": "stream", "domain": "down.test",
+                "wordlist": "", "disable_active": true, "fresh_start": true,
+                "exclude_passive_sources": left_out,
+            });
+            wrapped(op, &proxy)
+        };
+        let events = exchange(dport, &ask(&[])).await;
+        assert_eq!(events.last().unwrap()["type"], "done", "{events:?}");
+        assert_names_every_source(&events);
+        let id = events[0]["scan"].as_str().expect("the scan is kept");
+        let scan = scan_when(dport, id, |s| s["status"] != "running").await;
+        assert!(
+            scan["notes"].to_string().contains("crt.sh (it could not"),
+            "{scan}"
+        );
+        // One left out was not asked, so it did not fail.
+        let all = crate::scanners::passive_scan::SOURCES;
+        let events = exchange(dport, &ask(&all)).await;
+        assert_eq!(events.last().unwrap()["type"], "done", "{events:?}");
+        assert!(events.iter().all(|e| e["type"] != "log"), "{events:?}");
         scratch.done().await;
     }
 

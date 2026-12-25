@@ -1,7 +1,7 @@
 //! Subdomain-enum op: passive/active subdomain discovery.
 //!
 //! Extracted verbatim from the run_operation() dispatcher in lib.rs.
-use super::OpEnv;
+use super::{OpEnv, Relay};
 use crate::*;
 
 /// What voyage is asked to do for one domain of the op.
@@ -40,6 +40,18 @@ fn enum_request(
     })
 }
 
+/// The most different notes one op passes on, as each domain of a recursion has its own.
+const NOTES_AT_MOST: usize = 100;
+
+/// What `event`, a `log` of voyage's, says the enumeration left out, such as the passive
+/// sources that did not answer, or could not do. Those are warnings and errors: a word tried
+/// can have a line too, at a lower level, which is not passed on.
+fn coverage_note(event: &serde_json::Value) -> Option<&str> {
+    matches!(event["log_level"].as_str(), Some("warn" | "error"))
+        .then(|| event["message"].as_str())
+        .flatten()
+}
+
 pub async fn handle(env: OpEnv) {
     let OpEnv {
         op_id,
@@ -53,6 +65,15 @@ pub async fn handle(env: OpEnv) {
         ..
     } = env;
     let lease = egress.as_deref();
+    let relay = Relay {
+        pubc: &pub_clone,
+        status_subj: &status_subj,
+        result_subj: &result_subj,
+        op_id: &op_id,
+        workflow_id: &workflow_id,
+        node_id: &node_id,
+        egress: lease,
+    };
 
     // Subdomain enumeration via voyage daemon (port 4442)
     let domain = data["domain"].as_str().unwrap_or("").to_string();
@@ -125,6 +146,9 @@ pub async fn handle(env: OpEnv) {
     frontier.push_back((domain.clone(), 0usize));
     let mut visited: std::collections::HashSet<String> = std::collections::HashSet::new();
     visited.insert(domain.clone());
+
+    // The notes passed on, each once: a source that is down is down for every domain.
+    let mut noted: std::collections::HashSet<String> = std::collections::HashSet::new();
 
     let mut found_count = 0;
     // Live word accounting across ALL recursion levels. Each level's
@@ -244,6 +268,14 @@ pub async fn handle(env: OpEnv) {
                                 last_prog = std::time::Instant::now();
                             }
                         }
+                        "log" => {
+                            if let Some(note) = coverage_note(&event)
+                                && noted.len() < NOTES_AT_MOST
+                                && noted.insert(note.to_string())
+                            {
+                                relay.publish_note(note).await;
+                            }
+                        }
                         "done" => {
                             println!(
                                 "[op] OK Enum level complete (depth {depth}): {found_count} found so far"
@@ -324,6 +356,17 @@ pub async fn handle(env: OpEnv) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What an enumeration left out is passed on as a note, and its line for each word is not.
+    #[test]
+    fn only_what_was_left_out_is_noted() {
+        let log =
+            |level: &str| serde_json::json!({"type": "log", "log_level": level, "message": "m"});
+        assert_eq!(coverage_note(&log("warn")), Some("m"));
+        assert_eq!(coverage_note(&log("error")), Some("m"));
+        assert_eq!(coverage_note(&log("info")), None);
+        assert_eq!(coverage_note(&log("debug")), None);
+    }
 
     /// A probe of a name found stops at the name: the request says so, as voyage follows
     /// redirects when it is not told.

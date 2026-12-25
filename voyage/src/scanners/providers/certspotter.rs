@@ -13,6 +13,7 @@
 //! Setting `CERTSPOTTER_TOKEN` sends an API key, which lifts the limit. Absent,
 //! we query anonymously and accept the throttling.
 
+use super::{ask, unread};
 use serde::Deserialize;
 use std::collections::HashSet;
 use transport::Client;
@@ -23,10 +24,7 @@ struct Issuance {
     dns_names: Vec<String>,
 }
 
-pub async fn fetch(
-    reqwest_client: &Client,
-    domain: &str,
-) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+pub async fn fetch(reqwest_client: &Client, domain: &str) -> Result<Vec<String>, String> {
     let url = format!(
         "https://api.certspotter.com/v1/issuances?domain={domain}\
          &include_subdomains=true&expand=dns_names"
@@ -38,22 +36,7 @@ pub async fn fetch(
     {
         req = req.bearer_auth(token.trim());
     }
-    let response = req.send().await?;
-
-    // 429 is the documented throttle response and is expected on the anonymous
-    // endpoint. Returning an empty set rather than an error keeps it a
-    // best-effort source: the caller unions what every provider managed to
-    // return and should not lose crt.sh's results because this one was busy.
-    if response.status() == transport::StatusCode::TOO_MANY_REQUESTS {
-        return Ok(vec![]);
-    }
-    if !response.status().is_success() {
-        return Ok(vec![]);
-    }
-
-    let body = response.text().await?;
-
-    Ok(parse(&body, domain)?)
+    parse(&ask(req).await?, domain).map_err(unread)
 }
 
 /// Extract the label prefixes of `domain`'s subdomains from an issuances

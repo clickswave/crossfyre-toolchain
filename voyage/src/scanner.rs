@@ -49,6 +49,8 @@ pub struct EnumConfig {
     /// How many names the passive sources gave were left out, as they are not host names,
     /// for the scan's log.
     pub names_dropped: usize,
+    /// The passive sources that did not answer, each with why, for the scan's log.
+    pub sources_failed: Vec<String>,
     /// Follow a probe's redirects. A caller that checks each destination itself sets it
     /// false, as a hop followed here is one that caller never sees.
     pub follow_redirects: bool,
@@ -153,6 +155,7 @@ impl<S: Store> Scanner<S> {
         let mut left_out = LeftOut {
             words_excluded: self.config.words_excluded,
             names_dropped: self.config.names_dropped,
+            sources_failed: self.config.sources_failed.clone(),
             ..Default::default()
         };
         if self.config.resolve_names {
@@ -311,6 +314,7 @@ impl<S: Store> Scanner<S> {
 struct LeftOut {
     words_excluded: usize,
     names_dropped: usize,
+    sources_failed: Vec<String>,
     names_excluded: usize,
     names_late: usize,
     /// Names not listed for each wildcard, by the name it is under, the most first.
@@ -323,7 +327,8 @@ struct LeftOut {
 const WILDCARDS_NAMED: usize = 5;
 
 impl LeftOut {
-    /// A log line, with its level, for each count that is not zero.
+    /// A log line, with its level, for each count that is not zero, and one for the
+    /// sources that did not answer.
     fn lines(&self) -> Vec<(&'static str, String)> {
         let named = self.wildcards.len().min(WILDCARDS_NAMED);
         let (named, others) = self.wildcards.split_at(named);
@@ -370,6 +375,10 @@ impl LeftOut {
             .chain(counts)
             .filter(|(_, _, n)| *n > 0)
             .map(|(level, what, n)| (level, format!("{what}: {n}")))
+            .chain(
+                crate::scanners::passive_scan::without(&self.sources_failed)
+                    .map(|line| ("warn", line)),
+            )
             .collect()
     }
 }
@@ -952,6 +961,7 @@ mod tests {
             scope: None,
             words_excluded: 0,
             names_dropped: 0,
+            sources_failed: Vec::new(),
             follow_redirects: false,
             egress: transport::Egress::Direct,
             rate_cap: None,
