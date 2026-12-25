@@ -199,7 +199,7 @@ pub async fn run(mut params: DiscoverParams, tx: mpsc::UnboundedSender<Value>) {
             // it those parameters took SQL injection from 0/9 to 4/9 with no
             // other change.
             let known: HashSet<String> = ep.known_fields.iter().cloned().collect();
-            say_left_out(&orig, &ep.url, &known, &tx);
+            say_left_out(&orig, &ep.url, &known, &[], &tx);
             let cal = calibrate_query(&client, &orig, &ep.url, &known).await;
             if let QueryCal::EchoesAnything = cal {
                 // Report one usable name rather than nothing. Any name reaches
@@ -390,10 +390,16 @@ pub async fn run(mut params: DiscoverParams, tx: mpsc::UnboundedSender<Value>) {
         // Fields that could set a credential which only an error named. They are reported and
         // not sent: the endpoint may be one that changes the account the scan was given.
         let mut held: HashSet<String> = HashSet::new();
+        // The names each request of the error mining carried.
+        let mut carried: Vec<Vec<String>> = Vec::new();
 
         // ---- 1. error-mining ----
         for _round in 0..ERR_MINE_ROUNDS {
-            let body = render_body(&to_send(&known, &held), is_json, None);
+            let fields = to_send(&known, &held);
+            let body = render_body(&fields, is_json, None);
+            let mut names = crate::inject::query_param_names(&ep.url);
+            names.extend(fields);
+            carried.push(names);
             let r = match send(&client, &method, &ep.url, &body, is_json).await {
                 Some(r) => r,
                 None => break,
@@ -421,13 +427,20 @@ pub async fn run(mut params: DiscoverParams, tx: mpsc::UnboundedSender<Value>) {
                     }
                 }
             }
+            // A name learned can make a change of the password the URL has carried so far.
+            let mut names = crate::inject::query_param_names(&ep.url);
+            names.extend(known.iter().cloned());
+            for name in crate::inject::credential_change(&names) {
+                ep.url = crate::inject::drop_param(&ep.url, &name);
+                known.insert(name);
+            }
             if !added || discovered.len() >= MAX_NEW_PER_EP {
                 break;
             }
         }
 
         // Said here because the errors may have named the fields that make it a change.
-        say_left_out(&method, &ep.url, &known, &tx);
+        say_left_out(&method, &ep.url, &known, &carried, &tx);
         say_held(&method, &ep.url, &known, &held, &tx);
         let carried = to_send(&known, &held);
 
@@ -917,11 +930,14 @@ fn sendable(names: &HashSet<String>) -> Vec<String> {
     names
 }
 
-/// Say on `tx` which of the `known` fields [`sendable`] leaves out, when it leaves any out.
+/// Say on `tx` which of the `known` fields [`sendable`] leaves out, when it leaves any out,
+/// and which of those that set a credential were in a request before the form was known for
+/// one: `carried` has the names of each request sent so far.
 fn say_left_out(
     method: &str,
     url: &str,
     known: &HashSet<String>,
+    carried: &[Vec<String>],
     tx: &mpsc::UnboundedSender<Value>,
 ) {
     let known: Vec<String> = known.iter().cloned().collect();
@@ -940,10 +956,29 @@ fn say_left_out(
         return;
     }
     dropped.sort();
+    let with = |n: &String| carried.iter().filter(|names| names.contains(n)).count();
+    let before: Vec<String> = dropped
+        .iter()
+        .filter(|n| with(n) > 0)
+        .map(|n| format!("{n} in {} request(s)", with(n)))
+        .collect();
+    let (since, before) = if before.is_empty() {
+        ("", String::new())
+    } else {
+        (
+            " from here on",
+            format!(
+                " Before an answer named the field that shows it is one, {} went out, so check \
+                 the account the scan was given.",
+                before.join(" and ")
+            ),
+        )
+    };
     let _ = tx.send(json!({"type":"log","message": format!(
         "{method} {url}: this is a credential-change form, so {} field(s) that could set the \
-         secret were left out of the requests ({}), and no other field that could was tried. A \
-         request without them cannot change the credential. The other fields are probed as usual.",
+         secret are left out of the requests{since} ({}), and no other field that could is \
+         tried. A request without them cannot change the credential.{before} The other fields \
+         are probed as usual.",
         dropped.len(), dropped.join(", ")
     )}));
 }

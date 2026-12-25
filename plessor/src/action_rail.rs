@@ -459,6 +459,31 @@ async fn discovery_sends_no_password_pair_an_error_asked_for() {
     );
 }
 
+/// A password a request carried before the target named its confirmation, in the body or in
+/// the URL, is in no request after that, and the log says how often it went out.
+#[tokio::test(flavor = "multi_thread")]
+async fn discovery_says_which_password_went_out_before_the_form_was_known_for_a_change() {
+    for (path, known) in [
+        ("/api/users/me", json!(["name", "password"])),
+        ("/account?password=x1", json!(["name"])),
+    ] {
+        let (seen, said) = run_engine(
+            r#"{"errors":["password_confirmation is required"]}"#,
+            json!([{"method": "POST", "url": format!("BASE{path}"), "known_fields": known}]),
+            crate::discover::run,
+        )
+        .await;
+        let carried = |r: &&String| r.contains("password=x1") || r.contains("\"password\"");
+        assert_eq!(seen.iter().filter(carried).count(), 1, "{path}: {seen:?}");
+        assert!(carried(&&seen[0]) && seen.len() > 2, "{path}: {seen:?}");
+        let told = said.iter().find(|m| m.contains("credential-change form"));
+        let told = told.expect("the form is named");
+        assert!(told.contains("(password, password_confirmation)"), "{told}");
+        assert!(told.contains("from here on"), "{told}");
+        assert!(told.contains("password in 1 request(s) went out"), "{told}");
+    }
+}
+
 /// The fields discovery guesses do not include those of an account: an endpoint that updates
 /// the caller's own from partial input would store the probe's value as the password, the
 /// address or the role. A field the endpoint declared is still sent, and so is every one with
