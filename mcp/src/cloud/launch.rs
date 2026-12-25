@@ -7,7 +7,7 @@
 
 use super::read::decode;
 use super::route::{scan_done, scan_now};
-use super::{Cloud, narrow, shape};
+use super::{Cloud, CloudNote, narrow, shape};
 use crate::core::{CallNote, Done, Mcp, Reason, Refusal, RefusedDest};
 use crate::peer::ClientPeer;
 use crate::tools::{in_range, parse_args};
@@ -407,6 +407,9 @@ pub(super) async fn run(
         request_id: crate::jobs::new_id("r"),
         hold_for_approval: always,
     };
+    note.cloud
+        .get_or_insert_with(CloudNote::default)
+        .past_scope_file = past.iter().map(ToString::to_string).collect();
     let (status, data): (u16, Value) = cloud
         .request(
             mcp,
@@ -421,32 +424,28 @@ pub(super) async fn run(
     if status == 202 {
         let w: wire::AwaitingApproval = serde_json::from_value(data).map_err(|_| shape_error())?;
         let d = super::approval::wait(mcp, cloud, tool, &w.approval, &past, peer, ct, note).await?;
-        record(note, &d, &past);
+        record(note, &d);
         return Ok(finished(mcp, d, &past));
     }
     let started: wire::Started = serde_json::from_value(data).map_err(|_| shape_error())?;
     let mut d = started_now(cloud, &started.scan, mcp.settings.redact);
     note.set_scan(d.value["scan_id"].as_str().unwrap_or("").to_string());
-    record(note, &d, &past);
+    record(note, &d);
     if a.wait > 0 {
         let uuid = started.scan.id.clone().unwrap_or_default();
         d = follow(mcp, cloud, peer, tool, &uuid, a.wait, ct, note, d).await?;
         if d.value.get("cloud_error").is_some() {
-            record(note, &d, &past);
+            record(note, &d);
         }
     }
     Ok(finished(mcp, d, &past))
 }
 
-/// What the audit line says the launch came to, and how it reaches past the scope file.
-fn record(note: &mut CallNote, d: &Done, past: &[narrow::Past]) {
+/// What the audit line says the launch came to.
+fn record(note: &mut CallNote, d: &Done) {
     let mut r = json!({"status": d.value["status"], "scan_id": d.value["scan_id"]});
     if let Some(e) = d.value.get("cloud_error") {
         r["cloud_error"] = e.clone();
-    }
-    if !past.is_empty() {
-        let past: Vec<String> = past.iter().map(ToString::to_string).collect();
-        r["past_scope_file"] = json!(past);
     }
     note.result = Some(r);
 }

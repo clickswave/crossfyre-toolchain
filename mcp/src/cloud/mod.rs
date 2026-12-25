@@ -126,6 +126,8 @@ pub(crate) struct CloudNote {
     pub approval_id: Option<String>,
     /// The call also read local scans or findings.
     pub local: bool,
+    /// How the launch the call sent reaches past the scope file, each way once.
+    pub past_scope_file: Vec<String>,
 }
 
 /// The launch confirmation, asked once per process, and again for a launch that reaches
@@ -1083,6 +1085,15 @@ pub(crate) fn audit_fields(mcp: &Mcp, note: &CallNote, line: &mut Value) {
             o.insert("cloud_call_ids".into(), json!(n.call_ids));
         }
         o.insert("approval_id".into(), json!(n.approval_id));
+        // Whatever the call came to: a launch that is still held, or whose answer never
+        // came, can run after the line is written.
+        if !n.past_scope_file.is_empty() {
+            let result = o.entry("result").or_insert(Value::Null);
+            if result.is_null() {
+                *result = json!({});
+            }
+            result["past_scope_file"] = json!(n.past_scope_file);
+        }
     }
 }
 

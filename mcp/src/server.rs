@@ -258,11 +258,11 @@ impl ClientPeer for RmcpPeer {
             .contains(&ElicitationMode::Url)
     }
 
-    fn open_url<'a>(&'a self, message: String, url: String, id: String) -> BoxFut<'a, Answer> {
+    fn open_url<'a>(&'a self, message: Question, url: String, id: String) -> BoxFut<'a, Answer> {
         Box::pin(async move {
             let params = ElicitRequestParams::UrlElicitationParams {
                 meta: None,
-                message: untrusted::clean(&message, 4000),
+                message: message.into_text(),
                 url,
                 elicitation_id: untrusted::clean(&id, 64),
             };

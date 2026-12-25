@@ -80,9 +80,9 @@ pub(crate) trait ClientPeer: Send + Sync {
         false
     }
 
-    /// Ask a person to open `url`, such as the page where a launch is approved. The
-    /// answer says only whether they went, never what they decided there.
-    fn open_url<'a>(&'a self, _message: String, _url: String, _id: String) -> BoxFut<'a, Answer> {
+    /// Ask a person to open `url`, such as the page where a launch is approved, for the
+    /// reason `message` gives, shown whole like a question. The answer says only whether they went, never what they decided there.
+    fn open_url<'a>(&'a self, _message: Question, _url: String, _id: String) -> BoxFut<'a, Answer> {
         Box::pin(async { Answer::Dismissed })
     }
 }

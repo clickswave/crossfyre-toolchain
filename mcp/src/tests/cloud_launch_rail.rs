@@ -1167,6 +1167,25 @@ async fn a_launch_that_reaches_more_than_a_question_holds_does_not_start() {
     assert!(starts(&cloud).is_empty());
 }
 
+/// When the platform's answer to a launch is lost, the scan may be running, so the audit
+/// line still says what it reaches past the scope file.
+#[tokio::test]
+async fn a_launch_that_got_no_answer_is_audited_with_what_it_reaches_past_the_file() {
+    let mut w = World::new("launch");
+    w.queue("scans/start", Resp::hangup());
+    w.queue("scans/start", Resp::hangup());
+    let file = unanswered_with(&["app.example.com:22"]);
+    let (t, _, _) = fake_cloud::server_with(&["app.example.com"], &file, w).await;
+    let args = json!({"targets": ["app.example.com"]});
+    let r = t
+        .call(&FakePeer::new(Elicit::Accept), "start_port_scan", args)
+        .await;
+    assert_eq!(reason(&r), "cloud_unavailable", "{}", r.text);
+    let line = t.audit_lines().pop().unwrap();
+    let past = line["result"]["past_scope_file"][0].as_str();
+    assert!(past.unwrap().contains("!app.example.com:22"), "{line}");
+}
+
 /// A workspace that holds every launch for a person asks no launch question, so the form
 /// that approves one names what it reaches past the scope file.
 #[tokio::test]

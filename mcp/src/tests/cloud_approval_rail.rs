@@ -575,3 +575,122 @@ async fn a_launch_too_long_for_the_form_is_left_to_the_approval_page() {
     assert!(decides(&cloud).is_empty());
     assert!(world.lock().unwrap().scans.is_empty());
 }
+
+/// A server whose scope file keeps a port of the target out, in a workspace that holds
+/// every launch, and a launch that reaches that port.
+async fn held_past_the_file(
+    exclude: &[String],
+    w: World,
+) -> (TestMcp, fake_cloud::FakeCloud, Value) {
+    let file = format!("exclude = {exclude:?}");
+    let (t, cloud, _) = fake_cloud::server_with(&["app.example.com"], &file, w).await;
+    (t, cloud, json!({"targets": ["app.example.com"]}))
+}
+
+const KEPT_OUT: &str = "!app.example.com:22";
+
+/// Neither the phone nor the approval page is told what the scope file keeps out, so the
+/// text that sends the person there, or says the call waits, names what the launch reaches.
+#[tokio::test]
+async fn a_launch_approved_elsewhere_says_here_what_it_reaches_past_the_file() {
+    let exclude = ["app.example.com:22".to_string()];
+    let mut w = held("always", vec![], true);
+    w.decide_on_wait = Some((1, "approved", "dashboard"));
+    let (t, _, args) = held_past_the_file(&exclude, w).await;
+    let mut peer = FakePeer::new(Elicit::None);
+    peer.url = Elicit::Accept;
+    ok(&t.call(&peer, "start_port_scan", args).await);
+    let said = peer.url_messages.lock().unwrap().clone();
+    assert_eq!(said.len(), 1);
+    assert!(said[0].contains(KEPT_OUT), "{said:?}");
+
+    let mut w = held("always", vec!["Pixel 8"], true);
+    w.decide_on_wait = Some((2, "approved", "phone"));
+    let (t, _, args) = held_past_the_file(&exclude, w).await;
+    let peer = FakePeer::new(Elicit::None);
+    ok(&t.call(&peer, "start_port_scan", args).await);
+    let said = peer.progress_messages.lock().unwrap().clone();
+    assert!(!said.is_empty());
+    assert!(
+        said.iter()
+            .all(|m| m.starts_with("Waiting for approval on Pixel 8") && m.contains(KEPT_OUT)),
+        "{said:?}"
+    );
+}
+
+/// A message that could name only part of what a launch reaches sends nobody to the page:
+/// the handle comes back at once, and its note names all of it.
+#[tokio::test]
+async fn a_message_too_long_to_name_it_all_sends_nobody_to_the_page() {
+    let exclude: Vec<String> = (1..=300).map(|p| format!("app.example.com:{p}")).collect();
+    let (t, _, args) = held_past_the_file(&exclude, held("always", vec![], true)).await;
+    let mut peer = FakePeer::new(Elicit::None);
+    peer.url = Elicit::Accept;
+    let v = ok(&t.call(&peer, "start_port_scan", args).await).clone();
+    assert!(peer.urls.lock().unwrap().is_empty());
+    assert_eq!(v["status"], "awaiting_approval", "{v}");
+    let note = v["scope_note"].as_str().unwrap();
+    assert!(note.contains("!app.example.com:300"), "{note}");
+}
+
+/// A launch still held when its call ends can be approved after it, so the audit line of a
+/// call that was cancelled, or was open when the server stopped, says what it reaches.
+#[tokio::test]
+async fn a_launch_held_past_its_call_is_audited_with_what_it_reaches_past_the_file() {
+    let exclude = ["app.example.com:22".to_string()];
+    let past = |line: &Value| {
+        assert!(
+            line["scan_id"].as_str().unwrap().starts_with("ap_"),
+            "{line}"
+        );
+        let past = line["result"]["past_scope_file"][0].as_str().unwrap_or("");
+        assert!(past.contains(KEPT_OUT), "{line}");
+    };
+    // On the phone, with the page open and with the form open.
+    for (phones, url, form) in [
+        (vec!["Pixel 8"], Elicit::None, Elicit::None),
+        (vec![], Elicit::Hang, Elicit::None),
+        (vec![], Elicit::None, Elicit::Hang),
+    ] {
+        let (t, cloud, args) = held_past_the_file(&exclude, held("always", phones, true)).await;
+        let mut peer = FakePeer::new(form);
+        peer.url = url;
+        let ct = tokio_util::sync::CancellationToken::new();
+        let call = t.call_ct(&peer, "start_port_scan", args, ct.clone());
+        let cancel = async {
+            eventually("the launch to be held", 5, || {
+                cloud.routes().iter().any(|r| r == "approvals/wait")
+                    || !peer.url_messages.lock().unwrap().is_empty()
+                    || peer.asked() > 0
+            })
+            .await;
+            ct.cancel();
+        };
+        let (r, ()) = tokio::join!(call, cancel);
+        assert_eq!(reason(&r), "cancelled", "{}", r.text);
+        assert!(r.text.contains(KEPT_OUT), "{}", r.text);
+        past(&t.audit_lines().pop().unwrap());
+    }
+
+    let mut w = held("always", vec!["Pixel 8"], true);
+    w.wait_delay = std::time::Duration::from_millis(800);
+    let (t, cloud, args) = held_past_the_file(&exclude, w).await;
+    let peer = FakePeer::new(Elicit::None);
+    let stop = async {
+        eventually("the wait for a decision", 5, || {
+            cloud.routes().iter().any(|r| r == "approvals/wait")
+        })
+        .await;
+        t.mcp.shutdown().await;
+        t.audit_lines()
+            .into_iter()
+            .find(|l| l["event"] == "call")
+            .unwrap()
+    };
+    let line = tokio::select! {
+        _ = t.call(&peer, "start_port_scan", args) => panic!("the call returned first"),
+        line = stop => line,
+    };
+    assert_eq!(line["decision"], "interrupted", "{line}");
+    past(&line);
+}
