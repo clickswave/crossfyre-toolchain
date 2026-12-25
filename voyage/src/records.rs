@@ -21,6 +21,8 @@ use hickory_resolver::proto::rr::{RData, Record};
 use serde::{Deserialize, Serialize};
 use tokio::time::{Instant, timeout_at};
 
+use crate::takeover::Walked;
+
 /// The longest one name is asked about, all of its queries together.
 pub const NAME_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -39,7 +41,8 @@ pub enum Answer {
     /// The resolvers answered SERVFAIL for it: a broken zone, or a delegation to name
     /// servers that will not answer for it.
     Servfail,
-    /// Nothing came back in time, or what came back could not be read.
+    /// A query it rests on got nothing back in time, or an error that says nothing of the
+    /// name.
     Unanswered,
 }
 
@@ -164,9 +167,10 @@ pub async fn resolve(
     if any {
         return records;
     }
-    // A chain not walked to its end is not said to end anywhere.
+    // A chain cut short by a query with no answer is not said to end anywhere.
+    let cut = matches!(walked, Err(_) | Ok(Walked::Cut));
     let dangling = match records.cname.last() {
-        Some(last) if walked.is_ok() => {
+        Some(last) if !cut => {
             // An A query for the name follows its CNAMEs, so NXDOMAIN is about their end.
             matches!(v4, Looked::Nxdomain)
                 || timeout_at(by, crate::takeover::is_nxdomain(resolver, last)).await == Ok(true)
@@ -177,10 +181,10 @@ pub async fn resolve(
         Answer::Dangling
     } else {
         match (&v4, &v6) {
-            _ if walked == Ok(true) => Answer::Servfail,
+            _ if walked == Ok(Walked::Servfail) => Answer::Servfail,
             (Looked::Servfail, _) | (_, Looked::Servfail) => Answer::Servfail,
             (Looked::Failed, _) | (_, Looked::Failed) => Answer::Unanswered,
-            (Looked::Nxdomain, Looked::Nxdomain) if walked.is_err() => Answer::Unanswered,
+            (Looked::Nxdomain, Looked::Nxdomain) if cut => Answer::Unanswered,
             (Looked::Nxdomain, Looked::Nxdomain) => Answer::Nxdomain,
             _ => Answer::NoAddress,
         }
@@ -319,6 +323,43 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// A CNAME query that gives no answer, whether nothing comes back or an error does,
+    /// leaves the chain's end unknown. The addresses' NXDOMAIN is about that end, so
+    /// neither the last name found nor the name itself is said not to exist.
+    #[tokio::test]
+    async fn a_chain_cut_short_is_not_called_dangling_or_nonexistent() {
+        use hickory_resolver::proto::rr::RecordType::CNAME;
+        let lab = Lab::with_zone(&[
+            ("shop.corp.test", Rec::Cname("mid.cdn.test")),
+            ("mid.cdn.test", Rec::Cname("gone.cdn.test")),
+            ("mid.cdn.test", Rec::Silent(CNAME)),
+            ("old.corp.test", Rec::Cname("gone.cdn.test")),
+            ("old.corp.test", Rec::Silent(CNAME)),
+            ("shop2.corp.test", Rec::Cname("mid2.cdn.test")),
+            ("mid2.cdn.test", Rec::Cname("gone.cdn.test")),
+            ("mid2.cdn.test", Rec::Refused(CNAME)),
+            ("old2.corp.test", Rec::Cname("gone.cdn.test")),
+            ("old2.corp.test", Rec::Refused(CNAME)),
+        ])
+        .await;
+        let resolver = lab.resolver();
+        let mut got = Vec::new();
+        for name in ["shop", "old", "shop2", "old2"] {
+            let by = Instant::now() + Duration::from_millis(500);
+            let r = resolve(&resolver, &format!("{name}.corp.test"), &open(), by).await;
+            got.push((name, r.answer, r.cname));
+        }
+        assert_eq!(
+            got,
+            [
+                ("shop", Answer::Unanswered, owned(&["mid.cdn.test"])),
+                ("old", Answer::Unanswered, vec![]),
+                ("shop2", Answer::Unanswered, owned(&["mid2.cdn.test"])),
+                ("old2", Answer::Unanswered, vec![]),
+            ]
+        );
     }
 
     fn owned(names: &[&str]) -> Vec<String> {

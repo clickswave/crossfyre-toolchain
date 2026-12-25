@@ -398,7 +398,7 @@ fn resolved(dns: &Value) -> String {
         "servfail" => "Does not resolve: the resolvers answered SERVFAIL, which a lame NS \
                        delegation gives too."
             .to_string(),
-        "unanswered" => "Not known: the resolvers did not answer in time.".to_string(),
+        "unanswered" => "Not known: the resolvers did not answer every query about it.".to_string(),
         _ => String::new(),
     }
 }

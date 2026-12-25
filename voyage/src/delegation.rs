@@ -556,6 +556,8 @@ pub(crate) mod lab {
         Other,
         /// No answer ever comes to a query for the name's records of this type.
         Silent(RecordType),
+        /// A query for the name's records of this type is answered REFUSED.
+        Refused(RecordType),
     }
 
     pub(crate) struct Lab {
@@ -827,6 +829,14 @@ pub(crate) mod lab {
                 .any(|(n, r)| *n == qname && matches!(r, Rec::Silent(t) if *t == qtype))
             {
                 return None;
+            }
+            if setup
+                .zone
+                .iter()
+                .any(|(n, r)| *n == qname && matches!(r, Rec::Refused(t) if *t == qtype))
+            {
+                resp.metadata.response_code = ResponseCode::Refused;
+                return resp.to_vec().ok();
             }
             if !setup.zone.is_empty() && !under(&qname, DELEGATED) {
                 held(&setup.zone, &qname, qtype, &mut resp);

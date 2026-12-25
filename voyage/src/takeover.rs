@@ -733,8 +733,9 @@ pub enum Verdict {
     Claimed,
     /// No CNAME, or a CNAME that resolves and matches nothing interesting.
     Clean,
-    /// The resolver answered SERVFAIL and no name server could be asked, or none that
-    /// was asked answered, so whether the name is left behind is not known.
+    /// Whether the name is left behind is not known: the resolver answered SERVFAIL and
+    /// no name server could be asked, or none that was asked answered, or where its
+    /// CNAMEs end could not be learned.
     Unknown,
 }
 
@@ -857,11 +858,25 @@ fn fingerprint_for(target: &str) -> Option<&'static Fingerprint> {
     })
 }
 
-/// Walk the CNAME chain for `host`, following at most `MAX_HOPS` links.
+/// The most CNAMEs followed from a name.
 ///
 /// Bounded because a CNAME loop is a thing that exists in the wild and an
 /// unbounded walk on a stranger's zone is a self-inflicted hang.
 const MAX_HOPS: usize = 8;
+
+/// How the walk of a name's CNAMEs ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Walked {
+    /// At a name with no CNAME, or at one that leads back into the chain.
+    End,
+    /// The resolver answered SERVFAIL for the name itself, which is how a name under a
+    /// lame delegation looks from outside it.
+    Servfail,
+    /// At a name whose CNAME query gave no answer, so the chain may go on from it.
+    Cut,
+    /// After `MAX_HOPS` names, the last of which is a CNAME too.
+    Limit,
+}
 
 /// `name` as an absolute name. A relative one is asked again under each domain of the
 /// machine's search list when it does not exist, and one of those can answer for it.
@@ -873,37 +888,43 @@ fn absolute(name: &str) -> String {
     }
 }
 
-/// Put `host`'s CNAMEs in `chain`, in order, and say whether the resolver answered
-/// SERVFAIL for `host` itself, which is how a name under a lame delegation looks from
-/// outside it. Every hop is asked as an absolute name, and is in `chain` as soon as it
-/// is known, so a caller that stops waiting has the hops found by then.
+/// Put `host`'s CNAMEs in `chain`, in order, and say how the walk ended. Every hop is
+/// asked as an absolute name, and is in `chain` as soon as it is known, so a caller that
+/// stops waiting has the hops found by then.
 pub(crate) async fn cname_chain(
     resolver: &TokioResolver,
     host: &str,
     chain: &mut Vec<String>,
-) -> bool {
+) -> Walked {
     let mut seen: HashSet<String> = HashSet::new();
     let mut current = host.to_string();
 
-    for _ in 0..MAX_HOPS {
+    loop {
         let lookup = match resolver.lookup(absolute(&current), RecordType::CNAME).await {
             Ok(l) => l,
-            Err(e) => return chain.is_empty() && crate::delegation::is_servfail(&e),
+            // NXDOMAIN, or no record of the type.
+            Err(e) if e.is_no_records_found() => return Walked::End,
+            Err(e) if chain.is_empty() && crate::delegation::is_servfail(&e) => {
+                return Walked::Servfail;
+            }
+            Err(_) => return Walked::Cut,
         };
         let Some(next) = lookup.answers().iter().find_map(|r| match &r.data {
             RData::CNAME(c) => Some(c.0.to_utf8()),
             _ => None,
         }) else {
-            break;
+            return Walked::End;
         };
         let next = next.trim_end_matches('.').to_lowercase();
         if next.is_empty() || !seen.insert(next.clone()) {
-            break;
+            return Walked::End;
+        }
+        if chain.len() == MAX_HOPS {
+            return Walked::Limit;
         }
         chain.push(next.clone());
         current = next;
     }
-    false
 }
 
 /// Does `name` resolve to an address at all?
@@ -940,13 +961,27 @@ where
 {
     let host = plain_name(host);
     let mut chain = Vec::new();
-    let servfail = cname_chain(resolver, &host, &mut chain).await;
+    let walked = cname_chain(resolver, &host, &mut chain).await;
 
     let Some(final_target) = chain.last().cloned() else {
         // Signal 3: only a host the resolver cannot answer for is worth asking its
         // name servers about, so every other host costs no query beyond the walk.
-        if servfail {
+        if walked == Walked::Servfail {
             return delegated(resolver, probe, host).await;
+        }
+        if walked == Walked::Cut {
+            return Report {
+                verdict: Verdict::Unknown,
+                service: None,
+                status: None,
+                detail: format!(
+                    "The resolver gave no answer when asked for the CNAME of {host}, so \
+                     whether it is left behind is not known."
+                ),
+                delegation: None,
+                host,
+                chain,
+            };
         }
         return Report {
             host,
@@ -965,11 +1000,20 @@ where
     // of whether we recognise the provider, which is the point of checking it
     // before the fingerprint match rather than after.
     if is_nxdomain(resolver, &final_target).await {
+        // The address query followed the CNAMEs past the last one walked, so of a chain
+        // not walked to its end the missing name, and its provider, are not known.
+        let fp = fp.filter(|_| walked == Walked::End);
         let detail = match fp {
             Some(f) => format!(
                 "{host} points at {final_target} ({}), and that name no longer exists. \
                  Whoever registers it next serves content on {host}.",
                 f.service
+            ),
+            None if walked != Walked::End => format!(
+                "{host} points at {final_target} through {} CNAMEs, and the chain ends in a \
+                 name that no longer exists, at or past that one. If the provider lets \
+                 anyone register the missing name, they serve content on {host}.",
+                chain.len()
             ),
             None => format!(
                 "{host} points at {final_target}, and that name no longer exists. \
@@ -991,6 +1035,28 @@ where
     // CNAME match too; body-only matching false-positives on any page that
     // happens to quote the string.
     let Some(f) = fp else {
+        if walked != Walked::End {
+            return Report {
+                verdict: Verdict::Unknown,
+                service: None,
+                status: None,
+                detail: match walked {
+                    Walked::Limit => format!(
+                        "{host} points at {final_target} through {} CNAMEs, the most that are \
+                         followed, and that name is a CNAME too, so where the chain ends is \
+                         not known.",
+                        chain.len()
+                    ),
+                    _ => format!(
+                        "{host} points at {final_target}, and the resolver gave no answer when \
+                         asked for the CNAME of that name, so where the chain ends is not known."
+                    ),
+                },
+                delegation: None,
+                host,
+                chain,
+            };
+        }
         return Report {
             host,
             chain,
@@ -1208,6 +1274,7 @@ async fn delegated(resolver: &TokioResolver, probe: &Probe, host: String) -> Rep
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::delegation::lab::Rec;
 
     #[test]
     fn cname_suffix_match_is_boundary_aware() {
@@ -1370,6 +1437,90 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The report on `host` from a resolver that holds `zone`.
+    async fn report(zone: &[(&str, Rec)], host: &str) -> Report {
+        let lab = crate::delegation::lab::Lab::with_zone(zone).await;
+        check(&lab.resolver(), &lab.probe(), host, |_| async { None }).await
+    }
+
+    /// `c0.corp.test` to `c<n>.corp.test`, each a CNAME to the next but the last, which
+    /// does not exist.
+    fn chain_of(n: usize) -> Vec<(&'static str, Rec)> {
+        let name = |i: usize| -> &'static str { format!("c{i}.corp.test").leak() };
+        (0..n).map(|i| (name(i), Rec::Cname(name(i + 1)))).collect()
+    }
+
+    /// The missing name is said to be the last one followed only when the chain was
+    /// walked to its end.
+    #[tokio::test]
+    async fn a_dangling_chain_past_the_hop_limit_does_not_name_the_missing_name() {
+        let r = report(&chain_of(MAX_HOPS), "c0.corp.test").await;
+        assert_eq!(r.verdict, Verdict::DanglingNxdomain, "{}", r.detail);
+        assert_eq!(r.chain.len(), MAX_HOPS);
+        assert!(
+            r.detail
+                .contains("points at c8.corp.test, and that name no longer exists"),
+            "{}",
+            r.detail
+        );
+
+        let r = report(&chain_of(MAX_HOPS + 1), "c0.corp.test").await;
+        assert_eq!(r.verdict, Verdict::DanglingNxdomain, "{}", r.detail);
+        assert_eq!(r.chain.len(), MAX_HOPS);
+        assert!(r.detail.contains("at or past that one"), "{}", r.detail);
+        assert!(
+            !r.detail.contains("and that name no longer exists"),
+            "{}",
+            r.detail
+        );
+
+        // Nor is the provider of the last name followed taken for the missing name's.
+        let mut zone = chain_of(MAX_HOPS - 1);
+        zone.push(("c7.corp.test", Rec::Cname("app.herokuapp.com")));
+        zone.push(("app.herokuapp.com", Rec::Cname("gone.cdn.test")));
+        let r = report(&zone, "c0.corp.test").await;
+        assert_eq!(r.verdict, Verdict::DanglingNxdomain, "{}", r.detail);
+        assert_eq!((r.service, r.status), (None, None), "{}", r.detail);
+    }
+
+    /// A name whose CNAMEs could not be followed to their end is not clean.
+    #[tokio::test]
+    async fn a_chain_with_no_known_end_is_unknown() {
+        use hickory_resolver::proto::rr::RecordType::CNAME;
+        let at = || Rec::A("203.0.113.7".parse().unwrap());
+        let r = report(
+            &[
+                ("www.corp.test", at()),
+                ("www.corp.test", Rec::Refused(CNAME)),
+            ],
+            "www.corp.test",
+        )
+        .await;
+        assert_eq!(r.verdict, Verdict::Unknown, "{}", r.detail);
+        assert!(!r.is_finding() && r.is_shown());
+
+        let r = report(
+            &[
+                ("www.corp.test", Rec::Cname("edge.cdn.test")),
+                ("edge.cdn.test", at()),
+                ("edge.cdn.test", Rec::Refused(CNAME)),
+            ],
+            "www.corp.test",
+        )
+        .await;
+        assert_eq!(r.verdict, Verdict::Unknown, "{}", r.detail);
+        assert_eq!(r.chain, ["edge.cdn.test"]);
+
+        let mut long = chain_of(MAX_HOPS + 1);
+        long.push(("c9.corp.test", at()));
+        let r = report(&long, "c0.corp.test").await;
+        assert_eq!(r.verdict, Verdict::Unknown, "{}", r.detail);
+        let mut whole = chain_of(MAX_HOPS);
+        whole.push(("c8.corp.test", at()));
+        let r = report(&whole, "c0.corp.test").await;
+        assert_eq!(r.verdict, Verdict::Clean, "{}", r.detail);
     }
 
     mod delegated {
