@@ -68,7 +68,8 @@ impl AuthContext {
 
     /// The context as a request can carry it, without the space around each name and value.
     /// The engines leave out a header no request can hold, so one is an error here, which
-    /// names it and not what it holds.
+    /// names it and not what it holds. So is a header with nothing in it, or a context
+    /// with no header and no cookie: sent, either is a request that is signed out.
     fn sendable(self) -> Result<Self, String> {
         use reqwest::header::{HeaderName, HeaderValue};
         let held = |name: &str, value: &str| match HeaderValue::from_str(value.trim()) {
@@ -82,10 +83,18 @@ impl AuthContext {
             let name = name.trim();
             HeaderName::from_bytes(name.as_bytes())
                 .map_err(|_| format!("{name:?} is not a header name"))?;
-            headers.push((name.to_string(), held(name, value)?));
+            let value = held(name, value)?;
+            if value.is_empty() {
+                return Err(format!("its {name} header is blank"));
+            }
+            headers.push((name.to_string(), value));
         }
         let cookies = self.cookies.map(|c| held("Cookie", &c)).transpose()?;
-        Ok(Self { headers, cookies })
+        let sent = Self { headers, cookies };
+        if sent.is_empty() {
+            return Err("it holds no header and no cookie".into());
+        }
+        Ok(sent)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -545,7 +554,7 @@ async fn login_flow(
             "cookie" => cookie_value(&resp_headers, reff),
             _ => None,
         };
-        if let Some(tok) = token.filter(|t| !t.is_empty()) {
+        if let Some(tok) = token.filter(|t| !t.trim().is_empty()) {
             let header_name = cfg["token_extract"]["header"]
                 .as_str()
                 .unwrap_or("Authorization");
@@ -670,6 +679,7 @@ async fn oauth2_token(
         ));
     }
     let token = extract_json_path(&text, "access_token")
+        .filter(|t| !t.trim().is_empty())
         .ok_or_else(|| "token response had no access_token".to_string())?;
     let token_type = extract_json_path(&text, "token_type").unwrap_or_else(|| "Bearer".into());
     let scheme = if token_type.eq_ignore_ascii_case("bearer") {
@@ -1270,6 +1280,18 @@ mod cache_tests {
         };
         let mut brokered = saved("sso", json!({}));
         brokered["resolved_auth"] = json!({"headers": {"X-Session": "s3cret\nb"}});
+        let with_nothing = |auth: Value| {
+            let mut data = saved("sso", json!({}));
+            data["resolved_auth"] = auth;
+            data
+        };
+        let (port, _) = listener_with("127.0.0.1", |_| {
+            let answer = r#"{"access_token":" ","token_type":"Bearer"}"#;
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+                answer.len()
+            )
+        });
         for (id, data, says) in [
             (
                 "bearer",
@@ -1292,6 +1314,31 @@ mod cache_tests {
                 "no token",
             ),
             ("brokered", brokered, "X-Session"),
+            (
+                "no-value",
+                saved("header", json!({})),
+                "X-Key header is blank",
+            ),
+            (
+                "line-break",
+                saved("header", json!({"header_value": "\n"})),
+                "X-Key header is blank",
+            ),
+            (
+                "nothing",
+                with_nothing(json!({})),
+                "no header and no cookie",
+            ),
+            (
+                "empty",
+                with_nothing(json!({"headers": {}, "cookies": " "})),
+                "no header and no cookie",
+            ),
+            (
+                "oauth2",
+                oauth2(format!("http://127.0.0.1:{port}/token"), "s3cret"),
+                "no access_token",
+            ),
         ] {
             let why = refused(&format!("cred-unsendable-{id}"), data).await;
             assert!(why.contains(says), "{id}: {why}");
