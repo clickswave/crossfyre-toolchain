@@ -617,7 +617,7 @@ async fn one<O: crate::observe::Observer>(
     }
     let base = transport::Url::parse(&url).ok();
     signatures::ask(&mut found, |path, asked| {
-        let target = base.as_ref().and_then(|b| b.join(&path).ok());
+        let target = base.as_ref().map(|b| on_host(b, &path));
         let (client, observer) = (client.clone(), observer.clone());
         let (host, scheme) = (host.clone(), scheme.clone());
         async move {
@@ -917,6 +917,20 @@ const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 
 /// The same cap for a path a signature asks for, which is held until the scan ends.
 const MAX_PATH_BYTES: usize = 1024 * 1024;
+
+/// `path`, with its query when it has one, on the host `landing` is on. A path a page
+/// writes can start with `//`, which joined to a URL as text would name another host.
+fn on_host(landing: &transport::Url, path: &str) -> transport::Url {
+    let (path, query) = match path.split_once('?') {
+        Some((path, query)) => (path, Some(query)),
+        None => (path, None),
+    };
+    let mut url = landing.clone();
+    url.set_path(path);
+    url.set_query(query);
+    url.set_fragment(None);
+    url
+}
 
 /// `text` cut to at most `cap` bytes, where a character ends.
 fn capped(mut text: String, cap: usize) -> String {
@@ -1653,6 +1667,42 @@ mod path_tests {
             }
         });
         (port, asked)
+    }
+
+    /// The path of a page's own script can start with `//` and an address. It is asked of
+    /// the page's host, as it is written, and nothing is sent to that address.
+    #[tokio::test]
+    async fn a_script_path_that_reads_as_another_host_is_asked_of_the_pages_own() {
+        let (elsewhere, sent_elsewhere) = serve(|_, _| (200, String::new()));
+        let script = format!("//127.0.0.1:{elsewhere}/run?job=1&x=/jquery.js");
+        // The first `/.` goes when the page's URL is put before it.
+        let page = format!("<script src=\"/.{script}\"></script>");
+        let (port, asked) = serve(move |path, _| match path {
+            "/" => (200, page.clone()),
+            _ => (404, "nothing here".into()),
+        });
+        let params: FpParams = serde_json::from_value(json!({
+            "target": format!("http://127.0.0.1:{port}/"),
+            "scope": [format!("127.0.0.1:{port}")],
+            "block_internal": true,
+            "allow_private": true,
+            "evasive": false,
+            "favicon": false,
+            "timeout_ms": 3000,
+        }))
+        .unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        scan(
+            crate::knowledge::compiled_signatures_for_tests(),
+            params,
+            tx,
+            Arc::new(Nowhere),
+            &crate::knowledge::compiled_for_tests(),
+        )
+        .await;
+        assert_eq!(*sent_elsewhere.lock().unwrap(), Vec::<String>::new());
+        let asked = asked.lock().unwrap();
+        assert!(asked.contains(&script), "{script} is not in {asked:?}");
     }
 
     /// The certificate the landing page's server presented reaches the signatures: a
