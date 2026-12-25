@@ -2495,72 +2495,65 @@ async fn probe_sqli(client: &Client, site: &Site, baseline: &Resp) -> Option<Val
             }
         }
     }
-    // 2) syntax-break differential: a lone quote/paren that breaks the SQL makes the app ERROR (5xx or
-    //    a stack-trace page), while a BALANCED control (doubled quote, or the same quote commented out)
-    //    does NOT. This catches the common case where the DB error is swallowed into a generic 500 /
-    //    custom error page, so `is_sql_error` never matches (e.g. an ASP.NET NullReference after the
-    //    query fails). Requiring the comment/doubled-quote to RECOVER separates SQLi from a back-end
-    //    that just 500s on any weird input (generic validation would reject the recovery form too).
+    // 2) syntax-break differential: a lone quote/paren makes the app ERROR (5xx or a stack-trace
+    //    page) while the doubled one does NOT. This catches the common case where the DB error is
+    //    swallowed into a generic 500 / custom error page, so `is_sql_error` never matches (e.g. an
+    //    ASP.NET NullReference after the query fails).
+    //
+    //    That much is also true of anything that only needs its quotes balanced: a search query
+    //    language, a shell-style tokeniser. So a value that is balanced and still not SQL, a bare
+    //    word between two literals, has to fail as well. A statement built by concatenation cannot
+    //    parse it; a parser that counts quotes has no objection.
+    let mut unhandled = None;
     if !is_server_error(baseline.status, &baseline.body) {
-        for (brk, comment) in [("'", "'-- -"), ("\"", "\"-- -"), (")", ")-- -")] {
-            let broken = send_site(client, site, &format!("{base}{brk}")).await;
-            let broke = broken
-                .as_ref()
-                .map(|r| is_server_error(r.status, &r.body))
-                .unwrap_or(false);
-            if !broke {
+        for brk in ["'", "\"", ")"] {
+            let errors = async |value: String| {
+                send_site(client, site, &value)
+                    .await
+                    .map(|r| is_server_error(r.status, &r.body))
+            };
+            // Doubling the quote is the minimal repair that PRESERVES the query's meaning: it
+            // stays inside the string literal, so the same rows match and the app takes the same
+            // code path. Commenting the rest out is no substitute: it can turn a query that
+            // matched nothing into one that matches a row, which the app then acts on and may
+            // fail over for reasons that are not SQL at all.
+            if errors(format!("{base}{brk}")).await != Some(true)
+                || errors(format!("{base}{brk}{brk}")).await != Some(false)
+            {
                 continue;
             }
-            // Two independent recovery forms: doubled delimiter, and comment-out. Both must come back
-            // clean, and the break must reproduce, before we call it.
-            let doubled = format!("{base}{brk}{brk}");
-            let r_double = send_site(client, site, &doubled).await;
-            let r_comment = send_site(client, site, &format!("{base}{comment}")).await;
-            let again = send_site(client, site, &format!("{base}{brk}")).await;
-            let clean = |r: &Option<Resp>| {
-                r.as_ref()
-                    .map(|x| !is_server_error(x.status, &x.body))
-                    .unwrap_or(false)
-            };
-            let repro = again
-                .as_ref()
-                .map(|x| is_server_error(x.status, &x.body))
-                .unwrap_or(false);
-            // The doubled delimiter is the mandatory recovery; the
-            // comment-out is corroboration when it agrees.
-            //
-            // Doubling the quote is the minimal repair that PRESERVES the
-            // query's meaning: it stays inside the string literal, so the same
-            // rows match and the app takes the same code path. Commenting the
-            // rest out CHANGES the meaning - it can turn a query that matched
-            // nothing into one that matches a row, after which the app acts on
-            // that row and may fail there for reasons that are not SQL at all.
-            // RailsGoat does exactly this: the commented form finds user 1 and
-            // then errors inside save!, while the doubled form matches no row
-            // and returns cleanly.
-            //
-            // Requiring both therefore loses real injections in any app that
-            // hides DB errors and does work after the query, which is most
-            // production software. Requiring the doubled form keeps the
-            // precision control that matters: a backend that merely errors on
-            // odd input would error on the doubled form too, since that also
-            // carries a delimiter.
-            if clean(&r_double) && repro {
-                return Some(finding(
-                    "sqli",
-                    "SQL injection (error-based, differential)",
-                    "high",
-                    site,
-                    format!(
-                        "An unbalanced `{brk}` in the {} triggered a server error while the balanced form returned normally{} -- the value breaks and re-balances a SQL statement, so it is injected unparameterised (the DB error is masked behind a generic error page).",
-                        site.where_label(),
-                        if clean(&r_comment) {
-                            ", as did the commented-out form"
-                        } else {
-                            " (the commented-out form did not, which is what happens when commenting the rest out makes the query match a row the app then acts on)"
-                        }
-                    ),
-                ));
+            let word_between = errors(format!("{base}{brk} cfx {brk}")).await;
+            if errors(format!("{base}{brk}")).await != Some(true) {
+                continue;
+            }
+            match word_between {
+                Some(true) => {
+                    return Some(finding(
+                        "sqli",
+                        "SQL injection (error-based, differential)",
+                        "high",
+                        site,
+                        format!(
+                            "An unbalanced `{brk}` in the {} triggered a server error and the doubled `{brk}{brk}` returned normally, while a balanced value that is not valid SQL (a bare word between two literals) failed as well -- the value breaks and re-balances a SQL statement, so it is injected unparameterised (the DB error is masked behind a generic error page).",
+                            site.where_label()
+                        ),
+                    ));
+                }
+                Some(false) => {
+                    unhandled.get_or_insert_with(|| {
+                        finding(
+                            "unhandled_input",
+                            "Unhandled input (unbalanced delimiter)",
+                            "low",
+                            site,
+                            format!(
+                                "An unbalanced `{brk}` in the {} triggered a server error, twice, and balanced ones returned normally -- the value reaches a parser that needs the delimiter closed, and its error is not handled. A balanced value that is not valid SQL returned normally too, so this does not point to SQL injection.",
+                                site.where_label()
+                            ),
+                        )
+                    });
+                }
+                None => {}
             }
         }
     }
@@ -2640,7 +2633,7 @@ async fn probe_sqli(client: &Client, site: &Site, baseline: &Resp) -> Option<Val
     // As in `probe_cmdi`: the bar comes from this host's own responses.
     let bar = match crate::probe::timing(&site.url, SLEEP_SECS, SLEEP_THRESHOLD_MS) {
         crate::probe::Timing::Above(ms) => ms,
-        crate::probe::Timing::Hopeless { .. } => return None,
+        crate::probe::Timing::Hopeless { .. } => return unhandled,
     };
     for p in payloads {
         let r = send_site(client, site, &format!("{base}{p}")).await;
@@ -2671,7 +2664,7 @@ async fn probe_sqli(client: &Client, site: &Site, baseline: &Resp) -> Option<Val
             }
         }
     }
-    None
+    unhandled
 }
 
 // ---------------------------------------------------------------- OS command injection

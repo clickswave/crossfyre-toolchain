@@ -478,3 +478,43 @@ async fn a_rate_capped_pass_says_it_did_not_look_for_a_limit() {
     let asked = seen.lock().expect("lock").len();
     assert!(asked < 2 * FAR_FEWER_THAN_THE_BURST, "{asked}");
 }
+
+/// What one pass reports of `/search?q=shoes` for class sqli, as (class, severity), where
+/// `fails` says which values of q the application answers 500 for.
+async fn searched(fails: fn(&str) -> bool) -> Vec<(String, String)> {
+    let (base, _) = target(move |a, _| {
+        let q = a.path.split_once("?q=").map_or("", |(_, q)| q);
+        match fails(&crate::probe::pct_decode(q)) {
+            true => said(500, "Something went wrong"),
+            false => said(200, "12 results"),
+        }
+    })
+    .await;
+    let search = json!([{"method": "GET", "url": "BASE/search?q=shoes", "params": ["q"]}]);
+    run(crate::inject::run, &base, "sqli", search)
+        .await
+        .iter()
+        .filter(|e| e["type"] == "finding")
+        .map(|e| {
+            let text = |k: &str| e["data"][k].as_str().expect("text").to_string();
+            (text("vuln_class"), text("severity"))
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_parser_that_needs_its_quotes_closed_is_not_sql() {
+    let balanced = |q: &str| q.matches('"').count() % 2 == 1;
+    let lead = ("unhandled_input".to_string(), "low".to_string());
+    assert_eq!(searched(balanced).await, [lead]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_masked_sql_error_is_still_sql_injection() {
+    // `WHERE name = '<q>'`: fails unless the value reads as one literal, `''` being a quote
+    // inside it. A comment closes the statement and matches a row the application then fails
+    // over, so that form errors too.
+    let statement = |q: &str| q.replace("''", "").contains('\'');
+    let sqli = ("sqli".to_string(), "high".to_string());
+    assert_eq!(searched(statement).await, [sqli]);
+}
