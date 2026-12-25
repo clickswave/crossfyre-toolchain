@@ -472,6 +472,31 @@ async fn a_limiter_is_recognised_whatever_it_answers_with() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_request_turned_away_for_what_it_lacks_is_not_an_attempt() {
+    let refuses = |status: u16| move |_: &Asked, _: usize| said(status, "username is required");
+    let nothing_to_try = [
+        json!({"method": "POST", "url": "BASE/login"}),
+        json!({"method": "GET", "url": "BASE/login"}),
+        json!({"method": "POST", "url": "BASE/login", "body": [
+            {"name": "username", "value": "ann"}, {"name": "password", "value": ""}]}),
+    ];
+    for endpoint in nothing_to_try {
+        for status in [400, 411, 422] {
+            let (reported, _) = unlimited(endpoint.clone(), refuses(status)).await;
+            assert_eq!(reported, 0, "HTTP {status} to {endpoint}");
+        }
+    }
+    // A token endpoint answers a wrong password with a 400, and one that needs no field takes
+    // an empty request.
+    let grant = json!({"method": "POST", "url": "BASE/oauth/token", "body": [
+        {"name": "username", "value": "ann"}, {"name": "password", "value": "x"}]});
+    let invalid = |_: &Asked, _: usize| said(400, r#"{"error":"invalid_grant"}"#);
+    assert_eq!(unlimited(grant, invalid).await.0, 1);
+    let resend = json!({"method": "POST", "url": "BASE/resend-otp"});
+    assert_eq!(unlimited(resend, |_, _| said(200, "sent")).await.0, 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_rate_capped_pass_says_it_did_not_look_for_a_limit() {
     // An address of its own, so the cap reaches no other test's target.
     let (base, seen) = target_at("127.0.0.10", |_, _| said(200, "ok")).await;

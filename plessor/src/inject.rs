@@ -3483,7 +3483,9 @@ async fn probe_ratelimit(
     let burst_url = anonymise_query(&ep.url);
     // The body in the endpoint's own encoding: a form handler that is sent JSON sees no
     // fields, and never counts an attempt.
-    let body_owned = if matches!(method.as_str(), "POST" | "PUT" | "PATCH") {
+    // `attempt` is whether the request carries something to try: every field filled in, or for
+    // a method without a body a query.
+    let (body_owned, attempt) = if matches!(method.as_str(), "POST" | "PUT" | "PATCH") {
         let mut asked = ep.clone();
         let ident = probe_identity();
         for f in &mut asked.body {
@@ -3491,9 +3493,12 @@ async fn probe_ratelimit(
                 f.value = ident.clone();
             }
         }
-        crate::race::baseline_body(&asked)
+        let filled = asked.body.iter().all(|f| !f.value.is_empty());
+        let body = crate::race::baseline_body(&asked);
+        let attempt = body.is_some() && filled;
+        (body, attempt)
     } else {
-        None
+        (None, burst_url.contains('?'))
     };
     const BURST: usize = 20;
     let mut first: Option<(u16, String)> = None;
@@ -3507,6 +3512,9 @@ async fn probe_ratelimit(
         // method or encoding, a server error). None of these is an attempt let through.
         if r.header("retry-after").is_some()
             || matches!(r.status, 403 | 404 | 405 | 410 | 415 | 423 | 429 | 500..)
+            // Turned away for what is missing from it, when nothing was there to try. With a
+            // form filled in, a 400 can be the answer to a wrong password.
+            || (!attempt && matches!(r.status, 400 | 411 | 422))
         {
             return None;
         }
