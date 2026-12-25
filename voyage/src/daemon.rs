@@ -2689,7 +2689,8 @@ mod egress_tests {
     #[ignore = "needs PostgreSQL's programs"]
     async fn a_capped_takeover_keeps_its_request_count_on_its_row() {
         use crate::delegation::lab::Lab;
-        let lab = Lab::with_cname("shop.corp.test", "gone.herokuapp.com").await;
+        // A cap counts every send to its hosts in this process, so no other test uses them.
+        let lab = Lab::with_cname("shop.taken.test", "gone.herokuapp.com").await;
         let (port, kept) = heads("No such app").await;
         let proxy = Recorder::start(move |_| Some(([127, 0, 0, 1], port).into())).await;
         let scratch = cfx_db::testing::Scratch::new(&crate::libs::voyage_db::ENGINE).await;
@@ -2707,9 +2708,9 @@ mod egress_tests {
         });
         let op = serde_json::json!({
             "operation": "takeover", "response": "stream",
-            "hosts": ["shop.corp.test"], "dns_server": lab.dns_server(),
-            "timeout_ms": 3000, "scope": ["*.corp.test"], "follow_redirects": false,
-            "rate_cap": {"per_second": 50, "parallel": 2, "hosts": ["*.corp.test"]},
+            "hosts": ["shop.taken.test"], "dns_server": lab.dns_server(),
+            "timeout_ms": 3000, "scope": ["*.taken.test"], "follow_redirects": false,
+            "rate_cap": {"per_second": 50, "parallel": 2, "hosts": ["*.taken.test"]},
         });
         let events = exchange(dport, &wrapped(op, &proxy)).await;
         let ack = events.iter().find(|e| e["type"] == "ack").expect("an ack");
@@ -2744,7 +2745,8 @@ mod egress_tests {
     async fn a_capped_enumeration_keeps_its_request_count_on_its_row() {
         use crate::delegation::lab::Lab;
         use tokio::io::AsyncWriteExt;
-        let lab = Lab::with_cname("shop.corp.test", "gone.herokuapp.com").await;
+        // A cap counts every send to its hosts in this process, so no other test uses them.
+        let lab = Lab::with_cname("shop.probed.test", "gone.herokuapp.com").await;
         // Counts each request it reads, whatever its method, and answers each.
         let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = target.local_addr().unwrap().port();
@@ -2795,11 +2797,11 @@ mod egress_tests {
         for line in [
             wrapped(
                 serde_json::json!({
-                    "operation": "enum", "response": "stream", "domain": "corp.test",
+                    "operation": "enum", "response": "stream", "domain": "probed.test",
                     "dns_server": lab.dns_server(), "disable_passive": true,
                     "wordlist_follows": "words", "http_probing_ports": [port],
-                    "https_probing_ports": [], "scope": ["*.corp.test"], "evasive": false,
-                    "rate_cap": {"per_second": 50, "parallel": 2, "hosts": ["*.corp.test"]},
+                    "https_probing_ports": [], "scope": ["*.probed.test"], "evasive": false,
+                    "rate_cap": {"per_second": 50, "parallel": 2, "hosts": ["*.probed.test"]},
                 }),
                 &proxy,
             ),
