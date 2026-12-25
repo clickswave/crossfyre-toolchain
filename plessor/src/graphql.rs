@@ -693,7 +693,7 @@ pub async fn run(params: GraphqlParams, tx: mpsc::UnboundedSender<Value>) {
                     settled = true;
                     break;
                 }
-                if resolver_ran(&r.body, &probe) {
+                if field_answered(&r.body, &probe) {
                     let _ = tx.send(finding(
                         "graphql_bfla",
                         "Privileged GraphQL operation reachable without authorization",
@@ -705,8 +705,8 @@ pub async fn run(params: GraphqlParams, tx: mpsc::UnboundedSender<Value>) {
                     settled = true;
                     break;
                 }
-                // Answered 200, refused nothing, returned nothing. Inconclusive:
-                // try the next selection.
+                // Answered 200 with nothing, or with an error that is not a refusal this
+                // probe can read. Inconclusive: try the next selection.
             }
             if !settled {
                 inconclusive.push(name);
@@ -735,8 +735,9 @@ pub async fn run(params: GraphqlParams, tx: mpsc::UnboundedSender<Value>) {
             inconclusive.dedup();
             let _ = tx.send(json!({"type":"log","message": format!(
                 "{} privileged operation(s) could not be settled either way: {}. Each answered 200 \
-                 without refusing and without returning anything readable, on every field this \
-                 probe knew how to ask for. Whether they are protected is untested here, not clean.",
+                 with no data, and with no error or one this probe cannot read as a refusal, on \
+                 every field it knew how to ask for. Whether they are protected is untested \
+                 here, not clean.",
                 inconclusive.len(),
                 inconclusive.join(", ")
             )}));
@@ -1315,9 +1316,18 @@ fn denied(body: &str) -> bool {
     }
 }
 
-/// The named resolver actually ran (returned data, or errored on something other than authorization -
-/// e.g. a validation/type error means auth let the call THROUGH to the resolver).
-fn resolver_ran(body: &str, field: &Field) -> bool {
+/// The named field returned data, which is the only answer that proves the call was let
+/// through.
+///
+/// An error does not, whatever it says. A validation error is raised before execution begins.
+/// One the server attributes to the field by `path` is raised by its resolver, and that is
+/// also where a resolver refuses, in words of its own (`Admins only`) or by failing on the
+/// user that is not there (`Cannot read properties of null`). No phrase list tells those from
+/// a resolver that ran and broke, so the caller counts all of them as unsettled.
+///
+/// The same holds one level down: an object whose every leaf is null, with an error at one of
+/// them, is a refusal made per field.
+fn field_answered(body: &str, field: &Field) -> bool {
     let Ok(v) = serde_json::from_str::<Value>(body) else {
         return false;
     };
@@ -1325,31 +1335,22 @@ fn resolver_ran(body: &str, field: &Field) -> bool {
         Some(ns) => format!("/data/{ns}/{}", field.name),
         None => format!("/data/{}", field.name),
     };
-    // The unambiguous case: the field answered.
-    if v.pointer(&ptr).map(|d| !d.is_null()).unwrap_or(false) {
-        return true;
-    }
-    // Otherwise the only thing that proves execution reached the resolver is an
-    // error the server attributes to this field and does not describe as a
-    // refusal.
-    //
-    // This used to accept any error the phrase list did not recognise, on the
-    // reasoning that a validation or type error means authorization let the call
-    // through to the resolver. In GraphQL that reasoning does not hold, because
-    // validation is a phase that completes before execution begins: a validation
-    // error is proof the resolver did NOT run. It also made the phrase list
-    // load-bearing in the fail-open direction, so an API that refused in wording
-    // nobody had written down yet was read as an API that had not refused.
-    // Measured against six real refusal wordings and four validation errors, all
-    // ten came back as `true`, which on any correctly secured GraphQL API is one
-    // confirmed high-severity BFLA per privileged-looking field in the schema.
-    v.get("errors")
+    let blamed = v
+        .get("errors")
         .and_then(|e| e.as_array())
-        .map(|errs| {
-            errs.iter()
-                .any(|e| error_blames_field(e, field) && !error_is_denial(e))
-        })
-        .unwrap_or(false)
+        .is_some_and(|errs| errs.iter().any(|e| error_blames_field(e, field)));
+    v.pointer(&ptr)
+        .is_some_and(|d| !d.is_null() && (!blamed || holds_a_value(d)))
+}
+
+/// Whether anything in `v` is not null.
+fn holds_a_value(v: &Value) -> bool {
+    match v {
+        Value::Null => false,
+        Value::Array(items) => items.iter().any(holds_a_value),
+        Value::Object(map) => map.values().any(holds_a_value),
+        _ => true,
+    }
 }
 
 /// A `Field` standing for a bare root operation, for the tests and for anywhere
@@ -2633,7 +2634,7 @@ mod tests {
     /// they prove the opposite. Six are real refusals from real APIs, whose
     /// wording the phrase list did not happen to contain.
     #[test]
-    fn a_request_level_error_is_not_evidence_the_resolver_ran() {
+    fn a_request_level_error_is_not_evidence_the_field_answered() {
         for body in [
             r#"{"errors":[{"message":"Field \"adminUsers\" argument \"first\" of type \"Int!\" is required but not provided.","locations":[{"line":1,"column":9}]}]}"#,
             r#"{"errors":[{"message":"Cannot query field \"adminSettings\" on type \"Query\". Did you mean \"settings\"?"}]}"#,
@@ -2641,7 +2642,7 @@ mod tests {
             r#"{"errors":[{"message":"Syntax Error: Expected Name, found }"}]}"#,
         ] {
             assert!(
-                !resolver_ran(body, &root_field("adminUsers")),
+                !field_answered(body, &root_field("adminUsers")),
                 "validation happens before execution: {body}"
             );
         }
@@ -2658,7 +2659,7 @@ mod tests {
             r#"{"errors":[{"message":"Signature has expired","path":["adminUsers"]}]}"#,
         ] {
             assert!(
-                !resolver_ran(body, &root_field("adminUsers")),
+                !field_answered(body, &root_field("adminUsers")),
                 "a refused call did not reach the resolver: {body}"
             );
         }
@@ -2667,36 +2668,64 @@ mod tests {
         // carry the ones the prose misses.
         let by_code = r#"{"data":null,"errors":[{"message":"nope","path":["adminUsers"],"extensions":{"code":"FORBIDDEN"}}]}"#;
         assert!(denied(by_code), "extensions.code FORBIDDEN is a refusal");
-        assert!(!resolver_ran(by_code, &root_field("adminUsers")));
+        assert!(!field_answered(by_code, &root_field("adminUsers")));
     }
 
     #[test]
     fn a_field_that_answered_is_still_a_hit() {
         // The whole point of the probe. None of the tightening above may cost it.
-        assert!(resolver_ran(
+        assert!(field_answered(
             r#"{"data":{"audits":[{"__typename":"AuditObject"}]}}"#,
             &root_field("audits")
         ));
-        assert!(resolver_ran(
+        assert!(field_answered(
             r#"{"data":{"systemHealth":"System Load: 0.92\n"}}"#,
             &root_field("systemHealth")
         ));
-        // A resolver that ran and then failed on its own account: the server
-        // blames the field by path, and the reason is not a refusal.
-        assert!(resolver_ran(
-            r#"{"data":{"adminUsers":null},"errors":[{"message":"Database connection failed","path":["adminUsers"]}]}"#,
-            &root_field("adminUsers")
-        ));
         // Data for the field wins even alongside an unrelated error elsewhere.
-        assert!(resolver_ran(
+        assert!(field_answered(
             r#"{"data":{"audits":[1]},"errors":[{"message":"whatever","path":["other"]}]}"#,
             &root_field("audits")
         ));
     }
 
+    /// None of these wordings is on the phrase list, and none carries a code that says it is a
+    /// refusal. A field that answered beside an error in one of its parts is still a hit.
+    #[test]
+    fn an_error_at_the_field_is_not_an_answer_however_it_is_worded() {
+        for message in [
+            "Not authenticated",
+            "Admins only",
+            "You must be signed in",
+            "Cannot read properties of null (reading 'role')",
+            "Database connection failed",
+        ] {
+            let error = |path: Value| {
+                json!([{"message": message, "path": path,
+                        "extensions": {"code": "INTERNAL_SERVER_ERROR"}}])
+            };
+            for body in [
+                json!({"data": {"adminUsers": null}, "errors": error(json!(["adminUsers"]))}),
+                json!({"data": null, "errors": error(json!(["adminUsers"]))}),
+                json!({"data": {"adminUsers": [{"email": null}]},
+                       "errors": error(json!(["adminUsers", 0, "email"]))}),
+            ] {
+                let body = body.to_string();
+                assert!(!denied(&body), "the list knows this wording: {body}");
+                assert!(!field_answered(&body, &root_field("adminUsers")), "{body}");
+            }
+            let partly = json!({"data": {"adminUsers": [{"id": 1, "email": null}]},
+                                "errors": error(json!(["adminUsers", 0, "email"]))});
+            assert!(field_answered(
+                &partly.to_string(),
+                &root_field("adminUsers")
+            ));
+        }
+    }
+
     #[test]
     fn an_error_blaming_a_different_field_says_nothing_about_this_one() {
-        assert!(!resolver_ran(
+        assert!(!field_answered(
             r#"{"data":{"audits":null},"errors":[{"message":"Database connection failed","path":["pastes"]}]}"#,
             &root_field("audits")
         ));
@@ -2920,17 +2949,17 @@ mod tests {
         // refusal is only readable as prose, which is why the phrase list is kept.
         let forbidden = r#"{"errors":[{"message":"Forbidden","path":["system","info"],"extensions":{"code":"INTERNAL_SERVER_ERROR"}}],"data":{"system":{"info":null}}}"#;
         assert!(denied(forbidden));
-        assert!(!resolver_ran(forbidden, info));
+        assert!(!field_answered(forbidden, info));
         // And an error at a sibling says nothing about this operation.
-        assert!(!resolver_ran(forbidden, flags));
+        assert!(!field_answered(forbidden, flags));
 
         // The container answering is not the operation answering.
         let container_only = r#"{"data":{"system":{"__typename":"SystemQuery"}}}"#;
-        assert!(!resolver_ran(container_only, info));
+        assert!(!field_answered(container_only, info));
 
         // A leaf that really did answer.
         let leaked = r#"{"data":{"system":{"info":{"__typename":"SystemInfo"}}}}"#;
-        assert!(resolver_ran(leaked, info));
+        assert!(field_answered(leaked, info));
     }
 
     #[test]
