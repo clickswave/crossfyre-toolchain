@@ -309,7 +309,8 @@ impl FakeKept {
                     .map(|s| {
                         json!({"id": s["id"], "target": s["target"],
                                "updated_at": s["updated_at"],
-                               "requests": s["progress"]["requests"], "ports": null})
+                               "requests": s["progress"]["requests"],
+                               "ports": s["port_ranges"]})
                     })
                     .collect();
                 rows.sort_by_key(|r| r["id"].as_str().unwrap_or_default().to_string());

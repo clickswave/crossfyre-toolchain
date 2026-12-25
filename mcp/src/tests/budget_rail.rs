@@ -208,6 +208,40 @@ fn sent(engine: &Stub, port: u16, requests: Value) {
     kept.scans.last_mut().unwrap()["progress"] = json!({"requests": requests});
 }
 
+/// A port scan is in scope when the file admits each port of the ranges its engine says it
+/// tried, so one that also tried a port the file does not list is not counted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_port_scan_counts_by_the_ranges_of_ports_it_tried() {
+    let target = listener(Reply::ok("x")).await;
+    let doorward = stub_engine(StubOpts::default()).await;
+    let (port, next) = (target.port, target.port + 1);
+    for (ranges, requests) in [
+        (json!([[port, next]]), 5),
+        (json!([[port, next + 1]]), 100),
+        (json!([[1, 1], [port, port]]), 100),
+    ] {
+        let mut kept = doorward.kept.lock().unwrap();
+        kept.scan("127.0.0.1", "completed", json!({}), &now_utc());
+        let row = kept.scans.last_mut().unwrap();
+        row["progress"] = json!({"requests": requests});
+        row["port_ranges"] = ranges;
+    }
+    let t = quiet(scope(
+        &[format!("127.0.0.1:{port}"), format!("127.0.0.1:{next}")],
+        &format!("{FAST}max_requests_total = 6\n"),
+    ))
+    .await
+    .engine("doorward", doorward.port)
+    .build();
+    let peer = FakePeer::new(Elicit::None);
+    ok(&get(&t, &peer, port).await);
+    let r = get(&t, &peer, port).await;
+    assert_eq!(reason(&r), "budget_spent", "{}", r.text);
+    assert_eq!(target.conns(), 1, "a request went past what the scan spent");
+    let s = t.call(&peer, "get_scope", json!({})).await;
+    assert_eq!(ok(&s)["requests_counted"]["by_scans"], 5, "{}", s.text);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_scan_deleted_from_its_engine_still_counts() {
     let target = listener(Reply::ok("x")).await;
