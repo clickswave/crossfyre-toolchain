@@ -394,6 +394,57 @@ async fn export_findings_gives_one_field_of_every_finding_in_one_call() {
     }
 }
 
+/// A scan older than those its engine lists, as one is an hour on with 200 made after it,
+/// still gives its findings when it is asked for by its handle, all of them.
+#[tokio::test]
+async fn a_scan_no_longer_listed_still_gives_its_findings_by_its_handle() {
+    let toolmark = stub_engine(StubOpts::default()).await;
+    let old = {
+        let mut k = toolmark.kept.lock().unwrap();
+        let old = k.scan("http://a.test", "completed", json!({}), &at(1));
+        for n in 0..3 {
+            k.finding(
+                &old,
+                json!({"type": "technology", "name": format!("t{n}"), "target": "http://a.test"}),
+                &at(2),
+            );
+        }
+        for n in 0..200 {
+            k.scan("http://a.test", "completed", json!({}), &at(10 + n));
+        }
+        format!("s_toolmark_{old}")
+    };
+    let t = scope(&["a.test".into()], "")
+        .toolmark(toolmark.port)
+        .build();
+    let listed = crate::kept::scans(&t.mcp).await;
+    assert_eq!(listed.len(), 200);
+    assert!(listed.iter().all(|m| m.id != old), "the scan is listed");
+    let peer = FakePeer::new(Elicit::None);
+    let r = t
+        .call(
+            &peer,
+            "export_findings",
+            json!({"scan_id": old, "field": "name"}),
+        )
+        .await;
+    assert_eq!(
+        ok(&r)["target_data"]["values"],
+        json!(["t0", "t1", "t2"]),
+        "{}",
+        r.text
+    );
+    let r = t
+        .call(&peer, "list_findings", json!({"scan_id": old}))
+        .await;
+    assert_eq!(
+        ok(&r)["findings"].as_array().map(Vec::len),
+        Some(3),
+        "{}",
+        r.text
+    );
+}
+
 /// A name voyage looked up says in a list of findings whether it resolves, with its
 /// records in full on the finding, and a dangling one is graded so it can be listed alone.
 #[tokio::test]

@@ -422,8 +422,12 @@ pub(crate) async fn findings(
         None => ENGINES.iter().map(|e| (*e, None)).collect(),
     };
     // The scans in scope, so a finding of one out of it is never shown, and those of a
-    // request captured somewhere else, whose findings stay masked (see [`captured`]).
-    let in_scope: Vec<JobMeta> = scans(mcp).await;
+    // request captured somewhere else, whose findings stay masked (see [`captured`]). A
+    // scan asked for by its id is read by it, as an old one is on no engine's list.
+    let in_scope: Vec<JobMeta> = match scan {
+        Some(id) => self::scan(mcp, id).await.into_iter().collect(),
+        None => scans(mcp).await,
+    };
     let mut found: Vec<(i64, &'static str, i64, Value)> = Vec::new();
     let mut more = false;
     for (engine, own) in engines {

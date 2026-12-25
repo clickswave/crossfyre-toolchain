@@ -209,6 +209,8 @@ pub(crate) struct FakeKept {
     pub lead_answers: Vec<Value>,
     /// The most scans one `sent` answer holds, 0 for all of them.
     pub sent_page: usize,
+    /// The scans cannot be listed, as when the engine's database is away.
+    pub no_list: bool,
 }
 
 impl FakeKept {
@@ -272,9 +274,29 @@ impl FakeKept {
                 self.lead_answers.push(op.clone());
                 json!({"status": "completed", "kept": op["answers"].as_array().map(Vec::len)})
             }
+            "scans" if self.no_list => {
+                json!({"status": "error", "message": "could not list the scans: no database"})
+            }
             "scans" => {
+                // The latest 200, those of the last hour and those not over, each with the
+                // settings a list says, as an engine's store answers.
                 let mut rows: Vec<Value> = self.scans.iter().map(|s| self.row(s)).collect();
+                rows.sort_by_key(|s| s["created_at"].as_str().unwrap_or_default().to_string());
                 rows.reverse();
+                let hour_ago = (chrono::Utc::now() - chrono::Duration::hours(1))
+                    .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+                let mut place = 0;
+                rows.retain(|s| {
+                    place += 1;
+                    place <= 200
+                        || s["created_at"].as_str().is_some_and(|at| *at > *hour_ago)
+                        || s["status"] == "running"
+                });
+                for s in &mut rows {
+                    if let Some(settings) = s["settings"].as_object_mut() {
+                        settings.retain(|k, _| ["operation", "mcp", "ports"].contains(&k.as_str()));
+                    }
+                }
                 json!({"status": "completed", "scans": rows})
             }
             "sent" => {
