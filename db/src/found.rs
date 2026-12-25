@@ -7,7 +7,9 @@
 //! engine's `finding`, or its `result` or `takeover`) as a row of `findings`, a log line
 //! as one of `logs`, the error that ended it as one too, and progress on the scan's row, at
 //! most about once a second. A daemon that takes its events through [`Keeper::next`] has
-//! the count of a capped scan's requests written that often too, whatever the scan says.
+//! the count of a capped scan's requests written that often too, whatever the scan says,
+//! and the row of a scan with neither marked as changed about once a minute, so the row
+//! says when a scan that broke off last ran.
 
 use crate::scans::{safe_stream, safe_text};
 use serde_json::{Value, json};
@@ -19,6 +21,9 @@ use tokio::sync::mpsc::UnboundedReceiver;
 
 /// How often a scan's progress is written at most.
 const PROGRESS_EVERY: Duration = Duration::from_secs(1);
+
+/// How often the row of a running scan with nothing to write is marked as changed.
+const MARKED_EVERY: Duration = Duration::from_secs(60);
 
 /// The most findings one `findings` request is answered with.
 pub const FINDINGS_AT_MOST: i64 = 500;
@@ -41,6 +46,8 @@ pub struct Keeper {
     /// When progress was last written, and the progress said since and not written.
     written: Option<Instant>,
     pending: Option<Value>,
+    /// When the row was last marked as changed with nothing to write on it.
+    marked: Option<Instant>,
     /// The sends the scan's cap let through, kept as `requests` in its progress.
     sends: Option<Arc<AtomicU64>>,
     /// The requests the scan's row already held when this run first wrote, from an
@@ -57,6 +64,7 @@ impl Keeper {
             scan: scan.map(str::to_string),
             written: None,
             pending: None,
+            marked: None,
             sends: None,
             before: None,
             learned: Learned {
@@ -142,7 +150,8 @@ impl Keeper {
     /// The next of the scan's `events`, or None when there are no more. While it waits,
     /// and between events that come faster, the count of a capped scan's requests is
     /// written about once a second, so a scan that says no progress has one on its row
-    /// while it runs.
+    /// while it runs. The row of a scan with no cap that says none is marked as changed
+    /// about once a minute.
     pub async fn next<T>(&mut self, events: &mut UnboundedReceiver<T>) -> Option<T> {
         loop {
             let left = self.written.map_or(Duration::ZERO, |at| {
@@ -160,7 +169,8 @@ impl Keeper {
         }
     }
 
-    /// Write the progress said and not yet written, as a scan's end does.
+    /// Write the progress said and not yet written, as a scan's end does. With none, and
+    /// no count to keep, the row is marked as changed when it was not for a minute.
     pub async fn flush(&mut self) -> Result<(), sqlx::Error> {
         self.written = Some(Instant::now());
         let Some(scan) = self.scan.as_deref() else {
@@ -191,7 +201,15 @@ impl Keeper {
         let Some(mut progress) = self.pending.take() else {
             // Nothing new said, and still the count to keep, as at a scan's end.
             let Some(n) = requests else {
-                return Ok(());
+                if self.marked.is_some_and(|at| at.elapsed() < MARKED_EVERY) {
+                    return Ok(());
+                }
+                self.marked = Some(Instant::now());
+                return sqlx::query("UPDATE scans SET updated_at = now() WHERE id = $1")
+                    .bind(scan)
+                    .execute(&self.pool)
+                    .await
+                    .map(|_| ());
             };
             return sqlx::query(
                 "UPDATE scans SET progress = (CASE WHEN jsonb_typeof(progress) = 'object' \
@@ -718,6 +736,44 @@ mod tests {
         assert_eq!(read().await, json!({"requests": 8}));
         drop(tx);
         assert_eq!(keeper.next(&mut rx).await, None);
+        crate::scans::finish(running, Status::Completed)
+            .await
+            .unwrap();
+        scratch.done().await;
+    }
+
+    /// A scan with no cap that says no progress has its row marked as changed while it runs,
+    /// about once a minute, and what the row holds is left as it is.
+    #[tokio::test]
+    #[ignore = "needs PostgreSQL's programs"]
+    async fn a_running_scan_that_says_no_progress_marks_its_row_as_changed() {
+        let scratch = crate::testing::Scratch::new(&ENGINE).await;
+        let pool = scratch.pool.clone();
+        let running = started(&pool).await;
+        let mut keeper = Keeper::new(&pool, Some(&running.id));
+        let (_tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        // Whether the row, last changed 8 days ago, is marked while the keeper waits.
+        let mut marks = async |keeper: &mut Keeper| -> bool {
+            sqlx::query("UPDATE scans SET updated_at = now() - interval '8 days'")
+                .execute(&pool)
+                .await
+                .unwrap();
+            let quiet = tokio::time::timeout(PROGRESS_EVERY * 5 / 2, keeper.next(&mut rx)).await;
+            assert!(quiet.is_err());
+            sqlx::query_scalar("SELECT updated_at > now() - interval '1 minute' FROM scans")
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        };
+        assert!(marks(&mut keeper).await);
+        assert!(!marks(&mut keeper).await, "marked seconds ago");
+        keeper.marked = Instant::now().checked_sub(MARKED_EVERY);
+        assert!(marks(&mut keeper).await, "marked a minute ago");
+        let progress: Value = sqlx::query_scalar("SELECT progress FROM scans")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(progress, json!({}));
         crate::scans::finish(running, Status::Completed)
             .await
             .unwrap();

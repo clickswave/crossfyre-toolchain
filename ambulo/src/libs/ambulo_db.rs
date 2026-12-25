@@ -453,4 +453,40 @@ mod tests {
         assert_eq!(db.delete_old_scans(168).await.unwrap(), 1);
         scratch.done().await;
     }
+
+    /// A scan that ran for longer than scans are kept and broke off with its daemon is kept
+    /// from when it broke off, not from when it began, though it had no cap and said nothing.
+    #[tokio::test]
+    #[ignore = "needs PostgreSQL's programs"]
+    async fn the_clean_up_leaves_a_long_scan_that_broke_off_lately() {
+        let scratch = cfx_db::testing::Scratch::new(&ENGINE).await;
+        let db = AmbuloDb::new(scratch.pool.clone());
+        let asked = Asked::new("http://app.test/", "{}");
+        let scan = start(db.pool(), asked, Key::Settings("k"), false)
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE scans SET created_at = now() - interval '8 days', \
+             updated_at = now() - interval '8 days'",
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
+        let mut keeper = cfx_db::found::Keeper::new(db.pool(), Some(&scan.id));
+        let (_tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let waited = std::time::Duration::from_secs(2);
+        let quiet = tokio::time::timeout(waited, keeper.next(&mut rx)).await;
+        assert!(quiet.is_err());
+
+        // Its daemon is killed, and the next one to start marks it stopped once the lock of
+        // the first is gone.
+        drop(scan);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while cfx_db::scans::stop_abandoned(db.pool()).await.unwrap() == 0 {
+            assert!(std::time::Instant::now() < deadline, "never let go");
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert_eq!(db.delete_old_scans(168).await.unwrap(), 0);
+        scratch.done().await;
+    }
 }
