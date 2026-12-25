@@ -978,7 +978,7 @@ pub(crate) fn scan_client(
     if let Some(sol) = clearance {
         let own = extra_headers
             .get(transport::header::COOKIE)
-            .and_then(|v| v.to_str().ok())
+            .and_then(|v| std::str::from_utf8(v.as_bytes()).ok())
             .unwrap_or_default();
         if let Ok(val) = transport::HeaderValue::from_str(&sol.cookies_beside(own)) {
             extra_headers.insert(transport::header::COOKIE, val);
@@ -1521,6 +1521,9 @@ mod ledger_tests {
         let as_a_header = json!({"headers": {"Cookie": "session=s1"}});
         let sent = cookies_sent(as_a_header, solved).await;
         assert_eq!(sent, "session=s1; cf_clearance=c; lang=en");
+        let beyond_ascii = json!({"cookies": "session=s1; name=José"});
+        let sent = cookies_sent(beyond_ascii, solved).await;
+        assert_eq!(sent, "session=s1; name=José; cf_clearance=c; lang=en");
         // Without a cookie in the credential the solver's go as they are.
         assert_eq!(cookies_sent(Value::Null, solved).await, solved);
         let bearer = json!({"headers": {"Authorization": "Bearer t"}});
