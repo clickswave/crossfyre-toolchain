@@ -446,9 +446,14 @@ mod tests {
         let oc = OastClient::with_key(vec!["oast.example".into()], "https://oast.example", KEY_09)
             .expect("the kept key loads");
         let mut rng = Counted(0);
-        let short_nonce = json!({ "k": K_09, "n": b64(&[0u8; 8]), "c": C_09 }).to_string();
-        assert!(oc.decrypt_blinded_by(&mut rng, &short_nonce).is_none());
-        assert_eq!(rng.0, 0, "the private-key operation ran");
+        for len in [8, 16] {
+            let sealed = json!({ "k": K_09, "n": b64(&vec![0u8; len]), "c": C_09 }).to_string();
+            assert!(oc.decrypt_blinded_by(&mut rng, &sealed).is_none());
+            assert_eq!(
+                rng.0, 0,
+                "the private-key operation ran for a nonce of {len} bytes"
+            );
+        }
 
         let sealed = json!({ "k": K_09, "n": N_09, "c": C_09 }).to_string();
         assert!(oc.decrypt_blinded_by(&mut rng, &sealed).is_some());
