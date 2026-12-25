@@ -567,8 +567,8 @@ pub(crate) async fn cancel_scan(
                 .map(|m| m.status.clone())
                 .unwrap_or_else(|_| jobs::CANCELLED.into());
             let text = (how == "requested").then_some(
-                "this plessor version keeps running until it finishes; update the engine to \
-                 stop scans on request",
+                "the engine did not confirm it, and stops the scan once it finds its \
+                 connection closed",
             );
             (status, Some(how), text)
         }

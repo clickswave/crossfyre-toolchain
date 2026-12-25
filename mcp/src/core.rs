@@ -1425,9 +1425,9 @@ async fn stop(running: &RunningMap, job: &Arc<RunningJob>) -> &'static str {
             return "stopped";
         }
     }
-    // The engine cannot stop the operation, or did not confirm it had. Closing the
-    // connection stops a current plessor at its next write; an older one keeps
-    // going, which is why this is reported as `requested` and not `stopped`.
+    // The engine does not answer a cancel line, or did not confirm it had stopped.
+    // Closing the connection stops the scan once the engine finds nobody reads what it
+    // sends, which nothing here hears, so this is `requested` and not `stopped`.
     job.writer.lock().await.take();
     let pump = job.pump.lock().ok().and_then(|mut p| p.take());
     if let Some(h) = pump {
@@ -1440,8 +1440,8 @@ async fn stop(running: &RunningMap, job: &Arc<RunningJob>) -> &'static str {
         m.finish(jobs::CANCELLED);
         m.cancel = Some("requested".into());
         m.note(
-            "cancellation was requested; this engine version keeps running until it \
-             finishes, so update it to stop scans on request"
+            "cancellation was requested; the engine did not confirm it, and stops the scan \
+             once it finds its connection closed"
                 .into(),
         );
     }
