@@ -199,69 +199,37 @@ pub async fn handle(env: OpEnv) {
     // One input: "wordlist_url" (single presigned chunk URL)
     // Or: "wordlists" array with [{ id, url }]
     // Downloaded lists are handed to ambulo in a directory of this op's own, removed
-    // when the op ends. A list that was downloaded but could not be written fails the op.
+    // when the op ends. An op whose list cannot be had fails, and tries nothing else.
     let mut handoff = None;
     let mut wordlist_path = String::new();
-    let mut handoff_failed = None;
-
-    if let Some(wl_url) = data["wordlist_url"].as_str() {
-        // single chunk URL
-        if !wl_url.is_empty() {
-            println!("[op] Downloading wordlist chunk...");
-            if let Ok(resp) = reqwest::get(wl_url).await
-                && let Ok(body) = resp.text().await
-            {
-                let name = format!("cfx-wl-chunk-{op_id}.txt");
-                match super::handoff::put(&mut handoff, &name, body.as_bytes()) {
-                    Ok(path) => {
-                        wordlist_path = path;
-                        let lines = body.lines().count();
-                        println!(
-                            "[op] OK Chunk downloaded ({} lines, {} bytes)",
-                            lines,
-                            body.len()
-                        );
-                    }
-                    Err(e) => handoff_failed = Some(e),
-                }
+    let sent = if let Some(url) = data["wordlist_url"].as_str() {
+        // The words this op was sent as having are those of its chunk.
+        let words = data["wordlist_lines"].as_u64().unwrap_or(0) as usize;
+        Some((url, words, format!("cfx-wl-chunk-{op_id}.txt")))
+    } else {
+        data["wordlists"].get(0).map(|first| {
+            let id = first["id"].as_str().unwrap_or("wordlist");
+            let url = first["url"].as_str().unwrap_or("");
+            (url, 0, format!("cfx-wl-{id}.txt"))
+        })
+    };
+    if let Some((url, words, name)) = sent.filter(|(url, ..)| !url.is_empty()) {
+        println!("[op] Downloading wordlist...");
+        let list = super::handoff::Wordlist {
+            what: "wordlist",
+            url,
+            words,
+        };
+        match super::handoff::fetch(&mut handoff, list, &name, "ambulo").await {
+            Ok((path, words)) => {
+                wordlist_path = path;
+                println!("[op] OK Wordlist downloaded ({words} words)");
+            }
+            Err(why) => {
+                relay.fail(&why).await;
+                return;
             }
         }
-    } else if let Some(wls) = data["wordlists"].as_array() {
-        // array of wordlists
-        if let Some(first) = wls.first() {
-            let dl_url = first["url"].as_str().unwrap_or("");
-            if !dl_url.is_empty() {
-                let wl_id = first["id"].as_str().unwrap_or("wordlist");
-                println!("[op] Downloading wordlist: {wl_id}");
-                if let Ok(resp) = reqwest::get(dl_url).await
-                    && let Ok(body) = resp.text().await
-                {
-                    let name = format!("cfx-wl-{wl_id}.txt");
-                    match super::handoff::put(&mut handoff, &name, body.as_bytes()) {
-                        Ok(path) => {
-                            wordlist_path = path;
-                            println!("[op] OK Wordlist downloaded ({} bytes)", body.len());
-                        }
-                        Err(e) => handoff_failed = Some(e),
-                    }
-                }
-            }
-        }
-    }
-
-    if let Some(e) = handoff_failed {
-        let why = format!("the wordlist could not be written for ambulo: {e}");
-        eprintln!("[op] FAIL {why}");
-        super::publish_failed(
-            &pub_clone,
-            &result_subj,
-            &op_id,
-            &workflow_id,
-            &node_id,
-            &why,
-        )
-        .await;
-        return;
     }
 
     if wordlist_path.is_empty() {
@@ -269,19 +237,9 @@ pub async fn handle(env: OpEnv) {
         wordlist_path = "/opt/crossfyre/wordlists/common.txt".to_string();
         if !std::path::Path::new(&wordlist_path).exists() {
             let why = format!(
-                "no wordlist: the scan's wordlist could not be downloaded and {wordlist_path} \
-                 does not exist"
+                "no wordlist: the scan was sent without one and {wordlist_path} does not exist"
             );
-            eprintln!("[op] FAIL {why}");
-            super::publish_failed(
-                &pub_clone,
-                &result_subj,
-                &op_id,
-                &workflow_id,
-                &node_id,
-                &why,
-            )
-            .await;
+            relay.fail(&why).await;
             return;
         }
     }
@@ -360,28 +318,21 @@ pub async fn handle(env: OpEnv) {
     if recurse
         && let Some(rw_url) = data["recurse_wordlist_url"].as_str()
         && !rw_url.is_empty()
-        && let Ok(resp) = reqwest::get(rw_url).await
-        && let Ok(body) = resp.text().await
     {
+        let list = super::handoff::Wordlist {
+            what: "recursion wordlist",
+            url: rw_url,
+            words: 0,
+        };
         let name = format!("cfx-wl-recurse-{op_id}.txt");
-        match super::handoff::put(&mut handoff, &name, body.as_bytes()) {
-            Ok(path) => {
+        match super::handoff::fetch(&mut handoff, list, &name, "ambulo").await {
+            Ok((path, words)) => {
                 recurse_wordlist_path = path;
-                recurse_wl_lines = body.lines().filter(|l| !l.trim().is_empty()).count() as i64;
-                println!("[op] recursion wordlist downloaded ({recurse_wl_lines} lines)");
+                recurse_wl_lines = words as i64;
+                println!("[op] recursion wordlist downloaded ({recurse_wl_lines} words)");
             }
-            Err(e) => {
-                let why = format!("the recursion wordlist could not be written for ambulo: {e}");
-                eprintln!("[op] FAIL {why}");
-                super::publish_failed(
-                    &pub_clone,
-                    &result_subj,
-                    &op_id,
-                    &workflow_id,
-                    &node_id,
-                    &why,
-                )
-                .await;
+            Err(why) => {
+                relay.fail(&why).await;
                 return;
             }
         }

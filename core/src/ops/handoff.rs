@@ -197,6 +197,73 @@ pub(crate) fn put(slot: &mut Option<Handoff>, name: &str, body: &[u8]) -> io::Re
     handoff.write(name, body)
 }
 
+/// The largest wordlist a node downloads, which it holds in memory on the way.
+const MAX_WORDLIST: usize = 2 << 30;
+
+/// How long the storage may send nothing before a download is given up.
+const SILENT_FOR: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// A wordlist an op is sent the link of.
+pub(crate) struct Wordlist<'a> {
+    /// What the op calls it, in the reason an op without it fails with.
+    pub what: &'a str,
+    pub url: &'a str,
+    /// The words it was sent as having, where the op says. One that comes with fewer is
+    /// not the list, or not all of it.
+    pub words: usize,
+}
+
+/// Download `list` into the op's directory held in `slot` as `name`, for engine `ext`: the
+/// path the engine is given, and how many words the list has. An error is why there is no
+/// list, and the op fails with it: a storage that no longer takes the link answers with
+/// an error page, and an engine that read that as its list tried none of the words.
+pub(crate) async fn fetch(
+    slot: &mut Option<Handoff>,
+    list: Wordlist<'_>,
+    name: &str,
+    ext: &str,
+) -> Result<(String, usize), String> {
+    let Wordlist { what, url, words } = list;
+    let body = download(url, MAX_WORDLIST)
+        .await
+        .map_err(|e| format!("the {what} could not be downloaded: {e}"))?;
+    let got = body.lines().filter(|l| !l.trim().is_empty()).count();
+    if got < words {
+        return Err(format!("the {what} came with {got} of its {words} words"));
+    }
+    let path = put(slot, name, body.as_bytes())
+        .map_err(|e| format!("the {what} could not be written for {ext}: {e}"))?;
+    Ok((path, got))
+}
+
+/// The text at `url`, of at most `max` bytes. The link is signed, so no error names it.
+async fn download(url: &str, max: usize) -> Result<String, String> {
+    let said = |e: reqwest::Error| match e.is_timeout() {
+        true => "the storage did not answer in time".to_string(),
+        false => e.without_url().to_string(),
+    };
+    let mut resp = reqwest::Client::builder()
+        .connect_timeout(SILENT_FOR)
+        .read_timeout(SILENT_FOR)
+        .build()
+        .map_err(said)?
+        .get(url)
+        .send()
+        .await
+        .map_err(said)?;
+    if !resp.status().is_success() {
+        return Err(format!("the storage answered {}", resp.status()));
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(said)? {
+        if body.len() + chunk.len() > max {
+            return Err(format!("it is larger than {} MB", max >> 20));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8_lossy(&body).into_owned())
+}
+
 /// `name` with anything but letters, digits, `-`, `_` and `.` replaced by `_`, and a
 /// name made only of dots replaced whole.
 fn file_name(name: &str) -> String {
@@ -325,6 +392,25 @@ mod tests {
             assert_eq!(PathBuf::from(&path).parent(), Some(handoff.dir()), "{name}");
         }
         assert!(!base.path().join("escape.txt").exists());
+    }
+
+    // A download that fails says why without the link, which is signed, and a list past
+    // the limit is refused rather than held.
+    #[tokio::test]
+    async fn a_download_that_fails_does_not_name_its_link() {
+        let platform = crate::egress::testkit::FakePlatform::start(|_, _| {
+            (200, serde_json::json!("0123456789"))
+        })
+        .await;
+        let url = format!("{}/wl?X-Amz-Signature=abc", platform.url);
+        assert_eq!(download(&url, 12).await.unwrap(), "\"0123456789\"");
+        let why = download(&url, 11).await.unwrap_err();
+        assert!(why.starts_with("it is larger than"), "{why}");
+
+        let (_held, port) = crate::egress::testkit::refusing_port();
+        let url = format!("http://127.0.0.1:{port}/wl?X-Amz-Signature=abc");
+        let why = download(&url, 12).await.unwrap_err();
+        assert!(!why.contains("Signature"), "{why}");
     }
 
     // The engines still accept the file: the path they are given opens under their own

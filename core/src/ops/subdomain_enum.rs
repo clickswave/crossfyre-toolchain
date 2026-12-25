@@ -65,30 +65,33 @@ pub async fn handle(env: OpEnv) {
     // directory of this op's own, removed when the op ends.
     let mut handoff = None;
     let mut wordlist_path = String::new();
+    // Active candidates per domain (= wordlist size). Each subdomain we
+    // queue for recursion adds this to the total the moment it's found,
+    // so the bar climbs as discoveries come in (not only once the deeper
+    // enumeration starts).
+    let mut wl_lines: i64 = 0;
     if !disable_active {
-        let download = if let Some(wl_url) = data["wordlist_url"].as_str() {
-            (!wl_url.is_empty()).then(|| (wl_url.to_string(), format!("cfx-wl-sub-{op_id}.txt")))
-        } else if let Some(wls) = data["wordlists"].as_array()
-            && let Some(first) = wls.first()
-        {
-            let dl_url = first["url"].as_str().unwrap_or("");
-            (!dl_url.is_empty()).then(|| {
-                (
-                    dl_url.to_string(),
-                    format!("cfx-wl-sub-{}.txt", first["id"].as_str().unwrap_or("wl")),
-                )
-            })
+        let sent = if let Some(url) = data["wordlist_url"].as_str() {
+            Some((url, format!("cfx-wl-sub-{op_id}.txt")))
         } else {
-            None
+            data["wordlists"].get(0).map(|first| {
+                let id = first["id"].as_str().unwrap_or("wl");
+                let url = first["url"].as_str().unwrap_or("");
+                (url, format!("cfx-wl-sub-{id}.txt"))
+            })
         };
-        if let Some((dl_url, name)) = download
-            && let Ok(resp) = reqwest::get(&dl_url).await
-            && let Ok(body) = resp.text().await
-        {
-            match super::handoff::put(&mut handoff, &name, body.as_bytes()) {
-                Ok(path) => wordlist_path = path,
-                Err(e) => {
-                    let why = format!("the wordlist could not be written for voyage: {e}");
+        if let Some((url, name)) = sent.filter(|(url, _)| !url.is_empty()) {
+            let list = super::handoff::Wordlist {
+                what: "wordlist",
+                url,
+                words: 0,
+            };
+            match super::handoff::fetch(&mut handoff, list, &name, "voyage").await {
+                Ok((path, words)) => {
+                    wordlist_path = path;
+                    wl_lines = words as i64;
+                }
+                Err(why) => {
                     eprintln!("[op] FAIL {why}");
                     super::publish_failed(
                         &pub_clone,
@@ -135,13 +138,6 @@ pub async fn handle(env: OpEnv) {
         .to_string();
     let mut words_done: i64 = 0;
     let mut words_total: i64 = 0;
-    // Active candidates per domain (= wordlist size). Each subdomain we
-    // queue for recursion adds this to the total the moment it's found,
-    // so the bar climbs as discoveries come in (not only once the deeper
-    // enumeration starts).
-    let wl_lines: i64 = std::fs::read_to_string(&wordlist_path)
-        .map(|s| s.lines().filter(|l| !l.trim().is_empty()).count() as i64)
-        .unwrap_or(0);
     let mut last_prog = std::time::Instant::now();
     let emit_progress = |processed: i64, total: i64, found: i64| {
         let p = pub_clone.clone();

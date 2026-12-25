@@ -6181,6 +6181,89 @@ mod op_failure_tests {
         }
     }
 
+    /// A link that ran out is answered with an error page. That was the op's wordlist, and
+    /// the op ended as one that had tried every word. It fails with what the storage said,
+    /// and its engine is not asked for anything, whichever of the downloads it is.
+    #[tokio::test]
+    async fn an_op_whose_wordlist_cannot_be_downloaded_fails_and_asks_its_engine_nothing() {
+        let url = "http://127.0.0.1:9/";
+        let refused =
+            |what| format!("the {what} could not be downloaded: the storage answered 403");
+        // The op, what it is sent, how many downloads are answered before one is refused,
+        // and why it fails.
+        let cases = [
+            (
+                "content-discovery-ds",
+                "ambulo",
+                json!({"url": url, "wordlist_url": "", "wordlist_lines": 500}),
+                0,
+                refused("wordlist"),
+            ),
+            (
+                "content-discovery-db",
+                "ambulo",
+                json!({"url": url, "wordlists": [{"id": "common", "url": ""}]}),
+                0,
+                refused("wordlist"),
+            ),
+            (
+                "content-discovery-ds",
+                "ambulo",
+                json!({"url": url, "wordlist_url": "", "recurse": true, "recurse_depth": 1,
+                       "recurse_wordlist_url": ""}),
+                1,
+                refused("recursion wordlist"),
+            ),
+            // One that is answered, with something that is not the whole list.
+            (
+                "content-discovery-ds",
+                "ambulo",
+                json!({"url": url, "wordlist_url": "", "wordlist_lines": 500}),
+                1,
+                "the wordlist came with 1 of its 500 words".to_string(),
+            ),
+            (
+                "subdomain-enum-ds",
+                "voyage",
+                json!({"domain": "example.test", "wordlist_url": ""}),
+                0,
+                refused("wordlist"),
+            ),
+            (
+                "subdomain-enum-ds",
+                "voyage",
+                json!({"domain": "example.test", "wordlists": [{"id": "names", "url": ""}]}),
+                0,
+                refused("wordlist"),
+            ),
+        ];
+        let mut wrong = Vec::new();
+        for (n, (op_type, ext, data, answered, why)) in cases.into_iter().enumerate() {
+            let asked = std::sync::atomic::AtomicUsize::new(0);
+            let platform = FakePlatform::start(move |_, _| {
+                match asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < answered {
+                    true => (200, json!("word")),
+                    false => (403, json!("<Error><Code>ExpiredRequest</Code></Error>")),
+                }
+            })
+            .await;
+            let engine = FakeEngine::start(|_| async { vec![json!({"type": "done"})] }).await;
+            let op_id = format!("op-expired-{n}");
+            let place = (ext, engine.port);
+            let nats = run_at(&platform, &op_id, WF, op_type, place, data).await;
+            let done = nats.wait_for("completed").await.expect("no completed");
+            let said = done["error"].as_str().unwrap_or_default();
+            if done["code"] != 1
+                || !said.starts_with(&why)
+                || engine.connections() != 0
+                || op_is_done(&op_id)
+            {
+                wrong.push(format!("{n} {op_type}: {done}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
     /// A wordlist that downloaded but could not be written fails the op with the reason,
     /// rather than sending the engine a path to a file that is not the list. Here the
     /// recursion list's name is one the op has already written.
