@@ -522,6 +522,13 @@ async fn a_write_by_override_is_named_without_the_value_given() {
             json!({"method": "GET", "url": url, "body": "_method=patch"}),
             "GET request whose body asks for PATCH through a _method field",
         ),
+        // A request that is a write twice over is named by both.
+        (
+            json!({"method": "GET", "url": format!("{url}?query=mutation%7BdeleteAll%7D"),
+                   "headers": {"X-HTTP-Method-Override": "DELETE"}}),
+            "GET request that asks for DELETE through the X-HTTP-Method-Override header, and \
+             whose query string carries a GraphQL mutation or subscription",
+        ),
     ];
     for (args, says) in cases {
         let t = scope(

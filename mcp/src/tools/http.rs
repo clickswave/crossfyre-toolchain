@@ -174,17 +174,22 @@ pub(crate) fn with_carried(mut r: Refusal, method: &str, carried: Option<Carried
 
 /// How a write question names the request: `DELETE request`, `GET request that asks
 /// for DELETE through the X-HTTP-Method-Override header`, or `GET request whose query
-/// string carries a GraphQL mutation or subscription`.
+/// string carries a GraphQL mutation or subscription`. A request that does both is named
+/// by both, so a yes to it covers nothing the question left out.
 pub(crate) fn described(
     method: &str,
     overridden: Option<&Asked>,
     carried: Option<Carried>,
 ) -> String {
-    match (carried, overridden) {
-        (Some(Carried { place, what }), _) => {
+    let asked = overridden.map(|a| a.describe(method));
+    match (asked, carried) {
+        (Some(asked), Some(Carried { place, what })) => {
+            format!("{asked}, and whose {place} carries {what}")
+        }
+        (Some(asked), None) => asked,
+        (None, Some(Carried { place, what })) => {
             format!("{method} request whose {place} carries {what}")
         }
-        (None, Some(a)) => a.describe(method),
         (None, None) => format!("{method} request"),
     }
 }
