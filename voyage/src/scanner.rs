@@ -134,11 +134,14 @@ impl<S: Store> Scanner<S> {
     }
 
     /// Emit the results the passive sources gave, which the daemon stored before the scan
-    /// started, then run the active workers and stream every event.
+    /// started, then run the active workers and stream every event. When whoever reads the
+    /// events is gone, no further name is looked up or tried. Gives back false when that
+    /// left out a name the passive sources found; a word not tried is still queued in the
+    /// store.
     pub async fn run_headless_stream(
         &self,
         tx: mpsc::UnboundedSender<StreamEvent>,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         let arc_tx = Arc::new(tx);
         // Held until the enum ends.
         let _cap = self.config.rate_cap.clone().map(transport::limit::hold);
@@ -160,6 +163,7 @@ impl<S: Store> Scanner<S> {
                 let _ = arc_tx.send(passive_event(r, None));
             }
         }
+        let all_looked_up = left_out.names_late == 0 || !arc_tx.is_closed();
 
         // Spawn active worker tasks. When adaptive is on, a controller ticker sizes
         // concurrency/delay from live DNS health and the workers gate + retry; else
@@ -270,7 +274,7 @@ impl<S: Store> Scanner<S> {
             ..Default::default()
         });
 
-        Ok(())
+        Ok(all_looked_up)
     }
 }
 
@@ -367,9 +371,9 @@ async fn records_of(
 }
 
 /// Send each of `found` with its records, asked of the enum's resolvers a few names at a
-/// time until `by`. A name is sent as soon as its records are in, so the order is not
-/// kept. A name the scope excludes, one not reached by `by`, and every name when no
-/// resolver can be built, is sent without records. Gives back how many the scope excludes
+/// time until `by`, or until nobody reads `tx`. A name is sent as soon as its records are
+/// in, so the order is not kept. A name the scope excludes, one not reached, and every name
+/// when no resolver can be built, is sent without records. Gives back how many the scope excludes
 /// and how many were not reached.
 async fn resolve_passive(
     config: &Arc<EnumConfig>,
@@ -406,6 +410,7 @@ async fn resolve_passive(
     loop {
         while asking.len() < RESOLVING_AT_ONCE
             && Instant::now() < by
+            && !tx.is_closed()
             && let Some(r) = left.next()
         {
             let (config, resolver) = (Arc::clone(config), Arc::clone(&resolver));
@@ -471,6 +476,10 @@ async fn task_handle<S: Store>(
     loop {
         if config.interval_ms > 0 {
             sleep(Duration::from_millis(config.interval_ms)).await;
+        }
+        // Whoever asked for the enumeration has gone: the names left stay queued.
+        if event_tx.is_closed() {
+            return;
         }
 
         let work: Work = match store.claim(&config.scan_id).await {
@@ -714,7 +723,7 @@ async fn adaptive_task_handle<S: Store>(
         // Concurrency gate: park while above the controller's current target.
         if shared.rate_on {
             while worker_index >= shared.target_conc.load(Ordering::Relaxed).max(1) {
-                if shared.drained.load(Ordering::Relaxed) {
+                if shared.drained.load(Ordering::Relaxed) || event_tx.is_closed() {
                     return;
                 }
                 sleep(Duration::from_millis(80)).await;
@@ -727,6 +736,9 @@ async fn adaptive_task_handle<S: Store>(
         };
         if delay > 0 {
             sleep(Duration::from_millis(delay)).await;
+        }
+        if event_tx.is_closed() {
+            return;
         }
 
         let work: Work = match store.claim(&config.scan_id).await {
@@ -920,6 +932,31 @@ mod tests {
             .collect();
         out.sort_by_key(|(n, _)| *n);
         out
+    }
+
+    /// An enum nobody reads looks no further name up and tries no further word, with the
+    /// controller or without, and says when it left out a name the passive sources found.
+    #[tokio::test]
+    async fn an_enum_nobody_reads_tries_no_further_name() {
+        let at = || Rec::A("93.184.216.34".parse().unwrap());
+        let lab = Lab::with_zone(&[("www.corp.test", at())]).await;
+        for (adaptive_rate, resolve_names) in [(false, true), (true, true), (true, false)] {
+            let mut config = config(lab.dns_server(), resolve_names);
+            (config.adaptive_rate, config.tasks) = (adaptive_rate, 3);
+            let words = Arc::new(Words {
+                passive: vec!["www.corp.test"],
+                words: Mutex::new(vec!["nope.corp.test"; 5]),
+            });
+            let (tx, rx) = mpsc::unbounded_channel();
+            drop(rx);
+            let scanner = Scanner::new(config, Arc::clone(&words));
+            let ran =
+                tokio::time::timeout(Duration::from_secs(20), scanner.run_headless_stream(tx))
+                    .await
+                    .expect("the enum ended");
+            assert_eq!(ran, Ok(!resolve_names));
+            assert_eq!(words.words.lock().unwrap().len(), 5);
+        }
     }
 
     /// A name the scope excludes is listed and not looked up. One the scope does not

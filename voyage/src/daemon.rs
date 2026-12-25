@@ -483,9 +483,6 @@ async fn handle_stream_enum(
 
     let (tx, mut rx) = mpsc::unbounded_channel::<StreamEvent>();
 
-    let oid = operation_id.clone();
-    let save = req.save;
-    let db_clone = Arc::clone(&db);
     // What the enumeration found, said and how far it got, as every engine keeps it: a
     // name found is a finding, one tried and not found is not.
     // The scanner holds its cap itself. This hold of the same cap only counts what the
@@ -495,29 +492,42 @@ async fn handle_stream_enum(
         .counting(counted.as_ref().map(transport::limit::Held::sends))
         .learning(RECORDS);
 
-    dguard::spawn_busy(async move {
+    let scan = dguard::spawn_busy(async move {
         let _counted = counted;
-        let ran = scanner.run_headless_stream(tx).await;
-        let _ = db_clone.end_scan(running, ran.is_err()).await;
-        if save {
-            let (status, result) = match &ran {
-                Ok(()) => (cfx_db::scans::Status::Completed, None),
-                Err(e) => (cfx_db::scans::Status::Failed, Some(e.as_str())),
-            };
-            let _ = cfx_db::scans::finish_operation(db_clone.pool(), &oid, status, result).await;
-        }
+        scanner.run_headless_stream(tx).await
     });
 
-    // Forward all events to the TCP stream
-    while let Some(event) = rx.recv().await {
+    // Forward all events to the TCP stream. A client that went away closes the channel,
+    // which stops the enumeration, and what it still says is kept.
+    let mut served = Ok(());
+    while let Some(event) = keeper.next(&mut rx).await {
         if kept(&event) {
-            keeper.event(&serde_json::to_value(&event)?).await;
+            keeper.event(&serde_json::json!(event)).await;
         }
-        write_json(&mut writer, &event).await?;
+        if served.is_ok() {
+            served = write_json(&mut writer, &event).await;
+            if served.is_err() {
+                rx.close();
+            }
+        }
     }
+    let ran = scan.await.unwrap_or_else(|e| Err(e.to_string()));
+    // Once nothing more is sent, and before the enumeration can be taken up again, which
+    // adds to the count its row has.
     let _ = keeper.flush().await;
-
-    Ok(())
+    let _ = match ran {
+        // Every word tried, and the names the passive sources gave not all looked up.
+        Ok(false) => cfx_db::scans::finish(running, cfx_db::scans::Status::Stopped).await,
+        _ => db.end_scan(running, ran.is_err()).await,
+    };
+    if req.save {
+        let (status, result) = match &ran {
+            Ok(_) => (cfx_db::scans::Status::Completed, None),
+            Err(e) => (cfx_db::scans::Status::Failed, Some(e.as_str())),
+        };
+        let _ = cfx_db::scans::finish_operation(db.pool(), &operation_id, status, result).await;
+    }
+    served
 }
 
 /// What the resolvers said of a name found, and its grade by that. An enumeration taken up
@@ -1485,6 +1495,7 @@ async fn handle_stream_takeover(
         .counting(held.as_ref().map(transport::limit::Held::sends));
     // A client that goes away part way ends the check at the next line it is sent,
     // which is kept as stopped rather than left running.
+    let mut checks = tokio::task::JoinSet::new();
     let ran = async {
         let mut ack = serde_json::json!({
             "type": "ack",
@@ -1610,7 +1621,6 @@ async fn handle_stream_takeover(
         // clock here and it parallelises well, which is what keeps a 250-host run
         // inside an interactive request.
         for chunk in hosts.chunks(params.tasks.clamp(1, 64)) {
-            let mut set = tokio::task::JoinSet::new();
             for host in chunk {
                 let host = host.clone();
                 let resolver = Arc::clone(&resolver);
@@ -1618,7 +1628,7 @@ async fn handle_stream_takeover(
                 let client = client.clone();
                 let scope = Arc::clone(&scope);
                 let block_internal = params.block_internal;
-                set.spawn(async move {
+                checks.spawn(async move {
                     crate::takeover::check(&resolver, &probe, &host, |h| async move {
                         // The client's resolver is never asked about an address
                         // written into a URL, and its redirect policy sees only the
@@ -1663,7 +1673,7 @@ async fn handle_stream_takeover(
                 });
             }
 
-            while let Some(joined) = set.join_next().await {
+            while let Some(joined) = checks.join_next().await {
                 processed += 1;
                 let Ok(report) = joined else { continue };
 
@@ -1745,6 +1755,9 @@ async fn handle_stream_takeover(
         ran = ran => Some(ran),
         () = cancel_asked(lines, gate) => None,
     };
+    // However it ended, what it sent is on its row once nothing more goes.
+    checks.shutdown().await;
+    let _ = keeper.flush().await;
     if let Some(r) = running {
         let status = if matches!(ran, Some(Ok(()))) {
             cfx_db::scans::Status::Completed
@@ -3111,6 +3124,147 @@ mod egress_tests {
             (&false.into(), &id.as_str().into(), &sent.into()),
             "{said}"
         );
+        scratch.done().await;
+    }
+
+    /// A daemon on `pool`, and its port.
+    async fn daemon_on(pool: &sqlx::PgPool) -> u16 {
+        let db = Arc::new(VoyageDb::new(pool.clone()));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dport = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(handle_connection(
+                    stream,
+                    dguard::Gate::default(),
+                    Arc::clone(&db),
+                ));
+            }
+        });
+        dport
+    }
+
+    /// Send `ask` to the daemon on `dport`: the id its ack says the scan is kept under, and
+    /// the connection.
+    async fn begun(dport: u16, ask: &[Value]) -> (String, TcpStream) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = TcpStream::connect(("127.0.0.1", dport)).await.unwrap();
+        for line in ask {
+            let line = format!("{line}\n");
+            stream.write_all(line.as_bytes()).await.unwrap();
+        }
+        let mut ack = Vec::new();
+        while ack.last() != Some(&b'\n') {
+            ack.push(stream.read_u8().await.unwrap());
+        }
+        let ack: Value = serde_json::from_slice(&ack).unwrap();
+        let id = ack["scan"].as_str().expect("the scan is kept").to_string();
+        (id, stream)
+    }
+
+    /// Scan `id` as the daemon on `dport` gives it back, once `until` holds for it or ten
+    /// seconds have gone.
+    async fn scan_when(dport: u16, id: &str, until: impl Fn(&Value) -> bool) -> Value {
+        let ask = serde_json::json!({"operation": "scan_info", "id": id});
+        let mut scan = Value::Null;
+        for _ in 0..100 {
+            scan = exchange(dport, &ask).await[0]["scan"].clone();
+            if until(&scan) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        scan
+    }
+
+    /// A capped enumeration has what it sent so far on its row while it runs, though it
+    /// says no progress until it is done. When its client goes away part way, as crossfyre
+    /// mcp's does when its scan is cancelled, it tries no further name and is kept as
+    /// stopped, with the count of all it sent.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs PostgreSQL's programs"]
+    async fn an_enumeration_counts_its_requests_while_it_runs_and_when_it_is_left() {
+        use crate::delegation::lab::Lab;
+        // A cap counts every send to its hosts in this process, so no other test uses them.
+        const NAMES: usize = 200;
+        let words: Vec<String> = (0..NAMES).map(|n| format!("w{n}")).collect();
+        // The probes only, which the proxy knows the way for.
+        let lab = Lab::with_zone(&[]).await;
+        let fx = Fixture::http("text/html", "x".into()).await;
+        let to = fx.port;
+        let proxy = Recorder::start(move |_| Some(([127, 0, 0, 1], to).into())).await;
+        let scratch = cfx_db::testing::Scratch::new(&crate::libs::voyage_db::ENGINE).await;
+        let dport = daemon_on(&scratch.pool).await;
+        let op = serde_json::json!({
+            "operation": "enum", "response": "stream", "domain": "left.test",
+            "dns_server": lab.dns_server(), "disable_passive": true,
+            "wordlist_follows": "words", "http_probing_ports": [to],
+            "https_probing_ports": [], "scope": ["*.left.test"], "evasive": false,
+            "exclude_active_techniques": ["ipv4_lookup", "ipv6_lookup"],
+            // Four at a time, so five seconds and more: a cap paces each name on its own.
+            "tasks": 4, "delay": 100,
+            "rate_cap": {"per_second": 50, "parallel": 2, "hosts": ["*.left.test"]},
+        });
+        let ask = [
+            wrapped(op, &proxy),
+            serde_json::json!({"words": words}),
+            serde_json::json!({"words": []}),
+        ];
+        let (id, client) = begun(dport, &ask).await;
+        let scan = scan_when(dport, &id, |s| {
+            s["progress"]["requests"].as_u64() >= Some(5) || s["status"] != "running"
+        })
+        .await;
+        assert_eq!(scan["status"], "running", "{scan}");
+        assert!(scan["progress"]["requests"].as_u64() >= Some(5), "{scan}");
+
+        drop(client);
+        let scan = scan_when(dport, &id, |s| s["status"] != "running").await;
+        assert_eq!(scan["status"], "stopped", "{scan}");
+        // Long enough for more, had it gone on.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let sent = fx.requests().len();
+        assert!((5..NAMES).contains(&sent), "{sent} requests, {scan}");
+        assert_eq!(scan["progress"]["requests"], sent, "{scan}");
+        scratch.done().await;
+    }
+
+    /// A takeover check stopped by a cancel line keeps the count of what it had sent, the
+    /// fetch it was waiting on included.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs PostgreSQL's programs"]
+    async fn a_cancelled_takeover_keeps_its_request_count() {
+        use crate::delegation::lab::Lab;
+        use tokio::io::AsyncWriteExt;
+        // A cap counts every send to its hosts in this process, so no other test uses them.
+        let lab = Lab::with_cname("shop.held.test", "gone.herokuapp.com").await;
+        // Takes the connection and never answers on it.
+        let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let to = target.local_addr().unwrap().port();
+        let proxy = Recorder::start(move |_| Some(([127, 0, 0, 1], to).into())).await;
+        let scratch = cfx_db::testing::Scratch::new(&crate::libs::voyage_db::ENGINE).await;
+        let dport = daemon_on(&scratch.pool).await;
+        let op = serde_json::json!({
+            "operation": "takeover", "response": "stream",
+            "hosts": ["shop.held.test"], "dns_server": lab.dns_server(),
+            "timeout_ms": 20000, "scope": ["*.held.test"], "follow_redirects": false,
+            "rate_cap": {"per_second": 50, "parallel": 2, "hosts": ["*.held.test"]},
+        });
+        let (id, mut client) = begun(dport, &[wrapped(op, &proxy)]).await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while proxy.joined() == 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the target was sent a request");
+        client
+            .write_all(b"{\"operation\":\"cancel\"}\n")
+            .await
+            .unwrap();
+        let scan = scan_when(dport, &id, |s| s["status"] != "running").await;
+        assert_eq!(scan["status"], "stopped", "{scan}");
+        assert_eq!(scan["progress"]["requests"], proxy.joined(), "{scan}");
         scratch.done().await;
     }
 
