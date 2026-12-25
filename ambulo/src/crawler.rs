@@ -17,7 +17,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::LazyLock;
 use tokio::sync::mpsc;
-use transport::Client;
 
 // ---------------------------------------------------------------------------
 // Wire types
@@ -557,6 +556,35 @@ const MAX_ROUTE_VALUES: usize = 200;
 /// thousands of variants cannot grow the queue without limit.
 const MAX_HELD_VALUES: usize = 400;
 
+/// What the crawl fetches with: its client, and the seed as it was written when that has a
+/// user and password, which every request to the seed's origin signs in with.
+#[derive(Clone)]
+struct Client {
+    http: transport::Client,
+    login: Option<Url>,
+}
+
+impl Client {
+    fn get(&self, mut url: Url) -> transport::RequestBuilder {
+        if let Some(login) = &self.login
+            && login.origin() == url.origin()
+        {
+            let _ = url.set_username(login.username());
+            let _ = url.set_password(login.password());
+        }
+        self.http.get(url)
+    }
+}
+
+/// `seed` without its user and password, and as it was when it has either.
+fn without_login(mut seed: Url) -> (Url, Option<Url>) {
+    let written = seed.clone();
+    let _ = seed.set_username("");
+    let _ = seed.set_password(None);
+    let login = (seed != written).then_some(written);
+    (seed, login)
+}
+
 /// Ask for a path nothing could have registered, and see whether the error page
 /// is the application's own routing table.
 ///
@@ -566,7 +594,7 @@ const MAX_HELD_VALUES: usize = 400;
 /// dull.
 #[allow(clippy::too_many_arguments)]
 async fn harvest_routes(
-    client: &transport::Client,
+    client: &Client,
     seed: &Url,
     params: &CrawlParams,
     seed_host: &str,
@@ -578,7 +606,7 @@ async fn harvest_routes(
     let Ok(probe) = seed.join(crate::routetable::PROBE_PATH) else {
         return;
     };
-    let Ok(resp) = client.get(probe.as_str()).send().await else {
+    let Ok(resp) = client.get(probe).send().await else {
         return;
     };
     // A site that answers a made-up path with a 200 is answering everything
@@ -861,6 +889,7 @@ pub async fn run_stream(params: CrawlParams, tx: mpsc::UnboundedSender<CrawlEven
             return;
         }
     };
+    let (seed, login) = without_login(seed);
     let seed_host = seed.host_str().unwrap_or_default().to_lowercase();
 
     let mode = adaptive::identity::Mode::from_flags(params.evasive, params.identify.clone());
@@ -888,7 +917,7 @@ pub async fn run_stream(params: CrawlParams, tx: mpsc::UnboundedSender<CrawlEven
         },
         &params.egress,
     ) {
-        Ok(c) => c,
+        Ok(http) => Client { http, login },
         Err(e) => {
             let _ = tx.send(CrawlEvent::error(format!("client build failed: {e}")));
             return;
@@ -1229,7 +1258,9 @@ pub async fn run_stream(params: CrawlParams, tx: mpsc::UnboundedSender<CrawlEven
 
     // The headless tier last, on the routes everything above discovered.
     if params.browser {
-        run_browser_tier(&seed, &seed_host, &params, &client_routes, &tx).await;
+        // Its first page is the seed as written, which signs the browser in.
+        let seed = client.login.as_ref().unwrap_or(&seed);
+        run_browser_tier(seed, &seed_host, &params, &client_routes, &tx).await;
     }
 
     let _ = tx.send(CrawlEvent::done(pages_crawled));
@@ -2446,6 +2477,63 @@ mod redirect_tests {
         assert_eq!(asked(&seen, "/docs/"), 1);
     }
 
+    /// A user and password written in the seed sign in every request to its origin: the
+    /// pages behind a redirect, a relative and a whole link, the routes its error page lists
+    /// and the places a spec is looked for. Another host in scope is not sent them, an
+    /// excluded address is left out as without them, and no event has them.
+    #[tokio::test]
+    async fn a_login_in_the_seed_signs_in_every_page_of_its_origin() {
+        let (other, other_seen) = listener("127.0.0.2", |_| html("other"));
+        let own = Arc::new(std::sync::OnceLock::<u16>::new());
+        let port_of = Arc::clone(&own);
+        let (port, seen) = listener("127.0.0.1", move |path| match path {
+            "/" => moved("/app/"),
+            "/app/" => html(&format!(
+                r#"<a href="b.html">b</a><a href="http://127.0.0.1:{}/whole">w</a>
+                   <a href="/private/x">p</a><a href="http://127.0.0.2:{other}/o">o</a>"#,
+                port_of.get().unwrap()
+            )),
+            "/app/b.html" => html(r#"<a href="deep">d</a>"#),
+            crate::routetable::PROBE_PATH => html(
+                "<tr class='route_row'><td data-route-name='x'></td><td>GET</td>\
+                 <td data-route-path='/listed(.:format)'></td></tr>",
+            )
+            .replace("200 OK", "404 Not Found"),
+            _ => html("here"),
+        });
+        own.set(port).unwrap();
+        let events = run(serde_json::json!({
+            "seed": format!("http://u:p@127.0.0.1:{port}/"),
+            "evasive": false,
+            "timeout_ms": 3000,
+            "same_host": false,
+            "follow_external": true,
+            "scope_hosts": ["127.0.0.2"],
+            "exclude": [format!("http://127.0.0.1:{port}/private")],
+        }))
+        .await;
+        for path in [
+            "/",
+            "/app/",
+            "/app/b.html",
+            "/app/deep",
+            "/whole",
+            "/listed",
+            "/openapi.json",
+        ] {
+            assert!(asked(&seen, path) > 0, "{path} was not asked for");
+        }
+        assert_eq!(asked(&seen, "/private/x"), 0);
+        // The base64 of u:p, in lower case as the listener keeps what it is sent.
+        let signed_in = |h: &String| h.contains("authorization: basic dtpw");
+        let seen = seen.lock().unwrap();
+        let signed_out: Vec<&String> = seen.iter().filter(|h| !signed_in(h)).collect();
+        assert!(signed_out.is_empty(), "{signed_out:?}");
+        let other_seen = other_seen.lock().unwrap();
+        assert!(!other_seen.is_empty() && !other_seen.iter().any(signed_in));
+        assert!(!urls(&events).iter().any(|u| u.contains("u:p")));
+    }
+
     #[tokio::test]
     async fn a_crawl_says_which_page_named_more_than_it_kept() {
         let calls: String = (0..=MAX_MINED)
@@ -2965,7 +3053,10 @@ mod body_cap_tests {
             s.write_all(head.as_bytes()).await.unwrap();
             s.write_all(script.as_bytes()).await.unwrap();
         });
-        let client = transport::Client::new();
+        let client = Client {
+            http: transport::Client::new(),
+            login: None,
+        };
         let fetch = fetch_page(&client, url, 0, None, true);
         tokio::pin!(fetch);
         let started = Instant::now();
@@ -3015,7 +3106,10 @@ mod body_cap_tests {
     #[tokio::test]
     async fn a_page_that_never_ends_is_read_only_so_far() {
         let url = endless().await;
-        let client = transport::Client::new();
+        let client = Client {
+            http: transport::Client::new(),
+            login: None,
+        };
         let page = tokio::time::timeout(
             std::time::Duration::from_secs(60),
             fetch_page(&client, url, 0, None, false),
