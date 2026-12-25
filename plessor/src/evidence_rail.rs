@@ -424,7 +424,7 @@ async fn reachable(roots: &[(&str, &str, Value)]) -> (Vec<(String, String)>, Str
         {"name": "Status", "kind": "OBJECT", "fields": [field("initialized", scalar("Boolean"))]},
         {"name": "System", "kind": "OBJECT", "fields": [
             field("info", json!({"kind": "OBJECT", "name": "Item"})),
-            field("debug", scalar("String"))]},
+            field("debug", json!({"kind": "OBJECT", "name": "Item"}))]},
     ]);
     let declared = |of: &str| match of {
         "Boolean" | "String" => scalar(of),
@@ -483,6 +483,34 @@ async fn a_privileged_query_that_tells_a_stranger_nothing_is_not_reported() {
         said.contains("could not be settled either way: adminLog, adminStatus, isAdmin."),
         "{said}"
     );
+}
+
+/// A public query is one the home page asks for, whatever letters its name holds. One about
+/// the shop's set-up is listed with what it answered, and says no more than that.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_public_query_is_not_a_privileged_one() {
+    let items = || json!([{"id": 1}]);
+    let (reported, said) = reachable(&[
+        ("banners", "[Item]", items()),
+        ("trunkShows", "[Item]", items()),
+        ("importantDates", "[Item]", items()),
+        ("storeConfig", "Item", json!({"id": 7})),
+        (
+            "system",
+            "System",
+            json!({"info": {"id": 1}, "debug": {"id": 2}}),
+        ),
+        ("adminUsers", "[Item]", items()),
+    ])
+    .await;
+    let as_said = |name: &str, severity: &str| (name.to_string(), severity.to_string());
+    let expected = [
+        as_said("storeConfig", "info"),
+        as_said("system.info", "info"),
+        as_said("system.debug", "high"),
+        as_said("adminUsers", "high"),
+    ];
+    assert_eq!(reported, expected, "{said}");
 }
 
 /// How many missing rate limits one pass reports of a sign-in endpoint that answers as `answer`

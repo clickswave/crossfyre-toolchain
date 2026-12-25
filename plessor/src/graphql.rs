@@ -706,13 +706,37 @@ pub async fn run(params: GraphqlParams, tx: mpsc::UnboundedSender<Value>) {
                     break;
                 }
                 if field_answered(&r.body, &probe) {
-                    let _ = tx.send(finding(
-                        "graphql_bfla",
-                        "Privileged GraphQL operation reachable without authorization",
-                        "high",
-                        &url, "POST",
-                        &format!("The privileged {} `{}` resolved for a caller sending no credential at all, with no authorization error. Function-level access control is missing on a sensitive operation (OWASP API5: BFLA) - anyone who can reach the endpoint can invoke admin/destructive functionality directly.", f.op, name),
-                    ).param(&name).event());
+                    let privileged = is_privileged_name(&f.name)
+                        || f.parent.as_deref().is_some_and(is_privileged_name);
+                    let reached = if privileged {
+                        finding(
+                            "graphql_bfla",
+                            "Privileged GraphQL operation reachable without authorization",
+                            "high",
+                            &url,
+                            "POST",
+                            &format!(
+                                "The privileged {} `{}` resolved for a caller sending no credential at all, with no authorization error. Function-level access control is missing on a sensitive operation (OWASP API5: BFLA) - anyone who can reach the endpoint can invoke admin/destructive functionality directly.",
+                                f.op, name
+                            ),
+                        )
+                    } else {
+                        let value: String = value_of(&r.body, &probe)
+                            .map(|v| v.to_string().chars().take(200).collect())
+                            .unwrap_or_default();
+                        finding(
+                            "graphql_bfla",
+                            "GraphQL settings or system state readable without authorization",
+                            "info",
+                            &url,
+                            "POST",
+                            &format!(
+                                "The {} `{}` answered a caller sending no credential at all, beginning `{value}`. Its name says it holds the application's own set-up, which many APIs publish for their pages to read, so whether an authorization check is missing depends on what came back: look for anything only an administrator should see.",
+                                f.op, name
+                            ),
+                        )
+                    };
+                    let _ = tx.send(reached.param(&name).event());
                     found += 1;
                     settled = true;
                     break;
@@ -1176,26 +1200,27 @@ pub async fn run(params: GraphqlParams, tx: mpsc::UnboundedSender<Value>) {
     let _ = tx.send(json!({"type":"done","found":found}));
 }
 
-/// Root-field name substrings that read as privileged/administrative or destructive.
-static PRIV_NAME: &[&str] = &[
-    "admin",
+/// Words of a root field's name that read as privileged/administrative or destructive. Whole
+/// words, since `ban` is also in banners, `run` in trunkShows and `import` in importantDates.
+static PRIV_WORD: &[&str] = &[
     "delete",
     "remove",
     "destroy",
     "drop",
-    "system",
-    "config",
-    "setting",
     "debug",
     "exec",
+    "execute",
     "run",
     "command",
+    "commands",
     "shell",
     "grant",
     "revoke",
     "promote",
     "role",
+    "roles",
     "permission",
+    "permissions",
     "createuser",
     "updateuser",
     "deleteuser",
@@ -1208,13 +1233,39 @@ static PRIV_NAME: &[&str] = &[
     "reset",
     "internal",
     "audit",
+    "audits",
     "diagnostic",
+    "diagnostics",
     "update",
 ];
 
+/// Words that name the application's own set-up. Reading it may be an administrator's right,
+/// and is as often what the home page does: Magento's `storeConfig` is public.
+static SETUP_WORD: &[&str] = &[
+    "system",
+    "systems",
+    "config",
+    "configs",
+    "configuration",
+    "configurations",
+    "setting",
+    "settings",
+];
+
 fn is_privileged_name(name: &str) -> bool {
-    let low = name.to_lowercase();
-    PRIV_NAME.iter().any(|k| low.contains(k))
+    let words = crate::inject::path_words(name);
+    words.iter().any(|w| {
+        // `adminusers` and `superadmin`, and not `badminton`.
+        w.starts_with("admin") || w.ends_with("admin") || PRIV_WORD.contains(&w.as_str())
+    }) || words
+        .windows(2)
+        .any(|w| PRIV_WORD.contains(&w.concat().as_str()))
+}
+
+fn names_the_setup(name: &str) -> bool {
+    crate::inject::path_words(name)
+        .iter()
+        .any(|w| SETUP_WORD.contains(&w.as_str()))
 }
 
 /// Machine-readable refusals. Apollo, graphql-js and the server frameworks built
@@ -1313,14 +1364,17 @@ fn denied(body: &str) -> bool {
 /// field, an empty list is what a resolver that shows a caller its own rows has for a
 /// stranger, and `isAdmin: false` is the right answer to one.
 fn field_answered(body: &str, field: &Field) -> bool {
-    let Ok(v) = serde_json::from_str::<Value>(body) else {
-        return false;
-    };
+    value_of(body, field).is_some_and(|v| holds_a_value(&v))
+}
+
+/// What `body` holds for the field.
+fn value_of(body: &str, field: &Field) -> Option<Value> {
+    let v = serde_json::from_str::<Value>(body).ok()?;
     let ptr = match &field.parent {
         Some(ns) => format!("/data/{ns}/{}", field.name),
         None => format!("/data/{}", field.name),
     };
-    v.pointer(&ptr).is_some_and(holds_a_value)
+    v.pointer(&ptr).cloned()
 }
 
 /// Whether anything in `v` is more than a null or a yes or no.
@@ -1387,24 +1441,9 @@ fn executes_something(name: &str) -> bool {
     ];
     // camelCase and snake_case both split into words here: `deleteAllPastes`
     // and `delete_all_pastes` give the same first token.
-    let mut words: Vec<String> = Vec::new();
-    let mut cur = String::new();
-    for ch in name.chars() {
-        if ch == '_' || ch == '-' {
-            if !cur.is_empty() {
-                words.push(std::mem::take(&mut cur));
-            }
-        } else if ch.is_ascii_uppercase() && !cur.is_empty() {
-            words.push(std::mem::take(&mut cur));
-            cur.push(ch.to_ascii_lowercase());
-        } else {
-            cur.push(ch.to_ascii_lowercase());
-        }
-    }
-    if !cur.is_empty() {
-        words.push(cur);
-    }
-    words.iter().any(|w| VERBS.contains(&w.as_str()))
+    crate::inject::path_words(name)
+        .iter()
+        .any(|w| VERBS.contains(&w.as_str()))
 }
 
 fn resolve_url(target: &str, endpoint: &str) -> String {
@@ -1607,7 +1646,7 @@ fn authz_probes(schema: &Value, roots: &[Field]) -> Vec<Field> {
 
     let mut out = Vec::new();
     for r in roots {
-        if !is_privileged_name(&r.name) {
+        if !is_privileged_name(&r.name) && !names_the_setup(&r.name) {
             continue;
         }
         let ret = r.ret_type_name.as_ref().and_then(|n| type_by_name(n));
@@ -2563,6 +2602,8 @@ mod tests {
     #[test]
     fn camel_and_snake_split_the_same_way() {
         assert!(executes_something("deleteAllPastes"));
+        assert!(executes_something("DELETE_ALL_PASTES"));
+        assert!(executes_something("runXMLImport"));
         assert!(executes_something("delete_all_pastes"));
         assert!(!executes_something("undeleted"));
         assert!(!executes_something("createdAt"));
@@ -2682,6 +2723,47 @@ mod tests {
         ] {
             let body = json!({"data": {name: answer}}).to_string();
             assert!(!field_answered(&body, &root_field(name)), "{body}");
+        }
+    }
+
+    /// Privileged by its words, about the set-up, or neither, however the name is written.
+    #[test]
+    fn a_name_is_privileged_by_its_words_and_not_by_letters_inside_them() {
+        for name in [
+            "adminUsers",
+            "adminusers",
+            "isSuperadmin",
+            "audits",
+            "deleteAllPastes",
+            "create_user",
+            "createUserAccount",
+            "userRoles",
+            "debugConfig",
+            "systemDiagnostics",
+            "importPaste",
+            "banUser",
+        ] {
+            assert!(is_privileged_name(name), "{name}");
+        }
+        for name in ["storeConfig", "siteSettings", "systemHealth", "system"] {
+            assert!(!is_privileged_name(name) && names_the_setup(name), "{name}");
+        }
+        for name in [
+            "banners",
+            "trunkShows",
+            "importantDates",
+            "dropdowns",
+            "presets",
+            "badmintonCourts",
+            "internationalRates",
+            "auditoriums",
+            "ecosystem",
+            "users",
+        ] {
+            assert!(
+                !is_privileged_name(name) && !names_the_setup(name),
+                "{name}"
+            );
         }
     }
 

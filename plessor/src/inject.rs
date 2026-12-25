@@ -3447,10 +3447,10 @@ fn names_a_sensitive_flow(url: &str) -> bool {
     })
 }
 
-/// The words of a path segment, lowercased: `resetPassword`, `reset-password` and
+/// The words of a path segment or another name, lowercased: `resetPassword`, `reset-password` and
 /// `reset_password.php` all begin with `reset` and `password`. A number at the end of a word
 /// is not part of it: `signin2` is `signin`.
-fn path_words(segment: &str) -> Vec<String> {
+pub(crate) fn path_words(segment: &str) -> Vec<String> {
     let mut words = vec![String::new()];
     let chars: Vec<char> = segment.chars().collect();
     for (i, c) in chars.iter().enumerate() {
