@@ -15,6 +15,32 @@ fn starts(cloud: &fake_cloud::FakeCloud) -> Vec<fake_cloud::Req> {
         .collect()
 }
 
+/// What a Cloud scan sends is not counted here, so a scope file with a request budget
+/// lets none start, and the same launch without one goes.
+#[tokio::test]
+async fn a_launch_is_refused_when_the_scope_file_sets_a_request_budget() {
+    for (extra, goes) in [
+        ("max_requests_total = 1000", false),
+        ("max_requests_per_hour = 1000", false),
+        ("", true),
+    ] {
+        let world = World::new("launch");
+        let (t, cloud, world) = fake_cloud::server_with(&["app.example.com"], extra, world).await;
+        let peer = FakePeer::new(Elicit::Accept);
+        let args = json!({"urls": ["https://app.example.com/"]});
+        let r = t.call(&peer, "start_vuln_scan", args).await;
+        if goes {
+            ok(&r);
+            assert_eq!(starts(&cloud).len(), 1);
+        } else {
+            assert_eq!(reason(&r), "budget_unavailable", "{}", r.text);
+            assert_eq!(peer.asked(), 0);
+            assert!(starts(&cloud).is_empty());
+            assert!(world.lock().unwrap().started.is_empty());
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_launch_outside_the_scope_file_sends_nothing() {
     // The workspace confirmed app.example.com and *.example.org for the key; the scope

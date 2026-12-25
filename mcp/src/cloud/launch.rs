@@ -325,6 +325,18 @@ pub(super) async fn run(
     }
     let a = ask(tool, args)?;
     let past = narrow_locally(mcp, &a)?;
+    // The platform does not say how many requests a scan sent, so what a launch sends to
+    // the file's hosts could never be counted against its budget.
+    if mcp.budget.is_set() && mcp.scope.has_entries() {
+        return Err(Refusal::new(
+            Reason::BudgetUnavailable,
+            "The scope file sets a request budget (max_requests_total or \
+             max_requests_per_hour), and the requests a Cloud scan sends cannot be counted \
+             against it, so nothing was sent to the Cloud. A scan by the local engines is \
+             counted. Only the person who wrote the scope file can take the budget out, and \
+             the server reads it only when it starts.",
+        ));
+    }
     if !mcp.audit.healthy() {
         return Err(Refusal::new(
             Reason::AuditUnavailable,
