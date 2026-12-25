@@ -285,64 +285,103 @@ const PRIV_FIELDS: &[&str] = &[
     "status",
 ];
 
-/// Mass assignment (BOPLA): add unsolicited privileged fields to the body; if the server reflects a
-/// value back (accepted + persisted) while a CONTROL junk field is NOT reflected, the endpoint binds
-/// client-supplied fields it should not. The control calibration rejects endpoints that simply echo
-/// the whole request body (which would otherwise be a false positive).
+/// Mass assignment (BOPLA): add unsolicited privileged fields to the body, and read back which of
+/// them the endpoint took. A field counts when a 2xx answer holds the value that was sent as the
+/// JSON value of that same field, and a second request with other values is answered with those. A
+/// validation error quotes the value it refused, which is the opposite of binding it.
 async fn probe_massassign(client: &Client, ep: &InjEndpoint) -> Vec<Value> {
     let mut out = Vec::new();
     let method = base_method(ep);
     let base = build_base_body(ep);
-    let existing: std::collections::HashSet<String> = base.keys().cloned().collect();
-
-    let mut m = base.clone();
-    let mut sentinels: Vec<(String, String)> = Vec::new();
-    for (i, name) in PRIV_FIELDS.iter().enumerate() {
-        if existing.contains(*name) {
-            continue;
-        }
-        let s = format!("cfxma{i}z");
-        m.insert((*name).to_string(), Value::String(s.clone()));
-        sentinels.push(((*name).to_string(), s));
-    }
-    if sentinels.is_empty() {
-        return out;
-    }
-    let control = "cfxctrljunk9z";
-    m.insert(
-        "cfx_unlikely_control_field".to_string(),
-        Value::String(control.to_string()),
-    );
-
-    let body = Value::Object(m).to_string();
-    let r = match probe::send(client, &method, &ep.url, Some((&body, "application/json"))).await {
-        Some(r) => r,
-        None => return out,
+    let bound = match fields_bound(client, &method, &ep.url, &base, "a").await {
+        Some((_, bound)) if !bound.is_empty() => bound,
+        _ => return out,
     };
-    if r.body.contains(control) {
-        return out; // endpoint reflects arbitrary input; no reliable oracle
-    }
-    for (name, s) in &sentinels {
-        if r.body.contains(s) {
-            out.push(
-                Finding::new(
-                    "plessor-fuzz",
-                    "mass_assignment",
-                    "Mass assignment (unexpected field bound)",
-                    "high",
-                    &ep.url,
-                )
-                .method(&method)
-                .param(name.as_str())
-                .location("body")
-                .describe(format!(
-                    "An unsolicited `{name}` field added to the request body was accepted and reflected in the response, while a control junk field was not - the endpoint binds client-supplied fields it should not expose, enabling privilege/field tampering (BOPLA)."
-                ))
-                .build(),
-            );
-        }
+    let again = fields_bound(client, &method, &ep.url, &base, "b").await;
+    for name in bound {
+        let (severity, confidence, detail) = match &again {
+            Some((200..=299, twice)) if twice.contains(&name) => (
+                "high",
+                "confirmed",
+                format!(
+                    "An unsolicited `{name}` field added to the request body came back in the response as the value of `{name}`, and followed a second request that sent another value, while a control junk field did not come back - the endpoint binds client-supplied fields it should not expose, enabling privilege/field tampering (BOPLA)."
+                ),
+            ),
+            Some((200..=299, _)) => continue,
+            // The first request may have used up what the body names, an e-mail address
+            // that can register once for instance.
+            _ => (
+                "low",
+                "tentative",
+                format!(
+                    "An unsolicited `{name}` field added to the request body came back in the response as the value of `{name}`, while a control junk field did not. The request that would have confirmed it, the same one with another value, was not accepted. Check by hand whether the endpoint binds `{name}` (BOPLA)."
+                ),
+            ),
+        };
+        out.push(
+            Finding::new(
+                "plessor-fuzz",
+                "mass_assignment",
+                "Mass assignment (unexpected field bound)",
+                severity,
+                &ep.url,
+            )
+            .confidence(confidence)
+            .method(&method)
+            .param(name)
+            .location("body")
+            .describe(detail)
+            .build(),
+        );
     }
     out
+}
+
+/// Send `base` with every privileged field it does not already carry, each holding a value of its
+/// own that `round` makes new, and say how the endpoint answered and which of them it gave back. None
+/// of them when the control field came back too: that endpoint echoes whatever it is sent.
+async fn fields_bound(
+    client: &Client,
+    method: &str,
+    url: &str,
+    base: &serde_json::Map<String, Value>,
+    round: &str,
+) -> Option<(u16, Vec<&'static str>)> {
+    let mut sent: Vec<(&'static str, String)> = Vec::new();
+    for (i, name) in PRIV_FIELDS.iter().copied().enumerate() {
+        if !base.contains_key(name) {
+            sent.push((name, format!("cfxma{round}{i}z")));
+        }
+    }
+    let control = "cfxctrljunk9z";
+    let mut m = base.clone();
+    m.insert("cfx_unlikely_control_field".into(), json!(control));
+    for (name, value) in &sent {
+        m.insert(name.to_string(), json!(value));
+    }
+    let body = Value::Object(m).to_string();
+    let r = probe::send(client, method, url, Some((&body, "application/json"))).await?;
+    if r.body.contains(control) || !(200..300).contains(&r.status) {
+        return Some((r.status, Vec::new()));
+    }
+    let answer: Value = serde_json::from_str(&r.body).unwrap_or_default();
+    sent.retain(|(name, value)| holds_field(&answer, name, value));
+    Some((r.status, sent.into_iter().map(|(name, _)| name).collect()))
+}
+
+/// Does `answer` hold `value` anywhere as the value of the field `name`, alone or in a list? An
+/// API that takes `is_admin` and answers `isAdmin` has one field, so spelling is not compared.
+fn holds_field(answer: &Value, name: &str, value: &str) -> bool {
+    let plain = |s: &str| s.replace(['_', '-'], "").to_lowercase();
+    let is_value =
+        |v: &Value| v == value || v.as_array().is_some_and(|a| a.iter().any(|x| x == value));
+    match answer {
+        Value::Object(m) => m
+            .iter()
+            .any(|(k, v)| (plain(k) == plain(name) && is_value(v)) || holds_field(v, name, value)),
+        Value::Array(a) => a.iter().any(|v| holds_field(v, name, value)),
+        _ => false,
+    }
 }
 
 #[cfg(test)]

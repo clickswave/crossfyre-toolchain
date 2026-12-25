@@ -36,8 +36,7 @@ pub struct Finding {
     class: String,
     name: String,
     severity: String,
-    /// Every producer confirms before it reports, so this is `confirmed`
-    /// everywhere today; it stays a field because the shape promises it.
+    /// `confirmed`, unless the producer says it could not repeat what it saw.
     confidence: &'static str,
     description: String,
     at: String,
@@ -82,6 +81,12 @@ impl Finding {
     /// posture note is never counted as a bug.
     pub fn kind(mut self, kind: &'static str) -> Self {
         self.kind = kind;
+        self
+    }
+
+    /// `tentative` for something seen once that could not be confirmed.
+    pub fn confidence(mut self, confidence: &'static str) -> Self {
+        self.confidence = confidence;
         self
     }
 

@@ -16,6 +16,7 @@ use tokio::sync::mpsc;
 struct Asked {
     /// The path and query, as sent.
     path: String,
+    body: String,
 }
 
 /// What the target answers: a status, extra header lines (each ending in CRLF), a body.
@@ -78,9 +79,10 @@ fn whole_request(read: &[u8]) -> Option<(Asked, usize)> {
         .lines()
         .find_map(|l| l.strip_prefix("content-length:"))
         .map_or(0, |v| v.trim().parse().expect("length"));
-    rest.get(..len)?;
+    let body = rest.get(..len)?.to_string();
     let asked = Asked {
         path: head.split_whitespace().nth(1)?.to_string(),
+        body,
     };
     Some((asked, head.len() + 4 + len))
 }
@@ -91,9 +93,14 @@ async fn target(
     target_at("127.0.0.1", answer).await
 }
 
-/// Every event one injection pass emits for `class` over `endpoints`, in whose URLs BASE
-/// stands for the target.
-async fn inject(base: &str, class: &str, endpoints: Value) -> Vec<Value> {
+/// Every event `engine` emits for `class` over `endpoints`, in whose URLs BASE stands for the
+/// target.
+async fn run<P, F, Fut>(engine: F, base: &str, class: &str, endpoints: Value) -> Vec<Value>
+where
+    P: serde::de::DeserializeOwned,
+    F: FnOnce(P, mpsc::UnboundedSender<Value>) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
     let endpoints: Value =
         serde_json::from_str(&endpoints.to_string().replace("BASE", base)).expect("endpoints");
     let params = serde_json::from_value(json!({
@@ -102,7 +109,7 @@ async fn inject(base: &str, class: &str, endpoints: Value) -> Vec<Value> {
     }))
     .expect("params");
     let (tx, mut rx) = mpsc::unbounded_channel();
-    crate::inject::run(params, tx).await;
+    engine(params, tx).await;
     let mut events = Vec::new();
     while let Ok(e) = rx.try_recv() {
         events.push(e);
@@ -127,7 +134,7 @@ async fn versions(
 ) -> (Vec<String>, Vec<String>) {
     let (base, seen) = target(answer).await;
     let live = found(
-        &inject(&base, "inventory", endpoints).await,
+        &run(crate::inject::run, &base, "inventory", endpoints).await,
         "improper_inventory",
     );
     let seen = seen.lock().expect("lock");
@@ -244,4 +251,90 @@ async fn a_live_older_version_is_reported_once_for_the_api() {
     })
     .await;
     assert_eq!(live, ["/api/v1/orders"]);
+}
+
+/// What the mass-assignment probe reports of an order endpoint that answers as `answer` says,
+/// as (field, severity, confidence).
+async fn assigned(
+    answer: impl Fn(&Value, usize) -> Said + Send + Sync + 'static,
+) -> Vec<(String, String, String)> {
+    let (base, _) =
+        target(move |a, n| answer(&serde_json::from_str(&a.body).expect("a JSON body"), n)).await;
+    let orders = json!([{"method": "POST", "url": "BASE/api/orders", "body_type": "json", "body": [
+        {"name": "item", "value": "x"}, {"name": "qty", "value": "1", "type": "integer"}]}]);
+    let events = run(crate::fuzz::run, &base, "massassign", orders).await;
+    let text = |v: &Value| v.as_str().expect("text").to_string();
+    found(&events, "mass_assignment")
+        .iter()
+        .map(|f| {
+            (
+                text(&f["param"]),
+                text(&f["severity"]),
+                text(&f["confidence"]),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_that_quotes_the_value_binds_nothing() {
+    // The shape FastAPI refuses with, and the same words under a 200.
+    for status in [422, 200] {
+        let quotes = move |b: &Value, _: usize| {
+            let body = json!({"detail": [
+                {"type": "float_parsing", "loc": ["body", "price"], "input": b["price"]},
+                {"type": "enum", "loc": ["body", "status"],
+                 "msg": format!("{} is not a valid choice", b["status"])},
+            ]});
+            said(status, &body.to_string())
+        };
+        assert_eq!(assigned(quotes).await, [], "HTTP {status}");
+    }
+    // Refused, though the answer names the fields themselves.
+    let named =
+        |b: &Value, _: usize| said(400, &json!({"rejected": {"price": b["price"]}}).to_string());
+    assert_eq!(assigned(named).await, []);
+    // The value does not follow the request: it is what an earlier one left.
+    let stale = |b: &Value, n: usize| {
+        static LEFT: Mutex<Value> = Mutex::new(Value::Null);
+        let mut left = LEFT.lock().expect("lock");
+        if n == 0 {
+            *left = b["role"].clone();
+        }
+        said(200, &json!({"id": 1, "role": *left}).to_string())
+    };
+    assert_eq!(assigned(stale).await, []);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_privileged_field_that_is_bound_is_reported() {
+    let high = |name: &str| {
+        (
+            name.to_string(),
+            "high".to_string(),
+            "confirmed".to_string(),
+        )
+    };
+    let role = |b: &Value, n: usize| {
+        let body = json!({"order": {"id": n, "item": b["item"], "role": b["role"]}});
+        said(201, &body.to_string())
+    };
+    assert_eq!(assigned(role).await, [high("role")]);
+    // Answered in the API's own spelling, and as the list the field is.
+    let spelt = |b: &Value, _: usize| {
+        let body = json!([{"IsVerified": b["is_verified"], "roles": [b["roles"]]}]);
+        said(200, &body.to_string())
+    };
+    assert_eq!(assigned(spelt).await, [high("roles"), high("is_verified")]);
+    // An endpoint that takes this body once leaves a lead, said to be one.
+    let once = |b: &Value, n: usize| match n {
+        0 => said(201, &json!({"id": 1, "role": b["role"]}).to_string()),
+        _ => said(409, r#"{"error":"exists already"}"#),
+    };
+    let lead = (
+        "role".to_string(),
+        "low".to_string(),
+        "tentative".to_string(),
+    );
+    assert_eq!(assigned(once).await, [lead]);
 }
