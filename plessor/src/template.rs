@@ -112,19 +112,22 @@ impl Template {
     /// What it reports is what anyone can reach: an exposed file or service, a panel, a
     /// misconfiguration, a default login, or a way past the login. A session of the scan's
     /// own would make that true of what only the session reaches.
+    ///
+    /// Its tags and its folder say so, whatever class its findings have: a panel that also
+    /// runs code is a panel. One that names a bug to look for in what the scan can reach, as
+    /// `cors` does, or says it logs in, is that and not an exposure.
     pub fn reports_what_anyone_reaches(&self) -> bool {
-        let info = &self.info;
-        let class = class_from_tags(&info.tags, &self.id, &info.metadata.category);
-        [
-            "exposure",
-            "panel",
-            "misconfig",
-            "default_login",
-            "auth_bypass",
-        ]
-        .contains(&class.as_str())
-            || (info.tags.split(','))
-                .any(|t| ["auth-bypass", "unauth"].contains(&t.trim().to_lowercase().as_str()))
+        let tags = tags_of(&self.info.tags);
+        let any = |of: &[&str]| tags.iter().any(|t| of.contains(&t.as_str()));
+        if any(&["unauth", "auth-bypass", "default-login"]) {
+            return true;
+        }
+        if any(&["authenticated"]) || BUGS.iter().any(|(tag, _)| any(&[tag])) {
+            return false;
+        }
+        any(&["exposure", "disclosure", "panel", "misconfig"])
+            || ["exposures", "panels", "misconfigurations", "default-logins"]
+                .contains(&self.info.metadata.category.as_str())
     }
 
     /// Some of what it checks is confirmed only by an out-of-band callback.
@@ -1830,6 +1833,35 @@ fn collect_yaml(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
     }
 }
 
+/// The tags that name a bug to look for, and the class of each.
+const BUGS: &[(&str, &str)] = &[
+    ("sqli", "sqli"),
+    ("sql-injection", "sqli"),
+    ("nosql", "nosqli"),
+    ("xss", "xss"),
+    ("ssti", "ssti"),
+    ("ssrf", "ssrf"),
+    ("xxe", "xxe"),
+    ("crlf", "crlf"),
+    ("lfi", "lfi"),
+    ("traversal", "traversal"),
+    ("cmdi", "cmdi"),
+    ("command-injection", "cmdi"),
+    ("deserialization", "deserialization"),
+    ("redirect", "open_redirect"),
+    ("cors", "cors"),
+    ("auth-bypass", "auth_bypass"),
+    ("access-control", "access_control"),
+];
+
+/// The tags in `tags`, a list written with commas.
+fn tags_of(tags: &str) -> Vec<String> {
+    tags.split(',')
+        .map(|t| t.trim().to_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect()
+}
+
 /// The class a template finding belongs to, from its own metadata.
 ///
 /// Template findings used to carry no class at all, so every consumer that
@@ -1843,11 +1875,7 @@ fn collect_yaml(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
 /// (answer keys, the dashboard) treats "a known, published vulnerability" as
 /// its own class.
 pub fn class_from_tags(tags: &str, template_id: &str, category: &str) -> String {
-    let tags: Vec<String> = tags
-        .split(',')
-        .map(|t| t.trim().to_lowercase())
-        .filter(|t| !t.is_empty())
-        .collect();
+    let tags = tags_of(tags);
     let has = |t: &str| tags.iter().any(|x| x == t);
 
     if template_id.to_uppercase().starts_with("CVE-") || has("cve") {
@@ -1856,40 +1884,16 @@ pub fn class_from_tags(tags: &str, template_id: &str, category: &str) -> String 
 
     // Specific bug classes before the generic ones: a template tagged
     // `ssti,injection,rce` is an SSTI finding, not an unspecified RCE.
-    for (tag, class) in [
-        ("sqli", "sqli"),
-        ("sql-injection", "sqli"),
-        ("nosql", "nosqli"),
-        ("xss", "xss"),
-        ("ssti", "ssti"),
-        ("ssrf", "ssrf"),
-        ("xxe", "xxe"),
-        ("crlf", "crlf"),
-        ("lfi", "lfi"),
-        ("traversal", "traversal"),
-        ("cmdi", "cmdi"),
-        ("command-injection", "cmdi"),
-        ("deserialization", "deserialization"),
-        ("redirect", "open_redirect"),
-        ("cors", "cors"),
-        ("auth-bypass", "auth_bypass"),
-        ("access-control", "access_control"),
+    for (tag, class) in BUGS.iter().copied().chain([
         ("default-login", "default_login"),
         ("rce", "rce"),
-    ] {
-        if has(tag) {
-            return class.into();
-        }
-    }
-
-    for (tag, class) in [
         ("panel", "panel"),
         ("exposure", "exposure"),
         ("disclosure", "exposure"),
         ("misconfig", "misconfig"),
         ("waf", "waf"),
         ("tech", "tech"),
-    ] {
+    ]) {
         if has(tag) {
             return class.into();
         }
@@ -1943,6 +1947,97 @@ pub(crate) mod tests {
                 "default-logins"
             ),
             "default_login"
+        );
+    }
+
+    /// Who a template asks as is decided by any of its tags, or its folder, and not by the
+    /// class its findings have.
+    #[test]
+    fn a_template_about_what_anyone_reaches_says_so_in_any_tag() {
+        let anyone = |tags: &str, category: &str| {
+            super::Template {
+                id: "t".into(),
+                info: super::Info {
+                    tags: tags.into(),
+                    metadata: super::Meta {
+                        category: category.into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                http: Vec::new(),
+                source: String::new(),
+            }
+            .reports_what_anyone_reaches()
+        };
+        for tags in [
+            "exposure",
+            "disclosure",
+            "panel",
+            "misconfig",
+            "default-login",
+            "auth-bypass",
+            "unauth",
+            "Panel, RCE",
+            "cve,exposure",
+            "cve,lfi,unauth",
+            "sqli,auth-bypass",
+        ] {
+            assert!(anyone(tags, ""), "{tags}");
+        }
+        for folder in ["exposures", "panels", "misconfigurations", "default-logins"] {
+            assert!(anyone("", folder) && anyone("rce", folder), "{folder}");
+        }
+        for tags in [
+            "",
+            "cve,rce",
+            "cors,misconfig",
+            "misconfig,redirect",
+            "access-control,exposure",
+            "xss,misconfig",
+            "authenticated,exposure",
+        ] {
+            assert!(!anyone(tags, "vulnerabilities"), "{tags}");
+        }
+    }
+
+    /// The shipped templates that are sent with the scan's credential. Any other is sent as
+    /// anyone, so a template added to either has to be decided on.
+    #[test]
+    fn the_shipped_templates_that_keep_the_credential() {
+        let pack = super::Pack::compiled();
+        let mut keep: Vec<&str> = super::BUILTIN
+            .iter()
+            .chain(&pack.templates)
+            .filter(|t| !t.reports_what_anyone_reaches())
+            .map(|t| t.id.as_str())
+            .collect();
+        keep.sort_unstable();
+        assert_eq!(
+            keep,
+            [
+                "CVE-2014-6271",
+                "CVE-2017-5638",
+                "CVE-2017-9841",
+                "CVE-2021-41773",
+                "CVE-2021-42013",
+                "CVE-2021-44228",
+                "blind-ssrf-oob",
+                "cloud-metadata-ssrf",
+                "cloud-metadata-ssrf-gcp-azure",
+                "cors-reflected-origin-credentials",
+                "crlf-header-injection",
+                "mass-assignment-privilege-escalation",
+                "open-redirect-param",
+                "os-command-injection",
+                "path-traversal-file-param",
+                "path-traversal-lfi",
+                "reflected-xss-unencoded",
+                "sqli-error-based-search",
+                "ssrf-internal-reflected",
+                "ssti-arithmetic-evaluation",
+                "xxe-external-entity-file-read",
+            ]
         );
     }
 

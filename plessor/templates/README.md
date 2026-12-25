@@ -94,5 +94,8 @@ rest of `info.metadata` are kept for readability and ignored when running.
 `info.tags` gives a finding its class, and says who a template asks as. One about what
 anyone can reach (`exposure`, `disclosure`, `misconfig`, `panel`, `default-login`,
 `auth-bypass` or `unauth`) is sent without the credential of a scan that has one, so that it
-does not report what only that credential reaches. A tag that names a bug, as `cors` or
-`redirect` does, goes before `misconfig`, and such a template keeps the credential.
+does not report what only that credential reaches. Its class does not matter, so
+`panel,rce` and `cve,exposure` are sent that way too, and a CVE that needs no login says
+`unauth`. A tag that names a bug to look for, as `cors`, `redirect` or `sqli` does, or
+`authenticated`, goes before `exposure`, `disclosure`, `misconfig` and `panel`, and such a
+template keeps the credential.
