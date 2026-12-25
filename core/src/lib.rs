@@ -361,6 +361,7 @@ mod target_host_tests {
 /// its subjects, node identity, and the HTTP client for claim/completion
 /// callbacks. Bundled so both dispatch arms
 /// hand an op to run_operation() the same way.
+#[derive(Clone)]
 struct OpCtx {
     pub_clone: async_nats::Client,
     status_subj: String,
@@ -373,6 +374,28 @@ struct OpCtx {
     api_key: String,
     // Where this node's ops leave from, and the gateway a proxied op is leased.
     egress: Arc<egress::state::EgressState>,
+}
+
+impl OpCtx {
+    /// Answer the platform's command `command_id` on the node's status subject, the only
+    /// channel a node's credentials may publish to. The platform matches the answer to
+    /// its command by the id. An answer the broker does not take is replaced by one that
+    /// says so.
+    async fn reply(&self, kind: &str, command_id: &str, resp: serde_json::Value) {
+        let publish = async |mut resp: serde_json::Value| {
+            resp["type"] = serde_json::json!(kind);
+            resp["command_id"] = serde_json::json!(command_id);
+            resp["node_id"] = serde_json::json!(self.node_id);
+            self.pub_clone
+                .publish(self.status_subj.clone(), resp.to_string().into())
+                .await
+        };
+        if let Err(e) = publish(resp).await {
+            eprintln!("[{kind}] {command_id} could not be answered: {e}");
+            let why = format!("the node could not send its answer: {e}");
+            let _ = publish(serde_json::json!({ "ok": false, "error": why })).await;
+        }
+    }
 }
 
 /// Execute one dispatched operation to completion: gate on the per-workflow
@@ -2185,11 +2208,58 @@ fn engine_part(ext: &str) -> init_summary::Part {
 /// host nobody checked. The 3xx and its `Location` go back to the person instead,
 /// as a repeater's do, and the next hop is a send of its own.
 fn bench_client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
+    bench_builder()
         .build()
         // Only fails where `Client::new()` would panic too: no TLS backend.
         .expect("the Bench client builds")
+}
+
+/// What the Bench's client on a direct node and the one for a lease have in common.
+fn bench_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(std::time::Duration::from_secs(10))
+}
+
+/// How long a Bench send may take, the response's body included. The platform waits 30
+/// seconds for the node's answer, so nothing that comes later is read by anyone.
+const BENCH_WITHIN: std::time::Duration = std::time::Duration::from_secs(28);
+
+/// How large a Bench reply may be as JSON. The broker takes no message over 1 MiB, and
+/// the ids the reply is sent with come on top.
+const BENCH_REPLY_MAX: usize = 1_000_000;
+
+/// Answer one Bench request in a task of its own: the server it goes to decides how long
+/// that takes, and the node's heartbeat and commands do not wait for it.
+fn spawn_bench(
+    cmd: serde_json::Value,
+    ctx: OpCtx,
+    client: reqwest::Client,
+    within: std::time::Duration,
+) {
+    tokio::spawn(async move {
+        let command_id = cmd["command_id"].as_str().unwrap_or("");
+        let fetch = egress::state::Fetch {
+            http: &ctx.http,
+            api_url: &ctx.api_url,
+            api_key: &ctx.api_key,
+        };
+        // Through the proxy the node is set to use, or not at all.
+        let resp = match ctx.egress.for_bench(&cmd, &fetch).await {
+            Ok(lease) => bench_send(&client, &cmd, lease.as_ref(), within).await,
+            Err(why) => {
+                eprintln!("[bench] {command_id} not sent: {why}");
+                let now = ctx.egress.current();
+                serde_json::json!({
+                    "ok": false,
+                    "error": why,
+                    "redirects": "not_followed",
+                    "egress": {"mode": now.mode(), "proxy_id": now.proxy_id()},
+                })
+            }
+        };
+        ctx.reply("repeater_result", command_id, resp).await;
+    });
 }
 
 /// Send one Bench repeater request from this node and describe the response.
@@ -2200,10 +2270,14 @@ fn bench_client() -> reqwest::Client {
 /// `lease` is the send's lease on the egress gateway when this node sends through a
 /// proxy. The request then goes through it on a client of its own, which does not
 /// follow redirects either, and never on `client`.
+///
+/// It ends after `within`. A response still coming then, or larger than a reply can
+/// carry, is given as far as it came, with `body_truncated` true.
 async fn bench_send(
     client: &reqwest::Client,
     cmd: &serde_json::Value,
     lease: Option<&egress::gateway::Lease>,
+    within: std::time::Duration,
 ) -> serde_json::Value {
     let sent_as = egress::state::EgressState::describe(lease);
     let leased;
@@ -2213,9 +2287,8 @@ async fn bench_send(
             let built = reqwest::Proxy::all(l.proxy_url())
                 .map_err(|_| "the egress gateway's address could not be used".to_string())
                 .and_then(|p| {
-                    reqwest::Client::builder()
+                    bench_builder()
                         .proxy(p)
-                        .redirect(reqwest::redirect::Policy::none())
                         .build()
                         .map_err(|e| format!("the Bench client could not be built: {e}"))
                 });
@@ -2251,7 +2324,7 @@ async fn bench_send(
         .unwrap_or_default();
     let started = std::time::Instant::now();
     let m = reqwest::Method::from_bytes(method.as_bytes()).unwrap_or(reqwest::Method::GET);
-    let mut rb = client.request(m, url);
+    let mut rb = client.request(m, url).timeout(within);
     for (k, v) in &headers {
         // Skip hop-by-hop / auto-managed headers reqwest sets itself.
         let kl = k.to_ascii_lowercase();
@@ -2271,24 +2344,32 @@ async fn bench_send(
                 .iter()
                 .map(|(k, v)| [k.to_string(), v.to_str().unwrap_or("").to_string()])
                 .collect();
-            let text = r.text().await.unwrap_or_default();
-            serde_json::json!({
+            let (text, mut truncated) = bench_body(r).await;
+            let mut resp = serde_json::json!({
                 "ok": true,
                 "status": status,
                 "headers": resp_headers,
-                "body": text,
                 "duration_ms": started.elapsed().as_millis() as u64,
                 // Tells the platform this node returns redirects; an older node
                 // follows them and says nothing.
                 "redirects": "not_followed",
                 "egress": sent_as,
-            })
+            });
+            let room = BENCH_REPLY_MAX.saturating_sub(resp.to_string().len());
+            let fits = json_prefix(&text, room);
+            truncated |= fits.len() < text.len();
+            resp["body"] = serde_json::json!(fits);
+            resp["body_truncated"] = serde_json::json!(truncated);
+            resp
         }
         Err(e) => {
             // Through the gateway, its reason is the useful one: the destination was
             // refused, or the proxy failed.
             let error = match lease.and_then(|l| l.last_error()) {
                 Some(why) => format!("not sent through this node's proxy: {why}"),
+                None if e.is_timeout() => {
+                    format!("the server did not answer in time: {e}")
+                }
                 None => e.to_string(),
             };
             serde_json::json!({
@@ -2296,6 +2377,47 @@ async fn bench_send(
             })
         }
     }
+}
+
+/// The text of a Bench response's body, and whether more of it was to come: it is read
+/// until it ends, breaks off, runs out of the send's time, or is all a reply can carry.
+async fn bench_body(mut r: reqwest::Response) -> (String, bool) {
+    let headers = r.headers().clone();
+    let mut body = Vec::new();
+    let truncated = loop {
+        match r.chunk().await {
+            Ok(Some(more)) => {
+                let room = BENCH_REPLY_MAX - body.len();
+                body.extend_from_slice(&more[..more.len().min(room)]);
+                if more.len() > room {
+                    break true;
+                }
+            }
+            Ok(None) => break false,
+            Err(_) => break true,
+        }
+    };
+    // Read as text by the charset its Content-Type names.
+    let mut whole = hyper::Response::new(body);
+    *whole.headers_mut() = headers;
+    let text = reqwest::Response::from(whole).text().await;
+    (text.unwrap_or_default(), truncated)
+}
+
+/// The longest start of `s` that takes at most `room` bytes inside a JSON string.
+fn json_prefix(s: &str, room: usize) -> &str {
+    let mut taken = 0;
+    for (at, c) in s.char_indices() {
+        taken += match c {
+            '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
+            c if c < ' ' => 6,
+            c => c.len_utf8(),
+        };
+        if taken > room {
+            return &s[..at];
+        }
+    }
+    s
 }
 
 /// The command that runs `command` in the system shell: `sh -c` on Unix, and on Windows
@@ -2318,14 +2440,116 @@ fn shell_command(command: &str) -> std::process::Command {
     }
 }
 
+/// How long a dashboard shell command may run before it is stopped. The platform waits 30
+/// seconds for its output; this only ends what would run for good.
+const SHELL_WITHIN: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// Run `command` in the system shell for at most `within`, and describe how it went. At
+/// the limit it is stopped with everything it started.
+async fn shell_run(command: &str, within: std::time::Duration) -> serde_json::Value {
+    use std::process::Stdio;
+    let mut cmd = tokio::process::Command::from(shell_command(command));
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    // A group of its own, so that what the shell started can be stopped with it.
+    #[cfg(unix)]
+    cmd.process_group(0);
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => return serde_json::json!({ "ok": false, "error": e.to_string() }),
+    };
+    let stdout = ShellOutput::read(child.stdout.take());
+    let stderr = ShellOutput::read(child.stderr.take());
+    let status = match tokio::time::timeout(within, child.wait()).await {
+        Ok(Ok(status)) => status,
+        Ok(Err(e)) => return serde_json::json!({ "ok": false, "error": e.to_string() }),
+        Err(_) => {
+            stop_shell(&mut child).await;
+            return serde_json::json!({
+                "ok": false,
+                "error": format!(
+                    "the command was still running after {} seconds, so it was stopped",
+                    within.as_secs()
+                ),
+            });
+        }
+    };
+    serde_json::json!({
+        "ok": true,
+        "stdout": shell_cap(stdout.text().await),
+        "stderr": shell_cap(stderr.text().await),
+        "exit_code": status.code(),
+    })
+}
+
+/// Stop a shell and what it started.
+async fn stop_shell(child: &mut tokio::process::Child) {
+    if let Some(pid) = child.id() {
+        // SAFETY: the shell has not been waited for, so its pid, and the group it leads,
+        // are still its own.
+        #[cfg(unix)]
+        unsafe {
+            libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+        }
+        #[cfg(windows)]
+        let _ = tokio::process::Command::new("taskkill.exe")
+            .args(["/T", "/F", "/PID", &pid.to_string()])
+            .output()
+            .await;
+    }
+    let _ = child.kill().await;
+}
+
+/// One of a shell command's output pipes, read to its end so that the command is never
+/// held up on it, with no more kept than [`shell_cap`] passes on.
+struct ShellOutput {
+    kept: Arc<std::sync::Mutex<Vec<u8>>>,
+    reader: tokio::task::JoinHandle<()>,
+}
+
+impl ShellOutput {
+    fn read(pipe: Option<impl tokio::io::AsyncRead + Unpin + Send + 'static>) -> Self {
+        // A character takes at most four bytes, and one more says there was more.
+        const KEEP: usize = 4 * SHELL_CAP + 1;
+        let kept = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let into = Arc::clone(&kept);
+        let reader = tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+            let Some(mut pipe) = pipe else { return };
+            let mut buf = vec![0u8; 8192];
+            while let Ok(n) = pipe.read(&mut buf).await
+                && n > 0
+            {
+                let mut kept = into.lock().unwrap_or_else(|p| p.into_inner());
+                let room = KEEP - kept.len();
+                kept.extend_from_slice(&buf[..n.min(room)]);
+            }
+        });
+        Self { kept, reader }
+    }
+
+    /// What the command wrote. A process it left in the background keeps the pipe open
+    /// for as long as it runs, so the end of it is waited for only a moment; the reader
+    /// goes on by itself.
+    async fn text(self) -> String {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(1), self.reader).await;
+        let kept = self.kept.lock().unwrap_or_else(|p| p.into_inner());
+        String::from_utf8_lossy(&kept).into_owned()
+    }
+}
+
+/// How many characters of a shell command's output are passed on.
+const SHELL_CAP: usize = 60_000;
+
 /// Cap shell output at a char boundary so a huge dump can't blow past NATS's
 /// max message size. Appends a marker when truncated.
 fn shell_cap(s: String) -> String {
-    const CAP: usize = 60_000;
-    if s.len() <= CAP {
+    if s.len() <= SHELL_CAP {
         return s;
     }
-    let mut t: String = s.chars().take(CAP).collect();
+    let mut t: String = s.chars().take(SHELL_CAP).collect();
     t.push_str("\n...[output truncated]");
     t
 }
@@ -3142,6 +3366,18 @@ pub async fn run_daemon(
     let data_running = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut data_interval = tokio::time::interval(tokio::time::Duration::from_secs(24 * 3600));
 
+    // What an op, a Bench send or a shell command answers with, each in its own task.
+    let op_ctx = OpCtx {
+        pub_clone: publisher.clone(),
+        status_subj: status_subject.clone(),
+        result_subj: format!("cfx.results.{node_id}"),
+        node_id: node_id.clone(),
+        http: http_client.clone(),
+        api_url: api_url.clone(),
+        api_key: api_key.clone(),
+        egress: Arc::clone(&egress_state),
+    };
+
     loop {
         tokio::select! {
             // The data, as the node starts and once a day after. A run still going when
@@ -3408,56 +3644,17 @@ pub async fn run_daemon(
                                     continue;
                                 }
                                 println!("[shell] exec: {command}");
-                                let run = tokio::task::spawn_blocking(move || {
-                                    shell_command(&command).output()
-                                })
-                                .await;
-                                let mut resp = match run {
-                                    Ok(Ok(o)) => serde_json::json!({
-                                        "ok": true,
-                                        "stdout": shell_cap(String::from_utf8_lossy(&o.stdout).into_owned()),
-                                        "stderr": shell_cap(String::from_utf8_lossy(&o.stderr).into_owned()),
-                                        "exit_code": o.status.code(),
-                                    }),
-                                    Ok(Err(e)) => serde_json::json!({ "ok": false, "error": e.to_string() }),
-                                    Err(e) => serde_json::json!({ "ok": false, "error": format!("task join error: {e}") }),
-                                };
-                                // Reply on the node's status subject - the only
-                                // channel node creds may publish to. api_switch
-                                // correlates the result back by command_id.
-                                resp["type"] = serde_json::json!("shell_result");
-                                resp["command_id"] = serde_json::json!(command_id);
-                                resp["node_id"] = serde_json::json!(&node_id);
-                                let _ = publisher.publish(status_subject.clone(), resp.to_string().into()).await;
+                                let ctx = op_ctx.clone();
+                                tokio::spawn(async move {
+                                    let resp = shell_run(&command, SHELL_WITHIN).await;
+                                    ctx.reply("shell_result", &command_id, resp).await;
+                                });
                             }
                             // Bench Repeater: replay/send one HTTP request FROM THE NODE (so egress is
                             // the node's IP, never the browser). Authorized server-side in api_switch;
                             // the node just sends it and replies with the full response by command_id.
                             Some("repeater") => {
-                                let command_id = cmd["command_id"].as_str().unwrap_or("").to_string();
-                                let fetch = egress::state::Fetch {
-                                    http: &http_client,
-                                    api_url: &api_url,
-                                    api_key: &api_key,
-                                };
-                                // Through the proxy the node is set to use, or not at all.
-                                let mut resp = match egress_state.for_bench(&cmd, &fetch).await {
-                                    Ok(lease) => bench_send(&bench_client, &cmd, lease.as_ref()).await,
-                                    Err(why) => {
-                                        eprintln!("[bench] {command_id} not sent: {why}");
-                                        let now = egress_state.current();
-                                        serde_json::json!({
-                                            "ok": false,
-                                            "error": why,
-                                            "redirects": "not_followed",
-                                            "egress": {"mode": now.mode(), "proxy_id": now.proxy_id()},
-                                        })
-                                    }
-                                };
-                                resp["type"] = serde_json::json!("repeater_result");
-                                resp["command_id"] = serde_json::json!(command_id);
-                                resp["node_id"] = serde_json::json!(&node_id);
-                                let _ = publisher.publish(status_subject.clone(), resp.to_string().into()).await;
+                                spawn_bench(cmd, op_ctx.clone(), bench_client.clone(), BENCH_WITHIN);
                             }
                             // The platform changed where this node's scans leave from. The
                             // settings themselves carry a proxy's credentials and never
@@ -3505,18 +3702,7 @@ pub async fn run_daemon(
                             Some("operation") => {
                                 // Hand off to run_operation so the pull path reuses the exact
                                 // same execution as the push path.
-                                let __ctx = OpCtx {
-                                    pub_clone: publisher.clone(),
-                                    status_subj: status_subject.clone(),
-                                    result_subj: format!("cfx.results.{node_id}"),
-                                    node_id: node_id.clone(),
-                                    http: http_client.clone(),
-                                    api_url: api_url.clone(),
-                                    api_key: api_key.clone(),
-                                    egress: Arc::clone(&egress_state),
-                                };
-                                let __cmd = cmd.clone();
-                                tokio::spawn(async move { run_operation(__cmd, __ctx).await; });
+                                tokio::spawn(run_operation(cmd, op_ctx.clone()));
                             }
                             Some("execute") => {
                                 let job_id = cmd["job_id"].as_str().unwrap_or("unknown").to_string();
@@ -4613,6 +4799,7 @@ mod bench_tests {
     use super::*;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     /// A loopback listener that answers every request with `reply` and counts the
@@ -4650,7 +4837,7 @@ mod bench_tests {
         ))
         .await;
         let cmd = serde_json::json!({ "method": "GET", "url": format!("http://127.0.0.1:{first}/start") });
-        let resp = bench_send(&bench_client(), &cmd, None).await;
+        let resp = bench_send(&bench_client(), &cmd, None, BENCH_WITHIN).await;
         assert_eq!(resp["ok"], true, "{resp}");
         assert_eq!(resp["status"], 302, "{resp}");
         assert_eq!(resp["redirects"], "not_followed", "{resp}");
@@ -4674,6 +4861,229 @@ mod bench_tests {
             0,
             "the redirect was followed"
         );
+    }
+
+    /// A listener that writes `start` to each connection, and then `more` every `every`
+    /// for as long as the connection takes it.
+    async fn endless(start: &'static str, more: Vec<u8>, every: Duration) -> u16 {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                let more = more.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = s.read(&mut buf).await;
+                    let mut sent = s.write_all(start.as_bytes()).await;
+                    while sent.is_ok() {
+                        tokio::time::sleep(every).await;
+                        sent = s.write_all(&more).await;
+                    }
+                });
+            }
+        });
+        port
+    }
+
+    const NO_LENGTH: &str = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\n";
+
+    async fn send_to(port: u16, within: Duration) -> serde_json::Value {
+        let cmd = serde_json::json!({ "url": format!("http://127.0.0.1:{port}/") });
+        let send = bench_client();
+        let send = bench_send(&send, &cmd, None, within);
+        tokio::time::timeout(Duration::from_secs(20), send)
+            .await
+            .expect("the send did not end")
+    }
+
+    #[tokio::test]
+    async fn a_bench_send_gives_up_on_a_server_that_never_answers() {
+        let port = endless("", Vec::new(), Duration::from_secs(60)).await;
+        let resp = send_to(port, Duration::from_millis(300)).await;
+        assert_eq!(resp["ok"], false, "{resp}");
+        let error = resp["error"].as_str().unwrap();
+        assert!(error.contains("did not answer in time"), "{resp}");
+    }
+
+    /// The limit is on the whole send, so a body that drips is not waited for either, and
+    /// what came of it is given.
+    #[tokio::test]
+    async fn a_bench_send_gives_what_came_of_a_body_that_drips() {
+        let port = endless(NO_LENGTH, b"x".to_vec(), Duration::from_millis(50)).await;
+        let resp = send_to(port, Duration::from_millis(700)).await;
+        assert_eq!(resp["ok"], true, "{resp}");
+        assert_eq!(resp["body_truncated"], true, "{resp}");
+        assert!(resp["body"].as_str().unwrap().starts_with('x'), "{resp}");
+    }
+
+    /// The broker takes 1 MiB, and a body can grow sixfold on its way into JSON.
+    #[tokio::test]
+    async fn a_bench_reply_is_cut_to_fit_the_broker() {
+        for byte in [b'a', b'"', 1] {
+            let port = endless(NO_LENGTH, vec![byte; 1 << 20], Duration::ZERO).await;
+            let asked = std::time::Instant::now();
+            let resp = send_to(port, Duration::from_secs(15)).await;
+            assert!(asked.elapsed() < Duration::from_secs(12), "read on past it");
+            assert_eq!(resp["ok"], true);
+            assert_eq!(resp["body_truncated"], true);
+            let len = resp.to_string().len();
+            assert!((900_000..=BENCH_REPLY_MAX + 100).contains(&len), "{len}");
+        }
+    }
+
+    /// A body that ends is given whole, read by the charset it names.
+    #[tokio::test]
+    async fn a_bench_reply_has_the_whole_body_in_its_charset() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut s, _) = l.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = s.read(&mut buf).await;
+            let _ = s
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=iso-8859-1\r\n\
+                      Content-Length: 5\r\n\r\ncaf\xe9\n",
+                )
+                .await;
+        });
+        let resp = send_to(port, Duration::from_secs(10)).await;
+        assert_eq!(resp["body"], "caf\u{e9}\n", "{resp}");
+        assert_eq!(resp["body_truncated"], false, "{resp}");
+    }
+
+    #[test]
+    fn a_json_prefix_takes_the_room_it_is_given() {
+        for s in [
+            "plain",
+            "q\"\\\n\r\t\u{8}\u{c}",
+            "\u{0}\u{1f}\u{7f}",
+            "caf\u{e9} \u{1f600}",
+        ] {
+            let quoted = |s: &str| serde_json::json!(s).to_string().len() - 2;
+            assert_eq!(json_prefix(s, quoted(s)), s);
+            for room in 0..quoted(s) {
+                let cut = json_prefix(s, room);
+                assert!(cut.len() < s.len() && s.starts_with(cut));
+                assert!(quoted(cut) <= room, "{cut:?} in {room}");
+            }
+        }
+    }
+
+    async fn ctx(nats: &egress::testkit::FakeNats) -> OpCtx {
+        use egress::testkit::{direct_settings, http, resolver};
+        let egress = egress::state::EgressState::new(resolver(&[]));
+        egress.apply_authorize(&direct_settings(1));
+        OpCtx {
+            pub_clone: nats.client().await,
+            status_subj: "cfx.node.n1.status".into(),
+            result_subj: "cfx.results.n1".into(),
+            node_id: "n1".into(),
+            http: http(),
+            api_url: "http://127.0.0.1:9".into(),
+            api_key: "k".into(),
+            egress,
+        }
+    }
+
+    /// The node's loop goes on at once, whatever the server does, and the answer follows.
+    #[tokio::test]
+    async fn a_bench_send_is_not_waited_for() {
+        let nats = egress::testkit::FakeNats::start().await;
+        let ctx = ctx(&nats).await;
+        let port = endless("", Vec::new(), Duration::from_secs(60)).await;
+        let cmd = serde_json::json!({
+            "type": "repeater", "command_id": "c1", "url": format!("http://127.0.0.1:{port}/"),
+        });
+        let asked = std::time::Instant::now();
+        spawn_bench(cmd, ctx.clone(), bench_client(), Duration::from_secs(1));
+        assert!(asked.elapsed() < Duration::from_millis(500));
+        assert_eq!(nats.first("repeater_result"), None);
+        let resp = nats.wait_for("repeater_result").await.expect("no answer");
+        assert_eq!(resp["command_id"], "c1", "{resp}");
+        assert_eq!(resp["node_id"], "n1", "{resp}");
+        assert_eq!(resp["ok"], false, "{resp}");
+    }
+
+    /// An answer over the broker's limit was dropped without a word.
+    #[tokio::test]
+    async fn an_answer_the_broker_does_not_take_is_replaced_by_one_that_says_so() {
+        let nats = egress::testkit::FakeNats::start().await;
+        let ctx = ctx(&nats).await;
+        let big = serde_json::json!({ "ok": true, "headers": "h".repeat(2 << 20) });
+        ctx.reply("repeater_result", "c2", big).await;
+        let resp = nats.wait_for("repeater_result").await.expect("no answer");
+        assert_eq!(resp["command_id"], "c2", "{resp}");
+        assert_eq!(resp["ok"], false, "{resp}");
+        let error = resp["error"].as_str().unwrap();
+        assert!(error.contains("could not send its answer"), "{resp}");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod shell_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[tokio::test]
+    async fn a_shell_command_gives_its_output_and_exit_code() {
+        let resp = shell_run("echo out; echo err >&2; exit 3", Duration::from_secs(20)).await;
+        let want = serde_json::json!({
+            "ok": true, "stdout": "out\n", "stderr": "err\n", "exit_code": 3,
+        });
+        assert_eq!(resp, want);
+    }
+
+    /// The command and what it started are both stopped.
+    #[tokio::test]
+    async fn a_shell_command_that_does_not_end_is_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid = dir.path().join("pid");
+        let command = format!("sleep 60 & echo $! > '{}'; wait", pid.display());
+        let asked = Instant::now();
+        let resp = shell_run(&command, Duration::from_secs(1)).await;
+        assert!(asked.elapsed() < Duration::from_secs(20));
+        assert_eq!(resp["ok"], false, "{resp}");
+        assert!(
+            resp["error"].as_str().unwrap().contains("stopped"),
+            "{resp}"
+        );
+        let pid: libc::pid_t = std::fs::read_to_string(pid)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        // Its new parent reaps it, which may take a moment.
+        for _ in 0..100 {
+            // SAFETY: signal 0 only asks whether the process is there.
+            if unsafe { libc::kill(pid, 0) } == -1 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("what the command started was left running");
+    }
+
+    /// A process left in the background holds the output open.
+    #[tokio::test]
+    async fn a_shell_command_is_answered_when_it_ends_whatever_it_left_running() {
+        let asked = Instant::now();
+        let resp = shell_run("sleep 30 & echo done", Duration::from_secs(20)).await;
+        assert!(asked.elapsed() < Duration::from_secs(15));
+        assert_eq!(resp["stdout"], "done\n", "{resp}");
+        assert_eq!(resp["exit_code"], 0, "{resp}");
+    }
+
+    #[tokio::test]
+    async fn endless_shell_output_is_read_and_not_kept() {
+        let out = ShellOutput::read(Some(tokio::io::AsyncReadExt::take(
+            tokio::io::repeat(b'y'),
+            50 << 20,
+        )));
+        let kept = Arc::clone(&out.kept);
+        let text = shell_cap(out.text().await);
+        assert!(text.ends_with("[output truncated]"));
+        assert!(kept.lock().unwrap().len() < 1 << 20);
     }
 }
 
@@ -4946,7 +5356,7 @@ mod egress_tests {
         let lease = bench_lease(&rec).await;
         let cmd =
             json!({"method": "GET", "url": format!("http://app.example.test:{}/x", target.port)});
-        let resp = bench_send(&bench_client(), &cmd, Some(&lease)).await;
+        let resp = bench_send(&bench_client(), &cmd, Some(&lease), BENCH_WITHIN).await;
         assert_eq!(resp["ok"], true, "{resp}");
         assert_eq!(resp["status"], 200, "{resp}");
         assert_eq!(resp["body"], "hello");
@@ -4960,7 +5370,7 @@ mod egress_tests {
         // A private destination is refused on the node and never reaches the proxy, and
         // the reply says so without naming the gateway or its credentials.
         let cmd = json!({"method": "GET", "url": format!("http://127.0.0.1:{}/", target.port)});
-        let resp = bench_send(&bench_client(), &cmd, Some(&lease)).await;
+        let resp = bench_send(&bench_client(), &cmd, Some(&lease), BENCH_WITHIN).await;
         assert_eq!(resp["ok"], false, "{resp}");
         assert_eq!(
             resp["error"],
@@ -5000,7 +5410,7 @@ mod egress_tests {
         let rec = Recorder::start(to_loopback).await;
         let lease = bench_lease(&rec).await;
         let cmd = json!({"method": "GET", "url": format!("http://app.example.test:{first}/")});
-        let resp = bench_send(&bench_client(), &cmd, Some(&lease)).await;
+        let resp = bench_send(&bench_client(), &cmd, Some(&lease), BENCH_WITHIN).await;
         assert_eq!(resp["status"], 302, "{resp}");
         assert_eq!(second.connections(), 0, "the redirect was followed");
         assert_eq!(rec.seen().len(), 1);
