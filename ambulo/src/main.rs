@@ -255,6 +255,7 @@ fn scan_request(args: &ScanArgs, url: &str) -> serde_json::Value {
         "method": args.http_method.to_string(),
         "tasks": args.tasks,
         "delay": args.interval,
+        "timeout_ms": args.timeout,
         "follow_redirects": args.follow_redirects,
         "follow_redirects_depth": args.follow_redirects_depth,
         "fresh_start": args.fresh_start,

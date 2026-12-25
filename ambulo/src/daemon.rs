@@ -79,6 +79,9 @@ struct ScanParams {
     /// the wizard's "Delay between probes" setting.
     #[serde(default)]
     delay: u64,
+    /// The longest one request may take, in ms, its body included.
+    #[serde(default = "default_timeout_ms")]
+    timeout_ms: u64,
     #[serde(default)]
     follow_redirects: bool,
     #[serde(default = "default_follow_redirects_depth")]
@@ -203,6 +206,9 @@ fn default_method() -> String {
 }
 fn default_tasks() -> usize {
     4
+}
+fn default_timeout_ms() -> u64 {
+    crate::libs::cli_args::REQUEST_TIMEOUT_MS
 }
 fn default_follow_redirects_depth() -> u64 {
     5
@@ -1143,6 +1149,7 @@ fn build_args(params: &ScanParams, endpoint: String, http_method: HttpMethod) ->
         follow_redirects_depth: params.follow_redirects_depth,
         http_method,
         interval: params.delay,
+        timeout: params.timeout_ms,
         tasks: params.tasks,
         fresh_start: params.fresh_start,
         resume: params.resume.clone(),

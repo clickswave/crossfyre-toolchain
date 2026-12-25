@@ -314,6 +314,24 @@ fn parse_retry_after(headers: &Option<Vec<String>>) -> Option<u64> {
     None
 }
 
+/// What the target answers `work` with, or `None` once nobody reads the scan's results
+/// any more: a probe still waiting then ends, and gives back its place under a rate cap.
+async fn probe_while_read(
+    prober: &crate::prober::Prober,
+    work: &Work,
+    random_agent: bool,
+    event_tx: &Option<Arc<mpsc::UnboundedSender<StreamEvent>>>,
+) -> Option<Result<crate::prober::ProbeResult, crate::prober::ProbeError>> {
+    let probe = prober.probe_url(work, random_agent);
+    match event_tx {
+        None => Some(probe.await),
+        Some(tx) => tokio::select! {
+            answer = probe => Some(answer),
+            () = tx.closed() => None,
+        },
+    }
+}
+
 // Worker entry point: every argument is a distinct channel, budget or shared
 // handle. Bundling them hides which parts a task actually touches.
 #[allow(clippy::too_many_arguments)]
@@ -368,9 +386,10 @@ async fn task_handle<S: Store>(
         };
 
         tested.fetch_add(1, Ordering::Relaxed);
-        let mut probe = prober
-            .probe_url(&work, config.random_user_agent_request)
-            .await;
+        let agent = config.random_user_agent_request;
+        let Some(mut probe) = probe_while_read(&prober, &work, agent, &event_tx).await else {
+            return;
+        };
         // Rate-limit handling: a 429 usually means the path exists but the target
         // is throttling us. Treating it as "not found" silently loses findings, so
         // back off (Retry-After or exponential) and re-probe, while bumping the
@@ -403,9 +422,10 @@ async fn task_handle<S: Store>(
                 return;
             }
             tested.fetch_add(1, Ordering::Relaxed);
-            probe = prober
-                .probe_url(&work, config.random_user_agent_request)
-                .await;
+            probe = match probe_while_read(&prober, &work, agent, &event_tx).await {
+                Some(answer) => answer,
+                None => return,
+            };
         }
         // Decay the throttle on any non-429 outcome so the scan speeds back up
         // once the target stops limiting.
@@ -759,9 +779,10 @@ async fn adaptive_task_handle<S: Store>(
         let final_probe = loop {
             tested.fetch_add(1, Ordering::Relaxed);
             let t0 = Instant::now();
-            let probe = prober
-                .probe_url(&work, config.random_user_agent_request)
-                .await;
+            let agent = config.random_user_agent_request;
+            let Some(probe) = probe_while_read(&prober, &work, agent, &event_tx).await else {
+                return;
+            };
             let rtt_ms = t0.elapsed().as_millis() as u64;
             let class = classify(&probe);
             {
@@ -951,6 +972,72 @@ mod rate_cap_tests {
             most > 2,
             "uncapped, the scan overlaps more than two: {most}"
         );
+    }
+
+    /// Nobody reads a capped scan any more while its requests wait on a target that
+    /// never answers: the scan ends long before their timeout, and the next scan of the
+    /// host is not kept waiting for its place.
+    async fn left_waiting(ip: &str, adaptive_resilience: bool) {
+        let listener = TcpListener::bind((ip, 0)).await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let asked = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&asked);
+        tokio::spawn(async move {
+            let mut open = Vec::new();
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 8192];
+                let _ = sock.read(&mut buf).await;
+                // The three calibration requests are answered.
+                if count.fetch_add(1, Ordering::SeqCst) < 3 {
+                    let reply = b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\
+                                  Connection: close\r\n\r\n";
+                    let _ = sock.write_all(reply).await;
+                } else {
+                    open.push(sock);
+                }
+            }
+        });
+        let mut config = crate::libs::cli_args::defaults_for_tests();
+        config.url = vec![format!("{base}/::FUZZ::")];
+        config.tasks = 4;
+        config.evasive = false;
+        config.timeout = 60_000;
+        config.adaptive_resilience = adaptive_resilience;
+        config.rate_cap = Some(transport::limit::Cap::new(1000, 1, &[ip.to_string()]).unwrap());
+        // A second hold of the cap, so it holds the host after the scan ends too.
+        let _held = config.rate_cap.clone().map(transport::limit::hold);
+        let store = Paths {
+            base: base.clone(),
+            next: Mutex::new(0),
+            n: 12,
+        };
+        let (tx, rx) = mpsc::unbounded_channel();
+        let scan =
+            tokio::spawn(async move { Scanner::new(config, store).run_headless_stream(tx).await });
+        while asked.load(Ordering::SeqCst) < 4 {
+            sleep(Duration::from_millis(10)).await;
+        }
+        drop(rx);
+        tokio::time::timeout(Duration::from_secs(5), scan)
+            .await
+            .expect("the scan nobody reads still waits on its target")
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), transport::limit::admit_url(&base))
+            .await
+            .expect("the scan kept its place at the host")
+            .expect("the cap holds the host");
+        assert_eq!(asked.load(Ordering::SeqCst), 4, "no request went after it");
+    }
+
+    #[tokio::test]
+    async fn a_scan_nobody_reads_does_not_wait_for_a_silent_target() {
+        left_waiting("127.0.0.13", false).await;
+    }
+
+    #[tokio::test]
+    async fn nor_does_one_that_adapts_its_retries() {
+        left_waiting("127.0.0.14", true).await;
     }
 
     /// Arrival times, sorted, of requests a cap let go `every` apart. The cap spaces
