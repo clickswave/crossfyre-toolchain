@@ -56,6 +56,15 @@ pub struct OastReg {
     secret: String,
 }
 
+/// One thing that reached the server under a correlation, as far as the checks read it.
+#[derive(Debug)]
+pub struct Callback {
+    /// The host that was called, lower case.
+    pub host: String,
+    /// Whether a request came. When none did, the host's name was looked up and no more.
+    pub requested: bool,
+}
+
 impl OastReg {
     /// A fresh correlation id and secret, not yet registered.
     pub fn fresh() -> OastReg {
@@ -195,7 +204,7 @@ impl OastClient {
         (format!("{}{}.{}", reg.corr_id, marker, domain), marker)
     }
 
-    /// Poll once and return the hostnames the OAST server reports were called back.
+    /// Poll once and return the callbacks the OAST server reports.
     ///
     /// The sealed plaintext carries `full_host`, so a batched scan can match a
     /// callback to the payload that caused it. Only interactions that open with this
@@ -203,13 +212,17 @@ impl OastClient {
     /// from the server to this client, and proves no more than that: the server holds
     /// the public key and can seal anything, so a seal is not proof that the callback
     /// really happened.
-    pub async fn poll_hosts(&self, http: &Client, reg: &OastReg) -> Vec<String> {
+    pub async fn callbacks(&self, http: &Client, reg: &OastReg) -> Vec<Callback> {
         self.poll(http, reg)
             .await
             .unwrap_or_default()
             .iter()
-            .filter_map(|v| v["full_host"].as_str())
-            .map(str::to_ascii_lowercase)
+            .filter_map(|v| {
+                Some(Callback {
+                    host: v["full_host"].as_str()?.to_ascii_lowercase(),
+                    requested: v["protocol"] != "dns",
+                })
+            })
             .collect()
     }
 
@@ -291,6 +304,87 @@ impl OastClient {
 
 /// Correlation id length, must match the OAST server's `store::CORR_LEN`.
 pub const CORR_LEN: usize = 20;
+
+/// The OAST server's API on loopback, for the tests of the checks that wait on callbacks.
+#[cfg(test)]
+pub(crate) mod fake {
+    use super::*;
+    use rsa::pkcs1::DecodeRsaPublicKey;
+    use std::io::{Read, Write};
+    use std::sync::{Arc, Mutex};
+
+    /// What called: the poll it is there for, counted from 0, the protocol and the host.
+    pub(crate) type Calls = Arc<Mutex<Vec<(usize, &'static str, String)>>>;
+
+    /// A client, its registration and an HTTP client for an API that hands out `calls`,
+    /// each once and sealed to the key it was registered with.
+    pub(crate) async fn registered(calls: Calls) -> (OastClient, OastReg, Client) {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let mut key = None;
+            let mut polls = 0;
+            for s in l.incoming() {
+                let Ok(mut s) = s else { return };
+                let mut got = Vec::new();
+                let mut buf = [0u8; 8192];
+                while !got.ends_with(b"}") {
+                    match s.read(&mut buf) {
+                        Ok(n) if n > 0 => got.extend_from_slice(&buf[..n]),
+                        _ => break,
+                    }
+                }
+                let text = String::from_utf8_lossy(&got).into_owned();
+                let (head, sent) = text.split_once("\r\n\r\n").unwrap_or_default();
+                let sent: Value = serde_json::from_str(sent).unwrap_or_default();
+                let mut interactions = Vec::new();
+                if head.starts_with("POST /register ") {
+                    let der = b64d(sent["pubkey"].as_str().unwrap()).unwrap();
+                    key = PublicKey::from_pkcs1_der(&der).ok();
+                } else if head.starts_with("POST /poll ") {
+                    let key = key.as_ref().unwrap();
+                    calls.lock().unwrap().retain(|(from, protocol, host)| {
+                        if *from <= polls {
+                            interactions.push(json!({"enc": seal(key, protocol, host)}));
+                        }
+                        *from > polls
+                    });
+                    polls += 1;
+                }
+                let body = json!({"ok": true, "interactions": interactions}).to_string();
+                let _ = s.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                );
+            }
+        });
+        let oc = OastClient::with_priv_key(
+            vec!["oast.example".into()],
+            &format!("http://127.0.0.1:{port}"),
+            PrivateKey::new(&mut getrandom::SysRng, 1024).unwrap(),
+        )
+        .unwrap();
+        let http = transport::build_client(Default::default(), &transport::Egress::Direct).unwrap();
+        let reg = oc.register(&http).await.expect("registered");
+        (oc, reg, http)
+    }
+
+    fn seal(key: &PublicKey, protocol: &str, host: &str) -> String {
+        let (data_key, nonce) = ([7u8; 32], [9u8; 12]);
+        let plain = json!({"protocol": protocol, "full_host": host}).to_string();
+        let c = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&data_key))
+            .encrypt(Nonce::from_slice(&nonce), plain.as_bytes())
+            .unwrap();
+        let k = key
+            .oaep_encrypt_with_rng::<Sha256, _>(&mut getrandom::SysRng, &data_key)
+            .unwrap();
+        json!({"k": b64(&k), "n": b64(&nonce), "c": b64(&c)}).to_string()
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -477,7 +571,7 @@ mod tests {
             secret: "the-poll-secret".into(),
         };
         let http = transport::build_client(Default::default(), &transport::Egress::Direct).unwrap();
-        assert!(oc.poll_hosts(&http, &reg).await.is_empty());
+        assert!(oc.callbacks(&http, &reg).await.is_empty());
 
         let sent = seen.lock().unwrap();
         let request = sent.first().expect("the poll reached the API");

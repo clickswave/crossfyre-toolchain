@@ -351,7 +351,12 @@ pub async fn eval_template(
                     "",
                 ));
                 if let Ok(mut v) = q.lock() {
-                    v.push(crate::inject::PendingOob { marker, finding });
+                    let needs = crate::inject::Needs::Callback;
+                    v.push(crate::inject::PendingOob {
+                        marker,
+                        finding,
+                        needs,
+                    });
                 }
             }
             continue;

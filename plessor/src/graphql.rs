@@ -11,7 +11,6 @@ use crate::probe::{self, de_null_seq, is_sql_error};
 use cfx_finding::Finding;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::time::Duration;
 use tokio::sync::mpsc;
 use transport::Client;
 
@@ -1154,19 +1153,10 @@ pub async fn run(params: GraphqlParams, tx: mpsc::UnboundedSender<Value>) {
             .map(|mut v| std::mem::take(&mut *v))
             .unwrap_or_default();
         if !pending.is_empty() {
-            let mut hosts: Vec<String> = Vec::new();
-            for wait in [0u64, 2000, 4000] {
-                if wait > 0 {
-                    tokio::time::sleep(Duration::from_millis(wait)).await;
-                }
-                hosts = oc.poll_hosts(http, reg).await;
-                if !hosts.is_empty() {
-                    break;
-                }
-            }
-            for p in pending {
-                if hosts.iter().any(|h| h.contains(&p.marker)) {
-                    let _ = tx.send(json!({"type":"finding","data": p.finding}));
+            let callbacks = crate::inject::collect_callbacks(oc, http, reg, &pending).await;
+            for p in &pending {
+                if let Some(proven) = p.proven(&callbacks) {
+                    let _ = tx.send(json!({"type":"finding","data": proven}));
                     found += 1;
                 }
             }
@@ -2414,17 +2404,9 @@ async fn probe_field_injection(
     if let (Some(oc), Some(reg), Some(q)) = (oast, oob_reg, oob_queue) {
         let (host, marker) = oc.host_marked(reg);
         for sep in [";", "|", "&&", "$(", "`"] {
-            let close = if sep == "$(" {
-                ")"
-            } else if sep == "`" {
-                "`"
-            } else {
-                ""
-            };
-            let pl = format!("1{sep}{} http://{host}/g{close}", crate::inject::OOB_CURL);
-            let _ = post(client, url, &build_doc(field, arg, &pl)).await;
-            let pl2 = format!("1{sep}{} {host}{close}", crate::inject::OOB_NSLOOKUP);
-            let _ = post(client, url, &build_doc(field, arg, &pl2)).await;
+            for command in crate::inject::call_home(sep, &host) {
+                let _ = post(client, url, &build_doc(field, arg, &format!("1{command}"))).await;
+            }
         }
         if let Ok(mut v) = q.lock() {
             v.push(crate::inject::PendingOob {
@@ -2436,12 +2418,13 @@ async fn probe_field_injection(
                     url,
                     "POST",
                     &format!(
-                        "A shell metacharacter injected into the `{arg}` argument of `{}` produced an out-of-band callback: the value is passed to a shell.",
+                        "A shell metacharacter injected into the `{arg}` argument of `{}` produced an out-of-band callback to a host name that only a shell could complete: the payload names it with an expression (`$((a*b))`, or `%OS%` on Windows) and the callback came with its value. The argument is passed to a shell.",
                         field.name
                     ),
                 )
                 .param(arg)
                 .build(),
+                needs: crate::inject::Needs::Shell,
             });
         }
     }
@@ -2495,6 +2478,49 @@ mod tests {
         assert!(doc.contains("__typename"));
         // the quote must be escaped inside the JSON-encoded query string
         assert!(!doc.contains("or \"1\" {"));
+    }
+
+    /// The blind command check on an argument is proven by a host name a shell completed,
+    /// and not by a callback to the address as anything that reads text would find it.
+    #[tokio::test]
+    async fn a_callback_to_an_argument_needs_a_shell_behind_it() {
+        use crate::oast::Callback;
+        let (oc, reg, _) = crate::oast::fake::registered(Default::default()).await;
+        let q = crate::inject::OobQueue::default();
+        let f = Field {
+            ret_type_name: None,
+            parent: None,
+            selection: None,
+            alt_selections: Vec::new(),
+            has_args: true,
+            op: "query",
+            name: "debug".into(),
+            string_args: vec!["arg".into()],
+            req_args: Vec::new(),
+            returns_list: false,
+            needs_selection: false,
+        };
+        let client = transport::build_client(Default::default(), &transport::Egress::Direct)
+            .expect("a client");
+        // Nothing listens there: what is sent is not what this is about.
+        let url = "http://127.0.0.1:1/graphql";
+        let now =
+            probe_field_injection(&client, url, &f, "arg", Some(&oc), Some(&reg), Some(&q)).await;
+        assert_eq!(now, None);
+        let pending = q
+            .into_inner()
+            .unwrap()
+            .pop()
+            .expect("one payload is parked");
+        let host = format!("abcdefghij0123456789{}.oast.example", pending.marker);
+        let called = |host: String| {
+            let requested = true;
+            pending.proven(&[Callback { host, requested }]).is_some()
+        };
+        assert!(!called(host.clone()));
+        assert!(!called(format!("$((199933*314573)).{host}")));
+        assert!(called(format!("62893523609.{host}")));
+        assert!(called(format!("windows_nt.{host}")));
     }
 
     #[test]

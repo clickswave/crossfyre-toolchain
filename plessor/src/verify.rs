@@ -344,10 +344,10 @@ async fn called_back(
                 tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
             }
             if oc
-                .poll_hosts(&http, &reg)
+                .callbacks(&http, &reg)
                 .await
                 .iter()
-                .any(|h| h.contains(&marker))
+                .any(|c| c.host.contains(&marker))
             {
                 came = true;
                 break;

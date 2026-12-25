@@ -220,6 +220,26 @@ pub async fn probe(
             if let Ok(mut v) = q.lock() {
                 v.push(crate::inject::PendingOob {
                     marker,
+                    needs: crate::inject::Needs::Request {
+                        looked_up: Finding::new(
+                            "plessor-xml",
+                            "xxe",
+                            "XML external entity (XXE, blind - host name looked up)",
+                            "medium",
+                            &base,
+                        )
+                        .confidence("tentative")
+                        .method(m)
+                        .location("body")
+                        .describe(
+                            "The host name of an external entity was looked up after the document \
+                             naming it was sent, and no request followed. That points at an XML \
+                             parser that resolves external entities from a server whose outbound \
+                             requests are blocked, and it does not show the entity being fetched. \
+                             Disable external entities and DTD processing.",
+                        )
+                        .build(),
+                    },
                     finding: (
                         Finding::new(
                         "plessor-xml",

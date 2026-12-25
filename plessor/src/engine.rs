@@ -804,27 +804,18 @@ pub async fn run<L: crate::ledger::Ledger>(
                 .map(|mut v| std::mem::take(&mut *v))
                 .unwrap_or_default();
             if !pending.is_empty() {
-                let mut hosts: Vec<String> = Vec::new();
-                for wait in [0u64, 2000, 4000] {
-                    if wait > 0 {
-                        tokio::time::sleep(Duration::from_millis(wait)).await;
-                    }
-                    hosts = oc.poll_hosts(http, reg).await;
-                    if !hosts.is_empty() {
-                        break;
-                    }
-                }
+                let callbacks = crate::inject::collect_callbacks(oc, http, reg, &pending).await;
                 // Each template waited on: confirmed when one of its callbacks came, and
                 // only sent when none did.
                 let mut waited: std::collections::BTreeMap<String, bool> = Default::default();
-                for p in pending {
-                    let called_back = hosts.iter().any(|h| h.contains(&p.marker));
+                for p in &pending {
+                    let proven = p.proven(&callbacks);
                     if let Some(id) = p.finding["template"].as_str() {
-                        *waited.entry(id.to_string()).or_default() |= called_back;
+                        *waited.entry(id.to_string()).or_default() |= proven.is_some();
                     }
-                    if called_back {
+                    if let Some(proven) = proven {
                         found += 1;
-                        let _ = tx.send(json!({"type":"finding","data": p.finding}));
+                        let _ = tx.send(json!({"type":"finding","data": proven}));
                     }
                 }
                 for (id, called_back) in waited {
