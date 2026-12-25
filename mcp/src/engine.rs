@@ -98,24 +98,14 @@ impl EngineConn {
         {
             return owned_by_me(&[uid]);
         }
-        #[cfg(target_os = "linux")]
-        {
-            // The daemon's end is in the table as soon as the connect returns, but a
-            // busy machine is given a moment.
-            let mut owners = Vec::new();
-            for _ in 0..5 {
-                owners = owners_on_linux(peer, local);
-                if !owners.is_empty() {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-            owned_by_me(&owners)
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = (local, peer);
-            Err("the owner of a loopback port can be checked only on Linux".into())
+        // It reads the kernel's tables and may wait a moment.
+        let owners = tokio::task::spawn_blocking(move || dguard::listener::owners((local, peer)))
+            .await
+            .map_err(|e| e.to_string())?;
+        match owners {
+            #[cfg(unix)]
+            Some(owners) => owned_by_me(&owners),
+            _ => Err("this system does not say who owns a loopback port".into()),
         }
     }
 
@@ -306,7 +296,7 @@ pub(crate) fn event_type(v: &Value) -> &str {
 }
 
 /// Every uid found has to be this process's, and at least one has to be found.
-#[cfg(any(all(test, unix), target_os = "linux"))]
+#[cfg(unix)]
 fn owned_by_me(owners: &[u32]) -> Result<(), String> {
     // SAFETY: geteuid has no preconditions and cannot fail.
     let me = unsafe { libc::geteuid() };
@@ -317,86 +307,9 @@ fn owned_by_me(owners: &[u32]) -> Result<(), String> {
     }
 }
 
-/// The owners the kernel lists for the socket whose own address is `at` and whose
-/// remote address is `from`: the daemon's end of a connection this process made.
-#[cfg(target_os = "linux")]
-fn owners_on_linux(at: SocketAddr, from: SocketAddr) -> Vec<u32> {
-    ["/proc/net/tcp", "/proc/net/tcp6"]
-        .iter()
-        .filter_map(|p| std::fs::read_to_string(p).ok())
-        .flat_map(|t| owners_in(&t, at, from))
-        .collect()
-}
-
-/// [`owners_on_linux`] for one table's text.
-#[cfg(any(test, target_os = "linux"))]
-fn owners_in(table: &str, at: SocketAddr, from: SocketAddr) -> Vec<u32> {
-    table
-        .lines()
-        .skip(1)
-        .filter_map(|line| {
-            let f: Vec<&str> = line.split_whitespace().collect();
-            let (local, remote, uid) = (f.get(1)?, f.get(2)?, f.get(7)?);
-            (table_addr(local)? == at && table_addr(remote)? == from)
-                .then(|| uid.parse().ok())
-                .flatten()
-        })
-        .collect()
-}
-
-/// An address as the kernel's tcp tables print it: the address in hex as the host
-/// stores it, 32 bits at a time, then the port. An IPv4 address mapped into IPv6, as a
-/// dual-stack listener's end shows, is read as the IPv4 address.
-#[cfg(any(test, target_os = "linux"))]
-fn table_addr(field: &str) -> Option<SocketAddr> {
-    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-    let (ip, port) = field.split_once(':')?;
-    let port = u16::from_str_radix(port, 16).ok()?;
-    let word = |i: usize| -> Option<[u8; 4]> {
-        Some(
-            u32::from_str_radix(ip.get(i * 8..i * 8 + 8)?, 16)
-                .ok()?
-                .to_ne_bytes(),
-        )
-    };
-    let ip = match ip.len() {
-        8 => IpAddr::V4(Ipv4Addr::from(word(0)?)),
-        32 => {
-            let mut b = [0u8; 16];
-            for i in 0..4 {
-                b[i * 4..i * 4 + 4].copy_from_slice(&word(i)?);
-            }
-            let v6 = Ipv6Addr::from(b);
-            v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4)
-        }
-        _ => return None,
-    };
-    Some(SocketAddr::new(ip, port))
-}
-
 #[cfg(test)]
 mod unit {
     use super::*;
-
-    /// Lines as a little-endian Linux machine prints them: a daemon on 127.0.0.1:4442
-    /// (0x115A), one connection to it from port 41000 (0xA028), and the client's end.
-    #[cfg(target_endian = "little")]
-    #[test]
-    fn the_daemons_end_is_found_by_both_addresses() {
-        let v4 = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
-             0: 0100007F:115A 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1001        0 1 1 0\n\
-             1: 0100007F:115A 0100007F:A028 01 00000000:00000000 00:00000000 00000000  1001        0 2 1 0\n\
-             2: 0100007F:A028 0100007F:115A 01 00000000:00000000 00:00000000 00000000  1000        0 3 1 0\n";
-        let daemon: SocketAddr = "127.0.0.1:4442".parse().unwrap();
-        let client: SocketAddr = "127.0.0.1:41000".parse().unwrap();
-        assert_eq!(owners_in(v4, daemon, client), vec![1001]);
-        assert_eq!(owners_in(v4, client, daemon), vec![1000]);
-        // A dual-stack listener's end, with both addresses mapped into IPv6.
-        let v6 = "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
-             0: 0000000000000000FFFF00000100007F:115A 0000000000000000FFFF00000100007F:A028 01 00000000:00000000 00:00000000 00000000  1002        0 4 1 0\n";
-        assert_eq!(owners_in(v6, daemon, client), vec![1002]);
-        assert!(owners_in("header\nnot a line\n", daemon, client).is_empty());
-    }
 
     /// No test reaches an engine or database of the machine it runs on. Checked on the
     /// port alone, so nothing is dialled to find out.

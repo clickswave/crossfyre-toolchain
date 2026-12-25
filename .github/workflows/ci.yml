@@ -545,6 +545,14 @@ jobs:
             cargo test --locked --no-fail-fast -p "$p" --features impersonate
           done
 
+      # Who owns an engine's port is read from the kernel's socket tables, which before
+      # Linux 6.17 print another owner for a connection not accepted yet. The other Linux
+      # jobs run on a newer kernel than this one.
+      - name: test (an engine's listener on an older kernel)
+        run: |
+          uname -r
+          cargo test --locked -p dguard listener::
+
   android:
     name: Android app
     runs-on: ubuntu-26.04
