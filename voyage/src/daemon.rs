@@ -512,16 +512,16 @@ async fn handle_stream_enum(
     let ran = scan.await.unwrap_or_else(|e| Err(e.to_string()));
     // An enumeration that broke off sent no `done`: whoever reads it is told why, as an answer
     // that only ended would look like one cut short on its way.
-    if let (Err(why), Ok(())) = (&ran, &served) {
-        served = write_json(
-            &mut writer,
-            &serde_json::json!({
-                "type": "error",
-                "operation_id": operation_id,
-                "message": why,
-            }),
-        )
-        .await;
+    if let Err(why) = &ran {
+        let error = serde_json::json!({
+            "type": "error",
+            "operation_id": operation_id,
+            "message": why,
+        });
+        keeper.event(&error).await;
+        if served.is_ok() {
+            served = write_json(&mut writer, &error).await;
+        }
     }
     // Once nothing more is sent, and before the enumeration can be taken up again, which
     // adds to the count its row has.
@@ -1014,13 +1014,16 @@ async fn run_enum_instant(
     let (tx, mut rx) = mpsc::unbounded_channel::<StreamEvent>();
 
     let ending = Arc::clone(&db2);
-    dguard::spawn_busy(async move {
+    let scan = dguard::spawn_busy(async move {
         let ran = scanner.run_headless_stream(tx).await;
         let _ = ending.end_scan(running, ran.is_err()).await;
+        ran
     });
 
     // Drain until channel closes (after "done" is sent)
     while rx.recv().await.is_some() {}
+    // What an enumeration that broke off had found is not the answer to it.
+    scan.await.unwrap_or_else(|e| Err(e.to_string()))?;
 
     db2.get_found_subdomains(&scan_id)
         .await
@@ -3298,7 +3301,7 @@ mod egress_tests {
             serde_json::json!({"words": ["www"]}),
             serde_json::json!({"words": []}),
         ];
-        let (_, client) = begun(dport, &ask).await;
+        let (id, client) = begun(dport, &ask).await;
         let mut lines = BufReader::new(client).lines();
         let mut last = Value::Null;
         while let Ok(Ok(Some(l))) =
@@ -3309,6 +3312,46 @@ mod egress_tests {
         assert_eq!(last["type"], "error", "{last}");
         let why = last["message"].as_str().unwrap_or_default();
         assert!(why.contains("unexpected null"), "{last}");
+        // It is kept with the scan too, for whoever reads it back.
+        let scan = scan_when(dport, &id, |s| s["status"] == "failed").await;
+        assert_eq!(scan["status"], "failed", "{scan}");
+        assert!(
+            scan["notes"].to_string().contains("unexpected null"),
+            "{scan}"
+        );
+        scratch.done().await;
+    }
+
+    /// An enumeration that cannot look a name up, as its DNS server is not one, tried
+    /// nothing: it is a failed one, streamed or answered at once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs PostgreSQL's programs"]
+    async fn an_enumeration_with_no_dns_server_to_ask_fails() {
+        let scratch = cfx_db::testing::Scratch::new(&crate::libs::voyage_db::ENGINE).await;
+        let dport = daemon_on(&scratch.pool).await;
+        let dir = std::env::temp_dir().join(format!(
+            "{}voyage-nodns-{}",
+            dguard::HANDOFF_PREFIX,
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wl = dir.join("wl.txt");
+        std::fs::write(&wl, "www\nmail\n").unwrap();
+        for response in ["stream", "instant"] {
+            let ask = serde_json::json!({
+                "operation": "enum", "response": response, "domain": "nodns.test",
+                "dns_server": "not-an-ip", "disable_passive": true, "fresh_start": true,
+                "wordlist": wl,
+            });
+            let said = exchange(dport, &ask).await;
+            let last = said.last().unwrap();
+            // A stream's events have a type, an answer given at once a status.
+            let ended = last.get("type").unwrap_or(&last["status"]);
+            assert_eq!(ended, "error", "{response}: {said:?}");
+            let why = last["message"].as_str().unwrap_or_default();
+            assert!(why.contains("invalid DNS server"), "{response}: {said:?}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
         scratch.done().await;
     }
 

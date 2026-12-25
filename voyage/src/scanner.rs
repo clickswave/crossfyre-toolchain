@@ -138,7 +138,7 @@ impl<S: Store> Scanner<S> {
     /// started, then run the active workers and stream every event. When whoever reads the
     /// events is gone, no further name is looked up or tried. Gives back false when that
     /// left out a name the passive sources found; a word not tried is still queued in the
-    /// store.
+    /// store. An enum that is read and could not try every word is an error.
     pub async fn run_headless_stream(
         &self,
         tx: mpsc::UnboundedSender<StreamEvent>,
@@ -167,6 +167,17 @@ impl<S: Store> Scanner<S> {
         let all_looked_up = left_out.names_late == 0 || !arc_tx.is_closed();
         let wildcards = Arc::new(Wildcards::default());
 
+        // Every worker's resolver and client before the first name, as an enum that cannot
+        // have them tries nothing. One with no word to try needs none.
+        let max_conc = self.config.tasks.max(1);
+        let workers = match self.store.left(&self.config.scan_id).await? {
+            0 => 0,
+            _ => max_conc,
+        };
+        let tools = (0..workers)
+            .map(|_| Tools::new(&self.config))
+            .collect::<Result<Vec<_>, _>>()?;
+
         // Spawn active worker tasks. When adaptive is on, a controller ticker sizes
         // concurrency/delay from live DNS health and the workers gate + retry; else
         // the fixed pool runs exactly as before.
@@ -174,7 +185,7 @@ impl<S: Store> Scanner<S> {
         let adaptive_on = self.config.adaptive_rate || self.config.adaptive_resilience;
         let ticker_handle = if adaptive_on {
             let posture = adaptive::Posture::from_str_lenient(&self.config.posture);
-            let max_conc = self.config.tasks.max(1) as u64;
+            let max_conc = max_conc as u64;
             let caps = adaptive::Caps {
                 min_concurrency: 1,
                 max_concurrency: max_conc as u32,
@@ -203,9 +214,10 @@ impl<S: Store> Scanner<S> {
                 Arc::clone(&stop),
                 Some(Arc::clone(&arc_tx)),
             ));
-            for i in 0..max_conc {
+            for (i, tools) in (0..).zip(tools) {
                 join_set.spawn(adaptive_task_handle(
                     Arc::clone(&self.config),
+                    tools,
                     Arc::clone(&self.store),
                     Arc::clone(&arc_tx),
                     Arc::clone(&shared),
@@ -226,9 +238,10 @@ impl<S: Store> Scanner<S> {
             );
             Some((ticker, stop))
         } else {
-            for _ in 0..self.config.tasks {
+            for tools in tools {
                 join_set.spawn(task_handle(
                     Arc::clone(&self.config),
+                    tools,
                     Arc::clone(&self.store),
                     Arc::clone(&arc_tx),
                     Arc::clone(&wildcards),
@@ -255,6 +268,14 @@ impl<S: Store> Scanner<S> {
         left_out.wildcards = wildcards.counts();
         for (level, line) in left_out.lines() {
             emit_log(&Some(Arc::clone(&arc_tx)), level, &line);
+        }
+
+        // The workers end once every name is tried, or when nobody reads the enum.
+        if !arc_tx.is_closed() {
+            let left = self.store.left(&self.config.scan_id).await?;
+            if left > 0 {
+                return Err(format!("the workers ended with names not tried: {left}"));
+            }
         }
 
         // Get final totals and send "done"
@@ -462,42 +483,34 @@ async fn resolve_passive(
     (excluded, late)
 }
 
+/// What one worker looks names up with, and probes them with.
+struct Tools {
+    resolver: hickory_resolver::TokioResolver,
+    client: transport::Client,
+}
+
+impl Tools {
+    fn new(config: &EnumConfig) -> Result<Self, String> {
+        let resolver = crate::libs::dns::create_resolver(Some(config.dns_server.as_str()))
+            .map_err(|e| format!("DNS resolver error: {e}"))?;
+        let user_agent = if config.active_random_user_agent {
+            crate::libs::rng::user_agent()
+        } else {
+            config.active_user_agent.clone()
+        };
+        let client = probe_client(config, &user_agent)
+            .map_err(|e| format!("HTTP client build error: {e}"))?;
+        Ok(Self { resolver, client })
+    }
+}
+
 async fn task_handle<S: Store>(
     config: Arc<EnumConfig>,
+    Tools { resolver, client }: Tools,
     store: Arc<S>,
     event_tx: Arc<mpsc::UnboundedSender<StreamEvent>>,
     wildcards: Arc<Wildcards>,
 ) {
-    let resolver = match crate::libs::dns::create_resolver(Some(config.dns_server.as_str())) {
-        Ok(r) => r,
-        Err(e) => {
-            emit_log(
-                &Some(event_tx.clone()),
-                "error",
-                &format!("DNS resolver error: {e}"),
-            );
-            return;
-        }
-    };
-
-    let user_agent = if config.active_random_user_agent {
-        crate::libs::rng::user_agent()
-    } else {
-        config.active_user_agent.clone()
-    };
-
-    let client = match probe_client(&config, &user_agent) {
-        Ok(c) => c,
-        Err(e) => {
-            emit_log(
-                &Some(event_tx.clone()),
-                "error",
-                &format!("HTTP client build error: {e}"),
-            );
-            return;
-        }
-    };
-
     loop {
         if config.interval_ms > 0 {
             sleep(Duration::from_millis(config.interval_ms)).await;
@@ -731,40 +744,13 @@ async fn controller_tick(
 
 async fn adaptive_task_handle<S: Store>(
     config: Arc<EnumConfig>,
+    Tools { resolver, client }: Tools,
     store: Arc<S>,
     event_tx: Arc<mpsc::UnboundedSender<StreamEvent>>,
     shared: Arc<AdaptiveShared>,
     wildcards: Arc<Wildcards>,
     worker_index: u64,
 ) {
-    let resolver = match crate::libs::dns::create_resolver(Some(config.dns_server.as_str())) {
-        Ok(r) => r,
-        Err(e) => {
-            emit_log(
-                &Some(event_tx.clone()),
-                "error",
-                &format!("DNS resolver error: {e}"),
-            );
-            return;
-        }
-    };
-    let user_agent = if config.active_random_user_agent {
-        crate::libs::rng::user_agent()
-    } else {
-        config.active_user_agent.clone()
-    };
-    let client = match probe_client(&config, &user_agent) {
-        Ok(c) => c,
-        Err(e) => {
-            emit_log(
-                &Some(event_tx.clone()),
-                "error",
-                &format!("HTTP client build error: {e}"),
-            );
-            return;
-        }
-    };
-
     loop {
         // Concurrency gate: park while above the controller's current target.
         if shared.rate_on {
@@ -917,6 +903,9 @@ mod tests {
         async fn release(&self, _: i64) -> Result<(), String> {
             Ok(())
         }
+        async fn left(&self, _: &str) -> Result<i64, String> {
+            Ok(0)
+        }
         async fn totals(&self, _: &str) -> Result<(i64, i64), String> {
             Ok((self.0.len() as i64, 0))
         }
@@ -1004,6 +993,89 @@ mod tests {
                     .expect("the enum ended");
             assert_eq!(ran, Ok(!resolve_names));
             assert_eq!(words.words.lock().unwrap().len(), 5);
+        }
+    }
+
+    /// What an enum of `words` that finds www.corp.test in the passive sources ends with,
+    /// and the events it sent.
+    async fn ended(
+        config: EnumConfig,
+        words: Vec<&'static str>,
+    ) -> (Result<bool, String>, Vec<StreamEvent>) {
+        let words = Words {
+            passive: vec!["www.corp.test"],
+            words: Mutex::new(words),
+        };
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let ran = Scanner::new(config, Arc::new(words))
+            .run_headless_stream(tx)
+            .await;
+        (ran, std::iter::from_fn(|| rx.try_recv().ok()).collect())
+    }
+
+    /// An enum whose workers cannot look a name up says why and sends no `done`, with the
+    /// controller or without. What the passive sources found is still sent, and is all of
+    /// an enum that has no word to try.
+    #[tokio::test]
+    async fn an_enum_that_cannot_look_a_word_up_is_not_done() {
+        for adaptive_rate in [false, true] {
+            let mut config = config("not-an-ip".into(), false);
+            config.adaptive_rate = adaptive_rate;
+            let (ran, sent) = ended(config.clone(), vec!["nope.corp.test"]).await;
+            let why = ran.expect_err("the enum tried nothing and said it was done");
+            assert!(why.contains("invalid DNS server 'not-an-ip'"), "{why}");
+            let kinds: Vec<_> = sent.iter().map(|e| e.kind.as_str()).collect();
+            assert_eq!(kinds, ["result"], "{sent:?}");
+
+            let (ran, sent) = ended(config, Vec::new()).await;
+            assert_eq!(ran, Ok(true));
+            assert_eq!(sent.last().map(|e| e.kind.as_str()), Some("done"));
+        }
+    }
+
+    /// A store of three words whose workers fail as they take one.
+    struct Failing;
+
+    impl Store for Failing {
+        async fn passive_results(&self, _: &str) -> Result<Vec<PassiveResult>, String> {
+            Ok(Vec::new())
+        }
+        async fn claim(&self, _: &str) -> Result<Option<Work>, String> {
+            panic!("a worker failed, as the test asks")
+        }
+        async fn trying(&self, _: &str) -> Result<bool, String> {
+            Ok(false)
+        }
+        async fn record(&self, _: i64, _: &str, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        async fn release(&self, _: i64) -> Result<(), String> {
+            Ok(())
+        }
+        async fn left(&self, _: &str) -> Result<i64, String> {
+            Ok(3)
+        }
+        async fn totals(&self, _: &str) -> Result<(i64, i64), String> {
+            Ok((0, 0))
+        }
+    }
+
+    /// Nor is one whose workers all ended before the last word.
+    #[tokio::test]
+    async fn an_enum_whose_workers_all_failed_is_not_done() {
+        for adaptive_rate in [false, true] {
+            let mut config = config("127.0.0.1:9".into(), false);
+            config.adaptive_rate = adaptive_rate;
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let ran = Scanner::new(config, Arc::new(Failing))
+                .run_headless_stream(tx)
+                .await;
+            assert_eq!(
+                ran,
+                Err("the workers ended with names not tried: 3".to_string())
+            );
+            let sent: Vec<StreamEvent> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+            assert!(sent.iter().all(|e| e.kind != "done"), "{sent:?}");
         }
     }
 
@@ -1226,6 +1298,9 @@ mod tests {
         }
         async fn release(&self, _: i64) -> Result<(), String> {
             Ok(())
+        }
+        async fn left(&self, _: &str) -> Result<i64, String> {
+            Ok(self.words.lock().unwrap().len() as i64)
         }
         async fn totals(&self, _: &str) -> Result<(i64, i64), String> {
             Ok((1, 1))

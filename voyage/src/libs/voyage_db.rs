@@ -282,6 +282,17 @@ impl Store for VoyageDb {
         Ok(())
     }
 
+    async fn left(&self, scan: &str) -> Result<i64, String> {
+        sqlx::query_scalar(
+            "SELECT COUNT(*) FROM scan_entries \
+             WHERE scan_id = $1 AND status IN ('queued', 'scanning')",
+        )
+        .bind(scan)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| e.to_string())
+    }
+
     async fn totals(&self, scan: &str) -> Result<(i64, i64), String> {
         sqlx::query_as(
             "SELECT COUNT(*) FILTER (WHERE status = 'found'), \

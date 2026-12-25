@@ -43,6 +43,9 @@ pub trait Store: Send + Sync + 'static {
     /// Give back a name a worker took and could not finish, to be tried again.
     fn release(&self, entry: i64) -> impl Future<Output = Result<(), String>> + Send;
 
+    /// How many names of `scan` have not been tried to the end.
+    fn left(&self, scan: &str) -> impl Future<Output = Result<i64, String>> + Send;
+
     /// How many names of `scan` were found, and how many were not.
     fn totals(&self, scan: &str) -> impl Future<Output = Result<(i64, i64), String>> + Send;
 }

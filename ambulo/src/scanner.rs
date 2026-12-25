@@ -24,6 +24,19 @@ pub struct ScanResultTotals {
     pub entries: usize,
 }
 
+impl ScanResultTotals {
+    /// An error with how many requests have no outcome, when some have none.
+    fn all_sent(&self) -> Result<(), String> {
+        match self
+            .entries
+            .saturating_sub(self.found + self.not_found + self.error)
+        {
+            0 => Ok(()),
+            left => Err(format!("the workers ended with requests not sent: {left}")),
+        }
+    }
+}
+
 /// What a scan found, and how many of its requests found something, found nothing and
 /// failed.
 #[derive(Debug)]
@@ -149,7 +162,9 @@ impl<S: Store> Scanner<S> {
             }
         }
 
-        self.store.results().await
+        let results = self.store.results().await?;
+        results.totals.all_sent()?;
+        Ok(results)
     }
 
     /// Run scan headlessly, streaming per-result events through `tx`.
@@ -268,6 +283,10 @@ impl<S: Store> Scanner<S> {
         }
 
         let results = self.store.results().await?;
+        // The workers end once every request is sent, or when nobody reads the scan.
+        if !arc_tx.is_closed() {
+            results.totals.all_sent()?;
+        }
 
         let _ = arc_tx.send(StreamEvent {
             kind: "done".to_string(),
@@ -833,6 +852,61 @@ async fn adaptive_task_handle<S: Store>(
         };
 
         record_outcome(&*store, &event_tx, &tested, &work, final_probe, attempt).await;
+    }
+}
+
+#[cfg(test)]
+mod ending_tests {
+    use super::*;
+
+    /// Three requests to send, one with an outcome, whose workers fail as they take one.
+    struct Failing;
+
+    impl Store for Failing {
+        async fn claim(&self) -> Result<Option<Work>, String> {
+            panic!("a worker failed, as the test asks")
+        }
+        async fn record(&self, _: i64, _: Outcome<'_>) -> Result<(), String> {
+            Ok(())
+        }
+        async fn release(&self, _: i64) -> Result<(), String> {
+            Ok(())
+        }
+        async fn results(&self) -> Result<ScanResults, String> {
+            Ok(ScanResults {
+                found: Vec::new(),
+                totals: ScanResultTotals {
+                    found: 0,
+                    not_found: 1,
+                    error: 0,
+                    entries: 3,
+                },
+            })
+        }
+        async fn log(&self, _: &str, _: &str) {}
+    }
+
+    /// A scan whose workers all ended before its last request is an error that says how many
+    /// were left, and sends no `done`.
+    #[tokio::test]
+    async fn a_scan_whose_workers_all_failed_is_not_done() {
+        let why = "the workers ended with requests not sent: 2";
+        for adaptive_rate in [false, true] {
+            let mut config = crate::libs::cli_args::defaults_for_tests();
+            // Nothing listens there, so calibration is refused at once.
+            config.url = vec!["http://127.0.0.1:9/::FUZZ::".to_string()];
+            (config.evasive, config.tasks) = (false, 1);
+            config.adaptive_rate = adaptive_rate;
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let ran = Scanner::new(config.clone(), Failing)
+                .run_headless_stream(tx)
+                .await;
+            assert_eq!(ran.err().as_deref(), Some(why));
+            let sent: Vec<StreamEvent> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+            assert!(sent.iter().all(|e| e.kind != "done"), "{sent:?}");
+            let ran = Scanner::new(config, Failing).run_headless().await;
+            assert_eq!(ran.err().as_deref(), Some(why));
+        }
     }
 }
 
