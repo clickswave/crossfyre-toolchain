@@ -268,3 +268,50 @@ async fn a_long_list_of_leads_comes_back_as_a_count_and_the_likeliest() {
         r.text
     );
 }
+
+/// An engine says at the start of a scan what the whole of it leaves out, and then a line
+/// for each endpoint it skips.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_first_notes_of_a_scan_are_not_dropped_for_later_ones() {
+    let target = listener(Reply::ok("x")).await;
+    let plessor = stub_engine(StubOpts {
+        events: (1..=30)
+            .map(|n| json!({"type": "log", "message": format!("line {n}")}))
+            .collect(),
+        ..Default::default()
+    })
+    .await;
+    let t = scope(&[format!("127.0.0.1:{}", target.port)], "")
+        .plessor(plessor.port)
+        .build();
+    let peer = FakePeer::new(Elicit::None);
+    let r = t
+        .call(
+            &peer,
+            "test_injection",
+            json!({"url": format!("http://127.0.0.1:{}/?q=1", target.port), "wait_seconds": 5}),
+        )
+        .await;
+    let first_and_latest = |last: u64| {
+        let said = (1..=10).chain(last - 9..=last);
+        json!(said.map(|n| format!("line {n}")).collect::<Vec<_>>())
+    };
+    assert_eq!(ok(&r)["target_data"]["notes"], first_and_latest(30));
+
+    let id = {
+        let mut kept = plessor.kept.lock().unwrap();
+        let id = kept.scan(
+            &format!("http://127.0.0.1:{}", target.port),
+            "completed",
+            json!({}),
+            "2026-11-21T00:00:01Z",
+        );
+        kept.notes = (1..=50)
+            .map(|n| (id.clone(), "info".to_string(), format!("line {n}")))
+            .collect();
+        id
+    };
+    let id = crate::kept::scan_id("plessor", &id);
+    let r = t.call(&peer, "get_scan", json!({"scan_id": id})).await;
+    assert_eq!(ok(&r)["target_data"]["notes"], first_and_latest(50));
+}

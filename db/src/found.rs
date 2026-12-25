@@ -340,8 +340,10 @@ pub async fn answer_scan(pool: &PgPool, id: &str) -> Value {
     }
 }
 
-/// The most of a scan's log lines a `scan_info` answer holds, the latest.
-const NOTES_AT_MOST: i64 = 50;
+/// How many of a scan's log lines a `scan_info` answer holds: its first, where an engine
+/// says what the whole scan leaves out, and its latest.
+const FIRST_NOTES: i64 = 10;
+const LATEST_NOTES: i64 = 40;
 
 async fn scan(pool: &PgPool, id: &str) -> Result<Option<Value>, sqlx::Error> {
     let row: Option<(String, String, String, String, String, Value, Value)> = sqlx::query_as(
@@ -356,14 +358,16 @@ async fn scan(pool: &PgPool, id: &str) -> Result<Option<Value>, sqlx::Error> {
     let Some((id, target, status, created_at, updated_at, settings, progress)) = row else {
         return Ok(None);
     };
-    let mut notes: Vec<(String, String)> = sqlx::query_as(
-        "SELECT level, message FROM logs WHERE scan_id = $1 ORDER BY id DESC LIMIT $2",
+    let notes: Vec<(String, String)> = sqlx::query_as(
+        "SELECT level, message FROM logs WHERE id IN ( \
+         (SELECT id FROM logs WHERE scan_id = $1 ORDER BY id LIMIT $2) UNION \
+         (SELECT id FROM logs WHERE scan_id = $1 ORDER BY id DESC LIMIT $3)) ORDER BY id",
     )
     .bind(&id)
-    .bind(NOTES_AT_MOST)
+    .bind(FIRST_NOTES)
+    .bind(LATEST_NOTES)
     .fetch_all(pool)
     .await?;
-    notes.reverse();
     let counts: Vec<(String, i64)> = sqlx::query_as(
         "SELECT coalesce(data->>'severity', ''), count(*) FROM findings WHERE scan_id = $1 \
          GROUP BY 1 ORDER BY 1",
@@ -532,6 +536,41 @@ mod tests {
             answer_scan(&pool, "nothing").await["message"],
             "no scan nothing is kept here"
         );
+        scratch.done().await;
+    }
+
+    /// Of a scan that said more than an answer holds, the first lines and the latest are
+    /// given, in the order they were said.
+    #[tokio::test]
+    #[ignore = "needs PostgreSQL's programs"]
+    async fn the_first_notes_of_a_scan_are_given_with_its_latest() {
+        let scratch = crate::testing::Scratch::new(&ENGINE).await;
+        let pool = scratch.pool.clone();
+        let running = started(&pool).await;
+        let mut keeper = Keeper::new(&pool, Some(&running.id));
+        let mut said = 0;
+        for (upto, expected) in [
+            (45, (1..=45).collect::<Vec<i64>>()),
+            (60, (1..=10).chain(21..=60).collect()),
+        ] {
+            while said < upto {
+                said += 1;
+                keeper
+                    .event(&json!({"type": "log", "message": said.to_string()}))
+                    .await;
+            }
+            let scan = answer_scan(&pool, &running.id).await;
+            let given: Vec<i64> = scan["scan"]["notes"]
+                .as_array()
+                .expect("notes")
+                .iter()
+                .map(|n| n["message"].as_str().unwrap().parse().unwrap())
+                .collect();
+            assert_eq!(given, expected, "{scan}");
+        }
+        crate::scans::finish(running, Status::Completed)
+            .await
+            .unwrap();
         scratch.done().await;
     }
 
