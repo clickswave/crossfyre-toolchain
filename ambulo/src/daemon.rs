@@ -276,9 +276,8 @@ pub async fn run_on(
     // Background task: delete expired probe_results + GC old scans every 5 min.
     {
         let db_cleanup = Arc::clone(&db);
-        // Scans older than this are deleted (see AmbuloDb::delete_old_scans). Default
-        // 7 days: comfortably longer than any real scan (so a running/paused scan
-        // is never touched) while still bounding the table. Tunable per node.
+        // Scans that have not changed for this long are deleted, unless they run (see
+        // AmbuloDb::delete_old_scans). Default 7 days. Tunable per node.
         let retention_hours: i64 = std::env::var("CROSSFYRE_AMBULO_SCAN_RETENTION_HOURS")
             .ok()
             .and_then(|v| v.parse::<i64>().ok())
@@ -295,7 +294,7 @@ pub async fn run_on(
                 }
                 match db_cleanup.delete_old_scans(retention_hours).await {
                     Ok(n) if n > 0 => {
-                        println!("GC: deleted {n} scan(s) older than {retention_hours}h")
+                        println!("GC: deleted {n} scan(s) unchanged for {retention_hours}h")
                     }
                     Err(e) => eprintln!("GC: scan sweep failed: {e}"),
                     _ => {}

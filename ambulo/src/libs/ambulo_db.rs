@@ -212,14 +212,17 @@ impl AmbuloDb {
         cfx_db::scans::finish(scan, status).await
     }
 
-    /// Delete the scans made more than `retention_hours` ago, with everything kept for
-    /// them, and say how many. Word lists are kept: scans share them.
+    /// Delete the scans that last changed more than `retention_hours` ago, with everything
+    /// kept for them, and say how many. A running one is left alone, however long ago it was
+    /// made. Word lists are kept: scans share them.
     pub async fn delete_old_scans(&self, retention_hours: i64) -> Result<u64, sqlx::Error> {
-        let deleted =
-            sqlx::query("DELETE FROM scans WHERE created_at < now() - make_interval(hours => $1)")
-                .bind(retention_hours as i32)
-                .execute(&self.pool)
-                .await?;
+        let deleted = sqlx::query(
+            "DELETE FROM scans WHERE status <> 'running' \
+             AND updated_at < now() - make_interval(hours => $1)",
+        )
+        .bind(retention_hours as i32)
+        .execute(&self.pool)
+        .await?;
         Ok(deleted.rows_affected())
     }
 }
@@ -389,4 +392,65 @@ async fn results(
             )
             .collect(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cfx_db::scans::{Asked, Key, Running, Status, finish, start};
+
+    /// The clean-up goes by when a scan last changed and leaves one that runs, so a scan
+    /// made long ago and taken up again keeps its requests and what it had found.
+    #[tokio::test]
+    #[ignore = "needs PostgreSQL's programs"]
+    async fn the_clean_up_leaves_a_scan_that_runs_and_one_that_changed_lately() {
+        let scratch = cfx_db::testing::Scratch::new(&ENGINE).await;
+        let db = AmbuloDb::new(scratch.pool.clone());
+        let begin = async |target: &str| -> Running {
+            let asked = Asked::new(target, "{}");
+            start(db.pool(), asked, Key::Settings(target), false)
+                .await
+                .unwrap()
+        };
+        let age = async |column: &str| {
+            sqlx::query(&format!(
+                "UPDATE scans SET {column} = now() - interval '8 days'"
+            ))
+            .execute(db.pool())
+            .await
+            .unwrap();
+        };
+        let words: i64 =
+            sqlx::query_scalar("INSERT INTO wordlists (name, hash) VALUES ('w', 'h') RETURNING id")
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+        sqlx::query("INSERT INTO words (word, wordlist_id) VALUES ('a', $1), ('b', $1)")
+            .bind(words)
+            .execute(db.pool())
+            .await
+            .unwrap();
+
+        let scan = begin("http://app.test/::FUZZ::").await;
+        let id = scan.id.clone();
+        db.queue_scan(&id, &["http://app.test/::FUZZ::".into()], words, "::FUZZ::")
+            .await
+            .unwrap();
+        finish(scan, Status::Stopped).await.unwrap();
+        let done = begin("http://done.test/").await;
+        finish(done, Status::Completed).await.unwrap();
+        age("created_at").await;
+        assert_eq!(db.delete_old_scans(168).await.unwrap(), 0, "changed today");
+
+        let again = begin("http://app.test/::FUZZ::").await;
+        assert_eq!(again.id, id, "taken up again");
+        age("updated_at").await;
+        assert_eq!(db.delete_old_scans(168).await.unwrap(), 1, "the other one");
+        assert_eq!(db.entries(&id).await.unwrap(), 2);
+
+        finish(again, Status::Completed).await.unwrap();
+        age("updated_at").await;
+        assert_eq!(db.delete_old_scans(168).await.unwrap(), 1);
+        scratch.done().await;
+    }
 }
