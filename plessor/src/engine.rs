@@ -671,9 +671,9 @@ pub async fn run<L: crate::ledger::Ledger>(
         // Templates held back because their method changes the target. Named
         // rather than dropped, so a shorter run is not mistaken for a clean one.
         let mut write_templates: Vec<String> = Vec::new();
-        // Templates that found nothing and had a request refused or with no answer, named
-        // for the same reason.
-        let mut unanswered: Vec<String> = Vec::new();
+        // Templates that found nothing in a run that says nothing of the target, with why,
+        // named for the same reason.
+        let mut unsettled: Vec<(String, Unsettled)> = Vec::new();
         // Templates that matched an answer, which no missing callback takes back.
         let mut matched: std::collections::HashSet<&str> = Default::default();
         // How many were sent without the scan's credential.
@@ -795,21 +795,26 @@ pub async fn run<L: crate::ledger::Ledger>(
                 let pending = oob_queue.lock().map(|q| q.len()).unwrap_or_default();
                 // What it checks by a callback was not sent.
                 let no_callbacks = tmpl.needs_oob() && listening.is_none();
+                let open = if ran.unanswered {
+                    Some(Unsettled::Unanswered)
+                } else {
+                    ran.cut_short.then_some(Unsettled::CutShort)
+                };
                 let state = if confirmed {
                     State::Confirmed
                 } else if pending > pending_before {
                     State::Matched
                 } else if fence.refused().is_some() {
                     State::Skipped
-                } else if no_callbacks || ran.unanswered {
+                } else if no_callbacks || open.is_some() {
                     // Left for a scan taken up again to run.
                     State::Queued
                 } else {
                     State::Sent
                 };
                 ledger.state(&tmpl.id, state).await;
-                if !confirmed && fence.refused().is_none() && ran.unanswered {
-                    unanswered.push(tmpl.id.clone());
+                if let Some(why) = open.filter(|_| !confirmed && fence.refused().is_none()) {
+                    unsettled.push((tmpl.id.clone(), why));
                 }
                 if confirmed {
                     matched.insert(&tmpl.id);
@@ -827,10 +832,8 @@ pub async fn run<L: crate::ledger::Ledger>(
                         crate::leads::Outcome::NotRun(
                             "out-of-band callbacks were unavailable".into(),
                         )
-                    } else if ran.unanswered {
-                        crate::leads::Outcome::NotRun(
-                            "the target refused or did not answer a request of it".into(),
-                        )
+                    } else if let Some(why) = open {
+                        crate::leads::Outcome::NotRun(why.of_a_lead().into())
                     } else {
                         crate::leads::Outcome::Ran
                     },
@@ -878,8 +881,8 @@ pub async fn run<L: crate::ledger::Ledger>(
             let heard = listening.collect(&pending, &tx).await;
             // Each template waited on: confirmed when an answer to it matched or one of its
             // callbacks came, and only sent when neither did. When a callback can be missing
-            // it is left as waiting, and when a request of it was refused or not answered it
-            // is queued, for a scan taken up again to run.
+            // it is left as waiting, and when its run was not settled it is queued, for a
+            // scan taken up again to run.
             let mut waited: std::collections::BTreeMap<String, bool> = Default::default();
             for p in &pending {
                 let proven = p.proven(&heard.callbacks);
@@ -897,7 +900,7 @@ pub async fn run<L: crate::ledger::Ledger>(
                 if confirmed {
                     ledger.state(&id, State::Confirmed).await;
                     leads.update(&id, crate::leads::Outcome::Found);
-                    unanswered.retain(|t| *t != id);
+                    unsettled.retain(|(t, _)| *t != id);
                 } else if heard.missed {
                     leads.update(
                         &id,
@@ -905,19 +908,24 @@ pub async fn run<L: crate::ledger::Ledger>(
                             "not every out-of-band callback could be read".into(),
                         ),
                     );
-                } else if unanswered.contains(&id) {
+                } else if unsettled.iter().any(|(t, _)| *t == id) {
                     ledger.state(&id, State::Queued).await;
                 } else {
                     ledger.state(&id, State::Sent).await;
                 }
             }
         }
-        if !unanswered.is_empty() {
+        for why in [Unsettled::Unanswered, Unsettled::CutShort] {
+            let of_it = unsettled.iter().filter(|(_, w)| *w == why);
+            let ids: Vec<&str> = of_it.map(|(id, _)| id.as_str()).collect();
+            if ids.is_empty() {
+                continue;
+            }
             let _ = tx.send(json!({"type": "log", "message": format!(
-                "{} template(s) found nothing and had a request the target refused or did not \
-                 answer, so what they check is not settled: {}",
-                unanswered.len(),
-                unanswered.join(", ")
+                "{} template(s) found nothing and {}, so what they check is not settled: {}",
+                ids.len(),
+                why.of_templates(),
+                ids.join(", ")
             )}));
         }
     }
@@ -1047,6 +1055,33 @@ fn header_proof(
         resp.status,
         &resp.body_prefix,
     )
+}
+
+/// Why finding nothing with a template that ran leaves what it checks open.
+#[derive(Clone, Copy, PartialEq)]
+enum Unsettled {
+    /// See [`template::Ran::unanswered`].
+    Unanswered,
+    /// See [`template::Ran::cut_short`].
+    CutShort,
+}
+
+impl Unsettled {
+    /// As the reason a lead was not checked.
+    fn of_a_lead(self) -> &'static str {
+        match self {
+            Self::Unanswered => "the target refused or did not answer a request of it",
+            Self::CutShort => "not every request its payloads make was sent",
+        }
+    }
+
+    /// As what is said of the templates that found nothing.
+    fn of_templates(self) -> &'static str {
+        match self {
+            Self::Unanswered => "had a request the target refused or did not answer",
+            Self::CutShort => "have payloads for more requests than are sent of one path",
+        }
+    }
 }
 
 /// Does running this template change the target rather than test it?
@@ -1893,6 +1928,51 @@ http:
             assert_eq!(answer_of(&said), lead, "{name}");
             let named = logged(&said).iter().any(|m| m.contains("not settled: t1"));
             assert_eq!(named, state == State::Queued, "{name}: {said:?}");
+        }
+    }
+
+    /// A template whose payloads make more requests than are sent of it is not settled by
+    /// the ones that were, and is by one that matched.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_template_cut_short_is_not_kept_as_run() {
+        let many = (0..300)
+            .map(|n| format!("v{n}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        for (path, answer, state, lead) in [
+            (
+                "/p/{{p}}",
+                Some(("404 Not Found", "nothing")),
+                State::Queued,
+                (
+                    "not checked",
+                    "not every request its payloads make was sent",
+                ),
+            ),
+            (
+                "/p/{{p}}",
+                Some(("200 OK", "WORD")),
+                State::Confirmed,
+                ("confirmed", ""),
+            ),
+        ] {
+            let port = answering(move |_, _| answer).await;
+            let (dir, asked) = asked_for_t1("cut-short", |t| {
+                t.replace("/p/t1", path).replace(
+                    "    matchers:",
+                    &format!("    payloads: {{p: [{many}]}}\n    matchers:"),
+                )
+            });
+            let kept = Arc::new(Kept::default());
+            let said = scan_with(port, asked, kept.clone()).await;
+            let _ = std::fs::remove_dir_all(&dir);
+            let last = kept.states.lock().unwrap().last().cloned();
+            assert_eq!(last, Some(("t1".to_string(), state)));
+            assert_eq!(answer_of(&said), lead);
+            let named = logged(&said).iter().any(|m| {
+                m.contains("more requests than are sent of one path") && m.contains("settled: t1")
+            });
+            assert_eq!(named, state == State::Queued, "{:?}", logged(&said));
         }
     }
 

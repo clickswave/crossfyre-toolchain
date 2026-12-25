@@ -482,6 +482,9 @@ pub struct Ran {
     /// A request of it got no answer, or was refused by what stands before the target, so
     /// finding nothing says nothing of the target.
     pub unanswered: bool,
+    /// Its payloads make more requests of a path than [`MAX_PAYLOAD_REQUESTS`], and the rest
+    /// were not sent.
+    pub cut_short: bool,
 }
 
 /// Execute a template against `base` (e.g. "https://example.com"), which `fence` holds its
@@ -519,7 +522,9 @@ pub async fn eval_template(
             let (host, marker) = oc.host_marked(reg);
             let mut sent = Vec::new();
             for raw_path in &req.path {
-                for mut v in expand_request(req, raw_path, base, MAX_PAYLOAD_REQUESTS) {
+                let (variants, cut) = expand_request(req, raw_path, base, MAX_PAYLOAD_REQUESTS);
+                ran.cut_short |= cut;
+                for mut v in variants {
                     let mut kept = v.clone();
                     apply_oob(&mut kept, crate::proof::OAST_SLOT);
                     apply_oob(&mut v, &host);
@@ -593,7 +598,9 @@ pub async fn eval_template(
 
         // Response-based request.
         for raw_path in &req.path {
-            for v in expand_request(req, raw_path, base, MAX_PAYLOAD_REQUESTS) {
+            let (variants, cut) = expand_request(req, raw_path, base, MAX_PAYLOAD_REQUESTS);
+            ran.cut_short |= cut;
+            for v in variants {
                 // GENERATE + DETECT: issue the request. `unsafe` templates go over
                 // the raw sender (verbatim request-target); everything else via
                 // reqwest.
@@ -799,8 +806,14 @@ struct ReqVariant {
 /// Expand `{{BaseURL}}` in the path, then substitute any `{{payloadName}}`
 /// placeholders (in the URL, the body, and header values) from `payloads`,
 /// generating a capped cartesian product of concrete requests. A payload
-/// referenced only in the body/headers (not the URL) is still expanded.
-fn expand_request(req: &HttpReq, raw_path: &str, base: &str, cap: usize) -> Vec<ReqVariant> {
+/// referenced only in the body/headers (not the URL) is still expanded. Also says
+/// whether `cap` left some out.
+fn expand_request(
+    req: &HttpReq,
+    raw_path: &str,
+    base: &str,
+    cap: usize,
+) -> (Vec<ReqVariant>, bool) {
     let headers0: Vec<(String, String)> = req
         .headers
         .iter()
@@ -813,7 +826,7 @@ fn expand_request(req: &HttpReq, raw_path: &str, base: &str, cap: usize) -> Vec<
     };
 
     if req.payloads.is_empty() {
-        return vec![base_variant];
+        return (vec![base_variant], false);
     }
     // A payload key matters if it is referenced anywhere in the request.
     let mut hay = base_variant.url.clone();
@@ -826,14 +839,16 @@ fn expand_request(req: &HttpReq, raw_path: &str, base: &str, cap: usize) -> Vec<
         hay.push_str(k);
         hay.push_str(v);
     }
-    let referenced: Vec<(&String, &Vec<String>)> = req
+    let mut referenced: Vec<(&String, &Vec<String>)> = req
         .payloads
         .iter()
         .filter(|(k, _)| hay.contains(&format!("{{{{{k}}}}}")))
         .collect();
-    if referenced.is_empty() {
-        return vec![base_variant];
-    }
+    // In one order, so that what is left out is the same each time.
+    referenced.sort();
+    let cut = (referenced.iter())
+        .try_fold(1usize, |n, (_, vals)| n.checked_mul(vals.len()))
+        .is_none_or(|n| n > cap);
     let mut results = vec![base_variant];
     for (k, vals) in referenced {
         let placeholder = format!("{{{{{k}}}}}");
@@ -855,12 +870,8 @@ fn expand_request(req: &HttpReq, raw_path: &str, base: &str, cap: usize) -> Vec<
             }
         }
         results = next;
-        if results.len() >= cap {
-            results.truncate(cap);
-            break;
-        }
     }
-    results
+    (results, cut)
 }
 
 /// Substitute OOB (interactsh) markers with the OAST host across url/body/headers.
@@ -2519,6 +2530,43 @@ pub(crate) mod tests {
             assert!(check(&stays).is_ok(), "{path}");
         }
         assert!(check("id: [").is_err());
+    }
+
+    /// The payloads of a path make one request for each way of combining them, each of them
+    /// with every payload filled in, up to a cap that says when it left some out.
+    #[test]
+    fn payloads_past_the_cap_are_said_to_be_left_out() {
+        let request = |p: usize, q: usize| {
+            let list = |name: &str, n: usize| {
+                let values: Vec<String> = (0..n).map(|i| format!("{name}{i}")).collect();
+                values.join(", ")
+            };
+            let payloads = format!(
+                "    payloads: {{p: [{}], q: [{}], r: [a, b]}}\n    matchers:",
+                list("p", p),
+                list("q", q)
+            );
+            let text = template("t", "", WORD)
+                .replace("{{BaseURL}}/", "{{BaseURL}}/{{p}}/{{q}}")
+                .replace("    matchers:", &payloads);
+            super::check(&text).unwrap();
+            let read: super::Template = serde_yaml::from_str(&text).unwrap();
+            let http = &read.http[0];
+            super::expand_request(http, &http.path[0], "http://h", 256)
+        };
+        for (p, q, sent, cut) in [
+            (2, 3, 6, false),
+            (256, 1, 256, false),
+            (128, 2, 256, false),
+            (257, 1, 256, true),
+            (300, 2, 256, true),
+            (2, 300, 256, true),
+        ] {
+            let (variants, said) = request(p, q);
+            let urls: std::collections::HashSet<_> = variants.iter().map(|v| &v.url).collect();
+            assert_eq!((urls.len(), said), (sent, cut), "{p} by {q}");
+            assert!(urls.iter().all(|u| !u.contains("{{")), "{p} by {q}");
+        }
     }
 
     /// Ids are unique across the folder and its subfolders, a product a template names
