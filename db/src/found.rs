@@ -126,7 +126,8 @@ impl Keeper {
                     None => {
                         let kept: Option<Option<i64>> = sqlx::query_scalar(
                             "SELECT CASE WHEN jsonb_typeof(progress->'requests') = 'number' \
-                             THEN (progress->>'requests')::bigint END FROM scans WHERE id = $1",
+                             THEN least((progress->>'requests')::numeric, 9223372036854775807)\
+                             ::bigint END FROM scans WHERE id = $1",
                         )
                         .bind(scan)
                         .fetch_optional(&self.pool)
@@ -136,7 +137,7 @@ impl Keeper {
                         before
                     }
                 };
-                Some(before + sends.load(Ordering::Relaxed))
+                Some(before.saturating_add(sends.load(Ordering::Relaxed)))
             }
         };
         let Some(mut progress) = self.pending.take() else {
@@ -495,6 +496,14 @@ mod tests {
         again.store(4, Ordering::Relaxed);
         keeper.flush().await.unwrap();
         assert_eq!(read().await, json!({"processed": 2, "requests": 7}));
+        // A count at the top of what the row holds stays there.
+        sqlx::query("UPDATE scans SET progress = '{\"requests\": 1e30}'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let mut keeper = Keeper::new(&pool, Some(&running.id)).counting(Some(again));
+        keeper.flush().await.unwrap();
+        assert_eq!(read().await, json!({"requests": i64::MAX}));
         crate::scans::finish(running, Status::Completed)
             .await
             .unwrap();
