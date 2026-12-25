@@ -3922,7 +3922,9 @@ async fn probe_inventory(client: &Client, ep: &InjEndpoint, seen: &SeenSet) -> V
             && (status != control.status
                 || (again.gist == shape.gist
                     && (shape.gist != control.gist
-                        || (again.words == shape.words && shape.words != control_again.words))));
+                        || (control.words == control_again.words
+                            && again.words == shape.words
+                            && shape.words != control.words))));
         if !told_apart {
             continue;
         }

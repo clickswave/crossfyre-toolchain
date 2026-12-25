@@ -216,8 +216,13 @@ async fn a_target_that_starts_refusing_midway_has_no_shadow_versions() {
 async fn a_sibling_that_differs_once_is_not_a_version() {
     let users = json!([{"method": "GET", "url": "BASE/api/v1/users"}]);
     // One page for every path, whose token holds no digit the first time v2 is asked for, or
-    // for v2 and v3 every time, or never holds one.
-    for letters_only in [|n| n == 1, |n| n != 0 && n != 3, |_| true] {
+    // for v2 and v3 every time, or for the control both times, or never holds one.
+    for letters_only in [
+        |n| n == 1,
+        |n| n != 0 && n != 3,
+        |n| n == 0 || n == 3,
+        |_| true,
+    ] {
         let page = move |_: &Asked, n: usize| {
             said(
                 200,
@@ -240,7 +245,7 @@ async fn a_sibling_that_differs_once_is_not_a_version() {
     };
     assert_eq!(versions(users.clone(), word).await.0, ["/api/v2/users"]);
     let varies = |a: &Asked, n: usize| match a.path.as_str() {
-        "/api/v2/users" => said(200, ["ann", "bob", "cyd"][n % 3]),
+        "/api/v2/users" => said(200, ["ann", "bob", "cyd", "dee"][n % 4]),
         _ => said(404, "nothing here"),
     };
     assert_eq!(versions(users, varies).await.0, ["/api/v2/users"]);
