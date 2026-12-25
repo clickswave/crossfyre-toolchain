@@ -358,7 +358,7 @@ async fn stream_scan(
             }
         });
 
-        // Blocks until the user quits or the run completes.
+        // Blocks until the user quits.
         client_tui::run(rx, target.to_string(), operation_id, total, poll_timeout).await?;
         return Ok(());
     }
