@@ -413,6 +413,78 @@ async fn a_wildcard_origin_is_not_a_reflected_one() {
     assert_eq!(reflected[0]["severity"], "high");
 }
 
+/// What the authorization class reports of a GraphQL API whose queries give anyone the answers
+/// of `roots`, as (operation, severity), and what the pass said. Each root is a name, the type
+/// it is declared with and its answer. `Status` holds a yes or no and nothing else.
+async fn reachable(roots: &[(&str, &str, Value)]) -> (Vec<(String, String)>, String) {
+    let scalar = |name: &str| json!({"kind": "SCALAR", "name": name});
+    let field = |name: &str, of: Value| json!({"name": name, "args": [], "type": of});
+    let types = json!([
+        {"name": "Item", "kind": "OBJECT", "fields": [field("id", scalar("Int"))]},
+        {"name": "Status", "kind": "OBJECT", "fields": [field("initialized", scalar("Boolean"))]},
+        {"name": "System", "kind": "OBJECT", "fields": [
+            field("info", json!({"kind": "OBJECT", "name": "Item"})),
+            field("debug", scalar("String"))]},
+    ]);
+    let declared = |of: &str| match of {
+        "Boolean" | "String" => scalar(of),
+        "[Item]" => json!({"kind": "LIST", "ofType": {"kind": "OBJECT", "name": "Item"}}),
+        _ => json!({"kind": "OBJECT", "name": of}),
+    };
+    let queries: Vec<Value> = roots
+        .iter()
+        .map(|(name, of, _)| field(name, declared(of)))
+        .collect();
+    let schema = json!({"data": {"__schema": {
+        "queryType": {"name": "Query", "fields": queries}, "mutationType": null, "types": types}}});
+    let answers: Vec<(String, Value)> = roots
+        .iter()
+        .map(|(name, _, answer)| (name.to_string(), answer.clone()))
+        .collect();
+    let (base, _) = target(move |a, _| {
+        if a.body.contains("__schema") {
+            return said(200, &schema.to_string());
+        }
+        let mut words = a.body.split(|c: char| !c.is_ascii_alphanumeric());
+        let asked = words.find_map(|w| answers.iter().find(|(name, _)| name == w));
+        match asked {
+            Some((name, answer)) => said(200, &json!({"data": {name: answer}}).to_string()),
+            None => said(400, "no such field"),
+        }
+    })
+    .await;
+    let events = run(crate::graphql::run, &base, "authz", json!([])).await;
+    let reported = found(&events, "graphql_bfla")
+        .iter()
+        .map(|f| {
+            let text = |k: &str| f[k].as_str().unwrap_or_default().to_string();
+            (text("param"), text("severity"))
+        })
+        .collect();
+    let logs = events
+        .iter()
+        .filter_map(|e| e["message"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    (reported, logs)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_privileged_query_that_tells_a_stranger_nothing_is_not_reported() {
+    let (reported, said) = reachable(&[
+        ("isAdmin", "Boolean", json!(false)),
+        ("adminStatus", "Status", json!({"initialized": false})),
+        ("adminLog", "[Item]", json!([])),
+        ("adminUsers", "[Item]", json!([{"id": 1}])),
+    ])
+    .await;
+    assert_eq!(reported, [("adminUsers".into(), "high".into())], "{said}");
+    assert!(
+        said.contains("could not be settled either way: adminLog, adminStatus, isAdmin."),
+        "{said}"
+    );
+}
+
 /// How many missing rate limits one pass reports of a sign-in endpoint that answers as `answer`
 /// says, and what the target was asked.
 async fn unlimited(

@@ -747,9 +747,9 @@ pub async fn run(params: GraphqlParams, tx: mpsc::UnboundedSender<Value>) {
             inconclusive.dedup();
             let _ = tx.send(json!({"type":"log","message": format!(
                 "{} privileged operation(s) could not be settled either way: {}. Each answered 200 \
-                 with no data, and with no error or one this probe cannot read as a refusal, on \
-                 every field it knew how to ask for. Whether they are protected is untested \
-                 here, not clean.",
+                 with no data, or no more than an empty list or a yes or no, and with no error or \
+                 one this probe cannot read as a refusal, on every field it knew how to ask for. \
+                 Whether they are protected is untested here, not clean.",
                 inconclusive.len(),
                 inconclusive.join(", ")
             )}));
@@ -1283,30 +1283,6 @@ fn error_is_denial(e: &Value) -> bool {
     DENY_PHRASE.iter().any(|p| msg.contains(p))
 }
 
-/// Is the server blaming this specific field for the error? Per the GraphQL spec a
-/// field error carries the response `path` it occurred at, and a request error
-/// (parse, validation, variable coercion) carries no `path` at all, because no
-/// execution happened for it to have a path in. That distinction is structural,
-/// so it is the one to test.
-fn error_blames_field(e: &Value, field: &Field) -> bool {
-    let Some(path) = e.get("path").and_then(|p| p.as_array()) else {
-        return false;
-    };
-    // The path a namespaced operation errors at is ["system", "info", ...], so
-    // the namespace has to match too. An error at `system.flags` says nothing
-    // about whether `system.info` ran.
-    let want: Vec<&str> = match &field.parent {
-        Some(ns) => vec![ns.as_str(), field.name.as_str()],
-        None => vec![field.name.as_str()],
-    };
-    if path.len() < want.len() {
-        return false;
-    }
-    want.iter()
-        .zip(path.iter())
-        .all(|(w, got)| got.as_str() == Some(*w))
-}
-
 /// The GraphQL response denied the operation (authorization error), so it is NOT a BFLA hit.
 fn denied(body: &str) -> bool {
     match serde_json::from_str::<Value>(body) {
@@ -1333,8 +1309,9 @@ fn denied(body: &str) -> bool {
 /// user that is not there (`Cannot read properties of null`). No phrase list tells those from
 /// a resolver that ran and broke, so the caller counts all of them as unsettled.
 ///
-/// The same holds one level down: an object whose every leaf is null, with an error at one of
-/// them, is a refusal made per field.
+/// The data has to hold something. An object whose every leaf is null is a refusal made per
+/// field, an empty list is what a resolver that shows a caller its own rows has for a
+/// stranger, and `isAdmin: false` is the right answer to one.
 fn field_answered(body: &str, field: &Field) -> bool {
     let Ok(v) = serde_json::from_str::<Value>(body) else {
         return false;
@@ -1343,18 +1320,13 @@ fn field_answered(body: &str, field: &Field) -> bool {
         Some(ns) => format!("/data/{ns}/{}", field.name),
         None => format!("/data/{}", field.name),
     };
-    let blamed = v
-        .get("errors")
-        .and_then(|e| e.as_array())
-        .is_some_and(|errs| errs.iter().any(|e| error_blames_field(e, field)));
-    v.pointer(&ptr)
-        .is_some_and(|d| !d.is_null() && (!blamed || holds_a_value(d)))
+    v.pointer(&ptr).is_some_and(holds_a_value)
 }
 
-/// Whether anything in `v` is not null.
+/// Whether anything in `v` is more than a null or a yes or no.
 fn holds_a_value(v: &Value) -> bool {
     match v {
-        Value::Null => false,
+        Value::Null | Value::Bool(_) => false,
         Value::Array(items) => items.iter().any(holds_a_value),
         Value::Object(map) => map.values().any(holds_a_value),
         _ => true,
@@ -2697,6 +2669,20 @@ mod tests {
             r#"{"data":{"audits":[1]},"errors":[{"message":"whatever","path":["other"]}]}"#,
             &root_field("audits")
         ));
+    }
+
+    #[test]
+    fn a_yes_or_no_and_an_empty_list_are_not_an_answer() {
+        for (name, answer) in [
+            ("isAdmin", json!(false)),
+            ("isAdmin", json!(true)),
+            ("systemStatus", json!({"initialized": false})),
+            ("audits", json!([])),
+            ("audits", json!([{"seen": true, "by": null}])),
+        ] {
+            let body = json!({"data": {name: answer}}).to_string();
+            assert!(!field_answered(&body, &root_field(name)), "{body}");
+        }
     }
 
     /// None of these wordings is on the phrase list, and none carries a code that says it is a
