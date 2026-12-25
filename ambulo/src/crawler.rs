@@ -1494,12 +1494,16 @@ impl Page {
 
     /// Take from the body what it names: links, forms, fields, calls and routes.
     fn read(&mut self, body: &str, parse_js: bool) {
+        // The page's own links before what its scripts quote: they are queued in this order,
+        // and the page budget can end the crawl before the last of them.
+        if self.is_html() {
+            extract_html(body, &mut self.links);
+        }
         if parse_js {
             extract_js(body, &mut self.links);
             extract_js_calls(body, &mut self.api_calls);
         }
         if self.is_html() {
-            extract_html(body, &mut self.links);
             extract_input_names(body, &mut self.params);
             self.forms = extract_forms(body);
         } else {
@@ -2789,6 +2793,23 @@ mod redirect_tests {
         assert_eq!(of("/i?p=5"), [Some(200)], "{urls:?}");
         // The other one held was not read, and is still reported.
         assert_eq!(of("/i?p=4"), [None], "{urls:?}");
+    }
+
+    #[tokio::test]
+    async fn a_pages_own_links_are_crawled_before_what_its_scripts_quote() {
+        let (port, _) = listener("127.0.0.1", |path| match path {
+            "/" => html(
+                r#"<script>let s = {a: "/api/a", b: "/api/b", c: "/api/c"};</script>
+                   <a href="intro.html">i</a><a href="/i?p=1">p</a>"#,
+            ),
+            _ => html("page"),
+        });
+        let urls = paths_from(port, "/", serde_json::json!({"tasks": 1, "max_pages": 3})).await;
+        for want in ["/intro.html", "/i?p=1"] {
+            let want = got("GET", want, Some(200));
+            assert!(urls.contains(&want), "{want:?} is not in {urls:?}");
+        }
+        assert!(urls.contains(&got("GET", "/api/a", None)), "{urls:?}");
     }
 
     #[tokio::test]
