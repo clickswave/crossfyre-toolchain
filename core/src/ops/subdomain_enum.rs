@@ -4,6 +4,42 @@
 use super::OpEnv;
 use crate::*;
 
+/// What voyage is asked to do for one domain of the op.
+fn enum_request(
+    data: &serde_json::Value,
+    domain: &str,
+    wordlist: &str,
+    threads: i64,
+    delay: i64,
+    disable_passive: bool,
+    disable_active: bool,
+) -> serde_json::Value {
+    serde_json::json!({
+        "operation": "enum",
+        "response": "stream",
+        "domain": domain,
+        "wordlist": wordlist,
+        "tasks": threads,
+        "delay": delay,
+        "fresh_start": true,
+        "disable_passive": disable_passive,
+        "disable_active": disable_active,
+        "dns_server": data["dns_server"].as_str().unwrap_or(""),
+        // Adaptive applies to the ACTIVE brute-force only.
+        "adaptive_rate": data["adaptive_rate"].as_bool().unwrap_or(false),
+        "adaptive_resilience": data["adaptive_resilience"].as_bool().unwrap_or(false),
+        "posture": data["posture"].as_str().unwrap_or("balanced"),
+        // A probe asks whether a name answers, and a redirect is an answer. Following it
+        // would send requests to whatever host the name points at.
+        "follow_redirects": false,
+        // Refuse private / reserved destinations when probing discovered
+        // hosts. Absent = false, the behaviour a customer-authorised enum
+        // gets: reaching your own internal network from your own node is
+        // the product.
+        "block_internal": data["block_internal"].as_bool().unwrap_or(false),
+    })
+}
+
 pub async fn handle(env: OpEnv) {
     let OpEnv {
         op_id,
@@ -126,27 +162,15 @@ pub async fn handle(env: OpEnv) {
     };
 
     while let Some((cur_domain, depth)) = frontier.pop_front() {
-        let voyage_req = serde_json::json!({
-            "operation": "enum",
-            "response": "stream",
-            "domain": cur_domain.clone(),
-            "wordlist": wordlist_path.clone(),
-            "tasks": threads,
-            "delay": delay,
-            "fresh_start": true,
-            "disable_passive": disable_passive,
-            "disable_active": disable_active,
-            "dns_server": data["dns_server"].as_str().unwrap_or(""),
-            // Adaptive applies to the ACTIVE brute-force only.
-            "adaptive_rate": data["adaptive_rate"].as_bool().unwrap_or(false),
-            "adaptive_resilience": data["adaptive_resilience"].as_bool().unwrap_or(false),
-            "posture": data["posture"].as_str().unwrap_or("balanced"),
-            // Refuse private / reserved destinations when probing discovered
-            // hosts. Absent = false, the behaviour a customer-authorised enum
-            // gets: reaching your own internal network from your own node is
-            // the product.
-            "block_internal": data["block_internal"].as_bool().unwrap_or(false),
-        });
+        let voyage_req = enum_request(
+            &data,
+            &cur_domain,
+            &wordlist_path,
+            threads,
+            delay,
+            disable_passive,
+            disable_active,
+        );
 
         match super::open_engine("voyage", &voyage_req, lease).await {
             Ok((mut lines, writer)) => {
@@ -303,4 +327,21 @@ pub async fn handle(env: OpEnv) {
     let _ = pub_clone
         .publish(status_subj.clone(), status_msg.to_string().into())
         .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A probe of a name found stops at the name: the request says so, as voyage follows
+    /// redirects when it is not told.
+    #[test]
+    fn an_enum_follows_no_redirect_of_the_names_it_probes() {
+        let data = serde_json::json!({"dns_server": "192.0.2.1", "posture": "stealth"});
+        let req = enum_request(&data, "example.com", "/w/words.txt", 2, 10, false, false);
+        assert_eq!(req["follow_redirects"], false);
+        assert_eq!(req["domain"], "example.com");
+        assert_eq!(req["dns_server"], "192.0.2.1");
+        assert_eq!(req["block_internal"], false);
+    }
 }
