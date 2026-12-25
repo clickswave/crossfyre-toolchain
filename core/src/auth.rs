@@ -138,15 +138,6 @@ fn client_info(cli_version: &str) -> serde_json::Value {
     serde_json::json!({ "hostname": hostname(), "os": os_label(), "version": cli_version })
 }
 
-fn spawn_quiet(cmd: &str, args: &[&str]) -> bool {
-    std::process::Command::new(cmd)
-        .args(args)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .is_ok()
-}
-
 /// `url` as it is handed to the browser, when it is a web page: https, or http on this
 /// machine. The link comes from the server, and the opener on every platform runs a
 /// program or a file just as readily as it opens a page.
@@ -169,43 +160,40 @@ fn browsable(url: &str) -> Option<String> {
 /// Best-effort: open `url` in the operator's browser. Never fatal. Anything but a web
 /// page ([`browsable`]) is left for the operator to open by hand.
 ///
-/// On Linux under `sudo`, root has no GUI session, so `xdg-open` as root does
-/// nothing. Re-launch it as the invoking user ($SUDO_USER), preserving the
-/// display/session env vars so it lands in their actual desktop session.
+/// Under `sudo` the browser is the invoking user's, since root has no desktop session.
 fn open_browser(url: &str) -> bool {
     let Some(url) = browsable(url) else {
         return false;
     };
     let url = url.as_str();
-    if cfg!(target_os = "macos") {
-        return spawn_quiet("open", &[url]);
-    }
     #[cfg(windows)]
     {
         open_url_windows(url)
     }
     #[cfg(unix)]
     {
-        let euid = unsafe { libc::geteuid() };
-        if euid == 0
-            && let Ok(user) = std::env::var("SUDO_USER")
-            && !user.is_empty()
-            && user != "root"
-            && spawn_quiet(
-                "sudo",
-                &[
-                    "-u",
-                    &user,
-                    "--preserve-env=DISPLAY,XDG_RUNTIME_DIR,DBUS_SESSION_BUS_ADDRESS,WAYLAND_DISPLAY,XAUTHORITY",
-                    "xdg-open",
-                    url,
-                ],
-            )
-        {
-            return true;
-        }
-        spawn_quiet("xdg-open", &[url])
+        browser_opener().is_some_and(|mut opener| {
+            opener
+                .arg(url)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .is_ok()
+        })
     }
+}
+
+/// The system's own opener, run as the invoking user under sudo: PATH there can be the
+/// operator's, and what comes first on it is not for root to run.
+#[cfg(unix)]
+fn browser_opener() -> Option<std::process::Command> {
+    let name = if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    let program = crate::os::system_program(name)?;
+    Some(crate::toolchain::sudo_user::cmd_as_invoking_user(program))
 }
 
 /// Hand `url` to the default browser through the shell, as a click on a link does. Going
@@ -1029,6 +1017,47 @@ mod tests {
         let text = String::from_utf8_lossy(&out.stdout);
         assert!(text.contains("name="), "{text}");
         assert!(!text.contains("name=planted"), "{text}");
+    }
+
+    /// A login under sudo opens the browser with the system's own opener, not the one that
+    /// comes first on the PATH root was handed. Run again in a child process, which has that
+    /// PATH.
+    #[cfg(unix)]
+    #[test]
+    fn the_browser_is_not_opened_by_an_opener_planted_on_path() {
+        const NAME: &str = "auth::tests::the_browser_is_not_opened_by_an_opener_planted_on_path";
+        const CHILD: &str = "CFX_TEST_PRINT_OPENER";
+        if std::env::var_os(CHILD).is_some() {
+            let opener = browser_opener().unwrap();
+            println!("opener={}", Path::new(opener.get_program()).display());
+            return;
+        }
+        let name = if cfg!(target_os = "macos") {
+            "open"
+        } else {
+            "xdg-open"
+        };
+        if !["/usr/bin", "/bin"]
+            .iter()
+            .any(|dir| Path::new(dir).join(name).is_file())
+        {
+            eprintln!("not checked: this system has no {name}");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(name), "").unwrap();
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
+            .env(CHILD, "1")
+            .env("PATH", dir.path())
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            text.contains(&format!("opener=/usr/bin/{name}\n"))
+                || text.contains(&format!("opener=/bin/{name}\n")),
+            "{text}"
+        );
     }
 
     /// The approval page shows this version beside the host asking to sign in. Read with
