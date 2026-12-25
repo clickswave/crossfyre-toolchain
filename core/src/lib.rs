@@ -6090,12 +6090,24 @@ mod node_update_tests {
         );
     }
 
-    /// An executable shell script at `path`.
+    /// An executable shell script at `path`, which can be run once this returns. A process
+    /// that another test forked while the file was open for writing holds it open until it
+    /// execs, and until then the script is busy and does not run.
     #[cfg(unix)]
     fn script(path: &std::path::Path, body: &str) {
         use std::os::unix::fs::PermissionsExt;
-        fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        let text = format!("#!/bin/sh\n[ \"$1\" = --try ] && exit 0\n{body}\n");
+        fs::write(path, text).unwrap();
         fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        for _ in 0..500 {
+            match std::process::Command::new(path).arg("--try").status() {
+                Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                tried => return assert!(tried.unwrap().success()),
+            }
+        }
+        panic!("{} stayed busy", path.display());
     }
 
     /// A daemon that ends because it was updated ends the supervisor's loop, which stops
