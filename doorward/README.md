@@ -29,7 +29,6 @@ terminal.
 - `-p, --ports` a list (`22,80,443`), a range, or a preset like `top-1000`
 - `--service-detection` fingerprint the service on open ports
 - `--tasks` concurrency, `--timeout` and `--delay` to pace it
-- `--fresh-start` ignore saved state
 
 `doorward scan --help` for everything.
 
@@ -43,7 +42,7 @@ state in PostgreSQL, and the first daemon makes the database, so install Postgre
 programs before the first scan (`sudo apt install postgresql` on Debian, Ubuntu or
 Kali), or point it at a database you run with `crossfyre db external`. `doorward scans`
 lists the scans it keeps, the latest first, and Enter on a stopped one runs it again
-under its own record. The root [README](../#how-the-engines-run) has the details.
+under its own record, which then holds only what the new run finds. The root [README](../#how-the-engines-run) has the details.
 
 ## Notes
 

@@ -100,10 +100,6 @@ pub struct ScanArgs {
     #[arg(long, default_value_t = false)]
     pub service_detection: bool,
 
-    /// Start fresh (ignore previous scan state)
-    #[arg(long, default_value_t = false)]
-    pub fresh_start: bool,
-
     /// TUI event poll timeout in ms
     #[arg(long, default_value_t = EVENT_POLL_TIMEOUT_MS)]
     pub event_poll_timeout: u64,

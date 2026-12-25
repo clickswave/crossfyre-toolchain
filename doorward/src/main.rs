@@ -233,7 +233,6 @@ fn scan_request(args: &libs::cli_args::ScanArgs, ports: &[u16]) -> serde_json::V
         "timeout": args.timeout,
         "delay": args.delay,
         "service_detection": args.service_detection,
-        "fresh_start": args.fresh_start,
     })
 }
 

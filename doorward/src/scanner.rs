@@ -193,10 +193,6 @@ pub struct ScanParams {
     pub delay: u64,
     #[serde(default)]
     pub service_detection: bool,
-    /// Run again from the start, rather than taking up the stopped scan with the same
-    /// settings.
-    #[serde(default)]
-    pub fresh_start: bool,
     /// Adaptive rate governor (default on): treat `tasks`/`timeout` as seeds and
     /// let the congestion-control loop tune concurrency/timeout/retries live.
     /// Set false to pin the old fixed-rate behaviour.
@@ -1039,7 +1035,6 @@ mod tests {
             adaptive: true,
             max_concurrency: Some(128),
             posture: None,
-            fresh_start: false,
             resolve: Vec::new(),
             block_internal: false,
             rate_cap: None,
