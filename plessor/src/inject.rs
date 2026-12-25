@@ -260,7 +260,8 @@ const DEFAULT_TASKS: usize = 6;
 /// Nothing about out-of-band detection needs that wait. The callback only has
 /// to arrive before the scan reports. So the payloads go out carrying a marker
 /// that identifies the point that sent them, the finding is built and parked
-/// here, and one poll at the end of the pass decides which of them fired.
+/// here. The callbacks are read while the pass runs, and at its end the ones that came
+/// say which of the parked findings are real.
 pub struct PendingOob {
     /// The per-payload label inside the callback hostname.
     pub marker: String,
@@ -1494,7 +1495,8 @@ struct EndpointCtx {
     client_nr: Option<Client>,
     oast: Option<Arc<crate::oast::OastClient>>,
     /// One correlation for the whole pass. Every out-of-band payload rides it,
-    /// tagged with its own marker, and a single poll at the end sorts them out.
+    /// tagged with its own marker, which matches a callback read while the pass runs to
+    /// the finding waiting on it.
     oob_reg: Option<Arc<crate::oast::OastReg>>,
     oob_queue: Arc<OobQueue>,
     varying: Arc<VaryingPaths>,
@@ -3172,8 +3174,8 @@ async fn probe_ssrf(
         // browser following that redirect cannot be read as a fetch.
         return None;
     }
-    // Park it. One poll at the end of the pass decides whether the server
-    // actually fetched our listener.
+    // Park it. The callbacks read while the pass runs say at its end whether the
+    // server actually fetched our listener.
     if let Ok(mut v) = q.lock() {
         let mut looked_up = finding(
             "ssrf",

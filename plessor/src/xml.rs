@@ -216,7 +216,8 @@ pub async fn probe(
                     let _ = probe::send(client, m, &base, Some((&body, ct))).await;
                 }
             }
-            // Parked, not waited on: one poll at the end of the pass decides.
+            // Parked, not waited on: the callbacks read while the pass runs decide at its
+            // end.
             if let Ok(mut v) = q.lock() {
                 v.push(crate::inject::PendingOob {
                     marker,

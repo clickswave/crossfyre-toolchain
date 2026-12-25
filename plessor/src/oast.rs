@@ -190,8 +190,8 @@ impl OastClient {
     ///
     /// One correlation can carry any number of payloads: the hostname already
     /// ends in thirteen random characters, and the server seals the full
-    /// hostname it was asked for. That marker is what lets a single poll at the
-    /// end of a scan say WHICH injection point called back, instead of every
+    /// hostname it was asked for. That marker is what lets the callbacks read
+    /// while a scan runs say WHICH injection point called back, instead of every
     /// payload needing its own registration and its own blocking wait.
     pub fn host_marked(&self, reg: &OastReg) -> (String, String) {
         use rand::Rng;
