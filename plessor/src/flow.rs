@@ -522,6 +522,9 @@ pub struct Answer {
     pub signs_in: bool,
     /// Whether it sets a cookie.
     pub sets_a_cookie: bool,
+    /// The recorded headers the step went out without: see [`Replay::held_back`]. Only
+    /// [`replay`] says them.
+    pub held_back: Vec<String>,
 }
 
 impl Answer {
@@ -536,6 +539,7 @@ impl Answer {
             page: fixed_page(&r.body),
             signs_in: asks_for_a_password(&r.body),
             sets_a_cookie: r.header("set-cookie").is_some(),
+            held_back: Vec::new(),
         }
     }
 }
@@ -1331,6 +1335,22 @@ impl<'a> Replay<'a> {
         substitute(&self.steps[i].url, &links_for(self.steps, i), &self.fresh)
     }
 
+    /// The headers of step `i` that say who is calling and hold nothing an earlier step of
+    /// this replay handed out, so that they are not sent.
+    fn held_back(&self, i: usize) -> Vec<String> {
+        let links = links_for(self.steps, i);
+        self.steps[i]
+            .headers
+            .iter()
+            .filter(|(k, v)| {
+                replayable_header(k)
+                    && carries_a_credential(k)
+                    && !handed_out(v, &links, &self.fresh)
+            })
+            .map(|(k, _)| k.clone())
+            .collect()
+    }
+
     /// Send step `i`, with the values this replay has for the recorded ones, and keep what
     /// it answers for the steps after it.
     ///
@@ -1349,13 +1369,11 @@ impl<'a> Replay<'a> {
             });
         }
         let body = substitute(&s.body, &links, &self.fresh);
+        let held_back = self.held_back(i);
         let headers: Vec<(String, String)> = s
             .headers
             .iter()
-            .filter(|(k, v)| {
-                replayable_header(k)
-                    && (!carries_a_credential(k) || handed_out(v, &links, &self.fresh))
-            })
+            .filter(|(k, _)| replayable_header(k) && !held_back.contains(k))
             .map(|(k, v)| (k.clone(), substitute(v, &links, &self.fresh)))
             .collect();
         let ctype = headers
@@ -1385,7 +1403,11 @@ async fn replay(p: &FlowParams, skip: Option<usize>) -> Result<Vec<Answer>, Stop
         if Some(i) == skip {
             answer.address = address(&url, "");
         } else {
-            *answer = Answer::of(&url, &run.send(i).await?);
+            let held_back = run.held_back(i);
+            *answer = Answer {
+                held_back,
+                ..Answer::of(&url, &run.send(i).await?)
+            };
         }
     }
     Ok(answers)
@@ -1497,16 +1519,21 @@ pub async fn run(p: FlowParams, tx: mpsc::UnboundedSender<Value>) {
         }
     };
     if let Err(bad) = reproduced(&p.steps, &clean) {
+        let held = match clean[bad.step].held_back.join(", ") {
+            none if none.is_empty() => none,
+            names => format!(" Here step {} went out without its {names}.", bad.step + 1),
+        };
         let _ = tx.send(json!({
             "type": "log",
             "message": format!(
                 "{label} is UNTESTABLE: replaying it unchanged from a fresh session diverged at \
                  step {} ({} {}), which was {}. Every experiment below it would be measuring the \
                  broken replay rather than the application, so none were run. Usually this is a \
-                 recording that begins after its sign-in, since the recorded cookie, \
-                 Authorization and API key headers are not sent as recorded: one goes out only \
-                 with a value an earlier step of the replay handed out. It can also be a token in a header the \
-                 capture did not record, or a step the span leaves out, a redirect included.",
+                 recording that begins after its sign-in, since a recorded cookie, Authorization \
+                 or API key header, and any other named after a token or a session, is not sent as \
+                 recorded: it goes out only with a value an earlier step of the replay handed \
+                 out.{held} It can also be a token in a header the capture did not record, or a \
+                 step the span leaves out, a redirect included.",
                 bad.step + 1,
                 p.steps[bad.step].method,
                 p.steps[bad.step].url,
@@ -2330,6 +2357,27 @@ mod replay_tests {
         // With no step that hands one out there is no session to test.
         let (_, _, said) = run_steps(port, &[pay.clone(), pay]).await;
         assert!(said.contains("UNTESTABLE"), "{said}");
+    }
+
+    /// A header named after a token that no step hands out, such as a constant of the
+    /// application's script, is held back, and the flow that breaks on it says so by name.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_flow_that_breaks_on_a_header_held_back_names_it() {
+        let (port, _) = app(|head| match header(head, "x-client-token") {
+            Some("app-constant-77") => reply("200 OK", "", r#"{"ok":true}"#),
+            _ => reply("401 Unauthorized", "", ""),
+        });
+        let constant = json!([
+            ["X-Client-Token", "app-constant-77"],
+            ["Accept", "*/*"],
+            ["X-App-Token", "app-constant-78"],
+        ]);
+        let step = |path| ("POST", path, constant.clone(), 200, r#"{"ok":true}"#);
+        let (_, _, said) = run_steps(port, &[step("/address"), step("/pay")]).await;
+        assert!(said.contains("UNTESTABLE"), "{said}");
+        let named = "Here step 1 went out without its X-Client-Token, X-App-Token.";
+        assert!(said.contains(named), "{said}");
+        assert!(!said.contains("app-constant"), "{said}");
     }
 
     /// A second order the application answers with "already placed" was not accepted.
