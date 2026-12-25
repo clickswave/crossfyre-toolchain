@@ -155,7 +155,7 @@ pub fn check_headers(headers: &[(String, String)]) -> Result<(), String> {
 
 struct Gate {
     state: Mutex<GateState>,
-    freed: Notify,
+    freed: Arc<Notify>,
 }
 
 struct GateState {
@@ -200,7 +200,7 @@ impl Drop for Held {
             l.active.retain(|(id, _, _)| *id != self.0);
             // A host no cap admits any more starts afresh under the next one. A cap can
             // hold a host on one port only, so a gate still in use, or not yet open for
-            // its next send, stays: a send that waits on it is woken by the one before.
+            // its next send, stays.
             let Limits { active, hosts } = l;
             let now = Instant::now();
             hosts.retain(|h, gate| {
@@ -208,6 +208,11 @@ impl Drop for Held {
                     || Arc::strong_count(gate) > 1
                     || gate.state.lock().unwrap_or_else(|e| e.into_inner()).next > now
             });
+            // Every send that waits looks again at what holds its host. With no cap left
+            // it goes without a place, and would wake no other when it is done.
+            for gate in hosts.values() {
+                gate.freed.notify_waiters();
+            }
         });
     }
 }
@@ -325,6 +330,7 @@ pub async fn admit(host: &str, port: Option<u16>) -> Option<Permit> {
                 counts,
             },
             gate,
+            freed,
         ) = with_limits(|l| {
             let cap = strictest(l, &key, port)?;
             let gate = Arc::clone(l.hosts.entry(key.clone()).or_insert_with(|| {
@@ -333,12 +339,13 @@ pub async fn admit(host: &str, port: Option<u16>) -> Option<Permit> {
                         inflight: 0,
                         next: Instant::now(),
                     }),
-                    freed: Notify::new(),
+                    freed: Arc::new(Notify::new()),
                 })
             }));
-            Some((cap, gate))
+            // Taken under the lock a cap ends under, so its end is not missed.
+            let freed = Arc::clone(&gate.freed).notified_owned();
+            Some((cap, gate, freed))
         })?;
-        let freed = gate.freed.notified();
         let start = {
             let mut s = gate.state.lock().unwrap_or_else(|e| e.into_inner());
             if s.inflight < parallel {
@@ -513,6 +520,49 @@ mod tests {
         drop(hold(on_a_port()));
         assert!(admit("app.lim30.test", Some(8080)).await.is_some());
         assert_eq!(t0.elapsed(), Duration::from_secs(4));
+    }
+
+    /// The only cap on a host ends while sends of a scan without one wait under it: they
+    /// all go, not just as many as there were requests in flight.
+    #[tokio::test(start_paused = true)]
+    async fn sends_that_wait_all_go_when_the_last_cap_ends() {
+        let held = hold(cap(1, 1, &["app.lim31.test:8080"]));
+        let first = admit("app.lim31.test", Some(8080)).await.unwrap();
+        let waiting: Vec<_> = (0..3)
+            .map(|_| tokio::spawn(admit("app.lim31.test", Some(8080))))
+            .collect();
+        // Each is waiting for the first by now.
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        drop(held);
+        drop(first);
+        for send in waiting {
+            let permit = tokio::time::timeout(Duration::from_secs(60), send)
+                .await
+                .expect("a send that waited never went")
+                .unwrap();
+            assert!(permit.is_none(), "no cap holds the host any more");
+        }
+    }
+
+    /// The stricter of two caps ends while sends wait: as many go at once as the other
+    /// allows, with the request in flight still running.
+    #[tokio::test(start_paused = true)]
+    async fn sends_that_wait_take_the_places_a_stricter_cap_kept_from_them() {
+        let _held = hold(cap(1000, 3, &["app.lim32.test"]));
+        let stricter = hold(cap(1000, 1, &["app.lim32.test"]));
+        let _first = admit("app.lim32.test", None).await.unwrap();
+        let waiting: Vec<_> = (0..2)
+            .map(|_| tokio::spawn(admit("app.lim32.test", None)))
+            .collect();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        drop(stricter);
+        for send in waiting {
+            let permit = tokio::time::timeout(Duration::from_secs(60), send)
+                .await
+                .expect("a place was free and nothing took it")
+                .unwrap();
+            assert!(permit.is_some());
+        }
     }
 
     #[tokio::test(start_paused = true)]
