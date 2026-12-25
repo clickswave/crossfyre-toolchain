@@ -122,13 +122,12 @@ tokio::task_local! {
     pub(crate) static TRUSTED: Vec<u32>;
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
 
     /// A connect to a port nothing listens on can meet itself when the system gives the
     /// connecting socket that same port. Such a connection is refused, not waited on.
-    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn a_connection_that_met_itself_is_refused() {
         let socket = tokio::net::TcpSocket::new_v4().unwrap();
@@ -147,7 +146,6 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn a_listener_of_another_account_is_refused_and_this_ones_is_not() {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
