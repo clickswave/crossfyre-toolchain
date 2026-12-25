@@ -417,48 +417,81 @@ pub fn root_may_run(path: &std::path::Path) -> Result<(), String> {
 /// and one to a folder outside `top`, whose contents are not looked at, is refused.
 #[cfg(unix)]
 pub fn root_may_run_all_in(top: &std::path::Path) -> Result<(), String> {
-    use std::os::unix::fs::MetadataExt;
     for path in everything_in(top)? {
-        let failed = |e: std::io::Error| format!("{}: {e}", path.display());
-        let m = std::fs::symlink_metadata(&path).map_err(failed)?;
-        if m.is_symlink() {
-            root_may_run(&path)?;
-            let real = std::fs::canonicalize(&path).map_err(failed)?;
-            if real.is_dir() && !real.starts_with(top) {
-                return Err(format!(
-                    "{} leads to a folder outside {}",
-                    path.display(),
-                    top.display()
-                ));
-            }
-            continue;
-        }
-        judge_root_run(&[PathOwner {
-            path,
-            uid: m.uid(),
-            gid: m.gid(),
-            mode: m.mode(),
-        }])?;
+        judge_one_in(top, &path)?;
     }
     Ok(())
 }
 
+/// [`root_may_run_all_in`] for `path`, one thing in `top`. One that has gone since it was
+/// listed, as a file Python writes under a passing name does, cannot be loaded. Its folder
+/// was judged before it, so only root can put something in its place.
+#[cfg(unix)]
+fn judge_one_in(top: &std::path::Path, path: &std::path::Path) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    let failed = |e: std::io::Error| format!("{}: {e}", path.display());
+    let judged = || {
+        let m = std::fs::symlink_metadata(path).map_err(failed)?;
+        if !m.is_symlink() {
+            return judge_root_run(&[PathOwner {
+                path: path.to_path_buf(),
+                uid: m.uid(),
+                gid: m.gid(),
+                mode: m.mode(),
+            }]);
+        }
+        let real = std::fs::canonicalize(path).map_err(failed)?;
+        if real.is_dir() && !real.starts_with(top) {
+            return Err(format!(
+                "{} leads to a folder outside {}",
+                path.display(),
+                top.display()
+            ));
+        }
+        root_may_run(path)
+    };
+    judged().or_else(|why| if is_gone(path) { Ok(()) } else { Err(why) })
+}
+
+/// Whether nothing is at `path` any more, not even a link.
+#[cfg(unix)]
+fn is_gone(path: &std::path::Path) -> bool {
+    std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
+
 /// The path of everything in the folder `top` and the folders below it, following no link.
+/// A folder comes before what is in it. One that goes away meanwhile is passed over, and
+/// `top` is not.
 #[cfg(unix)]
 fn everything_in(top: &std::path::Path) -> Result<Vec<std::path::PathBuf>, String> {
     let mut found = Vec::new();
     let mut folders = vec![top.to_path_buf()];
     while let Some(dir) = folders.pop() {
-        let failed = |e: std::io::Error| format!("{}: {e}", dir.display());
-        for entry in std::fs::read_dir(&dir).map_err(failed)? {
-            let entry = entry.map_err(failed)?;
-            if entry.file_type().map_err(failed)?.is_dir() {
-                folders.push(entry.path());
+        match folder_entries(&dir) {
+            Ok(entries) => {
+                for (path, is_folder) in entries {
+                    if is_folder {
+                        folders.push(path.clone());
+                    }
+                    found.push(path);
+                }
             }
-            found.push(entry.path());
+            Err(_) if dir != top && is_gone(&dir) => {}
+            Err(e) => return Err(format!("{}: {e}", dir.display())),
         }
     }
     Ok(found)
+}
+
+/// The path of each thing in the folder `dir`, and whether it is a folder itself.
+#[cfg(unix)]
+fn folder_entries(dir: &std::path::Path) -> std::io::Result<Vec<(std::path::PathBuf, bool)>> {
+    std::fs::read_dir(dir)?
+        .map(|entry| {
+            let entry = entry?;
+            Ok((entry.path(), entry.file_type()?.is_dir()))
+        })
+        .collect()
 }
 
 /// The owner of a file or directory on Windows and who its access list lets do what, as
@@ -2127,6 +2160,20 @@ mod tests {
             found,
             [python.join("lib"), site.clone(), pth.clone(), link.clone()]
         );
+
+        // A link may lead to a folder that is looked at as well, and to no other.
+        let outside = "leads to a folder outside";
+        let why = judge_one_in(&python, &link).err().unwrap_or_default();
+        assert!(!why.contains(outside), "{why}");
+        let out = python.join("out");
+        std::os::unix::fs::symlink("../elsewhere", &out).expect("symlink");
+        let why = judge_one_in(&python, &out).expect_err("leads outside");
+        assert!(why.contains(outside), "{why}");
+        std::fs::remove_file(&out).expect("remove");
+        // What has gone since it was listed refuses nothing, and a folder that is not
+        // there to begin with does.
+        judge_one_in(&python, &out).expect("gone");
+        everything_in(&out).expect_err("not there");
 
         if crate::os::is_elevated() {
             mode(0o644);
