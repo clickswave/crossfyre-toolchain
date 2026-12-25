@@ -418,26 +418,35 @@ async fn verify(params: Value, egress: transport::Egress, db: &PlessorDb) -> Val
         Err(e) => return refuse(format!("Invalid verify params: {e}")),
     };
     asked.egress = egress;
-    let proof = match (asked.finding, asked.proof.take()) {
+    let (proof, target) = match (asked.finding, asked.proof.take()) {
         (Some(id), _) => match cfx_db::found::finding(db.pool(), id).await {
-            Ok(Some(kept)) => match kept["data"].get("proof").cloned() {
-                Some(kept) => match serde_json::from_value::<crate::proof::Proof>(kept) {
-                    Ok(proof) => proof,
-                    Err(e) => return refuse(format!("finding {id}'s proof does not read: {e}")),
-                },
-                None => {
-                    return refuse(format!(
-                        "finding {id} has no proof kept, so it cannot be verified"
-                    ));
+            Ok(Some(kept)) => {
+                let scan = kept["scan"].as_str().unwrap_or_default();
+                let target = match cfx_db::found::scan_target(db.pool(), scan).await {
+                    Ok(target) => target.unwrap_or_default(),
+                    Err(e) => return refuse(format!("could not read finding {id}'s scan: {e}")),
+                };
+                match kept["data"].get("proof").cloned() {
+                    Some(kept) => match serde_json::from_value::<crate::proof::Proof>(kept) {
+                        Ok(proof) => (proof, Some(target)),
+                        Err(e) => {
+                            return refuse(format!("finding {id}'s proof does not read: {e}"));
+                        }
+                    },
+                    None => {
+                        return refuse(format!(
+                            "finding {id} has no proof kept, so it cannot be verified"
+                        ));
+                    }
                 }
-            },
+            }
             Ok(None) => return refuse(format!("no finding {id} is kept here")),
             Err(e) => return refuse(format!("could not read finding {id}: {e}")),
         },
-        (None, Some(proof)) => proof,
+        (None, Some(proof)) => (proof, None),
         (None, None) => return refuse("give a finding's id or a proof".to_string()),
     };
-    if let Some(why) = crate::verify::refusal(&proof, &asked) {
+    if let Some(why) = crate::verify::refusal(&proof, &asked, target.as_deref()) {
         return refuse(format!("not replayed: {why}"));
     }
     let mut reply = crate::verify::replay(&proof, &asked).await;
@@ -1800,6 +1809,29 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(kept, [(Some(id), "reproduced".to_string())]);
+
+        // A finding whose proof goes anywhere but its scan's target is not sent again.
+        sqlx::query(
+            "UPDATE findings SET data = jsonb_set(data, '{proof,requests,0,url}', to_jsonb($2::text)) \
+             WHERE id = $1",
+        )
+        .bind(id)
+        .bind(format!("http://localhost:{tport}/about"))
+        .execute(db.pool())
+        .await
+        .unwrap();
+        let elsewhere = verified(
+            dport,
+            &serde_json::json!({"operation": "verify", "response": "instant", "finding": id,
+                                "evasive": false}),
+        )
+        .await;
+        assert!(
+            elsewhere["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("not the target of the scan")),
+            "{elsewhere}"
+        );
 
         let refused = verified(
             dport,

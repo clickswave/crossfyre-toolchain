@@ -43,6 +43,21 @@ impl Template {
         }
     }
 
+    /// The first of its paths that is not on the target whatever fills it in: one that
+    /// does not begin `{{BaseURL}}` or `{{RootURL}}` and then `/` or end there. Anything
+    /// else after the marker can still change the host.
+    fn path_off_target(&self) -> Option<&str> {
+        let mut paths = self.http.iter().flat_map(|h| &h.path);
+        paths
+            .find(|p| {
+                ["{{BaseURL}}", "{{RootURL}}"]
+                    .iter()
+                    .filter_map(|marker| p.strip_prefix(marker))
+                    .all(|rest| !rest.is_empty() && !rest.starts_with('/'))
+            })
+            .map(String::as_str)
+    }
+
     /// Some of what it checks is confirmed only by an out-of-band callback.
     pub fn needs_oob(&self) -> bool {
         self.http.iter().any(references_oob)
@@ -203,15 +218,54 @@ fn references_oob(req: &HttpReq) -> bool {
         || req.headers.values().any(|v| in_str(v))
 }
 
-/// Execute a template against `base` (e.g. "https://example.com"), returning
-/// confirmed matches. Response-based matchers are re-requested once (reproduce);
-/// out-of-band (interactsh) requests are confirmed by an actual OAST callback.
+/// Where a template's requests, or a replayed proof's, may go: the scan target's scheme,
+/// host and port, and nowhere else.
+///
+/// The scan's credential goes with every request its client sends, whatever the host, and a
+/// template's path is text put together with the target's URL. `https://other.example/` in
+/// one leaves the target outright, and `{{BaseURL}}@other.example/`,
+/// `{{BaseURL}}.other.example/` and a payload value pasted after `{{BaseURL}}` do it while
+/// reading like the target. So each URL is judged whole, as it is about to be sent, by the
+/// parser of the clients that send it.
+pub(crate) struct Fence {
+    origin: Option<String>,
+    refused: std::sync::OnceLock<String>,
+}
+
+impl Fence {
+    /// To the origin `url` is on.
+    pub(crate) fn to(url: &str) -> Self {
+        Self {
+            origin: crate::verify::origin_of(url),
+            refused: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Whether `url` is on the origin. The first that is not is kept for [`Fence::refused`].
+    fn admits(&self, url: &str) -> bool {
+        let admitted = self.origin.is_some() && crate::verify::origin_of(url) == self.origin;
+        if !admitted {
+            self.refused.get_or_init(|| url.to_string());
+        }
+        admitted
+    }
+
+    /// The first URL that was not sent, for being anywhere else.
+    pub(crate) fn refused(&self) -> Option<&str> {
+        self.refused.get().map(String::as_str)
+    }
+}
+
+/// Execute a template against `base` (e.g. "https://example.com"), which `fence` holds its
+/// requests to, returning confirmed matches. Response-based matchers are re-requested once
+/// (reproduce); out-of-band (interactsh) requests are confirmed by an actual OAST callback.
 /// `unsafe` requests go out over raw sockets by `raw`, the op's egress. Each match, and
 /// each finding waiting on a callback, carries its proof, of a template from `pack`.
 #[allow(clippy::too_many_arguments)]
 pub async fn eval_template(
     client: &Client,
     base: &str,
+    fence: &Fence,
     tmpl: &Template,
     oast: Option<&crate::oast::OastClient>,
     oob_reg: Option<&crate::oast::OastReg>,
@@ -241,7 +295,10 @@ pub async fn eval_template(
                     let mut kept = v.clone();
                     apply_oob(&mut kept, crate::proof::OAST_SLOT);
                     apply_oob(&mut v, &host);
-                    let _ = fetch(client, &method, &v).await;
+                    if !fence.admits(&v.url) {
+                        continue;
+                    }
+                    let _ = fetch(client, fence, &method, &v).await;
                     sent.push(sent_as(&method, &kept, false));
                 }
             }
@@ -306,7 +363,7 @@ pub async fn eval_template(
                 // GENERATE + DETECT: issue the request. `unsafe` templates go over
                 // the raw sender (verbatim request-target); everything else via
                 // reqwest.
-                let r1 = match send_variant(client, raw, &method, req.unsafe_raw, &v).await {
+                let r1 = match send_variant(client, raw, fence, &method, req.unsafe_raw, &v).await {
                     Some(r) => r,
                     None => continue,
                 };
@@ -329,7 +386,7 @@ pub async fn eval_template(
                             headers: v.headers.clone(),
                             body: mb,
                         };
-                        if let Some(rr) = fetch(client, &method, &vv).await
+                        if let Some(rr) = fetch(client, fence, &method, &vv).await
                             && matches_all(req, &rr)
                         {
                             chosen = Some(vv);
@@ -345,7 +402,9 @@ pub async fn eval_template(
                 };
 
                 // CONFIRM: re-issue the winning variant once; must match again.
-                let r2 = match send_variant(client, raw, &method, req.unsafe_raw, &winner).await {
+                let r2 = match send_variant(client, raw, fence, &method, req.unsafe_raw, &winner)
+                    .await
+                {
                     Some(r) => r,
                     None => continue,
                 };
@@ -406,10 +465,12 @@ pub(crate) enum Again {
 }
 
 /// Send `requests` again in order, `raw` where a proof says it went raw, and judge the last
-/// answer by `matchers` under `condition`, as the scan that found it did.
+/// answer by `matchers` under `condition`, as the scan that found it did. None is sent
+/// past `fence`.
 pub(crate) async fn send_again(
     client: &Client,
     raw: &crate::rawhttp::Route,
+    fence: &Fence,
     requests: &[crate::proof::Sent],
     matchers: &[Matcher],
     condition: &str,
@@ -421,7 +482,7 @@ pub(crate) async fn send_again(
             headers: sent.fields.clone(),
             body: sent.body.clone(),
         };
-        match send_variant(client, raw, &sent.method, sent.raw, &v).await {
+        match send_variant(client, raw, fence, &sent.method, sent.raw, &v).await {
             Some(answer) => last = Some(answer),
             None => return Again::Unreachable,
         }
@@ -443,10 +504,11 @@ pub(crate) async fn send_again(
 }
 
 /// Send each of `requests` and keep no answer, as an out-of-band check's are judged by
-/// whether the target calls back. False when none was answered.
+/// whether the target calls back. False when none was answered. None is sent past `fence`.
 pub(crate) async fn send_blind(
     client: &Client,
     raw: &crate::rawhttp::Route,
+    fence: &Fence,
     requests: &[crate::proof::Sent],
 ) -> bool {
     let mut answered = false;
@@ -456,7 +518,7 @@ pub(crate) async fn send_blind(
             headers: sent.fields.clone(),
             body: sent.body.clone(),
         };
-        answered |= send_variant(client, raw, &sent.method, sent.raw, &v)
+        answered |= send_variant(client, raw, fence, &sent.method, sent.raw, &v)
             .await
             .is_some();
     }
@@ -574,14 +636,15 @@ fn apply_oob(v: &mut ReqVariant, host: &str) {
 async fn send_variant(
     client: &Client,
     raw: &crate::rawhttp::Route,
+    fence: &Fence,
     method: &str,
     unsafe_raw: bool,
     v: &ReqVariant,
 ) -> Option<Resp> {
     if unsafe_raw {
-        fetch_raw(raw, method, v).await
+        fetch_raw(raw, fence, method, v).await
     } else {
-        fetch(client, method, v).await
+        fetch(client, fence, method, v).await
     }
 }
 
@@ -604,7 +667,15 @@ fn resp_is_blocked(r: &Resp) -> bool {
     .is_challenge()
 }
 
-async fn fetch_raw(raw: &crate::rawhttp::Route, method: &str, v: &ReqVariant) -> Option<Resp> {
+async fn fetch_raw(
+    raw: &crate::rawhttp::Route,
+    fence: &Fence,
+    method: &str,
+    v: &ReqVariant,
+) -> Option<Resp> {
+    if !fence.admits(&v.url) {
+        return None;
+    }
     let r = crate::rawhttp::send(crate::rawhttp::RawReq {
         method,
         url: &v.url,
@@ -622,7 +693,10 @@ async fn fetch_raw(raw: &crate::rawhttp::Route, method: &str, v: &ReqVariant) ->
     })
 }
 
-async fn fetch(client: &Client, method: &str, v: &ReqVariant) -> Option<Resp> {
+async fn fetch(client: &Client, fence: &Fence, method: &str, v: &ReqVariant) -> Option<Resp> {
+    if !fence.admits(&v.url) {
+        return None;
+    }
     // Rate-limit resilience: a busy or WAF/edge-fronted target answers a burst of
     // template requests with 429/503. Without a retry, the later templates in a
     // scan silently miss (false negatives). Retry with backoff (honoring a small
@@ -1279,6 +1353,11 @@ pub struct Pack {
     pub named: String,
 }
 
+/// What is wrong with `path`, a template's that may not be on the target.
+fn leaves(path: &str) -> String {
+    format!("its path {path:?} does not begin {{{{BaseURL}}}}/, so it can leave the target")
+}
+
 /// The templates in `files`, by path and text, or each one that plessor would not run:
 /// all of them read, or none is used.
 fn read_pack(files: &[(&str, &str)]) -> Result<Vec<Template>, Vec<String>> {
@@ -1286,8 +1365,11 @@ fn read_pack(files: &[(&str, &str)]) -> Result<Vec<Template>, Vec<String>> {
     let mut templates = Vec::new();
     for (path, text) in files {
         match Template::parse(text) {
-            Some(t) if !t.http.is_empty() => templates.push(t),
-            Some(_) => problems.push(format!("{path}: it has no request")),
+            Some(t) if t.http.is_empty() => problems.push(format!("{path}: it has no request")),
+            Some(t) => match t.path_off_target() {
+                Some(off) => problems.push(format!("{path}: {}", leaves(off))),
+                None => templates.push(t),
+            },
             None => problems.push(format!("{path}: it is not a template plessor reads")),
         }
     }
@@ -1457,13 +1539,16 @@ fn load_dir_into(dir: &std::path::Path, out: &mut Vec<Template>) {
 /// The matcher types plessor runs; any other never matches.
 const MATCHERS: &[&str] = &["status", "size", "word", "regex", "dsl"];
 
-/// Why `text` is no template plessor runs: it does not parse, has no request, a matcher
-/// of a type plessor does not run, or a pattern that does not compile. The template when
-/// it is one.
+/// Why `text` is no template plessor runs: it does not parse, has no request, a path that
+/// can leave the target, a matcher of a type plessor does not run, or a pattern that does
+/// not compile. The template when it is one.
 pub fn check(text: &str) -> Result<Template, String> {
     let template: Template = serde_yaml::from_str(text).map_err(|e| e.to_string())?;
     if template.http.is_empty() {
         return Err("it has no request".to_string());
+    }
+    if let Some(off) = template.path_off_target() {
+        return Err(leaves(off));
     }
     for m in template.http.iter().flat_map(|h| &h.matchers) {
         if !MATCHERS.contains(&m.mtype.as_str()) {
@@ -1977,6 +2062,21 @@ pub(crate) mod tests {
             "      - type: regex\n        regex:\n          - '(unclosed'\n",
         );
         assert!(check(&regex).unwrap_err().contains("does not compile"));
+        // Each of these can go to a host that is not the target's, whatever the target.
+        for path in [
+            "https://other.example/c?h={{Hostname}}",
+            "{{BaseURL}}@other.example/x",
+            "{{BaseURL}}.other.example/",
+            "{{BaseURL}}{{p}}",
+            "{{RootURL}}:{{p}}/",
+        ] {
+            let leaves = template("leaves", "", WORD).replace("{{BaseURL}}/", path);
+            assert!(check(&leaves).unwrap_err().contains(path), "{path}");
+        }
+        for path in ["{{BaseURL}}", "{{RootURL}}/a{{p}}"] {
+            let stays = template("stays", "", WORD).replace("{{BaseURL}}/", path);
+            assert!(check(&stays).is_ok(), "{path}");
+        }
         assert!(check("id: [").is_err());
     }
 
@@ -2055,7 +2155,7 @@ pub(crate) mod tests {
 
     /// A later pack in the toolchain directory takes the place of the copy compiled in,
     /// and says which it is. One no later, of another name, that does not read, or with a
-    /// template plessor would not run, is not used.
+    /// template plessor would not run or that can leave the target, is not used.
     #[test]
     fn a_later_pack_takes_the_place_of_the_compiled_copy_when_all_of_it_reads() {
         let later = cfx_pack::COMPILED.sequence + 1;
@@ -2078,10 +2178,13 @@ pub(crate) mod tests {
         );
         let no_request = ("plessor/x/none.yaml", "id: none\ninfo:\n  name: none\n");
         let broken = ("plessor/x/broken.yaml", "id: [");
+        let leaves = template("leaves", "", WORD).replace("{{BaseURL}}/", "{{BaseURL}}@h.test/");
+        let leaves = ("plessor/x/leaves.yaml", leaves.as_str());
         for (sequence, extra) in [
             (cfx_pack::COMPILED.sequence, &[ACME_PROBE][..]),
             (later, &[ACME_PROBE, no_request][..]),
             (later, &[ACME_PROBE, broken][..]),
+            (later, &[ACME_PROBE, leaves][..]),
         ] {
             install_pack(&dir, sequence, extra);
             let pack = super::Pack::load(Some(&dir));

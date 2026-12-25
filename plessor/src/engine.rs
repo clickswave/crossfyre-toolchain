@@ -706,9 +706,11 @@ pub async fn run<L: crate::ledger::Ledger>(
                 } else {
                     "a templates folder"
                 };
+                let fence = template::Fence::to(&base);
                 for m in template::eval_template(
                     &client,
                     &base,
+                    &fence,
                     tmpl,
                     oast.as_ref(),
                     oob_reg.as_ref(),
@@ -730,11 +732,20 @@ pub async fn run<L: crate::ledger::Ledger>(
                     event["data"]["proof"] = json!(m.proof);
                     let _ = tx.send(event);
                 }
+                if let Some(url) = fence.refused() {
+                    let _ = tx.send(json!({"type": "log", "message": format!(
+                        "template {} would have sent a request to {url}, which is not the scan \
+                         target ({base}), so that request was not sent",
+                        tmpl.id
+                    )}));
+                }
                 let pending = oob_queue.lock().map(|q| q.len()).unwrap_or_default();
                 let state = if confirmed {
                     State::Confirmed
                 } else if pending > pending_before {
                     State::Matched
+                } else if fence.refused().is_some() {
+                    State::Skipped
                 } else {
                     State::Sent
                 };
@@ -744,6 +755,10 @@ pub async fn run<L: crate::ledger::Ledger>(
                     tmpl,
                     if confirmed {
                         crate::leads::Outcome::Found
+                    } else if fence.refused().is_some() {
+                        crate::leads::Outcome::NotRun(
+                            "a request of it would have left the target".into(),
+                        )
                     } else if tmpl.needs_oob() && oob_reg.is_none() {
                         crate::leads::Outcome::NotRun(
                             "out-of-band callbacks were unavailable".into(),

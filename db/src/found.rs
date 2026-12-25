@@ -252,6 +252,14 @@ pub async fn finding(pool: &PgPool, id: i64) -> Result<Option<Value>, sqlx::Erro
     Ok(row.map(finding_json))
 }
 
+/// The target of scan `id` as it is kept, its secrets left out.
+pub async fn scan_target(pool: &PgPool, id: &str) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT target FROM scans WHERE id = $1")
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+}
+
 const FINDING_COLUMNS: &str = "SELECT id, scan_id, kind, coalesce(check_id, ''), data, \
      to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') FROM findings";
 

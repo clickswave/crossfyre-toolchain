@@ -189,6 +189,111 @@ async fn no_engine_sends_anything_to_a_host_outside_the_scope() {
     }
 }
 
+/// What a scan said became of each of its templates.
+#[derive(Default)]
+struct States(std::sync::Mutex<Vec<(String, crate::ledger::State)>>);
+
+impl crate::ledger::Ledger for States {
+    async fn plan(&self, _: &str, _: &[crate::ledger::Planned]) -> crate::ledger::Planning {
+        Default::default()
+    }
+
+    async fn state(&self, id: &str, state: crate::ledger::State) {
+        self.0.lock().expect("lock").push((id.to_string(), state));
+    }
+}
+
+/// A template's requests go to the scan target's origin and nowhere else, however its path
+/// is written, whichever sender carries it: a URL of its own, one that makes the target the
+/// user of another host, and a payload pasted after the target's URL. The credential the
+/// scan carries stays with it, and each template held back is named. Three spellings of the
+/// target itself still arrive.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_template_sends_only_to_the_scan_target() {
+    let (tport, tseen) = counting("127.0.0.1:0").await;
+    let (oport, oseen) = counting("127.0.0.1:0").await;
+    let dir = std::env::temp_dir().join(format!("plessor-fence-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("templates folder");
+    let mut leaving = Vec::new();
+    let write = |id: String, path: &str, extra: &str| {
+        let text = format!(
+            "id: {id}\ninfo:\n  name: {id}\n  severity: info\nhttp:\n  - method: GET\n{extra}    \
+             path:\n      - \"{path}\"\n    matchers:\n      - type: status\n        status:\n          \
+             - 200\n"
+        );
+        std::fs::write(dir.join(format!("{id}.yaml")), text).expect("template");
+        id
+    };
+    for (sender, raw) in [("client", ""), ("raw", "    unsafe: true\n")] {
+        for (name, path) in [
+            (
+                "url",
+                format!("http://localhost:{oport}/c?h={{{{Hostname}}}}"),
+            ),
+            ("userinfo", format!("{{{{BaseURL}}}}@localhost:{oport}/x")),
+        ] {
+            leaving.push(write(format!("leaves-{name}-{sender}"), &path, raw));
+        }
+        let payload = format!("{raw}    payloads:\n      p:\n        - \"@localhost:{oport}/y\"\n");
+        leaving.push(write(
+            format!("leaves-payload-{sender}"),
+            "{{BaseURL}}{{p}}",
+            &payload,
+        ));
+    }
+    let staying = [
+        write("stays-base".into(), "{{BaseURL}}/a", ""),
+        write("stays-host".into(), "http://{{Hostname}}/b", ""),
+        write("stays-path".into(), "/c", ""),
+    ];
+    let params: crate::engine::ScanParams = serde_json::from_value(json!({
+        "target": format!("http://127.0.0.1:{tport}"),
+        "templates_dir": dir.to_string_lossy(),
+        "only": leaving.iter().chain(&staying).collect::<Vec<_>>(),
+        "auth": {"cookies": "session=s3cret", "headers": {}},
+        "evasive": false, "timeout_ms": 2000,
+    }))
+    .expect("scan params");
+    let states = Arc::new(States::default());
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    crate::engine::run(
+        params,
+        tx,
+        Arc::clone(&states),
+        Arc::new(crate::template::Pack::compiled()),
+    )
+    .await;
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut events = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        events.push(event);
+    }
+    assert_eq!(oseen.load(Ordering::SeqCst), 0, "{events:?}");
+    assert!(tseen.load(Ordering::SeqCst) > 0, "{events:?}");
+    let mut found: Vec<&str> = events
+        .iter()
+        .filter(|e| e["type"] == "finding")
+        .filter_map(|e| e["data"]["template"].as_str())
+        .collect();
+    found.sort_unstable();
+    assert_eq!(found, staying, "{events:?}");
+    for id in &leaving {
+        let said = events.iter().filter(|e| {
+            e["message"]
+                .as_str()
+                .is_some_and(|m| m.contains(&format!("template {id} ")))
+        });
+        assert_eq!(said.count(), 1, "{id}: {events:?}");
+        // Nor is it kept as one that ran and found nothing.
+        let kept = states.0.lock().expect("lock").clone();
+        assert!(
+            kept.contains(&(id.clone(), crate::ledger::State::Skipped)),
+            "{kept:?}"
+        );
+    }
+}
+
 /// A listener that answers each connection once, closes it, and counts connections.
 async fn answering_once() -> (u16, Arc<AtomicUsize>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");

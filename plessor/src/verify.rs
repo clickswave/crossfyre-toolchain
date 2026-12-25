@@ -75,7 +75,11 @@ pub enum Verdict {
 /// format, a slot nothing given fills, a value the proof did not keep, an out-of-band
 /// check with no endpoint, a request off the proof's origin, or one that changes the
 /// target without `test_writes`.
-pub fn refusal(proof: &Proof, params: &VerifyParams) -> Option<String> {
+///
+/// `target` is the target of the scan that found it, for a finding kept here: the
+/// credential given is for that target, so a proof that goes anywhere else is refused. A
+/// proof handed in has none, and names where it goes to whoever hands it in.
+pub fn refusal(proof: &Proof, params: &VerifyParams, target: Option<&str>) -> Option<String> {
     if proof.format != crate::proof::FORMAT {
         return Some(format!(
             "it is a proof of format {}, which this plessor does not replay",
@@ -115,6 +119,14 @@ pub fn refusal(proof: &Proof, params: &VerifyParams) -> Option<String> {
     let origin = proof.requests.first().and_then(|r| origin_of(&r.url));
     if origin.is_none() || proof.requests.iter().any(|r| origin_of(&r.url) != origin) {
         return Some("its requests do not all go to one origin".to_string());
+    }
+    if let Some(target) = target
+        && transport::url::normalize_target(target).and_then(|t| origin_of(&t.base())) != origin
+    {
+        return Some(format!(
+            "its requests go to {}, which is not the target of the scan that found it ({target})",
+            origin.unwrap_or_default()
+        ));
     }
     if !params.test_writes
         && proof
@@ -238,6 +250,7 @@ pub async fn replay(proof: &Proof, params: &VerifyParams) -> Value {
             match crate::template::send_again(
                 &client,
                 &raw,
+                &crate::template::Fence::to(&origin),
                 &requests,
                 &proof.matchers,
                 &proof.condition,
@@ -322,7 +335,8 @@ async fn called_back(
             sent
         })
         .collect();
-    let answered = crate::template::send_blind(client, raw, &marked).await;
+    let fence = crate::template::Fence::to(&scan.target);
+    let answered = crate::template::send_blind(client, raw, &fence, &marked).await;
     let mut came = false;
     if answered {
         for wait in [0u64, 2000, 4000] {
@@ -412,7 +426,10 @@ mod tests {
     #[test]
     fn a_proof_is_refused_what_it_cannot_be_sent_with() {
         let none = params(json!({}));
-        assert_eq!(refusal(&proof(vec![get("http://h/a")], &[]), &none), None);
+        assert_eq!(
+            refusal(&proof(vec![get("http://h/a")], &[]), &none, None),
+            None
+        );
         let needs = proof(
             vec![get("http://h/a")],
             &[
@@ -422,43 +439,67 @@ mod tests {
             ],
         );
         assert_eq!(
-            refusal(&needs, &none).as_deref(),
+            refusal(&needs, &none, None).as_deref(),
             Some("it needs auth.cookie, which was not given")
         );
         let given = params(json!({"auth": {"cookies": "s=1",
             "headers": {"authorization": "Bearer x", "X-Api-Token": "t"}}}));
-        assert_eq!(refusal(&needs, &given), None);
+        assert_eq!(refusal(&needs, &given, None), None);
         let partly = params(json!({"auth": {"cookies": "s=1", "headers": {"authorization": "x"}}}));
         assert_eq!(
-            refusal(&needs, &partly).as_deref(),
+            refusal(&needs, &partly, None).as_deref(),
             Some("it needs header.X-Api-Token, which was not given")
         );
         assert!(
-            refusal(&proof(vec![get("http://h/a?token=")], &["url"]), &none)
-                .unwrap()
-                .contains("was not kept")
+            refusal(
+                &proof(vec![get("http://h/a?token=")], &["url"]),
+                &none,
+                None
+            )
+            .unwrap()
+            .contains("was not kept")
         );
         assert!(
             refusal(
                 &proof(vec![get("http://h/a"), get("http://other/b")], &[]),
-                &none
+                &none,
+                None
             )
             .unwrap()
             .contains("one origin")
         );
         let blind = proof(vec![get(&format!("http://h/?u=http://{OAST_SLOT}/"))], &[]);
-        assert!(refusal(&blind, &none).unwrap().contains("out-of-band"));
+        assert!(
+            refusal(&blind, &none, None)
+                .unwrap()
+                .contains("out-of-band")
+        );
         let mut write = get("http://h/account");
         write.method = "PATCH".into();
         let changes = proof(vec![write], &[]);
-        assert!(refusal(&changes, &none).unwrap().contains("test_writes"));
+        assert!(
+            refusal(&changes, &none, None)
+                .unwrap()
+                .contains("test_writes")
+        );
         assert_eq!(
-            refusal(&changes, &params(json!({"test_writes": true}))),
+            refusal(&changes, &params(json!({"test_writes": true})), None),
             None
         );
+        let at_h = proof(vec![get("http://h/a")], &[]);
+        for target in ["h", "http://h/", "http://h:80/start"] {
+            assert_eq!(refusal(&at_h, &none, Some(target)), None, "{target}");
+        }
+        for target in ["http://other/", "https://h/", "http://h:8080/", ""] {
+            let why = refusal(&at_h, &none, Some(target)).unwrap();
+            assert!(
+                why.contains("not the target of the scan"),
+                "{target}: {why}"
+            );
+        }
         let mut old = proof(vec![get("http://h/a")], &[]);
         old.format = 2;
-        assert!(refusal(&old, &none).unwrap().contains("format 2"));
+        assert!(refusal(&old, &none, None).unwrap().contains("format 2"));
     }
 
     /// A slot is filled from the header of that name the caller gives, whatever its case.
