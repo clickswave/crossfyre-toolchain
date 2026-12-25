@@ -1377,13 +1377,14 @@ fn value_of(body: &str, field: &Field) -> Option<Value> {
     v.pointer(&ptr).cloned()
 }
 
-/// Whether anything in `v` is more than a null or a yes or no.
+/// Whether anything in `v` is more than a null, a yes or no, a count of nothing or an empty text.
 fn holds_a_value(v: &Value) -> bool {
     match v {
         Value::Null | Value::Bool(_) => false,
+        Value::Number(n) => n.as_f64() != Some(0.0),
+        Value::String(s) => !s.is_empty(),
         Value::Array(items) => items.iter().any(holds_a_value),
         Value::Object(map) => map.values().any(holds_a_value),
-        _ => true,
     }
 }
 
@@ -2717,17 +2718,22 @@ mod tests {
     }
 
     #[test]
-    fn a_yes_or_no_and_an_empty_list_are_not_an_answer() {
+    fn a_yes_or_no_and_an_empty_answer_are_not_an_answer() {
         for (name, answer) in [
             ("isAdmin", json!(false)),
             ("isAdmin", json!(true)),
             ("systemStatus", json!({"initialized": false})),
             ("audits", json!([])),
             ("audits", json!([{"seen": true, "by": null}])),
+            ("adminUsers", json!({"totalCount": 0})),
+            ("adminUsers", json!({"totalCount": 0.0, "cursor": ""})),
+            ("adminNote", json!("")),
         ] {
             let body = json!({"data": {name: answer}}).to_string();
             assert!(!field_answered(&body, &root_field(name)), "{body}");
         }
+        let counted = json!({"data": {"adminUsers": {"totalCount": 3}}}).to_string();
+        assert!(field_answered(&counted, &root_field("adminUsers")));
     }
 
     /// Privileged by its words, about the set-up, or neither, however the name is written.
