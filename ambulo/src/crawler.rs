@@ -355,8 +355,55 @@ static RE_OBJ_KEY: LazyLock<Regex> = LazyLock::new(|| {
 /// handful of lines.
 const CALL_WINDOW: usize = 400;
 
+/// How many API calls, and how many client-side routes, are kept of one page. The page
+/// is the scanned target's to write, and 8 MiB of it can name hundreds of thousands,
+/// where the largest applications name a few thousand.
+const MAX_MINED: usize = 5000;
+
+/// What one page names of a kind, each once and in the order found, up to [`MAX_MINED`].
+#[derive(Debug)]
+pub struct Mined<T> {
+    list: Vec<T>,
+    seen: HashSet<T>,
+    /// The page names more than was kept.
+    cut: bool,
+}
+
+impl<T> Default for Mined<T> {
+    fn default() -> Self {
+        Self {
+            list: Vec::new(),
+            seen: HashSet::new(),
+            cut: false,
+        }
+    }
+}
+
+impl<T: Clone + Eq + std::hash::Hash> Mined<T> {
+    /// Keep `found`, unless it is known. False once there is no more room, when there is
+    /// nothing to gain from reading on.
+    pub fn add(&mut self, found: T) -> bool {
+        if !self.cut && !self.seen.contains(&found) {
+            if self.list.len() == MAX_MINED {
+                self.cut = true;
+            } else {
+                self.seen.insert(found.clone());
+                self.list.push(found);
+            }
+        }
+        !self.cut
+    }
+}
+
+impl<T> std::ops::Deref for Mined<T> {
+    type Target = [T];
+    fn deref(&self) -> &[T] {
+        &self.list
+    }
+}
+
 /// One API call mined from JS, with enough of its request shape to be testable.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ApiCall {
     pub method: String,
     pub url: String,
@@ -397,21 +444,18 @@ fn body_shape(body: &str, after: usize) -> (Option<String>, Vec<String>) {
 /// Mine API calls that name a non-GET verb, so the SPA's write endpoints are
 /// recorded with the right method (a param-less GET is untestable by the
 /// fuzz/discover engines) and with the body shape the endpoint expects.
-fn extract_js_calls(body: &str, out: &mut Vec<ApiCall>) {
-    let mut push = |method: String, url: String, at: usize| {
+fn extract_js_calls(body: &str, out: &mut Mined<ApiCall>) {
+    let mut keep = |method: String, url: String, at: usize| {
         if method == "GET" {
-            return;
+            return true;
         }
         let (body_type, body_params) = body_shape(body, at);
-        let call = ApiCall {
+        out.add(ApiCall {
             method,
             url,
             body_type,
             body_params,
-        };
-        if !out.contains(&call) {
-            out.push(call);
-        }
+        })
     };
     for c in RE_JS_CALL_METHOD.captures_iter(body) {
         let verb = c
@@ -420,16 +464,20 @@ fn extract_js_calls(body: &str, out: &mut Vec<ApiCall>) {
             .map(|m| m.as_str().to_uppercase());
         let url = c.get(3).map(|m| m.as_str().to_string());
         let at = c.get(0).map(|m| m.end()).unwrap_or(0);
-        if let (Some(v), Some(u)) = (verb, url) {
-            push(v, u, at);
+        if let (Some(v), Some(u)) = (verb, url)
+            && !keep(v, u, at)
+        {
+            return;
         }
     }
     for c in RE_XHR_OPEN.captures_iter(body) {
         let verb = c.get(1).map(|m| m.as_str().to_uppercase());
         let url = c.get(2).map(|m| m.as_str().to_string());
         let at = c.get(0).map(|m| m.end()).unwrap_or(0);
-        if let (Some(v), Some(u)) = (verb, url) {
-            push(v, u, at);
+        if let (Some(v), Some(u)) = (verb, url)
+            && !keep(v, u, at)
+        {
+            return;
         }
     }
 }
@@ -457,7 +505,7 @@ struct Page {
     /// (method, url) pairs mined from `fetch()/axios.post()/.put()...` calls in JS: the SPA's real
     /// API surface with its verb, so a mined `axios.post('/api/x')` becomes a POST operation the
     /// shape-discovery and injection engines can then work, not a param-less GET.
-    api_calls: Vec<ApiCall>,
+    api_calls: Mined<ApiCall>,
     /// (raw_action, METHOD, field_names) per `<form>` on the page: a form's action becomes a testable
     /// operation carrying its fields as body params (write forms) or query params (GET forms), so the
     /// injection engine reaches SQLi/cmdi/etc. behind form submissions.
@@ -469,7 +517,7 @@ struct Page {
     /// because these are the pages the headless tier should NAVIGATE to: a SPA
     /// serves its shell for all of them, so fetching them statically says
     /// nothing, while loading one in a browser makes it fetch its own data.
-    client_routes: Vec<String>,
+    client_routes: Mined<String>,
     /// The `Location` of a redirect the client handed back instead of following.
     /// The crawl's client does that for any redirect off the origin it was sent
     /// to. The target is also in `links`, so the crawl's own scope decides
@@ -860,6 +908,9 @@ pub async fn run_stream(params: CrawlParams, tx: mpsc::UnboundedSender<CrawlEven
     // a crawl that ends at one can say where it was sent.
     let mut off_scope_redirects: u32 = 0;
     let mut first_off_scope: Option<(String, String)> = None;
+    // Pages that name more calls or routes than are kept of one, and the first of them.
+    let mut cut_pages: u32 = 0;
+    let mut first_cut: Option<String> = None;
 
     // Before walking the links, ask whether the application will simply hand
     // over its routing table. A crawl finds what is linked, and the routes worth
@@ -909,7 +960,7 @@ pub async fn run_stream(params: CrawlParams, tx: mpsc::UnboundedSender<CrawlEven
         }
 
         while let Some(joined) = set.join_next().await {
-            let mut page = match joined {
+            let mut page = match joined.and_then(|page| page) {
                 Ok(p) => p,
                 Err(_) => {
                     pages_crawled += 1;
@@ -1034,18 +1085,26 @@ pub async fn run_stream(params: CrawlParams, tx: mpsc::UnboundedSender<CrawlEven
 
             // Client-side routes go to the headless tier rather than being fetched:
             // a SPA answers all of them with the same shell.
-            for r in &page.client_routes {
-                if let Ok(u) = Url::parse(r)
+            for r in page.client_routes.iter() {
+                // The headless tier visits no more than this many.
+                if client_routes.len() >= params.browser_pages {
+                    break;
+                }
+                if let Ok(u) = page.url.join(r)
                     && !client_routes.contains(&u)
                 {
                     client_routes.push(u);
                 }
             }
+            if page.api_calls.cut || page.client_routes.cut {
+                cut_pages += 1;
+                first_cut.get_or_insert_with(|| page.url.to_string());
+            }
 
             // Mined write-verb API calls (axios.post/.put/...): surface each with its real method so
             // the asset graph records a POST/PUT/... operation the shape-discovery and injection
             // engines can then exercise, instead of a param-less GET they skip.
-            for call in &page.api_calls {
+            for call in page.api_calls.iter() {
                 let Some(child) = resolve_and_scope(&call.url, &page.url, &params, &seed_host)
                 else {
                     continue;
@@ -1106,6 +1165,12 @@ pub async fn run_stream(params: CrawlParams, tx: mpsc::UnboundedSender<CrawlEven
              host it asked unless that host is in its scope, so nothing past it was crawled. \
              To crawl that site, start from the address the redirect names or add its \
              host to the crawl's scope.",
+        )));
+    }
+    if let Some(first) = &first_cut {
+        let _ = tx.send(CrawlEvent::note(format!(
+            "{cut_pages} page(s) name more than {MAX_MINED} API calls or client-side routes, the \
+             first {first}. The first {MAX_MINED} of each were kept and the rest left out.",
         )));
     }
     let failed: u32 = fetch_errors.values().sum();
@@ -1323,7 +1388,7 @@ async fn fetch_page(
     depth: u32,
     parent: Option<String>,
     parse_js: bool,
-) -> Page {
+) -> Result<Page, tokio::task::JoinError> {
     let mut page = Page {
         params: query_keys(&url),
         asked: url.clone(),
@@ -1334,10 +1399,10 @@ async fn fetch_page(
         error: None,
         content_type: String::new(),
         links: Vec::new(),
-        api_calls: Vec::new(),
+        api_calls: Mined::default(),
         forms: Vec::new(),
         content_hash: String::new(),
-        client_routes: Vec::new(),
+        client_routes: Mined::default(),
         redirect: None,
     };
 
@@ -1377,69 +1442,16 @@ async fn fetch_page(
                 .to_string();
             page.content_type = ct.split(';').next().unwrap_or("").trim().to_lowercase();
 
-            let path = page.url.path().to_lowercase();
-            let is_html = page.content_type.contains("html");
-            let is_js = page.content_type.contains("javascript")
-                || path.ends_with(".js")
-                || path.ends_with(".mjs");
-            let is_texty = is_html
-                || is_js
-                || page.content_type.contains("json")
-                || page.content_type.contains("xml")
-                || page.content_type.contains("text");
-
-            if is_texty && let Ok(body) = body_text(resp).await {
-                if is_html {
-                    extract_html(&body, &mut page.links);
-                    extract_input_names(&body, &mut page.params);
-                    page.forms = extract_forms(&body);
-                    if parse_js {
-                        extract_js(&body, &mut page.links);
-                        extract_js_calls(&body, &mut page.api_calls);
-                    }
-                } else {
-                    // js / json / xml / text: hash the body so the asset graph can change-monitor it,
-                    // and harvest URL-like strings (JS recon).
-                    page.content_hash = sha256_hex(body.as_bytes());
-                    if parse_js {
-                        extract_js(&body, &mut page.links);
-                        extract_js_calls(&body, &mut page.api_calls);
-                    }
-                    // A source map is the bundle's original source, which is
-                    // what the minifier folded the readable paths out of. It is
-                    // queued rather than fetched here so it goes through the
-                    // same scope, budget and dedup as anything else.
-                    if parse_js && is_js {
-                        let here = page.url.as_str();
-                        if let Some(m) = crate::spa::source_map_url(here, &body) {
-                            page.links.push(m);
-                        }
-                        for c in crate::spa::chunk_urls(here, &body, SPA_CHUNK_LIMIT) {
-                            page.links.push(c);
-                        }
-                        for r in crate::spa::route_paths(&body) {
-                            if let Ok(u) = page.url.join(&r) {
-                                page.links.push(u.to_string());
-                                page.client_routes.push(u.to_string());
-                            }
-                        }
-                    }
-                    // A `.map` is JSON, so it never reaches the JS branch above.
-                    // Mining the sources it carries is the whole point of having
-                    // fetched it.
-                    if parse_js && path.ends_with(".map") {
-                        for src in crate::spa::sources_from_map(&body) {
-                            extract_js(&src, &mut page.links);
-                            extract_js_calls(&src, &mut page.api_calls);
-                            for r in crate::spa::route_paths(&src) {
-                                if let Ok(u) = page.url.join(&r) {
-                                    page.links.push(u.to_string());
-                                    page.client_routes.push(u.to_string());
-                                }
-                            }
-                        }
-                    }
-                }
+            if page.is_texty()
+                && let Ok(body) = body_text(resp).await
+            {
+                // Reading megabytes of it takes long enough to keep everything else on
+                // this thread waiting.
+                return tokio::task::spawn_blocking(move || {
+                    page.read(&body, parse_js);
+                    page
+                })
+                .await;
             }
         }
         Err(e) => {
@@ -1448,13 +1460,65 @@ async fn fetch_page(
         }
     }
 
-    dedup(&mut page.links);
-    dedup(&mut page.params);
-    // Already deduped as they are mined, and ApiCall has no meaningful order.
-    page.api_calls
-        .sort_by(|a, b| (&a.method, &a.url).cmp(&(&b.method, &b.url)));
-    page.api_calls.dedup();
-    page
+    Ok(page)
+}
+
+impl Page {
+    fn is_html(&self) -> bool {
+        self.content_type.contains("html")
+    }
+
+    fn is_js(&self) -> bool {
+        let path = self.url.path().to_lowercase();
+        self.content_type.contains("javascript") || path.ends_with(".js") || path.ends_with(".mjs")
+    }
+
+    /// Whether the body is something to read.
+    fn is_texty(&self) -> bool {
+        self.is_html()
+            || self.is_js()
+            || ["json", "xml", "text"]
+                .iter()
+                .any(|t| self.content_type.contains(t))
+    }
+
+    /// Take from the body what it names: links, forms, fields, calls and routes.
+    fn read(&mut self, body: &str, parse_js: bool) {
+        if parse_js {
+            extract_js(body, &mut self.links);
+            extract_js_calls(body, &mut self.api_calls);
+        }
+        if self.is_html() {
+            extract_html(body, &mut self.links);
+            extract_input_names(body, &mut self.params);
+            self.forms = extract_forms(body);
+        } else {
+            // js / json / xml / text: hash the body so the asset graph can change-monitor it.
+            self.content_hash = sha256_hex(body.as_bytes());
+            // A source map is the bundle's original source, which is what the minifier
+            // folded the readable paths out of. It is queued rather than fetched here so
+            // it goes through the same scope, budget and dedup as anything else.
+            if parse_js && self.is_js() {
+                let here = self.url.as_str();
+                self.links.extend(crate::spa::source_map_url(here, body));
+                self.links
+                    .extend(crate::spa::chunk_urls(here, body, SPA_CHUNK_LIMIT));
+                crate::spa::route_paths(body, &mut self.client_routes);
+            }
+            // A `.map` is JSON, so it is not read as JS above. Mining the sources it
+            // carries is the whole point of having fetched it.
+            if parse_js && self.url.path().to_lowercase().ends_with(".map") {
+                for src in crate::spa::sources_from_map(body) {
+                    extract_js(&src, &mut self.links);
+                    extract_js_calls(&src, &mut self.api_calls);
+                    crate::spa::route_paths(&src, &mut self.client_routes);
+                }
+            }
+        }
+        self.links.extend(self.client_routes.iter().cloned());
+        dedup(&mut self.links);
+        dedup(&mut self.params);
+    }
 }
 
 /// Fetch well-known OpenAPI/Swagger locations and harvest their route keys, so a
@@ -1566,12 +1630,10 @@ fn extract_forms(body: &str) -> Vec<(String, String, Vec<String>)> {
         let mut fields = Vec::new();
         for c in RE_INPUT_NAME.captures_iter(inner) {
             if let Some(m) = c.get(1) {
-                let n = m.as_str().to_string();
-                if !n.is_empty() && !fields.contains(&n) {
-                    fields.push(n);
-                }
+                fields.push(m.as_str().to_string());
             }
         }
+        dedup(&mut fields);
         if !fields.is_empty() {
             out.push((action, method, fields));
         }
@@ -2028,10 +2090,10 @@ mod route_sense_tests {
             content_type: "text/html".into(),
             links: links.iter().map(|l| l.to_string()).collect(),
             params: Vec::new(),
-            api_calls: Vec::new(),
+            api_calls: Mined::default(),
             forms: Vec::new(),
             content_hash: String::new(),
-            client_routes: Vec::new(),
+            client_routes: Mined::default(),
             redirect: None,
         }
     }
@@ -2261,7 +2323,7 @@ mod template_tests {
             x.setRequestHeader('Content-Type','application/json;charset=UTF-8');
             x.send(JSON.stringify({query:document.querySelector('input').value}));}
           </script>"#;
-        let mut out = Vec::new();
+        let mut out = Mined::default();
         extract_js_calls(js, &mut out);
         assert_eq!(out.len(), 1, "one call, got {out:?}");
         assert_eq!(out[0].method, "POST");
@@ -2279,7 +2341,7 @@ mod template_tests {
         // No JSON anywhere, so body_type stays absent and the engine uses the
         // default form encoding. Marking this json would break it the other way.
         let js = "var x=new XMLHttpRequest(); x.open('POST','/save'); x.send('a=1&b=2');";
-        let mut out = Vec::new();
+        let mut out = Mined::default();
         extract_js_calls(js, &mut out);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].body_type, None, "no JSON signal, so no json claim");
@@ -2295,7 +2357,7 @@ mod template_tests {
           xhr.open('GET','/api/noop');
           api.delete('/api/items/4');
         "#;
-        let mut out = Vec::new();
+        let mut out = Mined::default();
         extract_js_calls(js, &mut out);
         let mut got: Vec<(String, String)> = out
             .iter()
@@ -2322,7 +2384,7 @@ mod template_tests {
         let js = format!(
             "x.open('POST','/first');x.send('a=1');{filler}             y.open('POST','/second');y.setRequestHeader('Content-Type','application/json');             y.send(JSON.stringify({{note:1}}));"
         );
-        let mut out = Vec::new();
+        let mut out = Mined::default();
         extract_js_calls(&js, &mut out);
         assert_eq!(out.len(), 2, "got {out:?}");
         let first = out.iter().find(|c| c.url == "/first").expect("first");
@@ -2341,7 +2403,7 @@ mod template_tests {
                 for ahead in 0..letter.len() {
                     let filler = " ".repeat(CALL_WINDOW - ahead);
                     let js = format!("{call}{filler}{}", letter.repeat(4));
-                    let mut out = Vec::new();
+                    let mut out = Mined::default();
                     extract_js_calls(&js, &mut out);
                     assert_eq!(out.len(), 1, "{call} {letter} {ahead}: {out:?}");
                     assert_eq!(out[0].url, "/api/x");
@@ -2562,6 +2624,34 @@ mod redirect_tests {
             );
         }
         assert_eq!(asked(&seen, "/docs/"), 1);
+    }
+
+    #[tokio::test]
+    async fn a_crawl_says_which_page_named_more_than_it_kept() {
+        let calls: String = (0..=MAX_MINED)
+            .map(|n| format!("a.post('/c{n}');"))
+            .collect();
+        let (port, _) = listener("127.0.0.1", move |path| match path {
+            "/" => html(r#"<script src="/app.js"></script>"#),
+            "/app.js" => script(&calls),
+            _ => missing(),
+        });
+        let events = run(serde_json::json!({
+            "seed": format!("http://127.0.0.1:{port}/"),
+            "evasive": false,
+            "max_pages": 2,
+            "timeout_ms": 3000,
+        }))
+        .await;
+        let posts = events
+            .iter()
+            .filter(|e| e.method.as_deref() == Some("POST"));
+        assert_eq!(posts.count(), MAX_MINED);
+        let mut notes = events.iter().filter_map(|e| e.message.as_deref());
+        assert!(
+            notes.any(|n| n.starts_with("1 page(s) name more than") && n.contains("/app.js")),
+            "no note says calls were left out"
+        );
     }
 
     #[tokio::test]
@@ -2898,7 +2988,104 @@ mod redirect_tests {
 #[cfg(test)]
 mod body_cap_tests {
     use super::*;
+    use std::time::{Duration, Instant};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// Run `read` on a thread of its own, and fail when it takes longer than a page may.
+    fn in_time<T: Send + 'static>(read: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(read()));
+        rx.recv_timeout(Duration::from_secs(20))
+            .expect("reading the page takes longer the more it names")
+    }
+
+    #[test]
+    fn a_page_naming_hundreds_of_thousands_of_calls_and_routes_is_read_only_so_far() {
+        let calls: String = (0..400_000)
+            .map(|n| format!("a.post(\"/{n:06}\");"))
+            .collect();
+        let out = in_time(move || {
+            let mut out = Mined::default();
+            extract_js_calls(&calls, &mut out);
+            out
+        });
+        assert_eq!((out.len(), out.cut), (MAX_MINED, true));
+        assert_eq!(out[MAX_MINED - 1].url, format!("/{:06}", MAX_MINED - 1));
+
+        let routes: String = (0..400_000)
+            .map(|n| format!("path:\"/r{n:06}\","))
+            .collect();
+        let out = in_time(move || {
+            let mut out = Mined::default();
+            crate::spa::route_paths(&routes, &mut out);
+            out
+        });
+        assert_eq!((out.len(), out.cut), (MAX_MINED, true));
+    }
+
+    #[test]
+    fn a_page_that_repeats_its_calls_gives_each_once_in_order() {
+        let round: String = (0..MAX_MINED)
+            .map(|n| format!("a.post(\"/{n:06}\");"))
+            .collect();
+        let mut out = Mined::default();
+        extract_js_calls(&round.repeat(3), &mut out);
+        assert_eq!((out.len(), out.cut), (MAX_MINED, false));
+        let in_order = |(n, c): (usize, &ApiCall)| c.url == format!("/{n:06}");
+        assert!(out.iter().enumerate().all(in_order));
+    }
+
+    #[test]
+    fn a_form_of_a_hundred_thousand_fields_is_read_in_time() {
+        let inputs: String = (0..100_000)
+            .map(|n| format!("<input name=\"f{n}\">"))
+            .collect();
+        let page = format!("<form action=\"/save\">{inputs}{inputs}</form>");
+        let forms = in_time(move || extract_forms(&page));
+        assert_eq!(forms[0].2.len(), 100_000);
+    }
+
+    /// One script of megabytes, served to a crawl on a runtime of a single thread, with
+    /// something else running on it: that goes on while the script is read.
+    #[tokio::test]
+    async fn reading_a_large_script_keeps_nothing_else_waiting() {
+        let one = "a.post('/api/x');b.put('/api/y');\n";
+        let script = one.repeat(3 * 1024 * 1024 / one.len());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Url::parse(&format!("http://{}/app.js", listener.local_addr().unwrap())).unwrap();
+        tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = s.read(&mut buf).await;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/javascript\r\n\
+                 Content-Length: {}\r\n\r\n",
+                script.len()
+            );
+            s.write_all(head.as_bytes()).await.unwrap();
+            s.write_all(script.as_bytes()).await.unwrap();
+        });
+        let client = transport::Client::new();
+        let fetch = fetch_page(&client, url, 0, None, true);
+        tokio::pin!(fetch);
+        let started = Instant::now();
+        let (mut last, mut longest) = (started, Duration::ZERO);
+        let page = loop {
+            tokio::select! {
+                page = &mut fetch => break page.unwrap(),
+                () = tokio::time::sleep(Duration::from_millis(20)) => {}
+            }
+            longest = longest.max(last.elapsed());
+            last = Instant::now();
+        };
+        longest = longest.max(last.elapsed());
+        assert_eq!(page.api_calls.len(), 2);
+        assert!(
+            longest < started.elapsed() / 3,
+            "nothing else ran for {longest:?} of {:?}",
+            started.elapsed()
+        );
+    }
 
     /// A page that never ends: a chunked body that keeps coming, as a small gzip
     /// that inflates without end does once decoded.
@@ -2934,7 +3121,8 @@ mod body_cap_tests {
             fetch_page(&client, url, 0, None, false),
         )
         .await
-        .expect("the crawler kept reading a page with no end");
+        .expect("the crawler kept reading a page with no end")
+        .unwrap();
         assert_eq!(page.status, 200);
     }
 }

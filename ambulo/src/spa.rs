@@ -35,6 +35,7 @@
 //! does not pretend to cover those. It covers the part that is sitting in files
 //! the server is already serving.
 
+use crate::crawler::Mined;
 use regex::Regex;
 use std::sync::LazyLock;
 
@@ -136,8 +137,7 @@ pub fn chunk_urls(bundle_url: &str, body: &str, limit: usize) -> Vec<String> {
 /// Returned as written, including `:id` segments: a parameterised route is more
 /// useful to the asset graph than a concrete one, because it says the segment is
 /// a variable rather than leaving something to infer that from a corpus.
-pub fn route_paths(body: &str) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
+pub fn route_paths(body: &str, out: &mut Mined<String>) {
     for c in RE_ROUTE_PATH.captures_iter(body) {
         let p = c.get(1).map(|m| m.as_str()).unwrap_or("").trim();
         // `path: ""` is a router's index route and `path: "*"` its catch-all.
@@ -154,11 +154,10 @@ pub fn route_paths(body: &str) -> Vec<String> {
         } else {
             format!("/{p}")
         };
-        if !out.contains(&norm) {
-            out.push(norm);
+        if !out.add(norm) {
+            return;
         }
     }
-    out
 }
 
 #[cfg(test)]
@@ -229,7 +228,8 @@ mod tests {
     fn a_router_config_gives_up_the_whole_application() {
         let body = r#"const routes=[{path:"/",c:H},{path:"/admin/users",c:A},
                       {path:"orders/:id",c:O},{path:"*",c:NF}]"#;
-        let r = route_paths(body);
+        let mut r = Mined::default();
+        route_paths(body, &mut r);
         assert!(r.contains(&"/admin/users".to_string()));
         // Angular-style relative routes are normalised.
         assert!(r.contains(&"/orders/:id".to_string()));
@@ -240,7 +240,8 @@ mod tests {
     #[test]
     fn a_build_config_path_is_not_a_route() {
         let body = r#"{path:"./src/index.js"},{path:"/real/route"}"#;
-        let r = route_paths(body);
-        assert_eq!(r, vec!["/real/route".to_string()]);
+        let mut r = Mined::default();
+        route_paths(body, &mut r);
+        assert_eq!(r[..], ["/real/route".to_string()]);
     }
 }

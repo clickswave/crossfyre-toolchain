@@ -49,6 +49,7 @@
 //! lying about its coverage.
 
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -534,7 +535,7 @@ pub struct Cdp {
     /// address, during the current visit.
     block_internal: bool,
     /// Names the browser was launched to dial at a pin, which are not looked up.
-    pinned: std::collections::HashSet<String>,
+    pinned: HashSet<String>,
     /// What each name a page asked for resolved to, internal or not, in this visit.
     resolved: std::collections::HashMap<String, bool>,
 }
@@ -780,6 +781,7 @@ pub fn ws_authority(ws_url: &str) -> Option<String> {
 /// Every (method, url) a batch of CDP events says the page requested.
 pub fn requests_from(events: &[Value]) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
+    let mut seen = HashSet::new();
     for e in events {
         if e.get("method").and_then(|m| m.as_str()) != Some("Network.requestWillBeSent") {
             continue;
@@ -799,7 +801,7 @@ pub fn requests_from(events: &[Value]) -> Vec<(String, String)> {
             .to_uppercase();
         // A URL fragment is a client-side concern and never reaches the server.
         let url = url.split('#').next().unwrap_or(url).to_string();
-        if !out.iter().any(|(m, u)| m == &method && u == &url) {
+        if seen.insert((method.clone(), url.clone())) {
             out.push((method, url));
         }
     }
@@ -1355,6 +1357,22 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn a_page_that_never_repeats_a_request_is_recorded_in_time() {
+        let events: Vec<Value> = (0..100_000)
+            .map(|n| {
+                json!({"method":"Network.requestWillBeSent",
+                       "params":{"request":{"url":format!("https://app.test/{n}"),"method":"GET"}}})
+            })
+            .collect();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(requests_from(&events)));
+        let got = rx
+            .recv_timeout(Duration::from_secs(20))
+            .expect("recording takes longer the more a page asks for");
+        assert_eq!(got.len(), 100_000);
     }
 
     #[test]
