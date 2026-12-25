@@ -252,7 +252,7 @@ fn narrow_locally(mcp: &Mcp, a: &Ask) -> Result<Option<String>, Refusal> {
         let v = narrow::judge(&mcp.scope.scope, kind, t, active);
         if let Some(e) = &v.error {
             return Err(Refusal::invalid(format!(
-                "{}: {}",
+                "The target {} was not accepted: {}",
                 untrusted::clean(t, 200),
                 untrusted::clean(e, 200)
             )));

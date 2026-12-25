@@ -1,9 +1,10 @@
 //! A refusal's sentence is masked before the client reads it, since it can quote what a
 //! Workbench or an engine said. None of the server's own words may be masked
 //! by that, so every string literal a refusal is built from is read here and put through
-//! the same masking.
+//! the same masking, as written and with a host's name in each of its placeholders.
 
 use crate::redact;
+use regex::Regex;
 use std::path::{Path, PathBuf};
 
 #[test]
@@ -11,6 +12,9 @@ fn no_sentence_the_server_writes_is_masked() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut files = Vec::new();
     rs_files(&root, &mut files);
+    // A name with a word in it that masking looks for: a sentence that starts with it
+    // and a colon reads as a header.
+    let placeholder = Regex::new(r"\{[^{}]*\}").unwrap();
     let mut read = 0;
     let mut masked = Vec::new();
     for f in &files {
@@ -27,7 +31,12 @@ fn no_sentence_the_server_writes_is_masked() {
         }
         for (line, text) in found {
             read += 1;
-            if redact::redact_text(&text) != text {
+            let filled = placeholder.replace_all(&text, "auth.example.test");
+            // A host and its port alone is a piece named inside a sentence, never its start.
+            let piece = text == "{}:{}";
+            if redact::redact_text(&text) != text
+                || (!piece && redact::redact_text(&filled) != filled)
+            {
                 let at = f.strip_prefix(&root).unwrap().display();
                 masked.push(format!("{at}:{line}: {text}"));
             }

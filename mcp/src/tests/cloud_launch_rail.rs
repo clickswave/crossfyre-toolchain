@@ -103,6 +103,28 @@ async fn a_launch_outside_the_scope_file_sends_nothing() {
     assert_eq!(starts(&cloud).len(), 1);
 }
 
+/// A target its launch type cannot read is named with why, in a sentence that is whole
+/// for a host named `auth`.
+#[tokio::test]
+async fn a_target_that_is_not_accepted_is_said_whole() {
+    let (t, cloud, _world) = fake_cloud::server(&["auth.example.com"], World::new("launch")).await;
+    let before = cloud.requests().len();
+    let r = t
+        .call(
+            &FakePeer::new(Elicit::Accept),
+            "start_port_scan",
+            json!({"targets": ["auth.example.com:443"]}),
+        )
+        .await;
+    assert_eq!(reason(&r), "invalid_arguments", "{}", r.text);
+    assert_said_whole(
+        &r,
+        "The target auth.example.com:443 was not accepted: not a host or address (a port \
+         scan's ports go in ports, not the target)",
+    );
+    assert_eq!(cloud.requests().len(), before, "{:?}", cloud.routes());
+}
+
 #[tokio::test]
 async fn an_empty_scope_file_narrows_nothing_and_the_platform_decides() {
     let (t, cloud, world) = fake_cloud::server(&[], World::new("launch")).await;

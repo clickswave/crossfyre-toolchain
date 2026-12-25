@@ -856,18 +856,18 @@ impl Mcp {
             AddrRefusal::Private => Refusal::new(
                 Reason::PrivateAddress,
                 format!(
-                    "{host}:{} resolves only to private, loopback or link-local addresses, so \
-                     nothing was sent. A name reaches such an address only when the scope file \
-                     sets allow_private = true or lists the address itself.",
+                    "The host {host}:{} resolves only to private, loopback or link-local \
+                     addresses, so nothing was sent. A name reaches such an address only when \
+                     the scope file sets allow_private = true or lists the address itself.",
                     d.port
                 ),
             ),
             AddrRefusal::Metadata => Refusal::new(
                 Reason::MetadataAddress,
                 format!(
-                    "{host}:{} resolves to a cloud metadata address, so nothing was sent. That \
-                     is refused even with allow_private unless the scope file lists the address \
-                     itself.",
+                    "The host {host}:{} resolves to a cloud metadata address, so nothing was \
+                     sent. That is refused even with allow_private unless the scope file lists \
+                     the address itself.",
                     d.port
                 ),
             ),
@@ -1455,7 +1455,7 @@ fn rate_limited_host(d: &Dest, retry: u64) -> Refusal {
     Refusal::new(
         Reason::RateLimited,
         format!(
-            "{} is being sent requests as fast as the scope file's \
+            "The host {} is being sent requests as fast as the scope file's \
              requests_per_second_per_host allows. Try again in {retry} s.",
             untrusted::clean(&d.key(), 200)
         ),

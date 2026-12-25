@@ -34,6 +34,44 @@ async fn a_name_resolving_to_loopback_is_refused_without_allow_private() {
     );
 }
 
+/// A host whose name holds a word masking looks for, such as `auth`, is not read as a
+/// header whose value is the rest of the sentence, for the client or in the audit line.
+#[tokio::test]
+async fn an_address_refusal_for_a_host_named_auth_is_said_whole() {
+    for (ip, extra, why, sentence) in [
+        (
+            "127.0.0.1",
+            "",
+            "private_address",
+            "The host auth.example.test:80 resolves only to private, loopback or link-local \
+             addresses, so nothing was sent. A name reaches such an address only when the \
+             scope file sets allow_private = true or lists the address itself.",
+        ),
+        (
+            "169.254.169.254",
+            "allow_private = true",
+            "metadata_address",
+            "The host auth.example.test:80 resolves to a cloud metadata address, so nothing \
+             was sent. That is refused even with allow_private unless the scope file lists \
+             the address itself.",
+        ),
+    ] {
+        let t = scope(&["auth.example.test".into()], extra)
+            .resolver(FakeResolver::default().with("auth.example.test", &[ip]))
+            .build();
+        let r = t
+            .call(
+                &FakePeer::new(Elicit::None),
+                "send_http_request",
+                json!({"method": "GET", "url": "http://auth.example.test/"}),
+            )
+            .await;
+        assert_eq!(reason(&r), why);
+        assert_said_whole(&r, sentence);
+        assert!(t.audit_text().contains(sentence), "{}", t.audit_text());
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn allow_private_lets_it_through() {
     let target = listener(Reply::ok("x")).await;

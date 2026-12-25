@@ -136,6 +136,42 @@ async fn the_refusal_states_the_limits_in_force() {
     );
 }
 
+/// Requests to one host wait for their turn, up to two seconds. One that would wait
+/// longer is refused, and the sentence is whole for a host named `auth`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_host_sent_requests_as_fast_as_allowed_is_said_whole() {
+    let target = listener(Reply::ok("x")).await;
+    let t = scope(
+        &["auth.example.test".into()],
+        "allow_private = true\nrequests_per_second_per_host = 1",
+    )
+    .resolver(FakeResolver::default().with("auth.example.test", &["127.0.0.1"]))
+    .build();
+    let peer = FakePeer::new(Elicit::None);
+    let get = || {
+        t.call(
+            &peer,
+            "send_http_request",
+            json!({"method": "GET", "url": format!("http://auth.example.test:{}/", target.port)}),
+        )
+    };
+    let (a, b, c, d, e) = tokio::join!(get(), get(), get(), get(), get());
+    let refused: Vec<_> = [a, b, c, d, e].into_iter().filter(|r| r.is_error).collect();
+    assert!(!refused.is_empty());
+    for r in &refused {
+        assert_eq!(reason(r), "rate_limited", "{}", r.text);
+        let last: serde_json::Value = serde_json::from_str(r.text.lines().last().unwrap()).unwrap();
+        assert_said_whole(
+            r,
+            &format!(
+                "The host auth.example.test:{} is being sent requests as fast as the scope \
+                 file's requests_per_second_per_host allows. Try again in {} s.",
+                target.port, last["retry_after_seconds"]
+            ),
+        );
+    }
+}
+
 #[tokio::test]
 async fn an_unknown_tool_is_unknown_whatever_the_bucket_holds() {
     let t = scope(&["a.test".into()], "").calls(1, 1).build();

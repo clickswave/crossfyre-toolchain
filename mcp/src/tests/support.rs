@@ -1036,6 +1036,14 @@ pub(crate) fn reason(r: &ToolResult) -> String {
     v["reason"].as_str().unwrap_or("").to_string()
 }
 
+/// A refusal whose sentence reaches the client whole, with nothing said to be hidden.
+pub(crate) fn assert_said_whole(r: &ToolResult, sentence: &str) {
+    assert_eq!(r.text.lines().next(), Some(sentence), "{}", r.text);
+    let last = r.text.lines().last().unwrap_or("");
+    let v: Value = serde_json::from_str(last).expect("refusal ends in JSON");
+    assert!(v.get("redacted").is_none(), "{v}");
+}
+
 pub(crate) fn refused_list(r: &ToolResult) -> Vec<Value> {
     let last = r.text.lines().last().unwrap_or("");
     let v: Value = serde_json::from_str(last).unwrap_or(Value::Null);
