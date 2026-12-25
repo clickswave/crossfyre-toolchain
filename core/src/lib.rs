@@ -2605,6 +2605,9 @@ pub async fn run_daemon(
         ),
     }
 
+    // Asked for now: once an update has replaced the file, Linux no longer gives its path.
+    let node_exe = std::env::current_exe()?;
+
     // --- PID lock: scoped to this node-id, so multiple nodes can coexist in
     // the same config root - each holds its own `nodes.d/<node-id>.pid`. ---
     //
@@ -3663,7 +3666,7 @@ pub async fn run_daemon(
                                 // ends with UPDATED_EXIT, and the supervisor starts
                                 // itself and every node again as the new version.
                                 println!("\n[update] Updating crossfyre from the release manifest...");
-                                let updated = toolchain::install::update_for_dashboard().await;
+                                let updated = toolchain::install::update_for_dashboard(&node_exe, node_version).await;
                                 // An update can replace the engines without this node
                                 // restarting, so ask each again what it reads.
                                 engine_answers.clear();

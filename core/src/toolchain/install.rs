@@ -2165,7 +2165,8 @@ fn sibling_of_this_binary(name: &str) -> Option<PathBuf> {
 /// What the dashboard's update did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DashboardUpdate {
-    /// The node worker or the CLI was replaced, and the node should restart to run it.
+    /// The node worker or the CLI was replaced, now or since the node started, and the
+    /// node should restart to run it.
     pub restart: bool,
     /// The package manager the CLI belongs to, when one does. The update left the CLI
     /// alone, and the dashboard can say which manager updates it.
@@ -2175,10 +2176,15 @@ pub struct DashboardUpdate {
 }
 
 /// The update the dashboard asks a node for: the node worker, the crossfyre CLI and the
-/// cfx-script helper, from the release manifest, and then the data the engines read.
-pub async fn update_for_dashboard() -> Result<DashboardUpdate, Box<dyn std::error::Error>> {
+/// cfx-script helper, from the release manifest, and then the data the engines read. The
+/// node that asks was started from `node_exe` and is at `node_version`.
+pub async fn update_for_dashboard(
+    node_exe: &Path,
+    node_version: &str,
+) -> Result<DashboardUpdate, Box<dyn std::error::Error>> {
     let manifest = fetch_manifest().await?;
-    let (restart, cli_managed_by) = update_binaries_for_dashboard(&manifest).await?;
+    let (restart, cli_managed_by) =
+        update_binaries_for_dashboard(&manifest, node_exe, node_version).await?;
     // Then the data, as `crossfyre update` takes it after the components.
     let (data, lines) = super::data_update::refresh_here().await;
     for line in lines {
@@ -2191,6 +2197,19 @@ pub async fn update_for_dashboard() -> Result<DashboardUpdate, Box<dyn std::erro
     })
 }
 
+/// Whether the file at `node_exe`, which a running node at `node_version` was started
+/// from, is the bin directory's node and is now of another version, as after a
+/// `crossfyre update` by hand where no service was there to restart. The file is asked,
+/// and not its record, so a record that is wrong does not restart the node each time.
+fn node_replaced_since_it_started(node_exe: &Path, node_version: &str) -> bool {
+    let bin = ext_bin_path("node");
+    let same = match (fs::canonicalize(node_exe), fs::canonicalize(&bin)) {
+        (Ok(running), Ok(installed)) => running == installed,
+        _ => false,
+    };
+    same && reported_version(Command::new(&bin), "node").is_some_and(|v| v != node_version)
+}
+
 /// The binaries of [`update_for_dashboard`]: whether the node should restart to run what
 /// was replaced, and the package manager the CLI belongs to, when one does. A component a
 /// package manager installed is left to it. A new helper needs no restart, since every job
@@ -2198,6 +2217,8 @@ pub async fn update_for_dashboard() -> Result<DashboardUpdate, Box<dyn std::erro
 /// update goes on from there.
 async fn update_binaries_for_dashboard(
     manifest: &Manifest,
+    node_exe: &Path,
+    node_version: &str,
 ) -> Result<(bool, Option<Manager>), Box<dyn std::error::Error>> {
     // The dashboard has no --allow-downgrade: an older release is taken by hand.
     let rules = Rules::default();
@@ -2241,6 +2262,10 @@ async fn update_binaries_for_dashboard(
         println!("[update] crossfyre is {}", update_note(m));
     } else {
         restart |= self_update(manifest, &cli_have, false, false).await?;
+    }
+    if !restart && node_replaced_since_it_started(node_exe, node_version) {
+        println!("[update] node was replaced since this one started");
+        restart = true;
     }
     Ok((restart, cli_managed))
 }
@@ -2984,19 +3009,55 @@ exit 127"#;
         reports(&s.0, "node", "0.1.0");
         reports(&s.0, CFX_SCRIPT, "9.9.9");
         let release = release_origin(&s, "9.9.9").await;
-        let update = || async { update_binaries_for_dashboard(&release).await.expect("runs") };
-        assert_eq!(update().await, (true, None));
+        let node = s.join("node");
+        let update = async |running: &str| {
+            update_binaries_for_dashboard(&release, &node, running)
+                .await
+                .expect("runs")
+        };
+        assert_eq!(update("0.1.0").await, (true, None));
         assert_eq!(says("node").as_deref(), Some("9.9.9"));
         assert_eq!(says("crossfyre").as_deref(), Some("9.9.9"));
         assert_eq!(installed_node_version().as_deref(), Some("9.9.9"));
         // Asked again, there is nothing to replace or to restart for.
-        assert_eq!(update().await, (false, None));
+        assert_eq!(update("9.9.9").await, (false, None));
 
         // A node left behind by an update that replaced the CLI alone.
         reports(&s.0, "node", "0.1.0");
         fs::write(s.join("node.version"), "0.1.0").expect("its version");
-        assert_eq!(update().await, (true, None));
+        assert_eq!(update("0.1.0").await, (true, None));
         assert_eq!(says("node").as_deref(), Some("9.9.9"));
+    }
+
+    /// `crossfyre update` by hand replaces the files, and with no service it restarts
+    /// nothing. The dashboard's update then found them current, answered that there was
+    /// nothing to do, and the node stayed the version it was.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_dashboards_update_restarts_a_node_replaced_since_it_started() {
+        let s = Scratch::new("dashboard-stale");
+        bin_dir_at(&s.0);
+        for name in ["crossfyre", "node", CFX_SCRIPT] {
+            reports(&s.0, name, "9.9.9");
+        }
+        let release = release_origin(&s, "9.9.9").await;
+        let update = async |exe: &Path, running: &str| {
+            update_binaries_for_dashboard(&release, exe, running)
+                .await
+                .expect("runs")
+        };
+        let node = s.join("node");
+        assert_eq!(update(&node, "0.1.0").await, (true, None));
+        assert_eq!(update(&node, "9.9.9").await, (false, None));
+        // Started from another file, it would start from that one again.
+        let other = s.join("elsewhere");
+        fs::create_dir_all(&other).expect("mkdir");
+        reports(&other, "node", "0.1.0");
+        assert_eq!(update(&other.join("node"), "0.1.0").await, (false, None));
+        // A record that is wrong is no reason to restart.
+        reports(&s.0, "node", "0.1.0");
+        fs::write(s.join("node.version"), "9.9.9").expect("its record");
+        assert_eq!(update(&node, "0.1.0").await, (false, None));
     }
 
     #[cfg(unix)]
@@ -3013,7 +3074,12 @@ exit 127"#;
         reports(&s.0, "node", "0.1.0");
         reports(&s.0, CFX_SCRIPT, "9.9.9");
         let release = release_origin(&s, "9.9.9").await;
-        let update = || async { update_binaries_for_dashboard(&release).await.expect("runs") };
+        let node = s.join("node");
+        let update = async || {
+            update_binaries_for_dashboard(&release, &node, "0.1.0")
+                .await
+                .expect("runs")
+        };
 
         // The node is the release's to replace where only the CLI is the package's.
         owned("crossfyre");
@@ -3045,7 +3111,7 @@ exit 127"#;
         reports(&s.0, "node", "9.9.9");
         reports(&s.0, CFX_SCRIPT, "9.9.8");
         let release = release_origin(&s, "9.9.8").await;
-        let err = update_binaries_for_dashboard(&release)
+        let err = update_binaries_for_dashboard(&release, &s.join("node"), "9.9.9")
             .await
             .expect_err("refused");
         assert_eq!(
