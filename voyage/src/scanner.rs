@@ -666,14 +666,18 @@ fn emit_log(event_tx: &Option<Arc<mpsc::UnboundedSender<StreamEvent>>>, level: &
 
 /// Classify one active-scan outcome for the health signal. A transient DNS
 /// failure surfaces as an "error"-level negative (timeout / SERVFAIL / network),
-/// vs an "info"-level NXDOMAIN which is a healthy definitive "not found".
+/// vs an "info"-level NXDOMAIN which is a healthy definitive "not found". A name with a
+/// wildcard's answer for one family is definitive only when the other's lookup did not
+/// fail, as that one may hold an address of its own.
 fn classify(res: &active_scan::ActiveScanResult) -> adaptive::ProbeClass {
     use adaptive::ProbeClass;
-    if res.found || res.wildcard.is_some() {
+    if res.found {
         return ProbeClass::Success;
     }
     if res.negatives.iter().any(|n| n.level == "error") {
         ProbeClass::Timeout
+    } else if res.wildcard.is_some() {
+        ProbeClass::Success
     } else {
         ProbeClass::NotFound
     }
@@ -873,7 +877,7 @@ async fn adaptive_task_handle<S: Store>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::delegation::lab::{Lab, Rec};
+    use crate::delegation::lab::{Lab, Rec, Turns};
     use crate::records::Answer;
     use crate::store::PassiveResult;
 
@@ -1408,6 +1412,28 @@ mod tests {
                 "names not listed, as *.corp.test gives every name their answer: 2"
             );
         }
+    }
+
+    /// With the controller, a name that gets the wildcard's address for one family, and
+    /// whose lookup for the other failed, is asked for again, and is found by an address of
+    /// its own then.
+    #[tokio::test]
+    async fn a_name_with_a_wildcard_s_answer_and_a_failed_lookup_is_tried_again() {
+        use hickory_resolver::proto::rr::RecordType::AAAA;
+        let mut answers = vec![None; Turns::FAIL_A_LOOKUP];
+        answers.push(Some("2001:db8::9".parse().unwrap()));
+        let turns = Turns::of(answers);
+        let any = Rec::A("203.0.113.5".parse().unwrap());
+        let lab = Lab::with_zone(&[
+            ("*.corp.test", any.clone()),
+            ("six.corp.test", any),
+            ("six.corp.test", Rec::Turns(AAAA, turns)),
+        ])
+        .await;
+        let mut config = config(lab.dns_server(), false);
+        config.adaptive_rate = true;
+        let (names, log) = tried(config, &["six.corp.test"]).await;
+        assert_eq!(names, [("six.corp.test".to_string(), true)], "{log:?}");
     }
 
     /// Without a wildcard, names that share an address are each found, and nothing is said

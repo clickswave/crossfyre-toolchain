@@ -515,6 +515,7 @@ pub(crate) mod lab {
     use hickory_resolver::proto::op::OpCode;
     use hickory_resolver::proto::rr::rdata::{A, AAAA, CNAME, NS, SOA};
     use std::net::{Ipv4Addr, Ipv6Addr};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     pub(crate) const PARENT: &str = "corp.test";
     pub(crate) const DELEGATED: &str = "sea.corp.test";
@@ -562,6 +563,31 @@ pub(crate) mod lab {
         Silent(RecordType),
         /// A query for the name's records of this type is answered REFUSED.
         Refused(RecordType),
+        /// Each query for the name's records of this type gets the next of these, and
+        /// the last of them from then on: an address, or REFUSED for none.
+        Turns(RecordType, Arc<Turns>),
+    }
+
+    /// The answers of a [`Rec::Turns`], and how many queries took one.
+    #[derive(Debug)]
+    pub(crate) struct Turns {
+        answers: Vec<Option<IpAddr>>,
+        pub taken: AtomicUsize,
+    }
+
+    impl Turns {
+        /// How many REFUSED in a row make one lookup fail, as the resolver asks again.
+        pub(crate) const FAIL_A_LOOKUP: usize = 3;
+
+        pub(crate) fn of(answers: Vec<Option<IpAddr>>) -> Arc<Self> {
+            let taken = AtomicUsize::new(0);
+            Arc::new(Self { answers, taken })
+        }
+
+        fn next(&self) -> Option<IpAddr> {
+            let turn = self.taken.fetch_add(1, Ordering::Relaxed);
+            self.answers[turn.min(self.answers.len() - 1)]
+        }
     }
 
     pub(crate) struct Lab {
@@ -818,6 +844,14 @@ pub(crate) mod lab {
                     (Rec::A(a), RecordType::A) => RData::A(A(*a)),
                     (Rec::Aaaa(a), RecordType::AAAA) => RData::AAAA(AAAA(*a)),
                     (Rec::Ns(n), RecordType::NS) => RData::NS(NS(name(n))),
+                    (Rec::Turns(of, turns), _) if *of == qtype => match turns.next() {
+                        Some(IpAddr::V4(a)) => RData::A(A(a)),
+                        Some(IpAddr::V6(a)) => RData::AAAA(AAAA(a)),
+                        None => {
+                            resp.metadata.response_code = ResponseCode::Refused;
+                            return;
+                        }
+                    },
                     _ => continue,
                 };
                 resp.add_answer(Record::from_rdata(name(&current), 300, data));
