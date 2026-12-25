@@ -370,7 +370,8 @@ mod tests {
     }
 
     /// Renewal is due at half the credential's own time, by whichever clock says more has
-    /// passed: a machine that slept through it must not wait for its uptime to catch up.
+    /// passed: a machine that slept through it must not wait for its uptime to catch up, and
+    /// one whose clock was set back must not wait for that clock to come round again.
     #[test]
     fn a_credential_is_half_spent_by_either_clock() {
         const DAY: Duration = Duration::from_secs(24 * 3600);
@@ -384,6 +385,9 @@ mod tests {
         assert!(held.half_spent());
         held.got = (Instant::now(), SystemTime::now() + DAY);
         assert!(!held.half_spent());
+        held.lasts = Some(Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(15));
+        assert!(held.half_spent());
         held.lasts = Some(Duration::ZERO);
         assert!(held.half_spent());
         held.lasts = None;
