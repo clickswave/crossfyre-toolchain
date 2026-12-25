@@ -7461,7 +7461,9 @@ mod node_update_tests {
         // The supervisor that takes over, with the replaced binary.
         let new = base.join("new");
         script(&new, "echo \"$*\" >\"$0.$2\"");
-        for (id, mut child) in start_nodes(&new, base, &ids, false, &ran) {
+        let started = start_nodes(&new, base, &ids, false, &ran);
+        assert_eq!(started.len(), 3);
+        for (id, mut child) in started {
             assert!(child.wait().unwrap().success());
             let force = if id == "elsewhere" { "" } else { "--force " };
             assert_eq!(
