@@ -198,9 +198,16 @@ impl Drop for Held {
     fn drop(&mut self) {
         with_limits(|l| {
             l.active.retain(|(id, _, _)| *id != self.0);
-            // A host no cap admits any more starts afresh under the next one.
+            // A host no cap admits any more starts afresh under the next one. A cap can
+            // hold a host on one port only, so a gate still in use, or not yet open for
+            // its next send, stays: a send that waits on it is woken by the one before.
             let Limits { active, hosts } = l;
-            hosts.retain(|h, _| active.iter().any(|(_, c, _)| c.hosts.admits(h, None)));
+            let now = Instant::now();
+            hosts.retain(|h, gate| {
+                active.iter().any(|(_, c, _)| c.hosts.admits(h, None))
+                    || Arc::strong_count(gate) > 1
+                    || gate.state.lock().unwrap_or_else(|e| e.into_inner()).next > now
+            });
         });
     }
 }
@@ -476,6 +483,36 @@ mod tests {
         drop(a);
         drop(b);
         assert_eq!(kept.load(Ordering::Relaxed), 4);
+    }
+
+    /// Two scans hold one host on one port, and one of them ends while sends wait: each
+    /// that waits still goes, and no sooner than the rate allows.
+    #[tokio::test(start_paused = true)]
+    async fn sends_that_wait_still_go_when_another_scan_of_the_host_ends() {
+        let on_a_port = || cap(1, 1, &["app.lim30.test:8080"]);
+        let _held = hold(on_a_port());
+        let other = hold(on_a_port());
+        let t0 = Instant::now();
+        let first = admit("app.lim30.test", Some(8080)).await.unwrap();
+        let waiting: Vec<_> = (0..3)
+            .map(|_| tokio::spawn(async { drop(admit("app.lim30.test", Some(8080)).await) }))
+            .collect();
+        // Each is waiting for the first by now.
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        drop(other);
+        drop(first);
+        for send in waiting {
+            tokio::time::timeout(Duration::from_secs(60), send)
+                .await
+                .expect("a send that waited never went")
+                .unwrap();
+        }
+        assert_eq!(t0.elapsed(), Duration::from_secs(3));
+
+        // Nothing in hand, and the next is still a second after the last.
+        drop(hold(on_a_port()));
+        assert!(admit("app.lim30.test", Some(8080)).await.is_some());
+        assert_eq!(t0.elapsed(), Duration::from_secs(4));
     }
 
     #[tokio::test(start_paused = true)]
