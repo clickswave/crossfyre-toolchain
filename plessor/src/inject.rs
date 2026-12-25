@@ -3501,11 +3501,15 @@ async fn probe_ratelimit(
         (None, burst_url.contains('?'))
     };
     const BURST: usize = 20;
-    let mut first: Option<(u16, String)> = None;
+    let mut first: Option<Shape> = None;
+    // How often each wording was the answer.
+    let mut wordings: HashMap<String, usize> = HashMap::new();
+    let mut last = None;
     let mut alike = 0usize;
     for _ in 0..BURST {
         let body_ref = body_owned.as_ref().map(|(b, ct)| (b.as_str(), *ct));
         let Some(r) = probe::send(client, &method, &burst_url, body_ref).await else {
+            last = None;
             continue;
         };
         // Told to wait, locked out, or never taken as an attempt at all (no such page, wrong
@@ -3519,13 +3523,32 @@ async fn probe_ratelimit(
             return None;
         }
         let shape = answer_shape(&r);
-        if *first.get_or_insert_with(|| shape.clone()) != shape {
+        let first = first.get_or_insert_with(|| shape.clone());
+        if (shape.status, &shape.gist) != (first.status, &first.gist) {
             return None;
         }
+        // Another wording is a limiter's once it comes back. One seen a single time is a token
+        // that happened to hold no digit.
+        let times = wordings.entry(shape.words.clone()).or_default();
+        *times += 1;
+        if *times > 1 && shape.words != first.words {
+            return None;
+        }
+        last = Some(shape.words);
         alike += 1;
     }
+    let first = first?;
+    // Ending on silence is a limiter that drops the connection, and ending on a wording not
+    // seen before may be one that has only just begun.
+    let last = last?;
+    if last != first.words && wordings[&first.words] > 1 {
+        return None;
+    }
     // Only flag when the burst clearly went through (avoid a target that was simply down).
-    let (status, _) = first.filter(|_| alike >= BURST * 3 / 4)?;
+    if alike < BURST * 3 / 4 {
+        return None;
+    }
+    let status = first.status;
     Some(
         Finding::new(
             "plessor-inject",
@@ -3565,22 +3588,36 @@ fn path_version(url: &str) -> Option<(std::ops::Range<usize>, u32)> {
 /// An answer reduced to what says whether two of them are the same answer: the status, and
 /// the redirect target and body without what changes between two identical requests (numbers,
 /// dates, long tokens) or names the version that was asked for.
-fn answer_shape(r: &Resp) -> (u16, String) {
+///
+/// A long run of letters is a word such as TOO_MANY_ATTEMPTS_TRY_LATER, which is the answer
+/// itself, or a random token that happens to hold no digit. One answer does not say which, so
+/// `words` keeps such runs and `gist` leaves them out: a word is there again when the same
+/// request is sent again, and a token is not.
+#[derive(Clone, PartialEq)]
+struct Shape {
+    status: u16,
+    gist: String,
+    words: String,
+}
+
+fn answer_shape(r: &Resp) -> Shape {
     static VERSION: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)(?:/|%2f)v\d+").unwrap());
     static VARYING: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"[A-Za-z0-9+/=_-]{16,}|\d+").unwrap());
     let said = format!("{}\n{}", r.location.as_deref().unwrap_or(""), r.body);
     let said = VERSION.replace_all(&said, "/v#");
-    let shape = VARYING.replace_all(&said, |m: &regex::Captures| {
-        // A long run without a digit is a word such as TOO_MANY_ATTEMPTS_TRY_LATER, which
-        // is the answer itself and not a token.
+    let words = VARYING.replace_all(&said, |m: &regex::Captures| {
         if m[0].bytes().any(|b| b.is_ascii_digit()) {
             "#".to_string()
         } else {
             m[0].to_string()
         }
     });
-    (r.status, shape.into_owned())
+    Shape {
+        status: r.status,
+        gist: VARYING.replace_all(&said, "#").into_owned(),
+        words: words.into_owned(),
+    }
 }
 
 /// Shadow / retired API versions (OWASP API9). Given a versioned operation `/api/v2/users`, probe
@@ -3590,8 +3627,8 @@ fn answer_shape(r: &Resp) -> (u16, String) {
 /// What "answers as a route" means is the target's to say: a gateway that answers 401 or 403
 /// before it routes, or an application that serves one page for every path, answers for versions
 /// that do not exist. So the same path is asked first at a version that cannot exist, and a
-/// sibling counts only when its answer is a different one. Probed once per method and path, and
-/// each live version of an API is reported once, not once per endpoint under it.
+/// sibling counts only when its answer is a different one, twice. Probed once per method and
+/// path, and each live version of an API is reported once, not once per endpoint under it.
 async fn probe_inventory(client: &Client, ep: &InjEndpoint, seen: &SeenSet) -> Vec<Value> {
     let mut out = Vec::new();
     let Some((digits, cur)) = path_version(&ep.url) else {
@@ -3621,8 +3658,9 @@ async fn probe_inventory(client: &Client, ep: &InjEndpoint, seen: &SeenSet) -> V
         if matches!(resp.status, 404 | 410 | 429 | 502 | 503 | 504) {
             continue;
         }
-        if answer_shape(&resp) != control {
-            live.push((v, resp.status));
+        let shape = answer_shape(&resp);
+        if shape != control {
+            live.push((v, shape));
         }
     }
     if live.is_empty() {
@@ -3630,11 +3668,30 @@ async fn probe_inventory(client: &Client, ep: &InjEndpoint, seen: &SeenSet) -> V
     }
     // A target that no longer gives the control its first answer has changed how it answers
     // everything (a block, a page that varies), so the differences say nothing about versions.
-    match probe::send(client, &method, &missing, None).await {
-        Some(again) if answer_shape(&again) == control => {}
-        _ => return out,
+    let Some(control_again) = probe::send(client, &method, &missing, None).await else {
+        return out;
+    };
+    let control_again = answer_shape(&control_again);
+    if (control_again.status, &control_again.gist) != (control.status, &control.gist) {
+        return out;
     }
-    for (v, status) in live {
+    for (v, shape) in live {
+        // Asked again, so that a passing error or a token in the page is not taken for a
+        // version. Under the control's own status the body is all that tells the two apart,
+        // so it has to be the same body both times.
+        let Some(again) = probe::send(client, &method, &at(v), None).await else {
+            continue;
+        };
+        let again = answer_shape(&again);
+        let status = shape.status;
+        let told_apart = again.status == status
+            && (status != control.status
+                || (again.gist == shape.gist
+                    && (shape.gist != control.gist
+                        || (again.words == shape.words && shape.words != control_again.words))));
+        if !told_apart {
+            continue;
+        }
         if !seen_once(seen, format!("live {before}{v}")) {
             continue;
         }
@@ -3650,7 +3707,7 @@ async fn probe_inventory(client: &Client, ep: &InjEndpoint, seen: &SeenSet) -> V
             .location("path")
             .describe(format!(
                 "The operation is versioned `v{cur}`, but sibling version `v{v}` at this path answers too (HTTP {status}), and not the way this target answers for a version that does not exist (HTTP {}). Undocumented or un-retired versions frequently miss the auth, validation, or rate-limit fixes applied to the current version (OWASP API9: Improper Inventory Management).",
-                control.0
+                control.status
             ))
             .build(),
         );

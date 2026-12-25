@@ -24,6 +24,18 @@ struct Asked {
 /// What the target answers: a status, extra header lines (each ending in CRLF), a body.
 type Said = (u16, String, String);
 
+/// The status that stands for closing the connection without an answer.
+const HANGS_UP: u16 = 0;
+
+/// A 16-byte token in base64: one with digits in it, and on the requests `letters_only` names
+/// one without, as a random token is every so often.
+fn token(n: usize, letters_only: impl Fn(usize) -> bool) -> String {
+    match letters_only(n) {
+        true => format!("qZkRxVbTnmLrWqsPdHy{}w==", (b'a' + (n % 26) as u8) as char),
+        false => format!("q8Zk{n}xVbTnmLrWq2sPd=="),
+    }
+}
+
 fn said(status: u16, body: &str) -> Said {
     (status, String::new(), body.to_string())
 }
@@ -58,6 +70,9 @@ async fn target_at(
                         kept.push(asked.clone());
                         answer(&asked, kept.len() - 1)
                     };
+                    if status == HANGS_UP {
+                        return;
+                    }
                     let resp = format!(
                         "HTTP/1.1 {status} X\r\n{headers}Content-Length: {}\r\n\r\n{body}",
                         body.len()
@@ -195,6 +210,40 @@ async fn a_target_that_starts_refusing_midway_has_no_shadow_versions() {
     )
     .await;
     assert_eq!(live, [""; 0]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sibling_that_differs_once_is_not_a_version() {
+    let users = json!([{"method": "GET", "url": "BASE/api/v1/users"}]);
+    // One page for every path, whose token holds no digit the first time v2 is asked for, or
+    // for v2 and v3 every time, or never holds one.
+    for letters_only in [|n| n == 1, |n| n != 0 && n != 3, |_| true] {
+        let page = move |_: &Asked, n: usize| {
+            said(
+                200,
+                &format!(r#"<i nonce="{}"></i>"#, token(n, letters_only)),
+            )
+        };
+        assert_eq!(versions(users.clone(), page).await.0, [""; 0]);
+    }
+    // An error that passes.
+    let hiccup = |_: &Asked, n: usize| match n {
+        1 => said(500, "try again"),
+        _ => said(401, "sign in"),
+    };
+    assert_eq!(versions(users.clone(), hiccup).await.0, [""; 0]);
+    // A version whose answer differs by one long word is still one, and so is a version whose
+    // page is never the same twice under a status of its own.
+    let word = |a: &Asked, _: usize| match a.path.as_str() {
+        "/api/v2/users" => said(403, r#"{"error":"MISSING_AUTHENTICATION_TOKEN"}"#),
+        _ => said(403, r#"{"error":"NO_SUCH_ROUTE_CONFIGURED"}"#),
+    };
+    assert_eq!(versions(users.clone(), word).await.0, ["/api/v2/users"]);
+    let varies = |a: &Asked, n: usize| match a.path.as_str() {
+        "/api/v2/users" => said(200, ["ann", "bob", "cyd"][n % 3]),
+        _ => said(404, "nothing here"),
+    };
+    assert_eq!(versions(users, varies).await.0, ["/api/v2/users"]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -422,10 +471,8 @@ async fn only_a_path_that_names_a_sign_in_flow_gets_the_burst() {
         let page = json!({"method": "GET", "url": format!("BASE{path}")});
         // A fresh token and a clock in the page are not a change of answer.
         let form = |_: &Asked, n: usize| {
-            said(
-                200,
-                &format!(r#"<i data-t="q8Zk{n}xVbTnmLrWq2sPd"></i> 10:00:{n}"#),
-            )
+            let token = token(n, |n| n == 7 || n == 12);
+            said(200, &format!(r#"<i data-t="{token}"></i> 10:00:{n}"#))
         };
         assert_eq!(unlimited(page, form).await.0, 1, "{path}");
     }
@@ -469,6 +516,31 @@ async fn a_limiter_is_recognised_whatever_it_answers_with() {
     );
     assert!(sent.body.ends_with("&password=x"), "{sent:?}");
     assert!(!sent.body.contains("ann"), "a real account: {sent:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_limiter_that_starts_late_or_early_or_hangs_up_is_one() {
+    let login = json!({"method": "POST", "url": "BASE/login", "body": [
+        {"name": "username", "value": "ann"}, {"name": "password", "value": "x"}]});
+    let wrong = || said(200, r#"{"error":"INVALID_LOGIN_CREDENTIALS"}"#);
+    let locked = || said(200, r#"{"error":"TOO_MANY_ATTEMPTS_TRY_LATER"}"#);
+    let hangs_up = || (HANGS_UP, String::new(), String::new());
+    // How many attempts are taken, and what follows them.
+    let limits: [(usize, fn() -> Said); 5] = [
+        (1, locked),
+        (18, locked),
+        (19, locked),
+        (15, hangs_up),
+        (19, hangs_up),
+    ];
+    for (taken, then) in limits {
+        let answer = move |_: &Asked, n: usize| if n < taken { wrong() } else { then() };
+        let (reported, _) = unlimited(login.clone(), answer).await;
+        assert_eq!(reported, 0, "{taken}, then {:?}", then());
+    }
+    // One request lost on the way is not a limiter.
+    let lost = move |_: &Asked, n: usize| if n == 9 { hangs_up() } else { wrong() };
+    assert_eq!(unlimited(login, lost).await.0, 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]
