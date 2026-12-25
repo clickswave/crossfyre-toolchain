@@ -2735,6 +2735,17 @@ mod egress_tests {
         let sent = proxy.joined();
         assert!(sent >= 1, "the target was sent nothing");
         assert_eq!(row["progress"]["requests"], sent, "{row}");
+        // The same count is in what the daemon answers a request budget with.
+        let said = &exchange(dport, &serde_json::json!({"operation": "sent"})).await[0];
+        assert_eq!(
+            (
+                &said["more"],
+                &said["sent"][0]["id"],
+                &said["sent"][0]["requests"]
+            ),
+            (&false.into(), &id.as_str().into(), &sent.into()),
+            "{said}"
+        );
         scratch.done().await;
     }
 
@@ -2841,6 +2852,17 @@ mod egress_tests {
         let sent = seen.load(std::sync::atomic::Ordering::SeqCst);
         assert!(sent >= 1, "the found name was not probed: {row}");
         assert_eq!(row["progress"]["requests"], sent, "{row}");
+        // The same count is in what the daemon answers a request budget with.
+        let said = &exchange(dport, &serde_json::json!({"operation": "sent"})).await[0];
+        assert_eq!(
+            (
+                &said["more"],
+                &said["sent"][0]["id"],
+                &said["sent"][0]["requests"]
+            ),
+            (&false.into(), &id.as_str().into(), &sent.into()),
+            "{said}"
+        );
         scratch.done().await;
     }
 

@@ -1680,6 +1680,21 @@ mod tests {
             .sum();
         assert!(sent >= 1, "the target was sent nothing");
         assert_eq!(row["progress"]["requests"], sent, "{row}");
+        // The same count is in what the daemon answers a request budget with.
+        let said = verified(
+            dport,
+            &serde_json::json!({"operation": "sent", "response": "instant"}),
+        )
+        .await;
+        assert_eq!(
+            (
+                &said["more"],
+                &said["sent"][0]["id"],
+                &said["sent"][0]["requests"]
+            ),
+            (&false.into(), &id.as_str().into(), &sent.into()),
+            "{said}"
+        );
         scratch.done().await;
     }
 
