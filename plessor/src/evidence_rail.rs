@@ -387,6 +387,7 @@ async fn only_a_path_that_names_a_sign_in_flow_gets_the_burst() {
         "/footprint",
         "/designing",
         "/go?next=/login",
+        "?next=/login",
     ] {
         let page = json!({"method": "GET", "url": format!("BASE{path}")});
         let (reported, seen) = unlimited(page, |_, _| said(200, "ok")).await;

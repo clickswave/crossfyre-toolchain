@@ -2450,7 +2450,11 @@ fn varying_path_indices(endpoints: &[InjEndpoint]) -> VaryingPaths {
 
 fn host_of(url: &str) -> String {
     let after = url.split("://").nth(1).unwrap_or(url);
-    after.split('/').next().unwrap_or("").to_string()
+    after
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .to_string()
 }
 
 fn looks_like_id_seg(seg: &str) -> bool {
@@ -2473,12 +2477,10 @@ fn looks_like_id_seg(seg: &str) -> bool {
 
 fn path_only(url: &str) -> String {
     let after = url.split("://").nth(1).unwrap_or(url);
-    let start = after.find('/').unwrap_or(after.len());
-    after[start..]
-        .split(['?', '#'])
-        .next()
-        .unwrap_or("")
-        .to_string()
+    // The query goes first: in `example.com?next=/login` the only slash is inside it.
+    let before_query = after.split(['?', '#']).next().unwrap_or("");
+    let start = before_query.find('/').unwrap_or(before_query.len());
+    before_query[start..].to_string()
 }
 
 /// Rebuild `url` with path segment `idx` replaced by the percent-encoded `value`.
@@ -5703,6 +5705,23 @@ mod csp_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_query_on_a_url_without_a_path_is_in_neither_the_host_nor_the_path() {
+        for url in [
+            "https://a.example:8443?next=/login",
+            "a.example:8443#/login",
+        ] {
+            assert_eq!(
+                (host_of(url), path_only(url)),
+                ("a.example:8443".to_string(), String::new()),
+                "{url}"
+            );
+        }
+        let whole = "https://a.example/x/login?next=/y";
+        assert_eq!(host_of(whole), "a.example");
+        assert_eq!(path_only(whole), "/x/login");
+    }
 
     #[test]
     fn json_body_keeps_baseline_fields_typed_and_fuzzes_as_string() {
