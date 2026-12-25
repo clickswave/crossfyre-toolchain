@@ -118,6 +118,8 @@ pub async fn run(port: u16, role: Role) -> Result<(), Box<dyn std::error::Error>
     .await?;
     let addr = dguard::bind_addr(port);
     let gate = dguard::Gate::of_the_toolchain()?;
+    // Bound before the pack is read: `crossfyre update` takes a refused connection for a
+    // daemon that is yet to read it, and a reload sent meanwhile waits here to be answered.
     let listener = TcpListener::bind(addr).await?;
     let name = role.name();
     dguard::announce(

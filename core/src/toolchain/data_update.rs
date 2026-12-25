@@ -261,7 +261,8 @@ async fn get(url: &str, purpose: Purpose, cap: u64) -> Result<Option<Vec<u8>>, S
 }
 
 /// What an engine said when told to read the data again: none when its daemon is not
-/// running and reads it as it starts, and otherwise whether it did.
+/// running and reads it as it starts, and otherwise whether it did. A daemon that is
+/// starting takes connections before it reads the data, so one that refuses them has not.
 pub type Reloaded = Option<Result<(), String>>;
 
 /// Tell each engine that has not read what is in the toolchain directory `dir`, and whose

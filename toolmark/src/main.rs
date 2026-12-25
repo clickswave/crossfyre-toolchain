@@ -49,10 +49,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             },
         )
         .await?;
-        // What `crossfyre update` put in the toolchain directory, or what is compiled in.
-        let dir = dguard::toolchain_dir();
-        let knowledge = std::sync::Arc::new(knowledge::Knowledge::load(dir.as_deref()));
-        return daemon::run(cli.port, db, knowledge).await;
+        let gate = dguard::Gate::of_the_toolchain()?;
+        return daemon::run(cli.port, gate, db, dguard::toolchain_dir().as_deref()).await;
     }
 
     // The daemon every command below talks to, started when it is not running.
