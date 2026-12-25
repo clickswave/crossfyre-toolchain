@@ -167,7 +167,7 @@ The binaries on the [Releases](../../releases) page are the ones the installer a
 <details>
 <summary>Running an engine as a daemon on another address</summary>
 
-Every engine can run as a daemon (`<engine> daemon`) that its client talks to over loopback. Each request carries a token, `"token"` in its JSON, and a daemon answers nothing without it. The first daemon to start writes the token to `daemon.token` in the toolchain directory (`~/.config/crossfyre` on Linux), where only your account can read it, and the clients and the node find it there. `CFX_DAEMON_BIND` moves the listener to another IP. For clients that cannot read that file, on another host or under another account, set `CFX_DAEMON_TOKEN` to a token of your own for the daemons and the clients.
+Every engine can run as a daemon (`<engine> daemon`) that its client talks to over loopback. Each request carries a token, `"token"` in its JSON, and a daemon answers nothing without it. The first daemon to start writes the token to `daemon.token` in the toolchain directory (`~/.config/crossfyre` on Linux), where only your account can read it, and the clients and the node find it there. `CFX_DAEMON_BIND` moves the listener to another IP. For clients that cannot read that file, on another host or under another account, set `CFX_DAEMON_TOKEN` to a token of your own for the daemons and the clients. Leave it unset where they can: on Linux, an engine's own commands and `crossfyre mcp` then send the token and the request only to a listener that runs as you or as root. With `CFX_DAEMON_TOKEN` set they send both to whatever listens on the engine's port, so an account that takes the port of a stopped daemon can read them.
 
 </details>
 

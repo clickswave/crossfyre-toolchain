@@ -92,7 +92,7 @@ VS Code (`.vscode/mcp.json`):
 { "servers": { "crossfyre": { "type": "stdio", "command": "crossfyre", "args": ["mcp"] } } }
 ```
 
-If you set `CFX_DAEMON_TOKEN` for the daemons, put it in the server's `env` in your user-level client config (for example `claude mcp add -e CFX_DAEMON_TOKEN=... crossfyre -- crossfyre mcp`, or `~/.cursor/mcp.json`), not in a project file you commit.
+If you set `CFX_DAEMON_TOKEN` for the daemons, put it in the server's `env` in your user-level client config (for example `claude mcp add -e CFX_DAEMON_TOKEN=... crossfyre -- crossfyre mcp`, or `~/.cursor/mcp.json`), not in a project file you commit. With it set, the MCP server sends the token and its requests to whatever listens on an engine's port, even one that another account on the machine put there while the engine was stopped. Without it, on Linux, it sends them only to a listener that runs as you or as root. A scan with a captured session is sent only to a listener that runs as you, whether it is set or not.
 
 ## Tools
 
