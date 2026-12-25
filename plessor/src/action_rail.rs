@@ -363,3 +363,70 @@ async fn discovery_sends_no_password_pair_an_error_asked_for() {
         "{said:?}"
     );
 }
+
+/// The fields discovery guesses do not include those of an account: an endpoint that updates
+/// the caller's own from partial input would store the probe's value as the password, the
+/// address or the role. A field the endpoint declared is still sent, and so is every one with
+/// writes enabled.
+#[tokio::test(flavor = "multi_thread")]
+async fn discovery_guesses_no_account_field_an_endpoint_did_not_declare() {
+    let account = [
+        "name",
+        "email",
+        "username",
+        "password",
+        "status",
+        "role",
+        "phone",
+        "address",
+        "first_name",
+        "last_name",
+    ];
+    let carries = |seen: &[String], f: &str| seen.iter().any(|r| r.contains(&format!("\"{f}\"")));
+    let me = json!([{"method": "POST", "url": "BASE/api/me"}]);
+
+    let (seen, said) = run_engine(OK, me.clone(), crate::discover::run).await;
+    for f in account {
+        assert!(!carries(&seen, f), "{f} was sent: {seen:?}");
+    }
+    assert!(carries(&seen, "title"), "nothing was guessed: {seen:?}");
+    let told = said.iter().filter(|m| m.contains("were not tried")).count();
+    assert_eq!(told, 1, "{said:?}");
+
+    let (seen, _) = run_engine(OK, me, |mut p: crate::discover::DiscoverParams, tx| {
+        p.test_writes = true;
+        crate::discover::run(p, tx)
+    })
+    .await;
+    for f in account {
+        assert!(carries(&seen, f), "{f} was not tried with writes enabled");
+    }
+
+    let (seen, _) = run_engine(
+        OK,
+        json!([{"method": "POST", "url": "BASE/login", "known_fields": ["password"]}]),
+        crate::discover::run,
+    )
+    .await;
+    assert!(carries(&seen, "password"), "{seen:?}");
+}
+
+/// A password only an error asked for is not sent, and the log names it.
+#[tokio::test(flavor = "multi_thread")]
+async fn discovery_sends_no_password_only_an_error_asked_for() {
+    let (seen, said) = run_engine(
+        r#"{"errors":["password is required"]}"#,
+        json!([{"method": "POST", "url": "BASE/api/me", "known_fields": ["lang"]}]),
+        crate::discover::run,
+    )
+    .await;
+    let bad: Vec<&String> = seen.iter().filter(|r| r.contains("password")).collect();
+    assert!(bad.is_empty(), "{bad:?}");
+    // The second round of the error mining is the first request that could carry it.
+    let probes = seen.iter().filter(|r| r.contains("\"lang\"")).count();
+    assert!(probes > 1, "nothing was sent after the answer: {seen:?}");
+    assert!(
+        said.iter().any(|m| m.contains("an error named password,")),
+        "{said:?}"
+    );
+}

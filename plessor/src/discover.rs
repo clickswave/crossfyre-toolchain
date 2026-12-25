@@ -61,6 +61,9 @@ pub struct DiscoverParams {
     /// is the opt-in, because nothing in this schema ever asked for one.
     /// Measured against a target that records what it receives: one DELETE
     /// endpoint in the list produced 59 DELETE requests at the same resource.
+    ///
+    /// It is also the opt-in to guessing [`ACCOUNT_FIELDS`] on an endpoint that did not
+    /// declare them, and to sending a credential field only an error named.
     #[serde(default)]
     pub test_writes: bool,
     /// Where this op's connections go. Never read from the op's own fields: the
@@ -155,6 +158,7 @@ pub async fn run(mut params: DiscoverParams, tx: mpsc::UnboundedSender<Value>) {
         }));
     }
     let mut done = 0i64;
+    let mut account_fields_said = false;
 
     for ep in params.endpoints.iter().take(MAX_ENDPOINTS) {
         if crate::inject::destroys_a_resource(&ep.method) && !params.test_writes {
@@ -382,10 +386,13 @@ pub async fn run(mut params: DiscoverParams, tx: mpsc::UnboundedSender<Value>) {
         // fields we treat as satisfied (known + discovered) so the next round reaches deeper.
         let mut known: HashSet<String> = ep.known_fields.iter().cloned().collect();
         let mut discovered: Vec<(String, &'static str)> = Vec::new(); // (field, confidence)
+        // Fields that could set a credential which only an error named. They are reported and
+        // not sent: the endpoint may be one that changes the account the scan was given.
+        let mut held: HashSet<String> = HashSet::new();
 
         // ---- 1. error-mining ----
         for _round in 0..ERR_MINE_ROUNDS {
-            let body = render_body(&known, is_json, None);
+            let body = render_body(&to_send(&known, &held), is_json, None);
             let r = match send(&client, &method, &ep.url, &body, is_json).await {
                 Some(r) => r,
                 None => break,
@@ -393,6 +400,9 @@ pub async fn run(mut params: DiscoverParams, tx: mpsc::UnboundedSender<Value>) {
             let mut added = false;
             for name in mine_fields(&r.body) {
                 if is_probably_field(&name) && known.insert(name.clone()) {
+                    if !params.test_writes && crate::inject::is_credential_field(&name) {
+                        held.insert(name.clone());
+                    }
                     discovered.push((name.clone(), "high"));
                     let _ = tx.send(discovery_event(
                         &method,
@@ -417,15 +427,31 @@ pub async fn run(mut params: DiscoverParams, tx: mpsc::UnboundedSender<Value>) {
 
         // Said here because the errors may have named the fields that make it a change.
         say_left_out(&method, &ep.url, &known, &tx);
+        say_held(&method, &ep.url, &known, &held, &tx);
+        let carried = to_send(&known, &held);
 
         // ---- 2. calibrated field brute-force ----
         if discovered.len() < MAX_NEW_PER_EP {
-            if let Some(base) = calibrate(&client, &method, &ep.url, &known, is_json).await {
+            if let Some(base) = calibrate(&client, &method, &ep.url, &carried, is_json).await {
+                if !params.test_writes && !account_fields_said {
+                    account_fields_said = true;
+                    let _ = tx.send(json!({"type":"log","message": format!(
+                        "{} were not tried as body fields on any endpoint that did not declare \
+                         them: an endpoint that updates the scan's own account from what it is \
+                         sent would store the probe's value in them. A field an endpoint's error \
+                         names is still reported. Re-run with writes enabled against a target you \
+                         are willing to change.",
+                        ACCOUNT_FIELDS.join(", ")
+                    )}));
+                }
                 for cand in WORDLIST {
-                    if known.contains(*cand) || withheld(&known, cand) {
+                    if known.contains(*cand)
+                        || withheld(&known, cand)
+                        || (!params.test_writes && ACCOUNT_FIELDS.contains(cand))
+                    {
                         continue;
                     }
-                    let body = render_body_probe(&known, cand, is_json);
+                    let body = render_body_probe(&carried, cand, is_json);
                     let r = match send(&client, &method, &ep.url, &body, is_json).await {
                         Some(r) => r,
                         None => continue,
@@ -910,6 +936,38 @@ fn say_left_out(
     )}));
 }
 
+/// The fields of `known` a request carries: the [`sendable`] ones that are not `held`.
+fn to_send(known: &HashSet<String>, held: &HashSet<String>) -> HashSet<String> {
+    sendable(known)
+        .into_iter()
+        .filter(|n| !held.contains(n))
+        .collect()
+}
+
+/// Say on `tx` which fields are `held`, unless [`say_left_out`] has said it of them as part
+/// of a credential-change form.
+fn say_held(
+    method: &str,
+    url: &str,
+    known: &HashSet<String>,
+    held: &HashSet<String>,
+    tx: &mpsc::UnboundedSender<Value>,
+) {
+    let known: Vec<String> = known.iter().cloned().collect();
+    if held.is_empty() || !crate::inject::credential_change(&known).is_empty() {
+        return;
+    }
+    let mut held: Vec<&str> = held.iter().map(String::as_str).collect();
+    held.sort();
+    let _ = tx.send(json!({"type":"log","message": format!(
+        "{method} {url}: an error named {}, which is reported and was not sent: on an endpoint \
+         that updates an account, a request with it sets the account's credential. What the \
+         endpoint takes beside it may be untested here. Re-run with writes enabled against a \
+         target you are willing to change.",
+        held.join(", ")
+    )}));
+}
+
 /// Whether `candidate` is one [`sendable`] leaves out beside the `known` fields, and so one
 /// that is not tried.
 fn withheld(known: &HashSet<String>, candidate: &str) -> bool {
@@ -1124,6 +1182,26 @@ const QUERY_WORDLIST: &[&str] = &[
     "error_description",
     "test",
     "seed",
+];
+
+/// Those of [`WORDLIST`] that say who an account is, how to reach it, how it signs in or
+/// what it may do.
+///
+/// A POST that updates the caller's own account from whatever fields it is given stores a
+/// guessed one, and discovery sends each guess to learn whether it exists: `{"password":"1"}`
+/// set the password of the account the scan ran as. A field the endpoint declared is sent as
+/// ever; these are guesses, so without `test_writes` they are not made.
+const ACCOUNT_FIELDS: &[&str] = &[
+    "name",
+    "email",
+    "username",
+    "password",
+    "status",
+    "role",
+    "phone",
+    "address",
+    "first_name",
+    "last_name",
 ];
 
 const WORDLIST: &[&str] = &[
