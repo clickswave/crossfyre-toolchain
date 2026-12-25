@@ -1633,23 +1633,39 @@ async fn cross_identity(p: &FlowParams, label: &str, tx: &mpsc::UnboundedSender<
         // Acceptance alone proves only acceptance: the application may have
         // ignored the id, or quietly fallen back to the caller's own object.
         // The id itself is no such thing, since this replay sent it.
-        let mut corroboration = sw_bodies.iter().skip(step + 1).find_map(|b| {
-            a_only
-                .iter()
-                .find(|v| !restates(v, &a_val) && b.contains(*v))
-                .cloned()
-        });
+        let mut corroboration: Vec<&String> = a_only
+            .iter()
+            .filter(|v| sw_bodies.iter().skip(step + 1).any(|b| b.contains(*v)))
+            .filter(|v| !restates(v, &a_val))
+            .collect();
         // Once more, so that a value which came up by chance is not reported. Being turned
-        // away the second time does not count against it: an order can be placed only once.
-        if let Some(v) = &corroboration
-            && let Ok((status, _, bodies)) =
-                replay_values(p, &p.other_steps, Some((step, &key, &a_val))).await
-            && reproduced(&p.other_steps, &status).is_ok()
-            && !bodies.iter().skip(step + 1).any(|b| b.contains(v))
-        {
-            corroboration = None;
+        // away the second time does not count against the rest: an order can be placed only
+        // once. No answer at all is not being turned away, and proves nothing.
+        if !corroboration.is_empty() {
+            match replay_values(p, &p.other_steps, Some((step, &key, &a_val))).await {
+                Ok((status, _, bodies)) => {
+                    if reproduced(&p.other_steps, &status).is_ok() {
+                        corroboration
+                            .retain(|v| bodies.iter().skip(step + 1).any(|b| b.contains(*v)));
+                    }
+                }
+                Err(stopped) => {
+                    let _ = tx.send(json!({
+                        "type": "log",
+                        "message": format!(
+                            "{label}: swapping `{key}` was accepted and brought back `{}`, which \
+                             only the first user's run had shown, but it could not be done a \
+                             second time to confirm it: {stopped}. Not reported as a finding, and \
+                             worth a look by hand.",
+                            corroboration[0]
+                        )
+                    }));
+                    untested += 1;
+                    continue;
+                }
+            }
         }
-        let Some(evidence) = corroboration else {
+        let Some(evidence) = corroboration.first() else {
             // Accepted, but nothing in the answer belonged to the first user.
             // Not reported, and not silent either: this is the shape a real
             // finding has minus its evidence, and an operator looking at a flow
@@ -2296,6 +2312,43 @@ mod replay_tests {
             assert_eq!(found, [] as [Value; 0], "{servers:?}: {said}");
             assert!(said.contains(NOTHING_CAME_BACK), "{servers:?}: {said}");
         }
+    }
+
+    /// A value that came up by chance next to the first user's object does not hide it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_value_that_comes_and_goes_does_not_hide_another_users_object() {
+        // The control, alice, bob, bob, the swap, the swap again.
+        let servers = ["one", "one", "two", "two", "one", "two"];
+        let (found, said) = as_two_users(move |_, cart, n| {
+            let page = format!(
+                "<input name=server value=\"a-server-{}\">\
+                 <input name=owner value=\"owner-of-{}\">",
+                servers[n],
+                cart.split('-').nth(1).unwrap_or_default()
+            );
+            reply("200 OK", "", &page)
+        })
+        .await;
+        assert_eq!(found.len(), 1, "{said}");
+        assert_eq!(found[0]["evidence"], "owner-of-alice");
+    }
+
+    /// A second swap the target does not answer confirms nothing, and that is said.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_second_swap_without_an_answer_is_not_a_confirmation() {
+        let (found, said) = as_two_users(move |_, cart, n| {
+            if n >= 5 {
+                return String::new();
+            }
+            let owner = cart.split('-').nth(1).unwrap_or_default();
+            let page = format!("<input name=owner value=\"owner-of-{owner}\">");
+            reply("200 OK", "", &page)
+        })
+        .await;
+        assert_eq!(found, [] as [Value; 0], "{said}");
+        assert!(said.contains("could not be done a second time"), "{said}");
+        assert!(said.contains("the target stopped answering"), "{said}");
+        assert!(!said.contains(NOTHING_CAME_BACK), "{said}");
     }
 
     /// An application that opens whichever cart it is asked for is still reported, whether
