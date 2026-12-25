@@ -187,7 +187,7 @@ pub struct HttpReq {
     pub path: Vec<String>,
     #[serde(default)]
     pub matchers: Vec<Matcher>,
-    #[serde(default = "default_and", rename = "matchers-condition")]
+    #[serde(default = "default_or", rename = "matchers-condition")]
     pub matchers_condition: String,
     /// Named payload lists substituted into `{{name}}` placeholders in the path
     /// (active fuzzing: LFI, traversal, injection wordlists, ...). We generate a
@@ -372,9 +372,6 @@ fn unread_field(text: &str) -> Option<&'static str> {
 
 fn default_method() -> String {
     "GET".to_string()
-}
-fn default_and() -> String {
-    "and".to_string()
 }
 fn default_or() -> String {
     "or".to_string()
@@ -2241,6 +2238,31 @@ pub(crate) mod tests {
                 class, "vuln",
                 "template `{id}` falls through to the generic class"
             );
+        }
+    }
+
+    /// Matchers under no condition are alternatives, as nuclei reads them.
+    #[test]
+    fn one_of_the_matchers_is_enough_when_no_condition_is_given() {
+        let resp = super::Resp {
+            url: String::new(),
+            status: 404,
+            headers: String::new(),
+            body: "ok".to_string(),
+        };
+        let text = template(
+            "t",
+            "",
+            &format!("{WORD}      - {{type: status, status: [200]}}\n"),
+        );
+        for (condition, matches) in [("", true), ("or", true), ("and", false)] {
+            let given = format!("    matchers-condition: {condition}\n    matchers:");
+            let text = match condition {
+                "" => text.clone(),
+                _ => text.replace("    matchers:", &given),
+            };
+            let read: super::Template = serde_yaml::from_str(&text).unwrap();
+            assert_eq!(super::matches_all(&read.http[0], &resp), matches, "{text}");
         }
     }
 
