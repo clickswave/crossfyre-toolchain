@@ -41,9 +41,14 @@ pub fn url_to(
 
 /// Whether `scope` excludes `name` itself, on every port. Such a name is not looked up.
 /// One the scope says nothing of is not excluded.
+///
+/// It is compared as a lookup asks for it, with a label outside ASCII in its `xn--` form,
+/// the only one an exclusion is written in. A name with no such form is asked of nobody.
 pub fn excluded(name: &str, scope: Option<&cfx_scope::Scope>) -> bool {
     let name = name.trim().trim_end_matches('.');
-    scope.is_some_and(|s| s.excluding(name, None).is_some())
+    let asked = hickory_resolver::proto::rr::Name::from_utf8(name);
+    let asked = asked.map_or_else(|_| name.to_string(), |n| n.to_ascii());
+    scope.is_some_and(|s| s.excluding(&asked, None).is_some())
 }
 
 #[cfg(test)]
@@ -87,6 +92,33 @@ mod tests {
             url_to("https", "www.example.com", None, Some(&one_port)),
             None
         );
+    }
+
+    /// An exclusion keeps out its name however the name is written, and no other name.
+    #[test]
+    fn a_name_is_excluded_as_a_lookup_asks_for_it() {
+        let s = scope(&[
+            "*.corp.test",
+            "!xn--bcher-kva.corp.test",
+            "!*.dev.corp.test",
+        ]);
+        for name in [
+            "xn--bcher-kva.corp.test",
+            "b\u{fc}cher.corp.test",
+            " B\u{dc}CHER.corp.test. ",
+            "b\u{fc}cher.dev.corp.test",
+        ] {
+            assert!(excluded(name, Some(&s)), "{name}");
+        }
+        for name in [
+            "b\u{fc}ch.corp.test",
+            "bucher.corp.test",
+            "_x.corp.test",
+            "",
+        ] {
+            assert!(!excluded(name, Some(&s)), "{name}");
+        }
+        assert!(!excluded("b\u{fc}cher.corp.test", None));
     }
 
     /// A name with letters outside ASCII goes to its own ASCII form, which the scope is
