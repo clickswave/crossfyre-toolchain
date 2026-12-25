@@ -118,55 +118,6 @@ impl<S: Store> Scanner<S> {
         self.config.rate_cap.as_ref()
     }
 
-    /// Run scan headlessly (no TUI) - used by daemon mode.
-    /// Blocks until all work is exhausted, then returns the final results.
-    pub async fn run_headless(&self) -> Result<ScanResults, String> {
-        let mut join_set = tokio::task::JoinSet::new();
-        // Held until the scan ends, calibration included.
-        let _cap = self.config.rate_cap.clone().map(transport::limit::hold);
-
-        let arc_config = Arc::new(self.config.clone());
-        let arc_throttle = Arc::new(AtomicU64::new(0));
-        let arc_tested = Arc::new(AtomicU64::new(0));
-
-        let arc_prober = match crate::prober::Prober::new(&self.config).await {
-            Ok(mut prober) => {
-                prober.calibrate().await;
-                Arc::new(prober)
-            }
-            Err(e) => {
-                eprintln!("Failed to create prober: {e:?}");
-                let why = format!("Failed to create prober: {e:?}");
-                self.store.log("error", &why).await;
-                return Err(why);
-            }
-        };
-
-        for _ in 0..self.config.tasks {
-            join_set.spawn(task_handle(
-                Arc::clone(&arc_config),
-                Arc::clone(&self.store),
-                Arc::clone(&arc_prober),
-                Arc::clone(&arc_throttle),
-                Arc::clone(&arc_tested),
-                None,
-            ));
-        }
-
-        while let Some(result) = join_set.join_next().await {
-            if let Err(e) = result {
-                eprintln!("Task failed: {e:?}");
-                self.store
-                    .log("error", &format!("Task failed: {e:?}"))
-                    .await;
-            }
-        }
-
-        let results = self.store.results().await?;
-        results.totals.all_sent()?;
-        Ok(results)
-    }
-
     /// Run scan headlessly, streaming per-result events through `tx`.
     /// Sends a final "done" event when all work is exhausted.
     pub async fn run_headless_stream(
@@ -190,9 +141,7 @@ impl<S: Store> Scanner<S> {
                 Arc::new(prober)
             }
             Err(e) => {
-                let why = format!("Failed to create prober: {e:?}");
-                self.store.log("error", &why).await;
-                return Err(why);
+                return Err(format!("Failed to create prober: {e:?}"));
             }
         };
 
@@ -231,7 +180,7 @@ impl<S: Store> Scanner<S> {
                 caps,
                 self.config.interval,
                 Arc::clone(&stop),
-                Some(Arc::clone(&arc_tx)),
+                Arc::clone(&arc_tx),
             ));
             for i in 0..max_conc {
                 join_set.spawn(adaptive_task_handle(
@@ -241,7 +190,7 @@ impl<S: Store> Scanner<S> {
                     Arc::clone(&arc_tested),
                     Arc::clone(&shared),
                     i,
-                    Some(Arc::clone(&arc_tx)),
+                    Arc::clone(&arc_tx),
                 ));
             }
             let msg = format!(
@@ -262,7 +211,7 @@ impl<S: Store> Scanner<S> {
                     Arc::clone(&arc_prober),
                     Arc::clone(&arc_throttle),
                     Arc::clone(&arc_tested),
-                    Some(Arc::clone(&arc_tx)),
+                    Arc::clone(&arc_tx),
                 ));
             }
             None
@@ -339,15 +288,11 @@ async fn probe_while_read(
     prober: &crate::prober::Prober,
     work: &Work,
     random_agent: bool,
-    event_tx: &Option<Arc<mpsc::UnboundedSender<StreamEvent>>>,
+    event_tx: &mpsc::UnboundedSender<StreamEvent>,
 ) -> Option<Result<crate::prober::ProbeResult, crate::prober::ProbeError>> {
-    let probe = prober.probe_url(work, random_agent);
-    match event_tx {
-        None => Some(probe.await),
-        Some(tx) => tokio::select! {
-            answer = probe => Some(answer),
-            () = tx.closed() => None,
-        },
+    tokio::select! {
+        answer = prober.probe_url(work, random_agent) => Some(answer),
+        () = event_tx.closed() => None,
     }
 }
 
@@ -363,7 +308,7 @@ async fn task_handle<S: Store>(
     throttle: Arc<AtomicU64>,
     // Shared count of requests actually sent (each attempt, incl. 429 retries).
     tested: Arc<AtomicU64>,
-    event_tx: Option<Arc<mpsc::UnboundedSender<StreamEvent>>>,
+    event_tx: Arc<mpsc::UnboundedSender<StreamEvent>>,
 ) {
     loop {
         let wait_ms = config.interval + throttle.load(Ordering::Relaxed);
@@ -377,9 +322,7 @@ async fn task_handle<S: Store>(
         // it receives cancel_workflow, so this is the engine-side half of
         // honoring cancellation. Checked before fetching work, so no further
         // probe is issued once the consumer is gone.
-        if let Some(ref tx) = event_tx
-            && tx.is_closed()
-        {
+        if event_tx.is_closed() {
             store
                 .log(
                     "info",
@@ -435,9 +378,7 @@ async fn task_handle<S: Store>(
                 ),
             );
             sleep(Duration::from_millis(backoff)).await;
-            if let Some(ref tx) = event_tx
-                && tx.is_closed()
-            {
+            if event_tx.is_closed() {
                 return;
             }
             tested.fetch_add(1, Ordering::Relaxed);
@@ -461,7 +402,7 @@ async fn task_handle<S: Store>(
 /// record results identically.
 async fn record_outcome(
     store: &impl Store,
-    event_tx: &Option<Arc<mpsc::UnboundedSender<StreamEvent>>>,
+    event_tx: &mpsc::UnboundedSender<StreamEvent>,
     tested: &AtomicU64,
     work: &Work,
     probe: Result<crate::prober::ProbeResult, crate::prober::ProbeError>,
@@ -498,33 +439,31 @@ async fn record_outcome(
                 ),
             );
 
-            if let Some(tx) = event_tx {
-                let _ = tx.send(StreamEvent {
-                    kind: "result".to_string(),
-                    tested: Some(tested.load(Ordering::Relaxed) as usize),
-                    retries: Some(retries),
-                    url: Some(work.url.clone()),
-                    status: Some(result.status.clone()),
-                    code: Some(result.response.status.to_string()),
-                    body_length: Some(result.response.body_length),
-                    headers_length: Some(result.response.headers_length),
-                    operation_id: None,
-                    total: None,
-                    found: None,
-                    not_found: None,
-                    error: None,
-                    log_level: None,
-                    message: None,
-                    concurrency: None,
-                    delay_ms: None,
-                    posture: None,
-                    score: None,
-                    // Only when the response came back from a different URL than we
-                    // asked for, i.e. redirects were followed to somewhere else.
-                    final_url: (result.response.final_url != work.url)
-                        .then(|| result.response.final_url.clone()),
-                });
-            }
+            let _ = event_tx.send(StreamEvent {
+                kind: "result".to_string(),
+                tested: Some(tested.load(Ordering::Relaxed) as usize),
+                retries: Some(retries),
+                url: Some(work.url.clone()),
+                status: Some(result.status.clone()),
+                code: Some(result.response.status.to_string()),
+                body_length: Some(result.response.body_length),
+                headers_length: Some(result.response.headers_length),
+                operation_id: None,
+                total: None,
+                found: None,
+                not_found: None,
+                error: None,
+                log_level: None,
+                message: None,
+                concurrency: None,
+                delay_ms: None,
+                posture: None,
+                score: None,
+                // Only when the response came back from a different URL than we
+                // asked for, i.e. redirects were followed to somewhere else.
+                final_url: (result.response.final_url != work.url)
+                    .then(|| result.response.final_url.clone()),
+            });
         }
         Err(e) => {
             let err_msg = e.to_string();
@@ -550,59 +489,55 @@ async fn record_outcome(
                 emit_log(event_tx, "error", &msg);
                 let _ = store.release(work.entry_id).await;
             }
-            if let Some(tx) = event_tx {
-                let _ = tx.send(StreamEvent {
-                    kind: "result".to_string(),
-                    tested: Some(tested.load(Ordering::Relaxed) as usize),
-                    retries: Some(retries),
-                    url: Some(work.url.clone()),
-                    status: Some("error".to_string()),
-                    code: Some(code.to_string()),
-                    body_length: Some(0),
-                    headers_length: Some(0),
-                    operation_id: None,
-                    total: None,
-                    found: None,
-                    not_found: None,
-                    error: None,
-                    log_level: None,
-                    message: None,
-                    concurrency: None,
-                    delay_ms: None,
-                    posture: None,
-                    score: None,
-                    final_url: None,
-                });
-            }
+            let _ = event_tx.send(StreamEvent {
+                kind: "result".to_string(),
+                tested: Some(tested.load(Ordering::Relaxed) as usize),
+                retries: Some(retries),
+                url: Some(work.url.clone()),
+                status: Some("error".to_string()),
+                code: Some(code.to_string()),
+                body_length: Some(0),
+                headers_length: Some(0),
+                operation_id: None,
+                total: None,
+                found: None,
+                not_found: None,
+                error: None,
+                log_level: None,
+                message: None,
+                concurrency: None,
+                delay_ms: None,
+                posture: None,
+                score: None,
+                final_url: None,
+            });
         }
     }
 }
 
-fn emit_log(event_tx: &Option<Arc<mpsc::UnboundedSender<StreamEvent>>>, level: &str, msg: &str) {
-    if let Some(tx) = event_tx {
-        let _ = tx.send(StreamEvent {
-            kind: "log".to_string(),
-            tested: None,
-            retries: None,
-            log_level: Some(level.to_string()),
-            message: Some(msg.to_string()),
-            operation_id: None,
-            total: None,
-            url: None,
-            status: None,
-            code: None,
-            body_length: None,
-            headers_length: None,
-            found: None,
-            not_found: None,
-            error: None,
-            concurrency: None,
-            delay_ms: None,
-            posture: None,
-            score: None,
-            final_url: None,
-        });
-    }
+fn emit_log(event_tx: &mpsc::UnboundedSender<StreamEvent>, level: &str, msg: &str) {
+    let _ = event_tx.send(StreamEvent {
+        kind: "log".to_string(),
+        tested: None,
+        retries: None,
+        log_level: Some(level.to_string()),
+        message: Some(msg.to_string()),
+        operation_id: None,
+        total: None,
+        url: None,
+        status: None,
+        code: None,
+        body_length: None,
+        headers_length: None,
+        found: None,
+        not_found: None,
+        error: None,
+        concurrency: None,
+        delay_ms: None,
+        posture: None,
+        score: None,
+        final_url: None,
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -672,7 +607,7 @@ async fn controller_tick(
     // Used only by the tuning build to stream the operating point to the
     // dashboard. Threaded unconditionally so the signature does not fork
     // between builds; the default build simply never reads it.
-    event_tx: Option<Arc<mpsc::UnboundedSender<StreamEvent>>>,
+    event_tx: Arc<mpsc::UnboundedSender<StreamEvent>>,
 ) {
     let _ = &event_tx;
     // Optimistic start: begin at full concurrency and back off multiplicatively
@@ -704,10 +639,8 @@ async fn controller_tick(
         #[cfg(feature = "tuning")]
         {
             ticks += 1;
-            if ticks % 4 == 0
-                && let Some(tx) = &event_tx
-            {
-                let _ = tx.send(StreamEvent {
+            if ticks % 4 == 0 {
+                let _ = event_tx.send(StreamEvent {
                     kind: "governor".to_string(),
                     concurrency: Some(dir.concurrency),
                     delay_ms: Some(dir.delay_ms),
@@ -734,7 +667,7 @@ async fn adaptive_task_handle<S: Store>(
     tested: Arc<AtomicU64>,
     shared: Arc<AdaptiveShared>,
     worker_index: u64,
-    event_tx: Option<Arc<mpsc::UnboundedSender<StreamEvent>>>,
+    event_tx: Arc<mpsc::UnboundedSender<StreamEvent>>,
 ) {
     loop {
         // Concurrency gate: park while this worker sits above the current target.
@@ -745,9 +678,7 @@ async fn adaptive_task_handle<S: Store>(
                 if shared.drained.load(Ordering::Relaxed) {
                     return;
                 }
-                if let Some(ref tx) = event_tx
-                    && tx.is_closed()
-                {
+                if event_tx.is_closed() {
                     return;
                 }
                 sleep(Duration::from_millis(80)).await;
@@ -764,9 +695,7 @@ async fn adaptive_task_handle<S: Store>(
             sleep(Duration::from_millis(delay)).await;
         }
 
-        if let Some(ref tx) = event_tx
-            && tx.is_closed()
-        {
+        if event_tx.is_closed() {
             store
                 .log(
                     "info",
@@ -840,9 +769,7 @@ async fn adaptive_task_handle<S: Store>(
                     if d.backoff_ms > 0 {
                         sleep(Duration::from_millis(d.backoff_ms)).await;
                     }
-                    if let Some(ref tx) = event_tx
-                        && tx.is_closed()
-                    {
+                    if event_tx.is_closed() {
                         return;
                     }
                     continue;
@@ -898,14 +825,10 @@ mod ending_tests {
             (config.evasive, config.tasks) = (false, 1);
             config.adaptive_rate = adaptive_rate;
             let (tx, mut rx) = mpsc::unbounded_channel();
-            let ran = Scanner::new(config.clone(), Failing)
-                .run_headless_stream(tx)
-                .await;
+            let ran = Scanner::new(config, Failing).run_headless_stream(tx).await;
             assert_eq!(ran.err().as_deref(), Some(why));
             let sent: Vec<StreamEvent> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
             assert!(sent.iter().all(|e| e.kind != "done"), "{sent:?}");
-            let ran = Scanner::new(config, Failing).run_headless().await;
-            assert_eq!(ran.err().as_deref(), Some(why));
         }
     }
 }
@@ -1010,7 +933,9 @@ mod rate_cap_tests {
             next: Mutex::new(0),
             n: 12,
         };
-        Scanner::new(config, store).run_headless().await.unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let scanner = Scanner::new(config, store);
+        scanner.run_headless_stream(tx).await.unwrap();
         let seen = starts.lock().unwrap().clone();
         let at = seen.iter().map(|(t, _)| *t).collect();
         let said = seen

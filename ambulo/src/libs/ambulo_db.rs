@@ -191,12 +191,12 @@ impl AmbuloDb {
     }
 
     /// End scan `scan_id`: completed when it sent every request, stopped when some were
-    /// left unsent, failed when it failed.
+    /// left unsent, failed when it failed. Gives back which.
     pub async fn end_scan(
         &self,
         scan: cfx_db::scans::Running,
         failed: bool,
-    ) -> Result<(), sqlx::Error> {
+    ) -> Result<cfx_db::scans::Status, sqlx::Error> {
         let left: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM scan_entries \
              WHERE scan_id = $1 AND status IN ('queued', 'scanning'))",
@@ -209,7 +209,7 @@ impl AmbuloDb {
             (false, true) => cfx_db::scans::Status::Stopped,
             (false, false) => cfx_db::scans::Status::Completed,
         };
-        cfx_db::scans::finish(scan, status).await
+        cfx_db::scans::finish(scan, status).await.map(|()| status)
     }
 
     /// Delete the scans that last changed more than `retention_hours` ago, with everything
