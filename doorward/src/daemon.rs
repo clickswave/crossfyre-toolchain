@@ -259,8 +259,6 @@ async fn handle_stream_scan(
 
     // Run scan in background, forward events to writer
     let (tx, mut rx) = mpsc::unbounded_channel::<StreamEvent>();
-    let oid = operation_id.clone();
-    let db_c = Arc::clone(&db);
     // What the scan found, said and how far it got, as every engine keeps it: an open port
     // is a finding, a filtered one is not.
     // A capped scan counts the connections it starts, kept on its row.
@@ -270,31 +268,34 @@ async fn handle_stream_scan(
     let mut keeper = cfx_db::found::Keeper::new(&db.pool, scan.as_ref().map(|s| s.id.as_str()))
         .counting(scan_params.sends.clone());
 
-    dguard::spawn_busy(async move {
-        scanner::run_connect_scan(&scan_params, tx).await;
-        db_c.finish_scan(scan).await;
-        let _ = cfx_db::scans::finish_operation(
-            &db_c.pool,
-            &oid,
-            cfx_db::scans::Status::Completed,
-            None,
-        )
-        .await;
-    });
+    let running =
+        dguard::spawn_busy(async move { scanner::run_connect_scan(&scan_params, tx).await });
 
-    while let Some(ev) = rx.recv().await {
-        let done = ev.kind == "done";
+    // A client that went away closes the channel, which stops the scan, and what it still
+    // says is kept.
+    let mut served = Ok(());
+    while let Some(ev) = keeper.next(&mut rx).await {
         if kept(&ev) {
-            keeper.event(&serde_json::to_value(&ev)?).await;
+            keeper.event(&serde_json::json!(ev)).await;
         }
-        write_json(&mut writer, &ev).await?;
-        if done {
-            break;
+        if served.is_ok() {
+            served = write_json(&mut writer, &ev).await;
+            if served.is_err() {
+                rx.close();
+            }
         }
     }
+    let ended = match running.await {
+        Ok(true) => cfx_db::scans::Status::Completed,
+        Ok(false) => cfx_db::scans::Status::Stopped,
+        Err(_) => cfx_db::scans::Status::Failed,
+    };
+    // Once nothing more is sent, and before the scan can be taken up again, which adds to
+    // the count its row has.
     let _ = keeper.flush().await;
-
-    Ok(())
+    db.finish_scan(scan, ended).await;
+    let _ = cfx_db::scans::finish_operation(&db.pool, &operation_id, ended, None).await;
+    served
 }
 
 /// Whether `ev` is kept with its scan: an open port, and everything but a result.
@@ -371,7 +372,7 @@ async fn dispatch(req: DaemonRequest, db: Arc<DoorwardDb>) -> serde_json::Value 
                         }
                     }
 
-                    db.finish_scan(scan).await;
+                    db.finish_scan(scan, cfx_db::scans::Status::Completed).await;
                     let _ = cfx_db::scans::finish_operation(
                         &db.pool,
                         &operation_id,
@@ -393,7 +394,8 @@ async fn dispatch(req: DaemonRequest, db: Arc<DoorwardDb>) -> serde_json::Value 
                     dguard::spawn_busy(async move {
                         let (tx, mut _rx) = mpsc::unbounded_channel::<StreamEvent>();
                         scanner::run_connect_scan(&scan_params, tx).await;
-                        db_c.finish_scan(scan).await;
+                        db_c.finish_scan(scan, cfx_db::scans::Status::Completed)
+                            .await;
                         let _ = cfx_db::scans::finish_operation(
                             &db_c.pool,
                             &oid,
@@ -658,6 +660,72 @@ mod kept_tests {
             (&false.into(), &id.as_str().into(), &sent.into()),
             "{said}"
         );
+        scratch.done().await;
+    }
+
+    /// A scan whose client goes away part way, as crossfyre mcp's does when its scan is
+    /// cancelled, starts no further connection, is kept as stopped, and keeps the count of
+    /// those it had started.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs PostgreSQL's programs"]
+    async fn a_scan_left_part_way_stops_and_keeps_its_connection_count() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let scratch = cfx_db::testing::Scratch::new(&crate::libs::doorward_db::ENGINE).await;
+        let db = Arc::new(DoorwardDb::new(scratch.pool.clone()));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dport = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(handle_connection(
+                    stream,
+                    dguard::Gate::default(),
+                    Arc::clone(&db),
+                ));
+            }
+        });
+        let mut ports = Vec::new();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        for _ in 0..80 {
+            let open = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            ports.push(open.local_addr().unwrap().port());
+            let accepted = Arc::clone(&accepted);
+            tokio::spawn(async move {
+                while open.accept().await.is_ok() {
+                    accepted.fetch_add(1, Ordering::SeqCst);
+                }
+            });
+        }
+        // Four seconds of connections, left after the first few.
+        let stream = TcpStream::connect(("127.0.0.1", dport)).await.unwrap();
+        let (r, mut w) = stream.into_split();
+        let op = serde_json::json!({"operation": "scan", "response": "stream",
+            "targets": ["127.0.0.1"], "ports": ports, "timeout": 2000,
+            "rate_cap": {"per_second": 20, "parallel": 2, "hosts": ["127.0.0.1"]}});
+        w.write_all(format!("{op}\n").as_bytes()).await.unwrap();
+        let mut lines = BufReader::new(r).lines();
+        let ack: serde_json::Value =
+            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        let id = ack["scan"].as_str().expect("the scan is kept").to_string();
+        for _ in 0..3 {
+            lines.next_line().await.unwrap().unwrap();
+        }
+        drop((lines, w));
+
+        let mut scan = serde_json::Value::Null;
+        for _ in 0..100 {
+            let info = serde_json::json!({"operation": "scan_info", "id": id});
+            scan = ask(dport, &info).await[0]["scan"].clone();
+            if scan["status"] != "running" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert_eq!(scan["status"], "stopped", "{scan}");
+        // Long enough for ten more, had it gone on.
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let sent = accepted.load(Ordering::SeqCst);
+        assert!((3..80).contains(&sent), "{sent} connections, {scan}");
+        assert_eq!(scan["progress"]["requests"], sent, "{scan}");
         scratch.done().await;
     }
 

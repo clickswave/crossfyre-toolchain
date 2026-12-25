@@ -58,10 +58,14 @@ impl DoorwardDb {
         }
     }
 
-    /// Say that scan `scan`, if it was kept, has ended.
-    pub async fn finish_scan(&self, scan: Option<cfx_db::scans::Running>) {
+    /// Say that scan `scan`, if it was kept, has ended as `status`.
+    pub async fn finish_scan(
+        &self,
+        scan: Option<cfx_db::scans::Running>,
+        status: cfx_db::scans::Status,
+    ) {
         if let Some(scan) = scan {
-            let _ = cfx_db::scans::finish(scan, cfx_db::scans::Status::Completed).await;
+            let _ = cfx_db::scans::finish(scan, status).await;
         }
     }
 }

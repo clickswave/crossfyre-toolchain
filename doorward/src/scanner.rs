@@ -3,6 +3,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
+use tokio::task::JoinSet;
 use tokio::time::timeout;
 
 /// Events streamed to the client during a scan.
@@ -464,16 +465,32 @@ const ADAPTIVE_MIN: usize = 16;
 
 /// Run a TCP connect scan, streaming results to the channel. Uses the adaptive
 /// rate governor when the batch is large enough (and `params.adaptive`), else a
-/// fixed-rate pass.
-pub async fn run_connect_scan(params: &ScanParams, tx: mpsc::UnboundedSender<StreamEvent>) {
+/// fixed-rate pass. Gives back whether it tried every port: it stops, with no further
+/// connection started, once nobody reads `tx`.
+pub async fn run_connect_scan(params: &ScanParams, tx: mpsc::UnboundedSender<StreamEvent>) -> bool {
     let hosts = dialled(params, resolve_targets(&params.targets), &tx).await;
     let total = hosts.len().saturating_mul(params.ports.len());
     // A capped scan runs the fixed pass: the governor's job is to find how fast a path
     // will go, and a cap already says how fast it may.
     if params.adaptive && total >= ADAPTIVE_MIN && params.rate_cap.is_none() {
-        run_adaptive_scan(params, hosts, tx).await;
+        run_adaptive_scan(params, hosts, tx).await
     } else {
-        run_fixed_scan(params, hosts, tx).await;
+        run_fixed_scan(params, hosts, tx).await
+    }
+}
+
+/// The next of `probes` to end, or None when all have. When nobody reads `tx` any more the
+/// rest are stopped, and have stopped when this returns.
+async fn next_probe(
+    probes: &mut JoinSet<StreamEvent>,
+    tx: &mpsc::UnboundedSender<StreamEvent>,
+) -> Option<Result<StreamEvent, tokio::task::JoinError>> {
+    tokio::select! {
+        ended = probes.join_next() => ended,
+        () = tx.closed() => {
+            probes.shutdown().await;
+            None
+        }
     }
 }
 
@@ -489,7 +506,7 @@ async fn run_fixed_scan(
     params: &ScanParams,
     hosts: Vec<(String, Vec<IpAddr>)>,
     tx: mpsc::UnboundedSender<StreamEvent>,
-) {
+) -> bool {
     let timeout_dur = Duration::from_millis(params.timeout);
     let slots = match params.rate_cap {
         Some(cap) => params.tasks.clamp(1, cap.parallel),
@@ -500,17 +517,16 @@ async fn run_fixed_scan(
         .rate_cap
         .map(|cap| std::sync::Arc::new(Spacer::new(cap.per_second, params.sends.clone())));
 
-    let (result_tx, mut result_rx) = mpsc::unbounded_channel::<StreamEvent>();
+    let mut probes = JoinSet::new();
     let delay = params.delay;
     let mut total_spawned = 0usize;
     for (host, addrs) in &hosts {
         for &port in &params.ports {
             let sem = semaphore.clone();
             let (host, addrs) = (host.clone(), addrs.clone());
-            let rtx = result_tx.clone();
             let detect_service = params.service_detection;
             let spacer = spacer.clone();
-            tokio::spawn(async move {
+            probes.spawn(async move {
                 let _permit = sem.acquire().await.unwrap();
                 if delay > 0 {
                     tokio::time::sleep(Duration::from_millis(delay)).await;
@@ -525,16 +541,16 @@ async fn run_fixed_scan(
                     spacer.as_deref(),
                 )
                 .await;
-                let _ = rtx.send(rep.event);
+                rep.event
             });
             total_spawned += 1;
         }
     }
-    drop(result_tx);
 
     let (mut open, mut closed, mut filtered, mut received) = (0usize, 0usize, 0usize, 0usize);
     let mut last_progress = Instant::now();
-    while let Some(ev) = result_rx.recv().await {
+    while let Some(ended) = next_probe(&mut probes, &tx).await {
+        let Ok(ev) = ended else { continue };
         match ev.status.as_deref() {
             Some("open") => open += 1,
             Some("filtered") => filtered += 1,
@@ -553,6 +569,7 @@ async fn run_fixed_scan(
     }
     let _ = tx.send(StreamEvent::progress(received, total_spawned));
     let _ = tx.send(StreamEvent::done(open, closed, filtered));
+    received == total_spawned
 }
 
 /// Adaptive scan: an `AdaptiveGovernor` drives concurrency, timeout and retries
@@ -562,7 +579,7 @@ async fn run_adaptive_scan(
     params: &ScanParams,
     hosts: Vec<(String, Vec<IpAddr>)>,
     tx: mpsc::UnboundedSender<StreamEvent>,
-) {
+) -> bool {
     use crate::governor::{Governor, Limits};
 
     let mut limits = Limits::default();
@@ -611,14 +628,13 @@ async fn run_adaptive_scan(
         })
     };
 
-    let (result_tx, mut result_rx) = mpsc::unbounded_channel::<StreamEvent>();
+    let mut probes = JoinSet::new();
     for (host, addrs) in &hosts {
         for &port in &params.ports {
             let gov = gov.clone();
             let (host, addrs) = (host.clone(), addrs.clone());
-            let rtx = result_tx.clone();
             let detect_service = params.service_detection;
-            tokio::spawn(async move {
+            probes.spawn(async move {
                 let _permit = gov.slot().await;
                 let (timeout_dur, retries) = gov.probe_params();
                 let rep = probe_port(
@@ -632,16 +648,16 @@ async fn run_adaptive_scan(
                 )
                 .await;
                 gov.record(&rep.sample);
-                let _ = rtx.send(rep.event);
+                rep.event
             });
         }
     }
-    drop(result_tx);
 
     let (mut open, mut closed, mut filtered, mut received) = (0usize, 0usize, 0usize, 0usize);
     let total = hosts.len().saturating_mul(params.ports.len());
     let mut last_progress = Instant::now();
-    while let Some(ev) = result_rx.recv().await {
+    while let Some(ended) = next_probe(&mut probes, &tx).await {
+        let Ok(ev) = ended else { continue };
         match ev.status.as_deref() {
             Some("open") => open += 1,
             Some("filtered") => filtered += 1,
@@ -661,6 +677,7 @@ async fn run_adaptive_scan(
     let _ = gov_task.await;
     let _ = tx.send(StreamEvent::progress(received, total));
     let _ = tx.send(StreamEvent::done(open, closed, filtered));
+    received == total
 }
 
 /// Probe a single host:port via TCP connect, at each of `ips`, the host's addresses (see
@@ -948,6 +965,42 @@ mod tests {
         );
         let closest = at.windows(2).map(|w| w[1] - w[0]).min().unwrap();
         assert!(closest >= every * 2 / 5, "two requests {closest:?} apart");
+    }
+
+    /// A scan nobody reads any more starts no further connection, with the governor or
+    /// without, and says it did not try every port.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_scan_nobody_reads_stops() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        const PORTS: usize = 200;
+        for (ip, adaptive) in [("127.0.0.15", true), ("127.0.0.16", false)] {
+            // Each port keeps its connection and says nothing, so a probe waits for a banner.
+            let seen = std::sync::Arc::new(AtomicUsize::new(0));
+            let mut ports = Vec::new();
+            for _ in 0..PORTS {
+                let l = tokio::net::TcpListener::bind((ip, 0)).await.unwrap();
+                ports.push(l.local_addr().unwrap().port());
+                let seen = std::sync::Arc::clone(&seen);
+                tokio::spawn(async move {
+                    let mut kept = Vec::new();
+                    while let Ok((sock, _)) = l.accept().await {
+                        seen.fetch_add(1, Ordering::SeqCst);
+                        kept.push(sock);
+                    }
+                });
+            }
+            let mut params = scan_of(ip, ports, None);
+            (params.adaptive, params.service_detection) = (adaptive, true);
+            (params.tasks, params.max_concurrency) = (8, Some(8));
+            let (tx, mut rx) = mpsc::unbounded_channel::<StreamEvent>();
+            let scan = tokio::spawn(async move { run_connect_scan(&params, tx).await });
+            while rx.recv().await.expect("an open port").kind != "result" {}
+            drop(rx);
+            let ended = tokio::time::timeout(Duration::from_secs(60), scan).await;
+            assert!(!ended.expect("the scan ended").unwrap(), "{ip}");
+            let tried = seen.load(Ordering::SeqCst);
+            assert!(tried < PORTS, "{ip}: {tried} ports tried");
+        }
     }
 
     #[test]
