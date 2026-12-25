@@ -2311,13 +2311,19 @@ pub(crate) fn drop_param(url: &str, name: &str) -> String {
 /// The distinction that matters is between authenticating and changing. A login
 /// form's `password` is one of the best SQL injection targets there is and must
 /// stay testable. A form carrying a password AND a confirmation of it, the same
-/// password twice under names that differ by a number or a prefix, or a
-/// `new_password`/`password_new` pair, is not a login form. That pairing is the
+/// password twice under names that differ by a number, a prefix or how they say
+/// password, an old one beside another, or a `new_password`/`password_new` pair,
+/// is not a login form. That pairing is the
 /// whole rule, and it is deliberately narrow: nothing here guesses from a verb
 /// or a path, because a guess that skips an endpoint costs a real finding.
 fn changes_a_credential(names: &[String]) -> bool {
     // The secrets met so far, by what is left of their names without a number or a prefix.
     let mut seen: HashMap<Vec<String>, String> = HashMap::new();
+    let fields: HashSet<String> = names
+        .iter()
+        .filter(|n| is_credential_field(n))
+        .map(|n| n.to_ascii_lowercase())
+        .collect();
     names.iter().filter(|n| is_credential_field(n)).any(|name| {
         let n = name.to_ascii_lowercase();
         if ["conf", "repeat", "retype", "again", "verify", "new"]
@@ -2335,11 +2341,22 @@ fn changes_a_credential(names: &[String]) -> bool {
         {
             return true;
         }
-        let bare = words
+        if fields.len() > 1 && words.iter().any(|w| w == "old" || w == "current") {
+            return true;
+        }
+        // Symfony names the two of a pair `first` and `second`.
+        let marked = words
+            .last()
+            .is_some_and(|w| matches!(w.as_str(), "first" | "second" | "check"));
+        let bare = words[..words.len() - usize::from(marked)]
             .iter()
             .filter(|w| !matches!(w.as_str(), "re" | "c" | "r"))
             .filter(|w| !w.chars().all(|c| c.is_ascii_digit()))
-            .map(|w| if is_credential_field(w) { copied(w) } else { w })
+            .map(|w| match copied(w) {
+                "password" | "passwd" | "passphrase" | "pwd" | "pass" | "pw" => "password",
+                copied if is_credential_field(w) => copied,
+                _ => w,
+            })
             .map(str::to_string)
             .collect();
         seen.insert(bare, n.clone()).is_some_and(|first| first != n)
@@ -7045,9 +7062,32 @@ mod hint_tests {
             vec!["password".to_string(), "cpassword".to_string()],
             vec!["password".to_string(), "re_password".to_string()],
             vec!["userPw".to_string(), "userRpw".to_string()],
+            // Symfony's, and a second one that says password in another way.
+            vec![
+                "change_password_form[plainPassword][first]".to_string(),
+                "change_password_form[plainPassword][second]".to_string(),
+            ],
+            vec!["password".to_string(), "password_check".to_string()],
+            vec!["password".to_string(), "repass".to_string()],
+            vec!["password".to_string(), "cpass".to_string()],
+            vec!["old_password".to_string(), "password".to_string()],
+            vec!["password".to_string(), "currentPassword".to_string()],
         ];
         for names in cases {
             assert!(changes_a_credential(&names), "{names:?}");
+        }
+    }
+
+    #[test]
+    fn a_sign_in_is_not_a_change_form() {
+        for names in [
+            vec!["username", "password", "client_secret"],
+            vec!["email", "current_password"],
+            vec!["login[password][first]", "username"],
+            vec!["password", "secret"],
+        ] {
+            let names: Vec<String> = names.into_iter().map(str::to_string).collect();
+            assert!(!changes_a_credential(&names), "{names:?}");
         }
     }
 
