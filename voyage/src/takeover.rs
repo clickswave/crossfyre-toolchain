@@ -912,12 +912,11 @@ pub(crate) async fn cname_chain(
             Err(_) => return Walked::Cut,
         };
         let Some(next) = lookup.answers().iter().find_map(|r| match &r.data {
-            RData::CNAME(c) => Some(c.0.to_utf8()),
+            RData::CNAME(c) => Some(crate::libs::dns::written(&c.0).to_lowercase()),
             _ => None,
         }) else {
             return Walked::End;
         };
-        let next = next.trim_end_matches('.').to_lowercase();
         if next.is_empty() || !seen.insert(next.clone()) {
             return Walked::End;
         }
@@ -929,19 +928,29 @@ pub(crate) async fn cname_chain(
     }
 }
 
-/// Does `name` resolve to an address at all?
+/// Whether a name is there, by the lookup of its addresses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum There {
+    /// It has an address, or exists with none.
+    Yes,
+    /// It does not exist: the answer was NXDOMAIN.
+    No,
+    /// A timeout or an error, which says nothing of the name.
+    Unanswered,
+}
+
+/// Is `name` there?
 ///
 /// Distinguishing "no A/AAAA record" from "the name does not exist" matters:
-/// only the second is a dangling record. hickory reports both as errors, so we
-/// ask for the specific NXDOMAIN condition rather than treating any lookup
-/// failure as proof, which would flag every host behind a timing-out resolver.
-pub(crate) async fn is_nxdomain(resolver: &TokioResolver, name: &str) -> bool {
+/// only the second is a dangling record. hickory reports both as errors, and a
+/// failed lookup as another, which is proof of neither: taken for a missing name it
+/// would flag every host behind a timing-out resolver.
+pub(crate) async fn there(resolver: &TokioResolver, name: &str) -> There {
     match resolver.lookup_ip(Asked(&absolute(name))).await {
-        Ok(_) => false,
-        // `is_nx_domain` is specifically ResponseCode::NXDomain, not "the lookup
-        // failed". A timeout, SERVFAIL or a NOERROR-with-no-A answer all return
-        // Err here and none of them mean the name is gone.
-        Err(e) => e.is_nx_domain(),
+        Ok(_) => There::Yes,
+        Err(e) if e.is_nx_domain() => There::No,
+        Err(e) if e.is_no_records_found() => There::Yes,
+        Err(_) => There::Unanswered,
     }
 }
 
@@ -1001,7 +1010,8 @@ where
     // Signal 1: the chain ends in a name that does not exist. Proof regardless
     // of whether we recognise the provider, which is the point of checking it
     // before the fingerprint match rather than after.
-    if is_nxdomain(resolver, &final_target).await {
+    let there = there(resolver, &final_target).await;
+    if there == There::No {
         // The address query followed the CNAMEs past the last one walked, so of a chain
         // not walked to its end the missing name, and its provider, are not known.
         let fp = fp.filter(|_| walked == Walked::End);
@@ -1036,29 +1046,41 @@ where
     // Signal 2: a known provider serving its unclaimed-host page. Requires the
     // CNAME match too; body-only matching false-positives on any page that
     // happens to quote the string.
+    let page = match fp {
+        Some(f) if !f.bodies.is_empty() => fetch(host.clone()).await,
+        _ => None,
+    };
+
+    // A page read from the host shows that it is served. Without one, a chain with no known
+    // end, or a last name nobody said is there, is not known to be fine.
+    if page.is_none() && (walked != Walked::End || there == There::Unanswered) {
+        return Report {
+            verdict: Verdict::Unknown,
+            service: None,
+            status: None,
+            detail: match walked {
+                Walked::Limit => format!(
+                    "{host} points at {final_target} through {} CNAMEs, the most that are \
+                     followed, and that name is a CNAME too, so where the chain ends is \
+                     not known.",
+                    chain.len()
+                ),
+                Walked::End => format!(
+                    "{host} points at {final_target}, and the resolver gave no answer when \
+                     asked for the addresses of that name, so whether it is there is not known."
+                ),
+                _ => format!(
+                    "{host} points at {final_target}, and the resolver gave no answer when \
+                     asked for the CNAME of that name, so where the chain ends is not known."
+                ),
+            },
+            delegation: None,
+            host,
+            chain,
+        };
+    }
+
     let Some(f) = fp else {
-        if walked != Walked::End {
-            return Report {
-                verdict: Verdict::Unknown,
-                service: None,
-                status: None,
-                detail: match walked {
-                    Walked::Limit => format!(
-                        "{host} points at {final_target} through {} CNAMEs, the most that are \
-                         followed, and that name is a CNAME too, so where the chain ends is \
-                         not known.",
-                        chain.len()
-                    ),
-                    _ => format!(
-                        "{host} points at {final_target}, and the resolver gave no answer when \
-                         asked for the CNAME of that name, so where the chain ends is not known."
-                    ),
-                },
-                delegation: None,
-                host,
-                chain,
-            };
-        }
         return Report {
             host,
             chain,
@@ -1070,8 +1092,7 @@ where
         };
     };
 
-    if !f.bodies.is_empty()
-        && let Some(body) = fetch(host.clone()).await
+    if let Some(body) = page
         && let Some(hit) = f.bodies.iter().find(|b| body.contains(**b))
     {
         return Report {
@@ -1488,14 +1509,16 @@ mod tests {
     }
 
     /// A name with an underscore inside a label is checked like any other, as is a CNAME
-    /// into one.
+    /// into one, or into one with a hyphen before a label.
     #[tokio::test]
     async fn a_name_with_an_underscore_inside_a_label_is_checked() {
         let zone = [
             ("my_app.corp.test", Rec::Cname("gone.cdn.test")),
             ("www.corp.test", Rec::Cname("my_gone.cdn.test")),
+            ("odd.corp.test", Rec::Cname("-gone.cdn.test")),
         ];
         for (host, target) in [
+            ("odd.corp.test", "-gone.cdn.test"),
             ("my_app.corp.test", "gone.cdn.test"),
             ("www.corp.test", "my_gone.cdn.test"),
         ] {
@@ -1532,6 +1555,37 @@ mod tests {
         .await;
         assert_eq!(r.verdict, Verdict::Unknown, "{}", r.detail);
         assert_eq!(r.chain, ["edge.cdn.test"]);
+
+        // The last name is there as far as its CNAME goes, and nobody said more of it.
+        let no_address = |name: &'static str| {
+            use hickory_resolver::proto::rr::RecordType::{A, AAAA};
+            [
+                ("www.corp.test", Rec::Cname(name)),
+                (name, Rec::Refused(A)),
+                (name, Rec::Refused(AAAA)),
+                (name, Rec::Other),
+            ]
+        };
+        // At no known provider, at one with no page to match, and at one with one.
+        for name in [
+            "edge.cdn.test",
+            "foo.azurewebsites.net",
+            "foo.herokuapp.com",
+        ] {
+            let r = report(&no_address(name), "www.corp.test").await;
+            assert_eq!(r.verdict, Verdict::Unknown, "{name}: {}", r.detail);
+            assert!(r.detail.contains("asked for the addresses"), "{}", r.detail);
+            let mut cut = no_address(name).to_vec();
+            cut.push((name, Rec::Refused(CNAME)));
+            let r = report(&cut, "www.corp.test").await;
+            assert_eq!(r.verdict, Verdict::Unknown, "{name}: {}", r.detail);
+            assert!(r.detail.contains("asked for the CNAME"), "{}", r.detail);
+        }
+        // A page read from the host settles it all the same.
+        let lab = crate::delegation::lab::Lab::with_zone(&no_address("foo.herokuapp.com")).await;
+        let page = |_| async { Some("hello".to_string()) };
+        let r = check(&lab.resolver(), &lab.probe(), "www.corp.test", page).await;
+        assert_eq!(r.verdict, Verdict::Claimed, "{}", r.detail);
 
         let mut long = chain_of(MAX_HOPS + 1);
         long.push(("c9.corp.test", at()));

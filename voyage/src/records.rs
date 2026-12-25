@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use tokio::time::{Instant, timeout_at};
 
 use crate::libs::dns::Asked;
-use crate::takeover::Walked;
+use crate::takeover::{There, Walked};
 
 /// The longest one name is asked about, all of its queries together.
 pub const NAME_TIMEOUT: Duration = Duration::from_secs(15);
@@ -180,7 +180,7 @@ pub async fn resolve(
         Some(last) if !cut => {
             // An A query for the name follows its CNAMEs, so NXDOMAIN is about their end.
             matches!(v4, Looked::Nxdomain)
-                || timeout_at(by, crate::takeover::is_nxdomain(resolver, last)).await == Ok(true)
+                || timeout_at(by, crate::takeover::there(resolver, last)).await == Ok(There::No)
         }
         _ => false,
     };
@@ -268,7 +268,7 @@ mod tests {
     async fn a_name_with_an_underscore_inside_a_label_is_looked_up() {
         let lab = Lab::with_zone(&[
             ("my_app.corp.test", Rec::Cname("gone.cdn.test")),
-            ("www.corp.test", Rec::Cname("my_edge.cdn.test")),
+            ("www.corp.test", Rec::Cname("my_gone.cdn.test")),
             ("my_edge.cdn.test", Rec::A("203.0.113.7".parse().unwrap())),
             (
                 "my_edge.cdn.test",
@@ -280,6 +280,9 @@ mod tests {
         let r = resolve(&resolver, "my_app.corp.test", &open(), by()).await;
         assert_eq!(r.answer, Answer::Dangling, "{r:?}");
         assert_eq!(r.cname, ["gone.cdn.test"]);
+        let r = resolve(&resolver, "www.corp.test", &open(), by()).await;
+        assert_eq!(r.answer, Answer::Dangling, "{r:?}");
+        assert_eq!(r.cname, ["my_gone.cdn.test"]);
         let r = resolve(&resolver, "old_app.corp.test", &open(), by()).await;
         assert_eq!(r.answer, Answer::Nxdomain, "{r:?}");
         let r = resolve(&resolver, "my_edge.cdn.test", &open(), by()).await;
