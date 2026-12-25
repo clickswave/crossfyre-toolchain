@@ -136,7 +136,7 @@ enum Asked {
     /// A person said yes in a form, to launches that reach past the scope file in the
     /// ways `past` lists too.
     Form {
-        past: Vec<String>,
+        past: Vec<narrow::Past>,
     },
     /// The client cannot show a form, so the key's own attestation stands for a launch
     /// the scope file holds whole.
@@ -459,20 +459,21 @@ impl Cloud {
     /// here, and the platform holds it to the key's attestation as well.
     ///
     /// The platform's start cannot be told the exclusions, so a launch that reaches past
-    /// the file (`past` says how, each way once) needs a yes to a question that names it,
-    /// whatever the rest start on, and is refused when the client cannot show one.
+    /// the file (`past` says how, each way once) needs a yes to a question that names every
+    /// exclusion it reaches, whatever the rest start on, and is refused when the client
+    /// cannot show one.
     pub(crate) async fn confirm_launch(
         &self,
         mcp: &Mcp,
         peer: &dyn ClientPeer,
         ct: &CancellationToken,
         note: &mut CallNote,
-        past: &[String],
+        past: &[narrow::Past],
     ) -> Result<&'static str, Refusal> {
-        let ways = past.join("; ");
+        let ways = launch::ways(past);
         let mut asked = self.asked.lock().await;
         match &*asked {
-            Asked::Form { past: named } if past.iter().all(|p| named.contains(p)) => {
+            Asked::Form { past: named } if past.iter().all(|p| p.named_in(named)) => {
                 return Ok("form");
             }
             Asked::KeyAttestation if past.is_empty() => return Ok("key_attestation"),

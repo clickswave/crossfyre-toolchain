@@ -16,7 +16,7 @@
 //! platform records which way each approval was decided.
 
 use super::route::approval_result;
-use super::{Cloud, CloudNote, shape};
+use super::{Cloud, CloudNote, narrow, shape};
 use crate::core::{CallNote, Done, Mcp, Reason, Refusal};
 use crate::peer::{Answer, ClientPeer, Question};
 use crate::untrusted;
@@ -57,7 +57,12 @@ fn confirmation(a: &wire::Approval) -> Option<&'static str> {
 /// What the form shows: what the platform stored, options and every target included, so
 /// the person approves what would actually launch. None when that does not fit in a form,
 /// which leaves the launch to the approval page.
-fn summary(mcp: &Mcp, cloud: &Cloud, a: &wire::Approval, past: &[String]) -> Option<Question> {
+fn summary(
+    mcp: &Mcp,
+    cloud: &Cloud,
+    a: &wire::Approval,
+    past: &[narrow::Past],
+) -> Option<Question> {
     let act = a.action.as_ref()?;
     let targets: Vec<String> = act
         .targets
@@ -155,7 +160,7 @@ pub(super) async fn wait(
     cloud: &Cloud,
     tool: &str,
     first: &wire::Approval,
-    past: &[String],
+    past: &[narrow::Past],
     peer: &dyn ClientPeer,
     ct: &CancellationToken,
     note: &mut CallNote,

@@ -1102,6 +1102,71 @@ async fn a_yes_does_not_cover_a_way_past_the_file_it_did_not_name() {
     assert_eq!(starts(&cloud).len(), 4);
 }
 
+/// Every exclusion a launch reaches is named in its question, and a yes covers those alone:
+/// one for a port scan of port 22 starts no scan that can reach an excluded port 3306, and
+/// one that named both starts a scan that can reach either.
+#[tokio::test]
+async fn a_yes_covers_the_exclusions_its_question_named_and_no_other() {
+    let entries = ["app.example.com"];
+    let file = unanswered_with(&["app.example.com:22", "app.example.com:3306"]);
+    let (t, cloud, _) = fake_cloud::server_with(&entries, &file, World::new("launch")).await;
+    let ssh = json!({"targets": ["app.example.com"], "ports": "22"});
+    let any = json!({"targets": ["app.example.com"]});
+    let both = json!({"targets": ["app.example.com"], "ports": "22,3306"});
+    let yes = FakePeer::new(Elicit::Accept);
+    let question = |n: usize| yes.questions.lock().unwrap()[n].clone();
+    ok(&t.call(&yes, "start_port_scan", ssh.clone()).await);
+    assert!(question(0).contains("!app.example.com:22"));
+    assert!(!question(0).contains("3306"), "{}", question(0));
+    let v = ok(&t.call(&yes, "start_port_scan", any).await).clone();
+    assert_eq!(yes.asked(), 2);
+    let note = v["scope_note"].as_str().unwrap().to_string();
+    let line = t.audit_lines().pop().unwrap();
+    let audited = line["result"]["past_scope_file"][0].as_str().unwrap();
+    for said in [&question(1), &note, audited] {
+        assert!(
+            said.contains("!app.example.com:22, !app.example.com:3306"),
+            "{said}"
+        );
+    }
+    ok(&t.call(&yes, "start_port_scan", both).await);
+    ok(&t.call(&yes, "start_port_scan", ssh).await);
+    assert_eq!(yes.asked(), 2, "both were named");
+    assert_eq!(starts(&cloud).len(), 4);
+
+    // Active recon reaches the excluded names and the excluded addresses.
+    let file = unanswered_with(&["admin.example.org", "10.0.0.0/8", "*.corp.example.org"]);
+    let (t, _, _) = fake_cloud::server_with(&["*.example.org"], &file, World::new("launch")).await;
+    let yes = FakePeer::new(Elicit::Accept);
+    let active = json!({"domain": "example.org", "mode": "active"});
+    ok(&t.call(&yes, "start_recon", active).await);
+    let q = yes.questions.lock().unwrap()[0].clone();
+    let line = t.audit_lines().pop().unwrap();
+    let audited = line["result"]["past_scope_file"].to_string();
+    for x in ["!admin.example.org", "!10.0.0.0/8", "!*.corp.example.org"] {
+        assert!(q.contains(x), "{x}: {q}");
+        assert!(audited.contains(x), "{x}: {audited}");
+    }
+}
+
+/// A launch whose question cannot name all it reaches is not asked about in part.
+#[tokio::test]
+async fn a_launch_that_reaches_more_than_a_question_holds_does_not_start() {
+    let names: Vec<String> = (0..200)
+        .map(|n| format!("kept-out-{n}.example.org"))
+        .collect();
+    let exclude: Vec<&str> = names.iter().map(String::as_str).collect();
+    let file = unanswered_with(&exclude);
+    let (t, cloud, _) =
+        fake_cloud::server_with(&["*.example.org"], &file, World::new("launch")).await;
+    let yes = FakePeer::new(Elicit::Accept);
+    let active = json!({"domain": "example.org", "mode": "active"});
+    let r = t.call(&yes, "start_recon", active).await;
+    assert_eq!(reason(&r), "not_confirmed", "{}", r.text);
+    assert_eq!(yes.asked(), 0);
+    assert!(starts(&cloud).is_empty());
+}
+
 /// A workspace that holds every launch for a person asks no launch question, so the form
 /// that approves one names what it reaches past the scope file.
 #[tokio::test]

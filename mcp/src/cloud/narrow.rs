@@ -159,8 +159,53 @@ pub(crate) fn judge(scope: &Scope, kind: TargetKind, raw: &str, active: bool) ->
     }
 }
 
-/// Why a launch reaches past what was checked here for a target the scope file admits,
-/// or `None` when the file holds all of it. The platform's start cannot be told the
+/// One way a launch reaches past the scope file: `how`, and the exclusions of the file it
+/// can reach that way, none when it reaches past the entries themselves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Past {
+    how: String,
+    excluded: Vec<String>,
+}
+
+impl Past {
+    fn entries(how: String) -> Vec<Past> {
+        vec![Past {
+            how,
+            excluded: Vec::new(),
+        }]
+    }
+
+    /// `None` when it reaches no exclusion that way.
+    fn exclusions(how: String, excluded: Vec<String>) -> Option<Past> {
+        (!excluded.is_empty()).then_some(Past { how, excluded })
+    }
+
+    /// Whether `named`, the ways a person has said yes to, hold all of this one: every
+    /// exclusion it reaches was named as reached in this way.
+    pub(crate) fn named_in(&self, named: &[Past]) -> bool {
+        if self.excluded.is_empty() {
+            return named.contains(self);
+        }
+        self.excluded.iter().all(|x| {
+            named
+                .iter()
+                .any(|n| n.how == self.how && n.excluded.contains(x))
+        })
+    }
+}
+
+impl std::fmt::Display for Past {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.how)?;
+        if !self.excluded.is_empty() {
+            write!(f, " {}", self.excluded.join(", "))?;
+        }
+        Ok(())
+    }
+}
+
+/// Every way a launch reaches past what was checked here for a target the scope file
+/// admits, none when the file holds all of it. The platform's start cannot be told the
 /// exclusions, so they hold a launch only as far as this side checked it: the target
 /// itself. A port scan reaches the ports asked for (`ports`), a crawl follows links to any
 /// port of its host, and an authz scan replays the requests recorded on any port of it. A
@@ -174,53 +219,63 @@ pub(crate) fn reaches_past(
     v: &Verdict,
     active: bool,
     ports: Option<&str>,
-) -> Option<String> {
-    let raw = v.host.as_deref()?;
+) -> Vec<Past> {
+    let Some(raw) = v.host.as_deref() else {
+        return Vec::new();
+    };
     let host = crate::untrusted::clean(raw, 200);
     match (t, v.kind) {
-        (LaunchType::PortScan, TargetKind::Host)
-        | (LaunchType::Crawl | LaunchType::AuthzScan, TargetKind::Url) => {
-            let what = match t {
-                LaunchType::Crawl => "a crawl follows links to any port of it",
-                LaunchType::AuthzScan => {
-                    "an authz scan replays the requests recorded on any port of it"
-                }
-                _ => "the ports asked for can include it",
+        (LaunchType::PortScan, TargetKind::Host) => Past::exclusions(
+            format!("the ports asked for on {host} can include one kept out by"),
+            scope.excluding_a_port(raw, |p| asked_for(ports, p)),
+        )
+        .into_iter()
+        .collect(),
+        (LaunchType::Crawl | LaunchType::AuthzScan, TargetKind::Url) => {
+            let what = if t == LaunchType::Crawl {
+                format!("a crawl of {host} follows links to any port of it")
+            } else {
+                format!("an authz scan of {host} replays the requests recorded on any port of it")
             };
             if scope.matching(raw, None).is_none() {
-                return Some(format!(
-                    "{host} is in the scope file on one port, and {what}"
+                return Past::entries(format!(
+                    "the scope file does not list {host} on every port, and {what}"
                 ));
             }
-            scope
-                .excluding_a_port(raw, |p| t != LaunchType::PortScan || asked_for(ports, p))
-                .map(|x| format!("{x} keeps a port of {host} out, and {what}"))
+            Past::exclusions(
+                format!("{what}, such as one kept out by"),
+                scope.excluding_a_port(raw, |_| true),
+            )
+            .into_iter()
+            .collect()
         }
         (LaunchType::VulnScan, TargetKind::Url)
             if v.port == Some(80) && !scope.admits(raw, Some(443)) =>
         {
-            Some(format!(
+            Past::entries(format!(
                 "the scope file does not admit {host}:443, and a vulnerability scan follows a \
                  redirect there from port 80"
             ))
         }
-        (LaunchType::Recon, TargetKind::Zone) if active => scope
-            .excluding_in_zone(raw)
-            .map(|x| {
+        (LaunchType::Recon, TargetKind::Zone) if active => [
+            Past::exclusions(
                 format!(
-                    "{x} keeps a name under {host} out, and active recon contacts the names it \
-                     finds there"
-                )
-            })
-            .or_else(|| {
-                scope.excluding_an_address().map(|x| {
-                    format!(
-                        "{x} keeps an address out, and active recon contacts the names it finds \
-                         under {host} at whatever address they have"
-                    )
-                })
-            }),
-        _ => None,
+                    "active recon contacts the names it finds under {host}, such as one kept out by"
+                ),
+                scope.excluding_in_zone(raw),
+            ),
+            Past::exclusions(
+                format!(
+                    "active recon contacts the names it finds under {host} at whatever address \
+                     they have, such as one kept out by"
+                ),
+                scope.excluding_an_address(),
+            ),
+        ]
+        .into_iter()
+        .flatten()
+        .collect(),
+        _ => Vec::new(),
     }
 }
 

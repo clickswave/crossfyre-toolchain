@@ -244,7 +244,7 @@ fn ask(tool: &str, args: &Value) -> Result<Ask, Refusal> {
 /// admitted by it. Nothing is sent when any is not: the refusal names each one. When all
 /// are, each way the launch can reach past the file, once, since the platform is not told
 /// what the file keeps out.
-fn narrow_locally(mcp: &Mcp, a: &mut Ask) -> Result<Vec<String>, Refusal> {
+fn narrow_locally(mcp: &Mcp, a: &mut Ask) -> Result<Vec<narrow::Past>, Refusal> {
     let active = a.options.mode == Some(ReconMode::Active);
     let mut refused = Vec::new();
     let mut past = Vec::new();
@@ -270,15 +270,12 @@ fn narrow_locally(mcp: &Mcp, a: &mut Ask) -> Result<Vec<String>, Refusal> {
                 port: v.port.unwrap_or(0),
                 at: "local_scope",
             });
-        } else if let Some(why) = narrow::reaches_past(
-            &mcp.scope.scope,
-            a.kind,
-            &v,
-            active,
-            a.options.ports.as_deref(),
-        ) {
-            if !past.contains(&why) {
-                past.push(why);
+            continue;
+        }
+        let ports = a.options.ports.as_deref();
+        for way in narrow::reaches_past(&mcp.scope.scope, a.kind, &v, active, ports) {
+            if !past.contains(&way) {
+                past.push(way);
             }
         }
     }
@@ -442,12 +439,13 @@ pub(super) async fn run(
 }
 
 /// What the audit line says the launch came to, and how it reaches past the scope file.
-fn record(note: &mut CallNote, d: &Done, past: &[String]) {
+fn record(note: &mut CallNote, d: &Done, past: &[narrow::Past]) {
     let mut r = json!({"status": d.value["status"], "scan_id": d.value["scan_id"]});
     if let Some(e) = d.value.get("cloud_error") {
         r["cloud_error"] = e.clone();
     }
     if !past.is_empty() {
+        let past: Vec<String> = past.iter().map(ToString::to_string).collect();
         r["past_scope_file"] = json!(past);
     }
     note.result = Some(r);
@@ -455,7 +453,7 @@ fn record(note: &mut CallNote, d: &Done, past: &[String]) {
 
 /// A launch always says when to look again, 0 once there is nothing left to wait for, and
 /// which of the scope file's limits and exclusions it runs without.
-fn finished(mcp: &Mcp, mut d: Done, past: &[String]) -> Done {
+fn finished(mcp: &Mcp, mut d: Done, past: &[narrow::Past]) -> Done {
     if !past.is_empty() {
         d.value["scope_note"] = json!(past_note(past));
     }
@@ -468,12 +466,18 @@ fn finished(mcp: &Mcp, mut d: Done, past: &[String]) -> Done {
     d
 }
 
+/// The ways a launch reaches past the scope file, in one line.
+pub(super) fn ways(past: &[narrow::Past]) -> String {
+    let ways: Vec<String> = past.iter().map(ToString::to_string).collect();
+    ways.join("; ")
+}
+
 /// What a launch that reaches past the scope file says of it.
-pub(super) fn past_note(past: &[String]) -> String {
+pub(super) fn past_note(past: &[narrow::Past]) -> String {
     format!(
         "This launch reaches past the scope file, since the platform is not told what the file \
          keeps out: {}.",
-        past.join("; ")
+        ways(past)
     )
 }
 
