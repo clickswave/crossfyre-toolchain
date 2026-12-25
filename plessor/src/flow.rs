@@ -623,6 +623,10 @@ fn restates(value: &str, sent: &str) -> bool {
 /// skip experiment has, against a real application.
 pub const MAX_IDENTITY_TESTS: usize = 4;
 
+/// The most replays the comparison of two users makes: the first user's flow once, the
+/// second's twice, and each value swapped, then swapped again to confirm it.
+const MAX_IDENTITY_REPLAYS: usize = 3 + 2 * MAX_IDENTITY_TESTS;
+
 /// How many steps a single flow is allowed to carry.
 ///
 /// Each skippable step costs a whole replay of the flow, so the work is
@@ -1279,18 +1283,25 @@ pub async fn run(p: FlowParams, tx: mpsc::UnboundedSender<Value>) {
         .take(MAX_SKIP_TESTS)
         .collect();
     let repeats = !only_reads(&p.steps[last].method);
-    let replays = 1 + skips.len() + usize::from(repeats);
+    let compared = if p.other_steps.len() == p.steps.len() {
+        MAX_IDENTITY_REPLAYS
+    } else {
+        0
+    };
+    let replays = 1 + skips.len() + usize::from(repeats) + compared;
     let _ = tx.send(json!({
         "type": "log",
         "message": format!(
-            "this will replay the flow {replays} time(s) in total: the control, one for each of \
-             the {} step(s) tested for being skippable, and {} that sends the final step twice. \
-             Every request in every replay is a real change on the application. If the recording \
-             is a checkout, that is {replays} checkouts. There is no version of this experiment \
-             that asks the question without doing so. A step that only reads a page is not \
-             tested, since leaving it out skips nothing.",
+            "this will replay the flow up to {replays} time(s) in total: the control, one for \
+             each of the {} step(s) tested for being skippable, {} that sends the final step \
+             twice, and up to {compared} to compare the two users of a second recording. The \
+             final step is sent up to {} time(s). Every request in every replay is a real change \
+             on the application: if the final step places an order, that is as many orders. There \
+             is no version of this experiment that asks the question without doing so. A step \
+             that only reads a page is not tested, since leaving it out skips nothing.",
             skips.len(),
-            if repeats { "one" } else { "none" }
+            if repeats { "one" } else { "none" },
+            replays + usize::from(repeats)
         )
     }));
 
@@ -1943,6 +1954,23 @@ mod replay_tests {
         }
     }
 
+    /// The operator reads the announced number to decide whether the target can take it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_announced_number_of_final_steps_is_the_number_sent() {
+        let (port, seen) = app(|head| {
+            let path = head.split(' ').nth(1).unwrap_or_default();
+            redirect(&format!("{path}/next"))
+        });
+        let none = json!([]);
+        let address = ("POST", "/address", none.clone(), 302, "");
+        let pay = ("POST", "/pay", none, 302, "");
+        let (_, _, said) = run_steps(port, &[address, pay]).await;
+        let paid = |heads: &[String]| heads.iter().filter(|h| h.starts_with("post /pay ")).count();
+        let sent = paid(&seen.lock().unwrap());
+        let announced = format!("The final step is sent up to {sent} time(s).");
+        assert!(said.contains(&announced), "{sent}: {said}");
+    }
+
     /// A bearer token is the recorded session. Without the step that hands one out, the
     /// recorded one is not sent in its place, although the application would still take it.
     #[tokio::test(flavor = "multi_thread")]
@@ -2206,6 +2234,8 @@ mod replay_tests {
             assert_eq!(found.len(), 1, "paid once: {paid_once}: {said}");
             assert_eq!(found[0]["vuln_class"], "bola");
             assert_eq!(found[0]["evidence"], "owner-of-alice");
+            // The replays of both users are in the number announced before any of them.
+            assert!(said.contains("the flow up to 12 time(s)"), "{said}");
         }
     }
 }
