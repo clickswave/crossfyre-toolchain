@@ -1496,7 +1496,7 @@ async fn run_endpoint(mut ep: InjEndpoint, ctx: EndpointCtx) -> EndpointOutcome 
     }
     if want("ratelimit") {
         if let Some(f) =
-            crate::probe::spent("ratelimit", probe_ratelimit(&client, &ep, &rl_seen)).await
+            crate::probe::spent("ratelimit", probe_ratelimit(&client, &ep, &rl_seen, &tx)).await
         {
             let _ = tx.send(json!({"type":"finding","data":f}));
             found += 1;
@@ -3207,10 +3207,73 @@ fn origin_of(url: &str) -> Option<String> {
 /// Sensitive endpoints where a missing rate limit is directly exploitable (credential stuffing,
 /// OTP/2FA brute-force, password-reset abuse, signup flooding). Scoped to these to stay high-signal
 /// rather than flagging every read endpoint that happens not to throttle.
-static SENSITIVE_PATH: &[&str] = &[
-    "login", "signin", "sign-in", "auth", "token", "otp", "mfa", "2fa", "twofa", "verify",
-    "password", "passwd", "reset", "forgot", "register", "signup", "sign-up", "recover",
+///
+/// These name such a flow wherever they stand in a word of the path, as in `/dologin`.
+static SENSITIVE_PART: &[&str] = &[
+    "login",
+    "password",
+    "passwd",
+    "forgot",
+    "signup",
+    "verify",
+    "recover",
+    "oauth",
+    "authentic",
 ];
+/// These are also part of ordinary words (authors, presets, footprint, designing), so they name
+/// one only as a whole word.
+static SENSITIVE_WORD: &[&str] = &[
+    "auth",
+    "authorize",
+    "token",
+    "tokens",
+    "otp",
+    "totp",
+    "mfa",
+    "2fa",
+    "twofa",
+    "verification",
+    "reset",
+    "register",
+    "registration",
+    "signin",
+];
+
+/// Does the path of `url` name one of those flows? The path alone: a host called
+/// `auth.example.com` or a query that carries a `csrf_token` says nothing about the endpoint.
+fn names_a_sensitive_flow(url: &str) -> bool {
+    path_only(url).split('/').any(|segment| {
+        let words = path_words(segment);
+        words.iter().any(|w| {
+            SENSITIVE_WORD.contains(&w.as_str()) || SENSITIVE_PART.iter().any(|p| w.contains(p))
+        }) || words
+            .windows(2)
+            .any(|w| matches!(w.concat().as_str(), "signin" | "signup" | "login"))
+    })
+}
+
+/// The words of a path segment, lowercased: `resetPassword`, `reset-password` and
+/// `reset_password.php` all begin with `reset` and `password`.
+fn path_words(segment: &str) -> Vec<String> {
+    let mut words = vec![String::new()];
+    let chars: Vec<char> = segment.chars().collect();
+    for (i, c) in chars.iter().enumerate() {
+        // A capital opens a word after a small letter, and before one: `verifyOTP`, `OTPVerify`.
+        let opens = c.is_ascii_uppercase()
+            && i > 0
+            && (chars[i - 1].is_ascii_lowercase()
+                || (chars[i - 1].is_ascii_uppercase()
+                    && chars.get(i + 1).is_some_and(char::is_ascii_lowercase)));
+        if opens || !c.is_ascii_alphanumeric() {
+            words.push(String::new());
+        }
+        if c.is_ascii_alphanumeric() {
+            words.last_mut().unwrap().push(c.to_ascii_lowercase());
+        }
+    }
+    words.retain(|w| !w.is_empty());
+    words
+}
 
 /// An identity that cannot exist, for bursts that might trip a lockout.
 ///
@@ -3275,19 +3338,36 @@ fn anonymise_query(url: &str) -> String {
     format!("{head}?{}", rebuilt.join("&"))
 }
 
-/// Missing rate limiting on a sensitive flow (OWASP API4). Fire a short burst of the baseline
-/// request; if none are throttled (429 / 503 / Retry-After) the endpoint accepts unlimited attempts.
-/// Deduped per (method, path) so a burst runs once, not per param.
-async fn probe_ratelimit(client: &Client, ep: &InjEndpoint, seen: &SeenSet) -> Option<Value> {
-    let path_l = ep.url.to_lowercase();
-    if !SENSITIVE_PATH.iter().any(|k| path_l.contains(k)) {
+/// Missing rate limiting on a sensitive flow (OWASP API4). Send the baseline request twenty times
+/// in a row; when every answer is the first one again, nothing counted the attempts. A limiter does
+/// not have to say 429: it can lock the caller out with a 403, a 423 or a page of its own, and each
+/// of those is a change of answer partway through. Deduped per (method, path) so a burst runs once,
+/// not per param.
+async fn probe_ratelimit(
+    client: &Client,
+    ep: &InjEndpoint,
+    seen: &SeenSet,
+    tx: &mpsc::UnboundedSender<Value>,
+) -> Option<Value> {
+    if !names_a_sensitive_flow(&ep.url) {
         return None;
     }
-    let key = format!("{} {}", ep.method.to_uppercase(), ep.url);
-    if !seen_once(seen, key) {
+    let host = host_of(&ep.url);
+    // Under a rate cap the requests go out as far apart as the cap says, so the target's own
+    // limit is never reached and its absence cannot be told from its presence.
+    if transport::limit::capped_url(&ep.url) {
+        if seen_once(seen, format!("capped {host}")) {
+            let _ = tx.send(json!({"type":"log","message": format!(
+                "rate limit check on {host}: not run, because the scan's rate cap would send its \
+                 requests too far apart to reach a limit"
+            )}));
+        }
         return None;
     }
     let method = ep.method.to_uppercase();
+    if !seen_once(seen, format!("{method} {host}{}", path_only(&ep.url))) {
+        return None;
+    }
     // Twenty rapid attempts against a login form is what this measures, and it is
     // also how an account gets locked. The endpoints that reach here are exactly
     // the ones that count failures: login, OTP, password reset. So the burst goes
@@ -3295,52 +3375,58 @@ async fn probe_ratelimit(client: &Client, ep: &InjEndpoint, seen: &SeenSet) -> O
     // Rate limiting is nearly always per-IP or per-endpoint, which is what the
     // finding claims, so the measurement is unchanged.
     let burst_url = anonymise_query(&ep.url);
-    // Build a representative body for write methods so the request is realistic.
-    let body_owned: Option<(String, &'static str)> =
-        if matches!(method.as_str(), "POST" | "PUT" | "PATCH") && !ep.body.is_empty() {
-            let mut obj = serde_json::Map::new();
-            let ident = probe_identity();
-            for f in &ep.body {
-                if is_identity_field(&f.name, &f.value) {
-                    obj.insert(f.name.clone(), json!(ident));
-                } else {
-                    obj.insert(f.name.clone(), json_typed(&f.value, f.ty.as_deref()));
-                }
+    // The body in the endpoint's own encoding: a form handler that is sent JSON sees no
+    // fields, and never counts an attempt.
+    let body_owned = if matches!(method.as_str(), "POST" | "PUT" | "PATCH") {
+        let mut asked = ep.clone();
+        let ident = probe_identity();
+        for f in &mut asked.body {
+            if is_identity_field(&f.name, &f.value) {
+                f.value = ident.clone();
             }
-            Some((Value::Object(obj).to_string(), "application/json"))
-        } else {
-            None
-        };
+        }
+        crate::race::baseline_body(&asked)
+    } else {
+        None
+    };
     const BURST: usize = 20;
-    let mut throttled = 0u32;
-    let mut ok = 0u32;
+    let mut first: Option<(u16, String)> = None;
+    let mut alike = 0usize;
     for _ in 0..BURST {
         let body_ref = body_owned.as_ref().map(|(b, ct)| (b.as_str(), *ct));
-        match probe::send(client, &method, &burst_url, body_ref).await {
-            Some(r) if r.status == 429 || r.status == 503 => throttled += 1,
-            Some(_) => ok += 1,
-            None => {}
+        let Some(r) = probe::send(client, &method, &burst_url, body_ref).await else {
+            continue;
+        };
+        // Told to wait, locked out, or never taken as an attempt at all (no such page, wrong
+        // method or encoding, a server error). None of these is an attempt let through.
+        if r.header("retry-after").is_some()
+            || matches!(r.status, 403 | 404 | 405 | 410 | 415 | 423 | 429 | 500..)
+        {
+            return None;
         }
+        let shape = answer_shape(&r);
+        if *first.get_or_insert_with(|| shape.clone()) != shape {
+            return None;
+        }
+        alike += 1;
     }
-    // Only flag when the burst clearly went through unthrottled (avoid a target that was simply down).
-    if throttled == 0 && ok >= (BURST as u32 * 3 / 4) {
-        return Some(
-            Finding::new(
-                "plessor-inject",
-                "no_rate_limit",
-                "Missing rate limiting on a sensitive endpoint",
-                "medium",
-                &ep.url,
-            )
-            .method(&method)
-            .location("endpoint")
-            .describe(format!(
-                "{BURST} requests were sent in quick succession to this authentication/account endpoint and none were throttled (no 429 / Retry-After). Without rate limiting it is open to credential stuffing, OTP/2FA brute-force, and password-reset or signup flooding (OWASP API4: Unrestricted Resource Consumption)."
-            ))
-            .build(),
-        );
-    }
-    None
+    // Only flag when the burst clearly went through (avoid a target that was simply down).
+    let (status, _) = first.filter(|_| alike >= BURST * 3 / 4)?;
+    Some(
+        Finding::new(
+            "plessor-inject",
+            "no_rate_limit",
+            "Missing rate limiting on a sensitive endpoint",
+            "medium",
+            &ep.url,
+        )
+        .method(&method)
+        .location("endpoint")
+        .describe(format!(
+            "{BURST} requests were sent one after another to this authentication/account endpoint and the {alike} it answered all got the same answer (HTTP {status}), with no 429, no Retry-After and no lockout. Without rate limiting it is open to credential stuffing, OTP/2FA brute-force, and password-reset or signup flooding (OWASP API4: Unrestricted Resource Consumption)."
+        ))
+        .build(),
+    )
 }
 
 // ---------------------------------------------------------------- improper inventory (API9)

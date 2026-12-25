@@ -363,3 +363,118 @@ async fn a_wildcard_origin_is_not_a_reflected_one() {
     assert_eq!(reflected.len(), 1);
     assert_eq!(reflected[0]["severity"], "high");
 }
+
+/// How many missing rate limits one pass reports of a sign-in endpoint that answers as `answer`
+/// says, and what the target was asked.
+async fn unlimited(
+    endpoint: Value,
+    answer: impl Fn(&Asked, usize) -> Said + Send + Sync + 'static,
+) -> (usize, Vec<Asked>) {
+    let (base, seen) = target(answer).await;
+    let events = run(crate::inject::run, &base, "ratelimit", json!([endpoint])).await;
+    let seen = seen.lock().expect("lock").clone();
+    (found(&events, "no_rate_limit").len(), seen)
+}
+
+/// More requests than a pass sends an endpoint for its own reasons, fewer than the burst.
+const FAR_FEWER_THAN_THE_BURST: usize = 12;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_path_that_names_a_sign_in_flow_gets_the_burst() {
+    for path in [
+        "/api/authors",
+        "/presets?csrf_token=x",
+        "/footprint",
+        "/designing",
+        "/go?next=/login",
+    ] {
+        let page = json!({"method": "GET", "url": format!("BASE{path}")});
+        let (reported, seen) = unlimited(page, |_, _| said(200, "ok")).await;
+        assert_eq!(reported, 0, "{path}");
+        assert!(
+            seen.len() < FAR_FEWER_THAN_THE_BURST,
+            "{path}: {}",
+            seen.len()
+        );
+    }
+    for path in [
+        "/login",
+        "/login.php?next=/home",
+        "/users/sign_in",
+        "/oauth/token",
+        "/api/authenticate",
+        "/account/resetPassword",
+        "/forgot-password",
+        "/verifyOTP",
+        "/v1/2fa",
+    ] {
+        let page = json!({"method": "GET", "url": format!("BASE{path}")});
+        // A fresh token and a clock in the page are not a change of answer.
+        let form = |_: &Asked, n: usize| {
+            said(
+                200,
+                &format!(r#"<i data-t="q8Zk{n}xVbTnmLrWq2sPd"></i> 10:00:{n}"#),
+            )
+        };
+        assert_eq!(unlimited(page, form).await.0, 1, "{path}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_limiter_is_recognised_whatever_it_answers_with() {
+    let login = json!({"method": "POST", "url": "BASE/login", "body": [
+        {"name": "username", "value": "ann"}, {"name": "password", "value": "x"}]});
+    let locks: [fn() -> Said; 6] = [
+        || said(429, "slow down"),
+        || said(403, "blocked"),
+        || said(423, "locked"),
+        || said(200, r#"{"error":"TOO_MANY_ATTEMPTS_TRY_LATER"}"#),
+        || (302, "Location: /locked\r\n".to_string(), String::new()),
+        || (200, "Retry-After: 60\r\n".to_string(), WRONG.to_string()),
+    ];
+    const WRONG: &str = r#"{"error":"INVALID_LOGIN_CREDENTIALS"}"#;
+    for lock in locks {
+        let answer = move |a: &Asked, n: usize| match n {
+            _ if a.path == "/locked" => said(200, "try again tomorrow"),
+            0..5 => said(200, WRONG),
+            _ => lock(),
+        };
+        assert_eq!(unlimited(login.clone(), answer).await.0, 0, "{:?}", lock());
+    }
+    // An endpoint that takes no attempt at all has let none through.
+    for status in [404, 405, 415, 500] {
+        let (reported, _) = unlimited(login.clone(), move |_, _| said(status, "no")).await;
+        assert_eq!(reported, 0, "HTTP {status}");
+    }
+    // One that refuses each attempt and never stops taking them is the finding, and what it
+    // was sent is its own form.
+    let (reported, seen) = unlimited(login, |_, _| said(401, WRONG)).await;
+    assert_eq!(reported, 1);
+    let sent = &seen[0];
+    assert!(
+        sent.head
+            .contains("content-type: application/x-www-form-urlencoded"),
+        "{sent:?}"
+    );
+    assert!(sent.body.ends_with("&password=x"), "{sent:?}");
+    assert!(!sent.body.contains("ann"), "a real account: {sent:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rate_capped_pass_says_it_did_not_look_for_a_limit() {
+    // An address of its own, so the cap reaches no other test's target.
+    let (base, seen) = target_at("127.0.0.10", |_, _| said(200, "ok")).await;
+    let cap = transport::limit::Cap::new(20, 2, &["127.0.0.10".to_string()]).expect("cap");
+    let held = transport::limit::hold(cap);
+    let logins =
+        json!([{"method": "GET", "url": "BASE/login"}, {"method": "GET", "url": "BASE/otp"}]);
+    let events = run(crate::inject::run, &base, "ratelimit", logins).await;
+    drop(held);
+    assert_eq!(found(&events, "no_rate_limit"), [""; 0]);
+    let noted = events
+        .iter()
+        .filter(|e| e["type"] == "log" && e["message"].as_str().unwrap().contains("rate cap"));
+    assert_eq!(noted.count(), 1, "{events:?}");
+    let asked = seen.lock().expect("lock").len();
+    assert!(asked < 2 * FAR_FEWER_THAN_THE_BURST, "{asked}");
+}
