@@ -45,6 +45,9 @@ pub struct EnumConfig {
     /// How many words were left out of the names to try, as the scope excludes the names
     /// they make, for the scan's log.
     pub words_excluded: usize,
+    /// How many names the passive sources gave were left out, as they are not host names,
+    /// for the scan's log.
+    pub names_dropped: usize,
     /// Follow a probe's redirects. A caller that checks each destination itself sets it
     /// false, as a hop followed here is one that caller never sees.
     pub follow_redirects: bool,
@@ -145,6 +148,16 @@ impl<S: Store> Scanner<S> {
                 &format!(
                     "words not tried, as the scope excludes their names: {}",
                     self.config.words_excluded
+                ),
+            );
+        }
+        if self.config.names_dropped > 0 {
+            emit_log(
+                &Some(Arc::clone(&arc_tx)),
+                "warn",
+                &format!(
+                    "names the passive sources gave that are not host names, left out: {}",
+                    self.config.names_dropped
                 ),
             );
         }
@@ -847,6 +860,7 @@ mod tests {
             block_internal: true,
             scope: None,
             words_excluded: 0,
+            names_dropped: 0,
             follow_redirects: false,
             egress: transport::Egress::Direct,
             rate_cap: None,
@@ -923,6 +937,25 @@ mod tests {
                 "names the scope excludes, listed without being looked up: 2"
             ),
             "{got:?}"
+        );
+    }
+
+    /// The names left out as they are not host names are counted in the scan's log, and
+    /// an enum that left none out says nothing of them.
+    #[tokio::test]
+    async fn the_log_says_how_many_passive_names_were_left_out() {
+        let line = "names the passive sources gave that are not host names, left out: 3";
+        let mut left_out = config("127.0.0.1:9".into(), false);
+        left_out.names_dropped = 3;
+        assert!(said(&events(left_out, vec!["www.corp.test"]).await, line));
+
+        let none = events(config("127.0.0.1:9".into(), false), vec!["www.corp.test"]).await;
+        assert!(
+            !none.iter().any(|e| e
+                .message
+                .as_deref()
+                .is_some_and(|m| m.contains("not host names"))),
+            "{none:?}"
         );
     }
 

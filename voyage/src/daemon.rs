@@ -857,6 +857,7 @@ async fn prepare_enum(
     let scan_id = running.id.clone();
     // What fails from here on ends the scan as failed, rather than leaving it running.
     let ready = async {
+        let mut names_dropped = 0;
         // Passive scan - insert results with status="found"
         if !params.disable_passive {
             match crate::scanners::passive_scan::execute(
@@ -867,8 +868,10 @@ async fn prepare_enum(
             )
             .await
             {
-                Ok(results) => {
-                    let entries: Vec<(String, String, String, String)> = results
+                Ok(found) => {
+                    names_dropped = found.dropped;
+                    let entries: Vec<(String, String, String, String)> = found
+                        .names
                         .iter()
                         .map(|(subdomain, source)| {
                             (
@@ -924,6 +927,7 @@ async fn prepare_enum(
             block_internal: params.block_internal,
             scope,
             words_excluded,
+            names_dropped,
             follow_redirects: params.follow_redirects,
             http_probing_ports: params.http_probing_ports.clone(),
             https_probing_ports: params.https_probing_ports.clone(),
@@ -1286,20 +1290,6 @@ pub(crate) fn word_name(word: &str, domain: &str) -> String {
     format!("{}.{}", word.trim(), domain)
 }
 
-/// Whether `name` is a host name: dot-separated labels of letters, digits, '-' and
-/// '_', none empty or longer than 63 characters. A name a passive source returned is
-/// checked only when it is one, since anything else can read as one host to the scope
-/// and as another to the URL parser.
-fn host_name(name: &str) -> bool {
-    name.len() <= 253
-        && name.split('.').all(|l| {
-            !l.is_empty()
-                && l.len() <= 63
-                && l.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        })
-}
-
 /// Send `event` to the client and keep it with the scan, when the scan is kept.
 async fn relay(
     writer: &mut OwnedWriteHalf,
@@ -1483,15 +1473,15 @@ async fn handle_stream_takeover(
             let passive =
                 crate::scanners::passive_scan::execute(&domain, &ua, &[], &req.egress).await;
             let mut found: Vec<String> = match passive {
-                Ok(map) => map.into_keys().collect(),
+                Ok(found) => {
+                    dropped = found.dropped;
+                    found.names.into_keys().collect()
+                }
                 Err(e) => {
                     eprintln!("[takeover] passive enum failed for {domain}: {e}");
                     vec![]
                 }
             };
-            let listed = found.len();
-            found.retain(|n| host_name(n));
-            dropped = listed - found.len();
             // The apex is checked too: a dangling CNAME on the apex is rarer but
             // strictly worse than one on a subdomain.
             found.push(domain);
@@ -2168,6 +2158,7 @@ mod wordlist_tests {
             block_internal: false,
             scope,
             words_excluded: 0,
+            names_dropped: 0,
             follow_redirects: false,
             egress: transport::Egress::Direct,
             rate_cap: None,
@@ -2401,7 +2392,7 @@ mod egress_tests {
         )
         .await
         .unwrap();
-        assert!(found.is_empty());
+        assert!(found.names.is_empty());
         assert!(providers(&proxy).iter().any(|h| h == "crt.sh"));
         assert_all_through(&fx, &proxy);
     }
@@ -2428,6 +2419,7 @@ mod egress_tests {
             block_internal: false,
             scope: None,
             words_excluded: 0,
+            names_dropped: 0,
             follow_redirects: true,
             egress: proxied(&proxy),
             rate_cap: None,
@@ -3107,28 +3099,5 @@ mod flag_tests {
             r#"{"type":"result","subdomain":"a.example.com"}"#,
             &args.log_level
         ));
-    }
-}
-
-#[cfg(test)]
-mod takeover_name_tests {
-    use super::*;
-
-    const ODD: &str = "attacker.net\\.x.example.com";
-
-    /// A name a passive source gave is checked only when it is a host name.
-    #[test]
-    fn a_passive_name_that_is_not_a_host_name_is_not_checked() {
-        for n in [
-            ODD,
-            "attacker.net#.example.com",
-            "attacker.net/.example.com",
-            "x@y.example.com",
-            "a..example.com",
-            "",
-        ] {
-            assert!(!host_name(n), "{n:?}");
-        }
-        assert!(host_name("_dmarc.www-1.example.com"));
     }
 }

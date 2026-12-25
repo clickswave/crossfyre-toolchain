@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// The names `--exclude-passive-source` takes. They live next to the scan that
 /// reads them, so a source added below and the list the CLI validates against
@@ -23,6 +23,14 @@ pub const SOURCES: [&str; 7] = [
     ANUBISDB,
 ];
 
+/// What the passive sources gave.
+pub struct Found {
+    /// Each name, with the source it is recorded under.
+    pub names: HashMap<String, String>,
+    /// How many names were left out, as they are not host names.
+    pub dropped: usize,
+}
+
 /// Query every passive source and union the results.
 ///
 /// The sources run CONCURRENTLY. They used to run one after another, which made
@@ -42,7 +50,7 @@ pub async fn execute(
     user_agent: &str,
     exclude_sources: &[String],
     egress: &transport::Egress,
-) -> Result<HashMap<String, String>, Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<Found, Box<dyn std::error::Error + Send + Sync>> {
     // A plain client that says who it is: no browser emulation for a provider's API.
     let client = transport::build_client(
         transport::ClientConfig {
@@ -172,25 +180,32 @@ pub async fn execute(
 /// and a DNS query, so only a plain host name is kept: a source that returns
 /// `x@169.254.169.254:80/#.example.com` passes the suffix check, but as a URL
 /// host it sends the probe to an address the scope never named.
-fn merge<'a>(names: impl Iterator<Item = (String, &'a str)>) -> HashMap<String, String> {
-    let mut results = HashMap::new();
-    for (name, source) in names {
+fn merge<'a>(given: impl Iterator<Item = (String, &'a str)>) -> Found {
+    let mut names = HashMap::new();
+    let mut dropped = HashSet::new();
+    for (name, source) in given {
         let name = name.to_ascii_lowercase();
         if is_host_name(&name) {
-            results.insert(name, source.to_string());
+            names.insert(name, source.to_string());
+        } else {
+            dropped.insert(name);
         }
     }
-    results
+    Found {
+        names,
+        dropped: dropped.len(),
+    }
 }
 
-/// Letters, digits and hyphens in labels of 1 to 63 characters, 253 in all.
+/// Letters, digits, '-' and '_' in labels of 1 to 63 characters, 253 in all. DNS names
+/// such as `_dmarc.example.com` carry an underscore, which a URL's host may hold too.
 pub fn is_host_name(name: &str) -> bool {
     name.len() <= 253
         && name.split('.').all(|label| {
             (1..=63).contains(&label.len())
                 && label
                     .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
         })
 }
 
@@ -200,6 +215,7 @@ mod tests {
 
     fn kept(names: &[&str]) -> Vec<String> {
         let mut out: Vec<String> = merge(names.iter().map(|n| (n.to_string(), CRT_SH)))
+            .names
             .into_keys()
             .collect();
         out.sort();
@@ -219,9 +235,24 @@ mod tests {
             "a..example.com",
             "a\\b.example.com",
             "a?b.example.com",
+            "",
             long.as_str(),
         ];
         assert_eq!(kept(&bad), Vec::<String>::new());
+    }
+
+    /// A name left out is counted once, however many sources gave it.
+    #[test]
+    fn the_names_left_out_are_counted() {
+        let given = [
+            ("a/b.example.com", CRT_SH),
+            ("A/B.example.com", URLSCAN),
+            ("a b.example.com", URLSCAN),
+            ("www.example.com", CRT_SH),
+        ];
+        let found = merge(given.iter().map(|(n, s)| (n.to_string(), *s)));
+        assert_eq!(found.dropped, 2);
+        assert_eq!(found.names.len(), 1);
     }
 
     #[test]
@@ -233,9 +264,11 @@ mod tests {
                 "API-2.Example.com",
                 "mail.example.com",
                 "x1-y2.dev.example.com",
+                "_dmarc.my_app.example.com",
                 &good
             ]),
             vec![
+                "_dmarc.my_app.example.com".to_string(),
                 good.clone(),
                 "api-2.example.com".to_string(),
                 "mail.example.com".to_string(),
