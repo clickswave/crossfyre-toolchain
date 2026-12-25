@@ -16,3 +16,6 @@ version:
   - header: { name: server, regex: '(?i)apache/([0-9.]+)' }
   - html: { regex: '(?i)apache/([0-9.]+)' }
   - not_found: { regex: '<address>Apache/([0-9]+(?:\.[0-9]+)*)' }
+distro:
+  - header: { name: server, regex: '(?i)apache/[0-9.]+ \(((?:Ubuntu|Debian|Raspbian|CentOS|Red Hat|Fedora|Amazon|Rocky Linux|AlmaLinux)[^)]*|Linux/SUSE)\)' }
+  - not_found: { regex: '(?i)<address>Apache/[0-9.]+ \(((?:Ubuntu|Debian|Raspbian|CentOS|Red Hat|Fedora|Amazon|Rocky Linux|AlmaLinux)[^)]*|Linux/SUSE)\) Server at ' }

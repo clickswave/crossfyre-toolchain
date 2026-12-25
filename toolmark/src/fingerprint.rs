@@ -2037,6 +2037,15 @@ mod cve_lead_tests {
 
     /// The leads a quiet fingerprint of the server on `port` sends, with `cves`.
     async fn leads(port: u16, cves: &crate::knowledge::Known) -> Vec<Value> {
+        findings(port, cves)
+            .await
+            .into_iter()
+            .filter(|f| f["type"] == "vulnerability")
+            .collect()
+    }
+
+    /// What a quiet fingerprint of the server on `port` finds, with `cves`.
+    async fn findings(port: u16, cves: &crate::knowledge::Known) -> Vec<Value> {
         let params: FpParams = serde_json::from_value(json!({
             "target": format!("http://127.0.0.1:{port}/"),
             "evasive": false,
@@ -2056,7 +2065,7 @@ mod cve_lead_tests {
         .await;
         let mut out = Vec::new();
         while let Ok(event) = rx.try_recv() {
-            if event.pointer("/data/type") == Some(&json!("vulnerability")) {
+            if event["type"] == "finding" {
                 out.push(event["data"].clone());
             }
         }
@@ -2088,6 +2097,63 @@ mod cve_lead_tests {
         );
         let later = leads(server("Apache/2.4.51 (Unix)"), &cves).await;
         assert!(!named(&later, "CVE-2021-41773") && !named(&later, "CVE-2021-42013"));
+    }
+
+    /// Apache that a distribution built names the distribution in Server, and each of its
+    /// leads says the build may carry a backported fix. Apache built from source, or for
+    /// Windows, names none, and its leads say nothing of the kind.
+    #[tokio::test]
+    async fn apache_a_distribution_built_gives_leads_that_may_be_backported() {
+        let cves = crate::knowledge::compiled_for_tests();
+        let cases: [(&'static str, Option<&str>); 9] = [
+            ("Apache/2.4.49 (Debian)", Some("Debian")),
+            ("Apache/2.4.49 (Ubuntu) OpenSSL/3.0.2", Some("Ubuntu")),
+            ("Apache/2.4.49 (CentOS)", Some("CentOS")),
+            (
+                "Apache/2.4.49 (Red Hat Enterprise Linux)",
+                Some("Red Hat Enterprise Linux"),
+            ),
+            ("Apache/2.4.49 (Amazon Linux)", Some("Amazon Linux")),
+            ("Apache/2.4.49", None),
+            ("Apache/2.4.49 (Unix)", None),
+            ("Apache/2.4.49 (Win64) OpenSSL/1.1.1k", None),
+            ("Apache/2.4.49 ()", None),
+        ];
+        for (header, distro) in cases {
+            let found = findings(server(header), &cves).await;
+            let apache = found
+                .iter()
+                .find(|f| f["type"] == "technology" && f["name"] == "Apache HTTP Server")
+                .unwrap_or_else(|| panic!("{header}: no Apache in {found:?}"));
+            assert_eq!(apache["distro"].as_str(), distro, "{header}: {apache}");
+            let leads: Vec<&Value> = found
+                .iter()
+                .filter(|f| f["type"] == "vulnerability")
+                .collect();
+            assert!(named(&found, "CVE-2021-41773"), "{header}: {leads:?}");
+            for lead in leads {
+                assert_eq!(lead["backport"], distro.is_some(), "{header}: {lead}");
+            }
+        }
+    }
+
+    /// nginx that Ubuntu built names Ubuntu in Server and on its error page; nginx that
+    /// names nothing after its version is not taken for a distribution's build.
+    #[tokio::test]
+    async fn nginx_that_ubuntu_built_says_so() {
+        let cves = crate::knowledge::compiled_for_tests();
+        for (header, distro) in [
+            ("nginx/1.18.0 (Ubuntu)", Some("Ubuntu")),
+            ("nginx/1.18.0", None),
+        ] {
+            let found = findings(server(header), &cves).await;
+            let nginx = found
+                .iter()
+                .find(|f| f["type"] == "technology" && f["name"] == "Nginx")
+                .unwrap_or_else(|| panic!("{header}: no nginx in {found:?}"));
+            assert_eq!(nginx["version"], "1.18.0", "{header}: {nginx}");
+            assert_eq!(nginx["distro"].as_str(), distro, "{header}: {nginx}");
+        }
     }
 
     /// Exchange, its build read from X-OWA-Version, gets the known-exploited CVEs of the
