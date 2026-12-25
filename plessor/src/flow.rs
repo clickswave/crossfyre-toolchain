@@ -785,17 +785,18 @@ fn restates(value: &str, sent: &str) -> bool {
     value.contains(&sent) || sent.contains(&value)
 }
 
-/// `s` with every layer of percent and HTML encoding taken off, so that two ways of writing
+/// `s` with its layers of percent and HTML encoding taken off, so that two ways of writing
 /// one value read the same. A `+` comes out as a space on both sides, whichever it was.
+///
+/// No page writes a value under more than a few of them, and a target can write one that
+/// takes a round for every three characters.
 fn plain(s: &str) -> String {
+    const LAYERS: usize = 5;
     let mut s = s.to_string();
-    loop {
-        let less = probe::pct_decode(&without_references(&s));
-        if less == s {
-            return s;
-        }
-        s = less;
+    for _ in 0..LAYERS {
+        s = probe::pct_decode(&without_references(&s));
     }
+    s
 }
 
 /// `s` with its HTML character references read: the numbered ones, and the names of the
@@ -2878,6 +2879,17 @@ mod replay_tests {
             assert!(!restates(value, "cart-alice"), "{value}");
             assert!(restates(value, value), "{value}");
         }
+    }
+
+    /// A target can write a value that is encoded without end. A few layers are taken off it.
+    #[test]
+    fn a_value_under_many_layers_of_encoding_is_read_a_few_layers_deep() {
+        assert_eq!(plain(&format!("%{}41", "25".repeat(4))), "A");
+        assert_eq!(plain(&format!("%{}41", "25".repeat(9))), "%2525252541");
+        assert_eq!(
+            plain(&format!("&{}lt;", "amp;".repeat(9))),
+            format!("&{}lt;", "amp;".repeat(4))
+        );
     }
 
     /// A value that comes and goes by itself, here the name of the server that answered, is
