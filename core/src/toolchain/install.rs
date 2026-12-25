@@ -14,6 +14,7 @@
 use super::config::{ext_bin_path, file_name, get_bin_dir};
 use super::packaging::{self, Manager, remove_note, update_note};
 use super::release_http::{Purpose, http_client};
+use super::scratch::scratch_dir;
 use super::service;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -429,10 +430,7 @@ pub(crate) fn verify_artifact_bytes(artifact: &Artifact, bytes: &[u8]) -> Result
 fn extract_archive(archive: &Path, extract_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
     fs::create_dir_all(extract_dir)?;
     #[cfg(windows)]
-    let (tar, read) = {
-        let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
-        (Path::new(&root).join("System32").join("tar.exe"), "-xf")
-    };
+    let (tar, read) = (super::win::system_tar()?, "-xf");
     #[cfg(not(windows))]
     let (tar, read) = (PathBuf::from("tar"), "-xzf");
     let status = Command::new(&tar)
@@ -695,7 +693,7 @@ pub async fn install_cfx_script(
         return Ok(HelperOutcome::CannotStart { version, output });
     }
 
-    let tmp_dir = tempfile::tempdir()?;
+    let tmp_dir = scratch_dir("cfx-install-")?;
     let archive = tmp_dir.path().join(&artifact.file);
     let purpose = Purpose::replacing(replaced.is_some() || dest.exists());
     download_verified(artifact, &archive, purpose).await?;
@@ -875,7 +873,8 @@ async fn install_one(
         working(&format!("Downloading {ext} {}", dim(&comp.version)));
     }
 
-    let tmp_dir = tempfile::tempdir().map_err(|e| format!("Failed to create temp dir: {e}"))?;
+    let tmp_dir =
+        scratch_dir("cfx-install-").map_err(|e| format!("Failed to create temp dir: {e}"))?;
     let archive = tmp_dir.path().join(&artifact.file);
     let purpose = Purpose::replacing(super::config::is_extension_installed(ext));
     download_verified(artifact, &archive, purpose).await?;
@@ -1944,7 +1943,7 @@ pub async fn self_update(
             current_version, comp.version
         );
     }
-    let tmp_dir = tempfile::tempdir()?;
+    let tmp_dir = scratch_dir("cfx-install-")?;
     let archive = tmp_dir.path().join(&artifact.file);
     // The CLI asking is the installed copy, so this always replaces one.
     download_verified(artifact, &archive, Purpose::Update).await?;
@@ -2057,7 +2056,7 @@ pub async fn download_node(
         return Ok(false); // already current
     }
 
-    let tmp_dir = tempfile::tempdir()?;
+    let tmp_dir = scratch_dir("cfx-install-")?;
     let archive = tmp_dir.path().join(&artifact.file);
     download_verified(artifact, &archive, Purpose::replacing(stable.exists())).await?;
     let extract_dir = tmp_dir.path().join("extracted");

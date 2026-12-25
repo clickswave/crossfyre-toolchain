@@ -321,6 +321,26 @@ impl Drop for AdminOnly {
     }
 }
 
+/// The directory Windows is in. It comes from the system, not from `SystemRoot` in an
+/// environment the operator could have set.
+fn windows_dir() -> std::io::Result<std::path::PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
+
+    let mut buf = [0u16; 260];
+    // SAFETY: `buf` is valid for the length given.
+    let n = unsafe { GetSystemWindowsDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    if n == 0 || n >= buf.len() {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(std::ffi::OsString::from_wide(&buf[..n]).into())
+}
+
+/// The bsdtar Windows comes with, by its full path.
+pub fn system_tar() -> std::io::Result<std::path::PathBuf> {
+    Ok(windows_dir()?.join("System32").join("tar.exe"))
+}
+
 /// Makes a new directory with a random name starting with `prefix` in the system's temp
 /// directory, `%SystemRoot%\Temp`, and returns its path. From the moment it exists only
 /// LocalSystem and administrators may open it or anything made in it, and other accounts
@@ -330,17 +350,8 @@ impl Drop for AdminOnly {
 pub fn admin_temp_dir(prefix: &str) -> std::io::Result<std::path::PathBuf> {
     use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
     use windows_sys::Win32::Storage::FileSystem::CreateDirectoryW;
-    use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
 
-    let mut buf = [0u16; 260];
-    // SAFETY: `buf` is valid for the length given. The system's directory comes from the
-    // system, not from an environment the operator could have set.
-    let n = unsafe { GetSystemWindowsDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
-    if n == 0 || n >= buf.len() {
-        return Err(std::io::Error::last_os_error());
-    }
-    use std::os::windows::ffi::OsStringExt;
-    let temp = Path::new(&std::ffi::OsString::from_wide(&buf[..n])).join("Temp");
+    let temp = windows_dir()?.join("Temp");
     let security = AdminOnly::from_sddl(ADMIN_ONLY_DIR_SDDL)?;
     let attributes = SECURITY_ATTRIBUTES {
         nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,

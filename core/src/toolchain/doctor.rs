@@ -23,23 +23,21 @@ fn check(label: &str, is_ok: bool, fix: &str) -> bool {
     is_ok
 }
 
+#[cfg(not(windows))]
 fn has_binary(name: &str) -> bool {
     let Some(path) = std::env::var_os("PATH") else {
         return false;
     };
-    let name = config::file_name(name);
-    std::env::split_paths(&path).any(|dir| dir.join(&name).is_file())
+    std::env::split_paths(&path).any(|dir| dir.join(name).is_file())
 }
 
 /// Can extension downloads be unpacked here: by tar, on Windows by the bsdtar in
 /// System32 (see `install::extract_archive`).
 fn can_unpack() -> bool {
-    if cfg!(windows) {
-        let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
-        Path::new(&root).join("System32").join("tar.exe").is_file()
-    } else {
-        has_binary("tar")
-    }
+    #[cfg(windows)]
+    return super::win::system_tar().is_ok_and(|tar| tar.is_file());
+    #[cfg(not(windows))]
+    has_binary("tar")
 }
 
 fn port_open(port: u16) -> bool {

@@ -663,7 +663,7 @@ pub async fn run_proxy(cfg: TraceConfig) -> Result<(), BoxErr> {
     // run's own rather than a fixed name in the shared temp dir, where a link someone
     // left would be followed. The browser profile goes there too. Both go when the run
     // ends.
-    let scratch = super::trace::scratch_dir()?;
+    let scratch = super::scratch::scratch_dir("cfx-trace-")?;
     let ca_path = scratch.path().join("ca.pem");
     std::fs::OpenOptions::new()
         .write(true)

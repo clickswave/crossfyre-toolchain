@@ -350,14 +350,15 @@ pub async fn install(
             write_texts(here, &texts)?;
         }
         _ => {
-            let staged = tempfile::NamedTempFile::new().map_err(|e| e.to_string())?;
-            std::fs::write(staged.path(), &bytes).map_err(|e| e.to_string())?;
+            let scratch = super::scratch::scratch_dir("cfx-install-").map_err(|e| e.to_string())?;
+            let staged = scratch.path().join(component);
+            std::fs::write(&staged, &bytes).map_err(|e| e.to_string())?;
             let engine = here.services && super::engine(component).is_some();
             let was_running = engine && super::config::is_extension_installed(component);
             if was_running {
                 super::service::try_stop(component);
             }
-            super::install::place_binary(staged.path(), &file).map_err(|e| e.to_string())?;
+            super::install::place_binary(&staged, &file).map_err(|e| e.to_string())?;
             write_texts(here, &texts)?;
             std::fs::write(&sidecar, &version)
                 .map_err(|e| format!("{}: {e}", sidecar.display()))?;

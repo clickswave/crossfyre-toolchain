@@ -26,6 +26,7 @@ pub mod release_http;
 pub mod release_sig;
 #[cfg(unix)]
 pub mod root_fs;
+mod scratch;
 pub mod service;
 pub mod status;
 pub mod sudo_user;
