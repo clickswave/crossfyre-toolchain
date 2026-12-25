@@ -2754,6 +2754,88 @@ mod replay {
         assert_eq!(b.fake.count(Method::Replay), 2);
     }
 
+    /// A yes to a write that carries no session does not cover one that goes out as the
+    /// captured user, which is asked about in its own words, nor the other way round.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_write_yes_for_send_http_request_does_not_cover_a_replay() {
+        let target = listener(Reply::ok("x")).await;
+        let port = target.port;
+        let at = format!("127.0.0.1:{port}");
+        let opts = || {
+            let at = at.clone();
+            WbOpts::default().answer(Method::Exchange, move |c, _| {
+                let Call::Exchange(p) = c else { unreachable!() };
+                let mut x = default_exchange(p.id);
+                x.method = "POST".into();
+                x.url = format!("http://{at}/api/items");
+                x.req_headers = Some(vec![
+                    ("Host".into(), at.clone()),
+                    ("Cookie".into(), "sid=S1-ck".into()),
+                ]);
+                Ok(serde_json::to_value(x).unwrap())
+            })
+        };
+        let send = json!({"method": "POST", "url": format!("http://{at}/x"), "body": "a=1"});
+        let replay = json!({"exchange": handle(UID_A, 1)});
+
+        let b = bench_with(
+            scope(std::slice::from_ref(&at), "allow_writes = true"),
+            opts(),
+        )
+        .await;
+        let peer = FakePeer::new(Elicit::Accept);
+        ok(&b.t.call(&peer, "send_http_request", send.clone()).await);
+        assert_eq!(peer.asked(), 2, "the scope, then the write");
+        let no = FakePeer::new(Elicit::Decline);
+        let r = b.t.call(&no, "workbench_replay", replay.clone()).await;
+        assert_eq!(reason(&r), "declined", "{}", r.text);
+        assert_eq!(b.fake.count(Method::Replay), 0);
+        let q = no.questions.lock().unwrap().last().unwrap().clone();
+        assert!(q.contains("cookies and headers that were captured"), "{q}");
+
+        let b = bench_with(
+            scope(std::slice::from_ref(&at), "allow_writes = true"),
+            opts(),
+        )
+        .await;
+        let peer = FakePeer::new(Elicit::Accept);
+        ok(&b.t.call(&peer, "workbench_replay", replay).await);
+        assert_eq!(peer.asked(), 2, "the scope, then the write");
+        ok(&b.t.call(&peer, "send_http_request", send).await);
+        assert_eq!(peer.asked(), 3, "a write of its own is asked about");
+    }
+
+    /// The question names the project whose captured session goes out, so a yes for one
+    /// project does not cover the session captured in another.
+    #[tokio::test]
+    async fn a_replay_yes_for_one_project_does_not_cover_another() {
+        let b = bench_with(
+            base("allow_writes = true"),
+            stored(
+                "POST",
+                "http://app.example.test/api/items",
+                "app.example.test",
+            ),
+        )
+        .await;
+        let peer = FakePeer::new(Elicit::Accept);
+        let replay = |uid| json!({"exchange": handle(uid, 1)});
+        ok(&b.t.call(&peer, "workbench_replay", replay(UID_A)).await);
+        assert_eq!(peer.asked(), 2, "the scope, then the write");
+        b.fake.switch(Some(project(UID_B, "beta")));
+        let mcp = std::sync::Arc::clone(&b.t.mcp);
+        eventually("the switch", 5, || {
+            mcp.workbench.instances()[0]
+                .project()
+                .is_some_and(|p| p.uid == UID_B)
+        })
+        .await;
+        ok(&b.t.call(&peer, "workbench_replay", replay(UID_B)).await);
+        assert_eq!(peer.asked(), 3, "the write in the other project");
+        let q = peer.questions.lock().unwrap().last().unwrap().clone();
+        assert!(q.contains("beta"), "{q}");
+    }
+
     /// A captured GET's own body is read before the replay, since a GraphQL server may
     /// run a mutation in it: with the edits applied, and as a write when it cannot be
     /// read whole.

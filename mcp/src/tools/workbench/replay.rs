@@ -321,12 +321,13 @@ pub(crate) async fn run(
         crate::tools::http::described(&untrusted::clean(&method, 32), overridden.as_ref(), carried);
     // Every entry is printable ASCII and bounded, so this cap never cuts one.
     let under = untrusted::clean(&elsewhere.join(", "), SHOWN_ENTRIES * (SHOWN_MAX + 2));
-    // A yes is remembered for the captured host and the Host values it went out under,
-    // so a yes for one pair never covers another.
+    // A yes is remembered for the project whose captured session goes out, the captured
+    // host and the Host values it went out under, so a yes for one never covers another,
+    // nor does one given to `send_http_request`, which sends no captured session.
     let pair = if keyed.is_empty() {
-        dest.key()
+        format!("{} {}", o.project.uid, dest.key())
     } else {
-        format!("{} with {:?}", dest.key(), keyed)
+        format!("{} {} with {:?}", o.project.uid, dest.key(), keyed)
     };
     let write = if intent == Intent::Write {
         let host_note = if elsewhere.is_empty() {
@@ -338,7 +339,7 @@ pub(crate) async fn run(
             )
         };
         Some(WriteAsk {
-            remember: Some(pair),
+            remember: Some(format!("replay {pair}")),
             message: format!(
                 "workbench_replay will send a {asked} to {} from the Workbench project {}, with \
                  the cookies and headers that were captured, so it acts as the captured user.\
