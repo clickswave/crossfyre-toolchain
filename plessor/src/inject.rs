@@ -1615,7 +1615,11 @@ async fn run_endpoint(mut ep: InjEndpoint, ctx: EndpointCtx) -> EndpointOutcome 
             starved: false,
         };
     }
-    if !keep_to_a_test(&mut ep, test_writes, &tx) {
+    let path_is_tested = |ep: &InjEndpoint| {
+        let sites = sites_for(ep, &varying);
+        sites.iter().any(|site| site.loc == Loc::Path)
+    };
+    if !keep_to_a_test(&mut ep, test_writes, path_is_tested, &tx) {
         return EndpointOutcome {
             found: 0,
             starved: false,
@@ -2119,7 +2123,9 @@ fn reaches_more_rows(payload: &str) -> bool {
 ///
 /// An action named by the URL or by a recorded value skips the endpoint whole. One named by
 /// a field, the `delete` button of a form that also saves, is not performed by a request
-/// without the field, so only that goes. This sat after the inventory, rate-limit, CORS, XXE
+/// without the field, so only that goes. A page with nothing else is still tested where its
+/// `path_is_tested`, and a form is not: sent without its button it may do something else.
+/// This sat after the inventory, rate-limit, CORS, XXE
 /// and exposure probes of the injection pass, which send the endpoint's URL as recorded, so
 /// a `?action=delete` link was requested and DVWA's password-change link went out with its
 /// password fields on it. Structure fuzzing did not have it at all, and sent a JSON
@@ -2127,6 +2133,7 @@ fn reaches_more_rows(payload: &str) -> bool {
 pub(crate) fn keep_to_a_test(
     ep: &mut InjEndpoint,
     test_writes: bool,
+    path_is_tested: impl Fn(&InjEndpoint) -> bool,
     tx: &mpsc::UnboundedSender<Value>,
 ) -> bool {
     if is_an_action(&ep.method, &ep.url, &ep.body, test_writes, tx) {
@@ -2160,9 +2167,19 @@ pub(crate) fn keep_to_a_test(
         ep.body.retain(|f| f.name != *n);
         ep.url = drop_param(&ep.url, n);
     }
-    let left = ep.params.len() + ep.body.len();
-    let rest = if left == 0 {
-        "Nothing else was declared here, so the endpoint is not tested.".to_string()
+    let in_the_query = if ep.params.is_empty() {
+        query_param_names(&ep.url).len()
+    } else {
+        ep.params.len()
+    };
+    let left = in_the_query + ep.body.len();
+    let reads = !ep.method.eq_ignore_ascii_case("POST") && reads_only(&ep.method);
+    let by_its_path = left == 0 && secrets.is_empty() && reads && path_is_tested(ep);
+    let rest = if by_its_path {
+        "Nothing else was declared here, so only its path is tested.".to_string()
+    } else if left == 0 {
+        "Nothing else was declared here, so the endpoint is not tested, nor is its path."
+            .to_string()
     } else {
         format!("The remaining {left} field(s) are tested as usual.")
     };
@@ -2181,7 +2198,7 @@ pub(crate) fn keep_to_a_test(
             ep.method, ep.url, secrets.len(), secrets.join(", "),
         )}));
     }
-    left > 0
+    left > 0 || by_its_path
 }
 
 /// Of `names`, the fields of one request, those that perform an action by being in it.

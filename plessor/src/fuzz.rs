@@ -133,7 +133,7 @@ pub async fn run(mut params: FuzzParams, tx: mpsc::UnboundedSender<Value>) {
             continue;
         }
         let mut ep = ep.clone();
-        if !crate::inject::keep_to_a_test(&mut ep, params.test_writes, &tx) {
+        if !crate::inject::keep_to_a_test(&mut ep, params.test_writes, |_| false, &tx) {
             done += 1;
             let _ = tx.send(json!({"type":"progress","processed": done, "total": total}));
             continue;

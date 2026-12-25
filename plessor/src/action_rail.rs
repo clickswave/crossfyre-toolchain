@@ -266,6 +266,41 @@ async fn a_field_named_after_an_action_is_never_handed_over() {
     }
 }
 
+/// A page whose only field is a button is tested by the id in its path, and a form is not
+/// sent without its button. Fields only the URL names count like declared ones: what is left
+/// of a password change is still tested.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_path_is_tested_without_the_button_beside_it() {
+    let (seen, said) = run_engine(
+        OK,
+        json!([
+            {"method": "GET", "url": "BASE/orders/5", "params": ["lock"]},
+            {"method": "GET", "url": "BASE/orders/6?password_new=a&password_conf=a&note=b"},
+            {"method": "GET", "url": "BASE/teams/ann", "params": ["lock"], "path_params": [2]},
+            {"method": "GET", "url": "BASE/help", "params": ["lock"]},
+            {"method": "POST", "url": "BASE/posts/5", "body": [{"name": "publish"}]},
+        ]),
+        crate::inject::run,
+    )
+    .await;
+    let asked = |what: &str| seen.iter().any(|r| r.contains(what));
+    assert!(asked("/orders/5"), "{said:?} {seen:?}");
+    assert!(asked("/orders/6?note="), "{said:?} {seen:?}");
+    assert!(asked("/teams/ann"), "{said:?} {seen:?}");
+    for left_out in ["lock", "publish", "password"] {
+        assert!(!asked(left_out), "{left_out}: {seen:?}");
+    }
+    assert!(!asked("/help") && !asked("/posts/5"), "{seen:?}");
+    for (path, told) in [
+        ("/orders/5", "only its path is tested"),
+        ("/help", "not tested, nor is its path"),
+        ("/posts/5", "not tested, nor is its path"),
+    ] {
+        let told = |m: &&String| m.contains(path) && m.contains(told);
+        assert!(said.iter().any(|m| told(&m)), "{path}: {said:?}");
+    }
+}
+
 /// A `_method` that asks for DELETE is held as a DELETE is: `test_writes` lets it be tested.
 #[tokio::test(flavor = "multi_thread")]
 async fn writes_enabled_allow_a_delete_asked_for_by_override() {
