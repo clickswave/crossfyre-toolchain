@@ -612,9 +612,59 @@ pub fn only_in_a(
 /// link, or as the part it read out of it, and none of those came from the first user's
 /// object.
 fn restates(value: &str, sent: &str) -> bool {
-    let plain = |s: &str| probe::pct_decode(&s.replace("&amp;", "&"));
     let (value, sent) = (plain(value), plain(sent));
     value.contains(&sent) || sent.contains(&value)
+}
+
+/// `s` with every layer of percent and HTML encoding taken off, so that two ways of writing
+/// one value read the same. A `+` comes out as a space on both sides, whichever it was.
+fn plain(s: &str) -> String {
+    let mut s = s.to_string();
+    loop {
+        let less = probe::pct_decode(&without_references(&s));
+        if less == s {
+            return s;
+        }
+        s = less;
+    }
+}
+
+/// `s` with its HTML character references read: the numbered ones, and the names of the
+/// characters an escaping template engine replaces.
+fn without_references(s: &str) -> String {
+    let mut parts = s.split('&');
+    let mut out = parts.next().unwrap_or_default().to_string();
+    for part in parts {
+        let read = part
+            .split_once(';')
+            .and_then(|(name, rest)| Some((referenced(name)?, rest)));
+        let (c, rest) = read.unwrap_or(('&', part));
+        out.push(c);
+        out.push_str(rest);
+    }
+    out
+}
+
+/// The character the HTML reference `&name;` stands for.
+fn referenced(name: &str) -> Option<char> {
+    if let Some(number) = name.strip_prefix('#') {
+        let code = match number.strip_prefix(['x', 'X']) {
+            Some(hex) => u32::from_str_radix(hex, 16),
+            None => number.parse(),
+        };
+        return char::from_u32(code.ok()?);
+    }
+    Some(match name {
+        "amp" => '&',
+        "lt" => '<',
+        "gt" => '>',
+        "quot" => '"',
+        "apos" => '\'',
+        "plus" => '+',
+        "sol" => '/',
+        "equals" => '=',
+        _ => return None,
+    })
 }
 
 /// How many per-identity values are worth testing in one run.
@@ -2129,13 +2179,14 @@ mod replay_tests {
     }
 
     /// Run a two step flow recorded as alice and as bob: `/start/<user>` hands out a cart,
+    /// its id with the characters of base64 that an encoding changes,
     /// and `/pay` takes it. `pay` answers `/pay` from who is signed in, the cart asked for
     /// and how many times it was asked before. Returns what the pass found and said.
     async fn as_two_users(
         pay: impl Fn(&str, &str, usize) -> String + Send + 'static,
     ) -> (Vec<Value>, String) {
         let paid = std::sync::atomic::AtomicUsize::new(0);
-        let start = |who: &str| format!("<input name=cart_id value=\"cart-{who}-11\">");
+        let start = |who: &str| format!("<input name=cart_id value=\"cart-{who}-1+1/q==\">");
         let (port, _) = app(move |head| {
             let path = head.split(' ').nth(1).unwrap_or_default();
             if let Some(who) = path.strip_prefix("/start/") {
@@ -2154,7 +2205,7 @@ mod replay_tests {
             json!([
                 {"method": "GET", "url": format!("{at}/start/{who}"), "status": 200,
                  "response": start(who)},
-                {"method": "GET", "url": format!("{at}/pay?cart=cart-{who}-11"), "status": 200},
+                {"method": "GET", "url": format!("{at}/pay?cart=cart-{who}-1+1/q=="), "status": 200},
             ])
         };
         let mut p: FlowParams = serde_json::from_value(json!({
@@ -2178,20 +2229,53 @@ mod replay_tests {
     const NOTHING_CAME_BACK: &str = "nothing belonging to the first user came back";
 
     /// An application that pays the caller's own cart and prints the submitted id, on its
-    /// own and in a link, has handed out nothing of the first user's.
+    /// own and in a link, has handed out nothing of the first user's, however it encodes
+    /// what it prints.
     #[tokio::test(flavor = "multi_thread")]
     async fn the_swapped_id_printed_back_is_not_another_users_object() {
-        let (found, said) = as_two_users(|who, cart, _| {
-            let page = format!(
-                "<input name=cart value=\"{cart}\">\
-                 <input name=next value=\"/done?cart={cart}&amp;step=3\">\
-                 <input name=owner value=\"owner-of-{who}\">"
-            );
-            reply("200 OK", "", &page)
-        })
-        .await;
-        assert_eq!(found, [] as [Value; 0], "{said}");
-        assert!(said.contains(NOTHING_CAME_BACK), "{said}");
+        let by = |written: [&'static str; 3]| {
+            move |id: &str| {
+                id.replace('+', written[0])
+                    .replace('/', written[1])
+                    .replace('=', written[2])
+            }
+        };
+        for printed in [
+            by(["+", "/", "="]),
+            by(["%2B", "%2F", "%3D"]),
+            by(["%2b", "/", "%3d"]),
+            by(["%252B", "%252F", "%253D"]),
+            by(["&#43;", "&#x2F;", "&#x3D;"]),
+            by(["&plus;", "&sol;", "&equals;"]),
+            by(["&#37;2B", "&#37;2F", "&#37;3D"]),
+        ] {
+            let (found, said) = as_two_users(move |who, cart, _| {
+                let cart = printed(cart);
+                let page = format!(
+                    "<input name=cart value=\"{cart}\">\
+                     <input name=next value=\"/done?cart={cart}&amp;step=3\">\
+                     <input name=owner value=\"owner-of-{who}\">"
+                );
+                reply("200 OK", "", &page)
+            })
+            .await;
+            let as_printed = printed("1+1/q==");
+            assert_eq!(found, [] as [Value; 0], "{as_printed}: {said}");
+            assert!(said.contains(NOTHING_CAME_BACK), "{as_printed}: {said}");
+        }
+    }
+
+    /// A value the first user's run shows is compared whatever characters are in it.
+    #[test]
+    fn a_value_with_a_percent_sign_in_its_text_is_compared() {
+        for value in [
+            "50%\u{4f18}\u{60e0}",
+            "100% \u{e9}lev\u{e9}",
+            "5 & 6; &#x110000;",
+        ] {
+            assert!(!restates(value, "cart-alice"), "{value}");
+            assert!(restates(value, value), "{value}");
+        }
     }
 
     /// A value that comes and goes by itself, here the name of the server that answered, is
