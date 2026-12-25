@@ -73,6 +73,53 @@ async fn scan_starts_are_capped_per_hour() {
     assert_eq!(plessor.ops().len(), 1);
 }
 
+/// The caps count what the engines list. A list too long to read, or one its engine could
+/// not make, counts nothing, so no scan starts while an engine that is running gives one,
+/// whichever engine the scan is for. An engine that is not running stops nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_scan_starts_while_an_engines_list_of_scans_cannot_be_read() {
+    let target = listener(Reply::ok("x")).await;
+    let plessor = stub_engine(StubOpts::default()).await;
+    let toolmark = stub_engine(StubOpts::default()).await;
+    let t = scope(&[format!("127.0.0.1:{}", target.port)], "")
+        .plessor(plessor.port)
+        .toolmark(toolmark.port)
+        .build();
+    let peer = FakePeer::new(Elicit::None);
+    let args = json!({"url": format!("http://127.0.0.1:{}/?q=1", target.port), "wait_seconds": 5});
+    let long = "a".repeat(crate::engine::LINE_MAX);
+    toolmark
+        .kept
+        .lock()
+        .unwrap()
+        .scan(&long, "completed", json!({}), &now_utc());
+    let r = t.call(&peer, "test_injection", args.clone()).await;
+    assert_eq!(reason(&r), "engine_error", "{}", r.text);
+    assert!(
+        r.text
+            .contains("toolmark's list of scans could not be read"),
+        "{}",
+        r.text
+    );
+    {
+        let mut kept = toolmark.kept.lock().unwrap();
+        kept.scans.clear();
+        kept.no_list = true;
+    }
+    let r = t.call(&peer, "test_injection", args.clone()).await;
+    assert_eq!(reason(&r), "engine_error", "{}", r.text);
+    assert!(r.text.contains("could not list the scans"), "{}", r.text);
+    assert!(plessor.ops().is_empty());
+    assert_eq!(target.conns(), 0);
+
+    toolmark.kept.lock().unwrap().no_list = false;
+    ok(&t.call(&peer, "test_injection", args.clone()).await);
+    let t = scope(&[format!("127.0.0.1:{}", target.port)], "")
+        .plessor(plessor.port)
+        .build();
+    ok(&t.call(&peer, "test_injection", args).await);
+}
+
 #[tokio::test]
 async fn the_refusal_states_the_limits_in_force() {
     let t = scope(&["a.test".into()], "").calls(5, 30).build();

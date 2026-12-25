@@ -187,6 +187,10 @@ impl EngineConn {
         self.writer.write_all(line.as_bytes()).await?;
         match tokio::time::timeout(LOCAL_WAIT, self.reader.next()).await {
             Ok(Ok(Some(Line::Event(v)))) => Ok(v),
+            Ok(Ok(Some(Line::TooLong))) => Err(std::io::Error::other(format!(
+                "the engine's answer is over {} MiB",
+                LINE_MAX >> 20
+            ))),
             Ok(Ok(_)) => Err(std::io::Error::other("the engine gave no answer")),
             Ok(Err(e)) => Err(e),
             Err(_) => Err(std::io::Error::other("the engine did not answer in time")),

@@ -179,8 +179,8 @@ fn toolmark() -> (u16, Arc<Mutex<Vec<Value>>>) {
     (port, ops)
 }
 
-/// A plessor daemon stand-in that acknowledges a scan, sends nothing more, and
-/// counts the cancel lines it is sent.
+/// A plessor daemon stand-in that keeps no scans, acknowledges a scan, sends nothing more,
+/// and counts the cancel lines it is sent.
 #[cfg(unix)]
 fn plessor() -> (u16, Arc<AtomicUsize>) {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -199,6 +199,10 @@ fn plessor() -> (u16, Arc<AtomicUsize>) {
                 let Some(op) = read_op(&mut r, &mut w, &caps) else {
                     return;
                 };
+                if op["operation"] == "scans" {
+                    let _ = writeln!(w, "{}", json!({"status": "completed", "scans": []}));
+                    return;
+                }
                 let _ = writeln!(
                     w,
                     "{}",

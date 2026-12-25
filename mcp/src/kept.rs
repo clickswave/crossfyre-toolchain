@@ -18,15 +18,27 @@ pub(crate) const ENGINES: [&str; 5] = ["plessor", "toolmark", "voyage", "doorwar
 /// What `engine`'s daemon answers `op` with, or None when it is not running or does not
 /// answer it.
 pub(crate) async fn ask(mcp: &Mcp, engine: &str, op: Value) -> Option<Value> {
-    let port = mcp
-        .settings
-        .engines
-        .iter()
-        .find(|e| e.name == engine && e.installed)?
-        .port;
-    let conn = crate::engine::connect(port).await.ok()?;
-    let answer = conn.local(&op).await.ok()?;
-    (answer["status"] == "completed").then_some(answer)
+    answered(mcp, engine, op).await.ok().flatten()
+}
+
+/// What `engine`'s daemon answers `op` with, None when it is not installed or not running,
+/// or why there is no answer to read from one that is running.
+async fn answered(mcp: &Mcp, engine: &str, op: Value) -> Result<Option<Value>, String> {
+    let installed = |e: &&crate::EngineInfo| e.name == engine && e.installed;
+    let Some(port) = mcp.settings.engines.iter().find(installed).map(|e| e.port) else {
+        return Ok(None);
+    };
+    let Ok(conn) = crate::engine::connect(port).await else {
+        return Ok(None);
+    };
+    let answer = conn.local(&op).await.map_err(|e| e.to_string())?;
+    if answer["status"] == "completed" {
+        return Ok(Some(answer));
+    }
+    let why = answer["message"]
+        .as_str()
+        .unwrap_or("its answer was not one");
+    Err(crate::untrusted::clean(why, 300))
 }
 
 /// Whether `target`, a scan's as its engine kept it, is inside the loaded scope file: each
@@ -226,21 +238,32 @@ fn meta_of(mcp: &Mcp, engine: &str, row: &Value) -> JobMeta {
     }
 }
 
-/// Every scan the engines keep whose target is in scope, newest first.
+/// The scans the engines list whose target is in scope, newest first.
 pub(crate) async fn scans(mcp: &Mcp) -> Vec<JobMeta> {
+    listed(mcp).await.0
+}
+
+/// [`scans`], with each engine that is running and whose list could not be read, and why.
+pub(crate) async fn listed(mcp: &Mcp) -> (Vec<JobMeta>, Vec<(&'static str, String)>) {
     // The engines are asked together, so one that is not running costs one refused
     // connect and not one each. On Windows a refused connect is tried again before it
     // fails, which took half a second an engine when they were asked in turn.
-    let listed = |engine: &'static str| async move {
+    let list = |engine: &'static str| async move {
         let op = json!({"operation": "scans", "response": "instant"});
-        (engine, ask(mcp, engine, op).await)
+        (engine, answered(mcp, engine, op).await)
     };
     let [a, b, c, d, e] = ENGINES;
-    let (a, b, c, d, e) = tokio::join!(listed(a), listed(b), listed(c), listed(d), listed(e));
+    let (a, b, c, d, e) = tokio::join!(list(a), list(b), list(c), list(d), list(e));
     let mut all = Vec::new();
+    let mut unread = Vec::new();
     for (engine, answer) in [a, b, c, d, e] {
-        let Some(answer) = answer else {
-            continue;
+        let answer = match answer {
+            Ok(Some(answer)) => answer,
+            Ok(None) => continue,
+            Err(why) => {
+                unread.push((engine, why));
+                continue;
+            }
         };
         for row in answer["scans"].as_array().into_iter().flatten() {
             if row_in_scope(mcp, engine, row) {
@@ -249,7 +272,7 @@ pub(crate) async fn scans(mcp: &Mcp) -> Vec<JobMeta> {
         }
     }
     all.sort_by(|x, y| (y.created_ms, &y.id).cmp(&(x.created_ms, &x.id)));
-    all
+    (all, unread)
 }
 
 /// What the scans of each installed engine sent, in scope or not, or None for an engine

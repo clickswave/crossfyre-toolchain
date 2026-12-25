@@ -1252,10 +1252,23 @@ impl Mcp {
     }
 
     /// Whether one more scan may start: how many this scope file's servers have running,
-    /// and have started in the last hour, as the engines keep them.
+    /// and have started in the last hour, as the engines keep them. None may while a running
+    /// engine's list of scans cannot be read, since those on it would not be counted.
     pub(crate) async fn check_scan_caps(&self) -> Result<(), Refusal> {
         let now = jobs::now_ms();
-        let scans = crate::kept::scans(self).await;
+        let (scans, unread) = crate::kept::listed(self).await;
+        if let Some((engine, why)) = unread.first() {
+            return Err(Refusal::new(
+                Reason::EngineError,
+                format!(
+                    "{engine}'s list of scans could not be read ({why}), so its scans cannot be \
+                     counted against max_concurrent_scans and max_scan_starts_per_hour, and no \
+                     scan was started. A list that is too long gets shorter as its scans pass \
+                     an hour old, or when the person running this server deletes old ones with \
+                     `crossfyre db purge --older-than DAYS`."
+                ),
+            ));
+        }
         let running = crate::kept::running(self, &scans);
         let max = self.scope.max_concurrent_scans as usize;
         if running >= max {
