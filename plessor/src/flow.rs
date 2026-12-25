@@ -1787,11 +1787,20 @@ async fn cross_identity(p: &FlowParams, label: &str, tx: &mpsc::UnboundedSender<
             is_consumed(&p.other_steps, *step, key) && !shows_a_session(a_val)
         })
         .collect();
-    let mut a_only = only_in_a(&a_vals, &b_vals);
-    let first_users = a_only.clone();
-    // A finding prints what came back, and a session it shows can be used by whoever reads it.
-    a_only.retain(|v| !shows_a_session(v));
+    let first_users = only_in_a(&a_vals, &b_vals);
+    // What came back other than a session goes first, since a session is not printed: whoever
+    // reads it can use it.
+    let mut a_only = first_users.clone();
     a_only.retain(|v| !b_bodies.iter().any(|b| b.contains(v)));
+    a_only.sort_by_key(shows_a_session);
+    let printed = |v: &String| {
+        if !shows_a_session(v) {
+            return v.clone();
+        }
+        let named = a_vals.iter().filter(|(_, held)| *held == v);
+        let name = named.map(|((_, key), _)| key.as_str()).min();
+        format!("{} (a session, not shown)", name.unwrap_or_default())
+    };
     if candidates.is_empty() {
         let _ = tx.send(json!({
             "type": "log",
@@ -1876,7 +1885,7 @@ async fn cross_identity(p: &FlowParams, label: &str, tx: &mpsc::UnboundedSender<
                              only the first user's run had shown, but it could not be done a \
                              second time to confirm it: {stopped}. Not reported as a finding, and \
                              worth a look by hand.",
-                            corroboration[0]
+                            printed(corroboration[0])
                         )
                     }));
                     untested += 1;
@@ -1884,7 +1893,7 @@ async fn cross_identity(p: &FlowParams, label: &str, tx: &mpsc::UnboundedSender<
                 }
             }
         }
-        let Some(evidence) = corroboration.first() else {
+        let Some(evidence) = corroboration.first().map(|v| printed(v)) else {
             // Accepted, but nothing in the answer belonged to the first user.
             // Not reported, and not silent either: this is the shape a real
             // finding has minus its evidence, and an operator looking at a flow
@@ -2538,6 +2547,9 @@ mod replay_tests {
                 return ok(json!({"cart_id": format!("cart-{user}-{n}")}));
             }
             let shown = user_of(path, "cart").unwrap_or(user);
+            if path.starts_with("/pass/") {
+                return ok(json!({"access_token": format!("a-tok-{shown}-77")}));
+            }
             ok(json!({
                 "email": format!("{shown}@shop.test"),
                 "access_token": format!("a-tok-{shown}-77"),
@@ -2731,6 +2743,30 @@ mod replay_tests {
             assert_eq!(found[0]["evidence"], "alice@shop.test");
             assert!(!found[0].to_string().contains("a-tok-"), "{found:?}");
         }
+    }
+
+    /// An answer that holds the first user's session and nothing else of theirs is reported, by
+    /// the name of what it holds.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn another_users_session_that_comes_back_is_reported_without_it() {
+        let at = api_with_tokens();
+        let flow = |user: &str| {
+            let (token, cart) = (format!("a-tok-{user}-0"), format!("cart-{user}-1"));
+            let bearer = json!([["Authorization", format!("Bearer {token}")]]);
+            json!([
+                {"method": "POST", "url": format!("{at}/login/{user}"), "status": 200,
+                 "body": "password=x", "response": json!({"token": token}).to_string()},
+                {"method": "POST", "url": format!("{at}/cart"), "status": 200, "body": "new=1",
+                 "headers": bearer, "response": json!({"cart_id": cart}).to_string()},
+                {"method": "GET", "url": format!("{at}/pass/{cart}"), "status": 200,
+                 "headers": bearer},
+            ])
+        };
+        let (found, said) = compared(&at, flow("alice"), flow("bob")).await;
+        let found: Vec<&Value> = found.iter().filter(|f| f["vuln_class"] == "bola").collect();
+        assert_eq!(found.len(), 1, "{found:?} {said}");
+        assert_eq!(found[0]["evidence"], "access_token (a session, not shown)");
+        assert!(!found[0].to_string().contains("a-tok-"), "{found:?}");
     }
 
     const NOTHING_CAME_BACK: &str = "nothing belonging to the first user came back";
