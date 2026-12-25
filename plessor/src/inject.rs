@@ -2561,23 +2561,43 @@ async fn probe_sqli(
     let mut unhandled = None;
     if !is_server_error(baseline.status, &baseline.body) {
         for brk in ["'", "\"", ")"] {
-            let errors = async |value: String| {
-                send_site(client, site, &value)
+            let breaks = async || {
+                send_site(client, site, &format!("{base}{brk}"))
                     .await
-                    .map(|r| is_server_error(r.status, &r.body))
+                    .is_some_and(|r| is_server_error(r.status, &r.body))
             };
+            if !breaks().await {
+                continue;
+            }
             // Doubling the quote is the minimal repair that PRESERVES the query's meaning: it
             // stays inside the string literal, so the same rows match and the app takes the same
             // code path. Commenting the rest out is no substitute: it can turn a query that
             // matched nothing into one that matches a row, which the app then acts on and may
             // fail over for reasons that are not SQL at all.
-            if errors(format!("{base}{brk}")).await != Some(true)
-                || errors(format!("{base}{brk}{brk}")).await != Some(false)
-            {
+            let Some(doubled) = send_site(client, site, &format!("{base}{brk}{brk}"))
+                .await
+                .filter(|r| !is_server_error(r.status, &r.body))
+            else {
                 continue;
+            };
+            // Did the word between two literals fail? None when it was not answered, or was
+            // refused with a status of its own: a filter that turns the value away says
+            // nothing about the parser behind it.
+            let word_fails = async |word: &str| {
+                let r = send_site(client, site, &format!("{base}{brk}{word}{brk}")).await?;
+                if is_server_error(r.status, &r.body) {
+                    return Some(true);
+                }
+                let taken = r.status == baseline.status
+                    || (r.status == doubled.status && matches!(r.status, 200..=399 | 404));
+                taken.then_some(false)
+            };
+            let mut word_between = word_fails(" cfx ").await;
+            if word_between.is_none() {
+                // The same value to SQL, for a filter that objects to the spaces.
+                word_between = word_fails("/**/cfx/**/").await;
             }
-            let word_between = errors(format!("{base}{brk} cfx {brk}")).await;
-            if errors(format!("{base}{brk}")).await != Some(true) {
+            if !breaks().await {
                 continue;
             }
             match word_between {
@@ -2593,7 +2613,15 @@ async fn probe_sqli(
                         ),
                     ));
                 }
-                Some(false) => {
+                other => {
+                    let sql = match other {
+                        Some(_) => {
+                            "A balanced value that is not valid SQL returned normally too, so this does not point to SQL injection."
+                        }
+                        None => {
+                            "Whether that parser is SQL is not known: the balanced values that would tell, which are not valid SQL, were refused or not answered."
+                        }
+                    };
                     unhandled.get_or_insert_with(|| {
                         finding(
                             "unhandled_input",
@@ -2601,13 +2629,12 @@ async fn probe_sqli(
                             "low",
                             site,
                             format!(
-                                "An unbalanced `{brk}` in the {} triggered a server error, twice, and balanced ones returned normally -- the value reaches a parser that needs the delimiter closed, and its error is not handled. A balanced value that is not valid SQL returned normally too, so this does not point to SQL injection.",
+                                "An unbalanced `{brk}` in the {} triggered a server error, twice, and the doubled `{brk}{brk}` did not -- the value reaches a parser that needs the delimiter closed, and its error is not handled. {sql}",
                                 site.where_label()
                             ),
                         )
                     });
                 }
-                None => {}
             }
         }
     }

@@ -479,14 +479,14 @@ async fn a_rate_capped_pass_says_it_did_not_look_for_a_limit() {
     assert!(asked < 2 * FAR_FEWER_THAN_THE_BURST, "{asked}");
 }
 
-/// What one pass reports of `/search?q=shoes` for class sqli, as (class, severity), where
-/// `fails` says which values of q the application answers 500 for.
-async fn searched(fails: fn(&str) -> bool) -> Vec<(String, String)> {
+/// What one pass reports of `/search?q=shoes` for class sqli, as (class, severity, whether it
+/// rules SQL injection out), where `status` is what the application answers a value of q with.
+async fn searched(status: fn(&str) -> u16) -> Vec<(String, String, bool)> {
     let (base, _) = target(move |a, _| {
         let q = a.path.split_once("?q=").map_or("", |(_, q)| q);
-        match fails(&crate::probe::pct_decode(q)) {
-            true => said(500, "Something went wrong"),
-            false => said(200, "12 results"),
+        match status(&crate::probe::pct_decode(q)) {
+            200 => said(200, "12 results"),
+            refused => said(refused, "Something went wrong"),
         }
     })
     .await;
@@ -497,24 +497,63 @@ async fn searched(fails: fn(&str) -> bool) -> Vec<(String, String)> {
         .filter(|e| e["type"] == "finding")
         .map(|e| {
             let text = |k: &str| e["data"][k].as_str().expect("text").to_string();
-            (text("vuln_class"), text("severity"))
+            let ruled_out = text("description").contains("does not point to SQL injection");
+            (text("vuln_class"), text("severity"), ruled_out)
         })
         .collect()
 }
 
+/// An unhandled input, and whether it is said not to be SQL injection.
+fn unhandled(ruled_out: bool) -> (String, String, bool) {
+    ("unhandled_input".to_string(), "low".to_string(), ruled_out)
+}
+
+/// `WHERE name = '<q>'`: fails unless the value reads as one literal, `''` being a quote
+/// inside it. A comment closes the statement and matches a row the application then fails
+/// over, so that form errors too.
+fn statement(q: &str) -> u16 {
+    match q.replace("''", "").contains('\'') {
+        true => 500,
+        false => 200,
+    }
+}
+
+fn needs_quotes_closed(q: &str) -> u16 {
+    match q.matches('"').count() % 2 {
+        1 => 500,
+        _ => 200,
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_parser_that_needs_its_quotes_closed_is_not_sql() {
-    let balanced = |q: &str| q.matches('"').count() % 2 == 1;
-    let lead = ("unhandled_input".to_string(), "low".to_string());
-    assert_eq!(searched(balanced).await, [lead]);
+    assert_eq!(searched(needs_quotes_closed).await, [unhandled(true)]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_masked_sql_error_is_still_sql_injection() {
-    // `WHERE name = '<q>'`: fails unless the value reads as one literal, `''` being a quote
-    // inside it. A comment closes the statement and matches a row the application then fails
-    // over, so that form errors too.
-    let statement = |q: &str| q.replace("''", "").contains('\'');
-    let sqli = ("sqli".to_string(), "high".to_string());
+    let sqli = ("sqli".to_string(), "high".to_string(), false);
     assert_eq!(searched(statement).await, [sqli]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_filter_that_refuses_the_word_does_not_rule_sql_out() {
+    let sqli = ("sqli".to_string(), "high".to_string(), false);
+    // Only the form with spaces in it is refused, so the other one tells.
+    let spaces = |q: &str| if q.contains(' ') { 400 } else { statement(q) };
+    assert_eq!(searched(spaces).await, [sqli]);
+    let spaces = |q: &str| match q.contains(' ') {
+        true => 403,
+        false => needs_quotes_closed(q),
+    };
+    assert_eq!(searched(spaces).await, [unhandled(true)]);
+    // Both are, so nothing is known of the parser. The filter may turn a doubled quote away too.
+    let word = |q: &str| if q.contains("cfx") { 403 } else { statement(q) };
+    assert_eq!(searched(word).await, [unhandled(false)]);
+    let word = |q: &str| match q {
+        "shoes''" => 400,
+        _ if q.contains("cfx") => 400,
+        _ => statement(q),
+    };
+    assert_eq!(searched(word).await, [unhandled(false)]);
 }
