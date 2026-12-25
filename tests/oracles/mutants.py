@@ -142,8 +142,8 @@ MUTATIONS = [
         # failed to find.
         "inject-submits-credential-change-forms",
         "plessor/src/inject.rs",
-        "        if let Some(which) = changes_a_credential(&names) {",
-        "        if let Some(which) = None::<String> {",
+        "    if !changes_a_credential(names) {",
+        "    if true {",
         ["login-is-tested-change-form-is-not"],
         "submitting a form that sets a credential instead of testing one",
     ),
@@ -153,7 +153,7 @@ MUTATIONS = [
         # link is used.
         "crawler-follows-action-links",
         "ambulo/src/crawler.rs",
-        """                if let Some(verb) = changes_state(&child) {""",
+        """                if let Some(verb) = cfx_surface::action::in_url(child.as_str()) {""",
         "                if let Some(verb) = None::<String> {",
         ["crawl-does-not-press-the-settings"],
         "following a link that changes the application",

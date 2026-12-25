@@ -5,7 +5,7 @@
 //! sending one is never a test of whether it could be sent, and the default has
 //! to be not to. Both authorization engines carried that rail. Injection,
 //! discovery and structure fuzzing did not, and the rule was sitting in prose
-//! beside the engines that had it the whole time: `names_an_action` argues in
+//! beside the engines that had it the whole time: `is_an_action` argues in
 //! full that testing a button "can also log the scan out, harden the target, or
 //! delete a customer's data; the second outcome is not worth the first", three
 //! hundred lines from code that sent 118 DELETE requests at a record.
