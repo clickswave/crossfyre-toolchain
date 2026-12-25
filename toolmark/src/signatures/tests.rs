@@ -1224,3 +1224,98 @@ fn php_named_only_in_server_is_found() {
     );
     assert_eq!(named("PHP", &suphp), Some((None, None)), "{suphp:?}");
 }
+
+/// Evidence is cut to a part of its text that shows what matched: the start, or when the
+/// match or the version it runs into ends past that, the part that ends there. A cut
+/// falls between characters.
+#[test]
+fn evidence_cut_short_shows_what_matched() {
+    let filler = "a".repeat(100);
+    let accents = "é".repeat(60);
+    let cases = [
+        ("Php/8.3.4 b".to_string(), "Php/8.3.4 b".to_string()),
+        (
+            format!("Php/8.3.4 {filler}"),
+            format!("Php/8.3.4 {}…", "a".repeat(70)),
+        ),
+        (
+            format!("{filler} Php/8.3.4"),
+            format!("…{} Php/8.3.4", "a".repeat(70)),
+        ),
+        (
+            format!("{filler} Php/8.3.4 {filler}"),
+            format!("…{} Php/8.3.4…", "a".repeat(70)),
+        ),
+        (
+            format!("{} Php/8.3.4 b", "a".repeat(74)),
+            format!("…{} Php/8.3.4…", "a".repeat(70)),
+        ),
+        (
+            format!("b Php/8{filler}"),
+            format!("…Php/8{}…", "a".repeat(75)),
+        ),
+        (
+            format!("{accents}  Php/8.3.4"),
+            format!("…{}  Php/8.3.4", "é".repeat(34)),
+        ),
+    ];
+    let shown = Regex::new("Php/[0-9]").unwrap();
+    for (text, expected) in cases {
+        let matched = shown.find(&text).unwrap();
+        assert_eq!(around(&text, matched, 80), expected, "{text}");
+    }
+}
+
+/// Each kind of evidence that quotes the page shows a match that comes late in its text.
+#[test]
+fn evidence_that_quotes_the_page_shows_a_late_match() {
+    let files = [
+        file(
+            "header",
+            "{ header: { name: server, regex: 'Late/[0-9]' } }",
+        ),
+        file("meta", "{ meta: { name: generator, regex: 'Late/[0-9]' } }"),
+        file("script", "{ script_src: { regex: 'late-[0-9]' } }"),
+        file("tls", "{ tls: { name: subject, regex: 'Late/[0-9]' } }"),
+        file("banner", "{ banner: { name: ssh, regex: 'Late/[0-9]' } }"),
+    ];
+    let files: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(name, text)| (name.as_str(), text.as_str()))
+        .collect();
+    let signatures = set(&files);
+    let filler = "a".repeat(150);
+    let late = format!("{filler} Late/1.2");
+    let headers = [("server".to_string(), late.clone())];
+    let body = format!(
+        r#"<meta name="generator" content="{late}"><script src="/{filler}/late-1.2.js"></script>"#
+    );
+    let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+    params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "Late/1.2");
+    params
+        .distinguished_name
+        .push(rcgen::DnType::OrganizationName, filler.as_str());
+    let key = rcgen::KeyPair::generate().unwrap();
+    let mut page = Host::new(&signatures, "https://host.test/", &headers, &[], &body, 0);
+    page.certificate(params.self_signed(&key).unwrap().der());
+    let service = Host::service(&signatures, "ssh", &late);
+    let evidence: Vec<String> = page
+        .detections()
+        .into_iter()
+        .chain(service.detections())
+        .flat_map(|d| d.evidence)
+        .collect();
+    let quoted = format!("…{} Late/1.2", "a".repeat(71));
+    assert_eq!(
+        evidence,
+        [
+            format!("header server: {quoted}"),
+            format!("meta generator: {quoted}"),
+            format!("script src …{}/late-1.2.js", "a".repeat(108)),
+            format!("certificate subject: …{},CN=Late/1.2", "a".repeat(68)),
+            format!("ssh banner: {quoted}"),
+        ]
+    );
+}

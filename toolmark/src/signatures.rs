@@ -600,20 +600,16 @@ impl<'a> Page<'a> {
         }
         let regex = leaf.regex.as_ref()?;
         if let Source::ScriptSrc = leaf.source {
-            return self
-                .scripts
-                .iter()
-                .find(|src| regex.is_match(src))
-                .map(|src| format!("script src {}", truncate(src, 120)));
+            return self.scripts.iter().find_map(|src| {
+                Some(format!("script src {}", around(src, regex.find(src)?, 120)))
+            });
         }
         let text = self.text(&leaf.source)?;
-        if !regex.is_match(text) {
-            return None;
-        }
+        let matched = regex.find(text)?;
         Some(match &leaf.source {
-            Source::Header(name) => format!("header {name}: {}", truncate(text, 80)),
-            Source::Meta(name) => format!("meta {name}: {}", truncate(text, 80)),
-            Source::Banner(name) => format!("{name} banner: {}", truncate(text, 80)),
+            Source::Header(name) => format!("header {name}: {}", around(text, matched, 80)),
+            Source::Meta(name) => format!("meta {name}: {}", around(text, matched, 80)),
+            Source::Banner(name) => format!("{name} banner: {}", around(text, matched, 80)),
             _ => "body pattern".to_string(),
         })
     }
@@ -868,18 +864,22 @@ impl<'a> Host<'a> {
             if let Certificate::Unread = self.certificate {
                 return (Answer::Unknown, None);
             }
-            return match (self.certificate_part(part), &leaf.regex) {
-                (Some(text), Some(regex)) if regex.is_match(text) => {
+            let matched = self
+                .certificate_part(part)
+                .zip(leaf.regex.as_ref())
+                .and_then(|(text, regex)| Some((text, regex.find(text)?)));
+            return match matched {
+                Some((text, matched)) => {
                     let name = match part {
                         CertPart::Subject => "subject",
                         CertPart::Issuer => "issuer",
                     };
                     (
                         Answer::Present,
-                        Some(format!("certificate {name}: {}", truncate(text, 80))),
+                        Some(format!("certificate {name}: {}", around(text, matched, 80))),
                     )
                 }
-                _ => (Answer::Absent, None),
+                None => (Answer::Absent, None),
             };
         }
         if let Source::NotFound = leaf.source {
@@ -1427,15 +1427,28 @@ fn first_group<'t>(captures: &regex::Captures<'t>) -> Option<(usize, &'t str)> {
     (1..captures.len()).find_map(|i| captures.get(i).map(|m| (i, m.as_str())))
 }
 
-fn truncate(s: &str, max: usize) -> String {
-    if s.len() <= max {
-        return s.to_string();
+/// At most `max` bytes of `text` that show `matched`, with an ellipsis where it was cut:
+/// its start, or when the match, or the version it runs into, ends past that, the part
+/// that ends there.
+fn around(text: &str, matched: regex::Match, max: usize) -> String {
+    let rest = &text[matched.end()..];
+    let run = rest
+        .find(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '.' | '-' | '+' | '~' | '_'))
+        .unwrap_or(rest.len());
+    let mut start = (matched.end() + run)
+        .saturating_sub(max)
+        .min(matched.start());
+    while !text.is_char_boundary(start) {
+        start += 1;
     }
-    let mut end = max;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}…", &s[..end])
+    let shown = first_n(&text[start..], max);
+    let before = if start > 0 { "…" } else { "" };
+    let after = if start + shown.len() < text.len() {
+        "…"
+    } else {
+        ""
+    };
+    format!("{before}{shown}{after}")
 }
 
 /// At most the first `n` bytes of `s`, ending on a character boundary.

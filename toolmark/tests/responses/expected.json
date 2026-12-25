@@ -2904,7 +2904,7 @@
       ],
       "distro": null,
       "evidence": [
-        "header server: Apache/2.4.62 (Unix) OpenSSL/3.0.13 mod_perl/2.0.12 Perl/v5.38.2 mod_wsgi/5.0.0 …"
+        "header server: …OpenSSL/3.0.13 mod_perl/2.0.12 Perl/v5.38.2 mod_wsgi/5.0.0 Python/3.12 PHP/8.3.4"
       ],
       "name": "PHP",
       "version": "8.3.4",
