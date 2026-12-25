@@ -79,9 +79,11 @@ fn parse_range(t: &str) -> Option<(IpAddr, u8)> {
     (bits <= max).then_some((ip, bits))
 }
 
-/// A bare host or address: no scheme, no path, no port.
+/// A bare host or address: no scheme, no path, no port. A name is read as the platform
+/// and the tools here read it, so one with letters outside ASCII comes back in its `xn--`
+/// or plain form, the one it is looked up by and an entry is written in.
 fn parse_host(t: &str) -> Option<String> {
-    if t.is_empty() || t.contains(['/', '@', '?', '#']) || t.contains(char::is_whitespace) {
+    if t.is_empty() || t.contains(['/', '\\', '@', '?', '#']) || t.contains(char::is_whitespace) {
         return None;
     }
     if let Some(inner) = t.strip_prefix('[') {
@@ -94,7 +96,8 @@ fn parse_host(t: &str) -> Option<String> {
     if t.contains(':') {
         return None;
     }
-    Some(t.trim_end_matches('.').to_ascii_lowercase())
+    let name = t.trim_end_matches('.');
+    guard::parse_target(name).ok().map(|d| d.host)
 }
 
 /// Judge one target of `kind` against the scope file's entries. `active` matters only
@@ -277,6 +280,39 @@ mod unit {
         assert!(ok(TargetKind::Zone, "staging.example.com", true));
         assert!(!ok(TargetKind::Zone, "evil-staging.example.com", true));
         assert!(!ok(TargetKind::Zone, "10.20.0.1", false));
+    }
+
+    /// A name is judged in the form it is looked up by, however it is spelled.
+    #[test]
+    fn a_name_is_judged_in_the_form_it_is_looked_up_by() {
+        let s = scope(&[
+            "*.example.com",
+            "!*.corp.example.com",
+            "!*.xn--bcher-kva.example.com",
+            "10.20.0.0/24",
+            "!10.20.0.5",
+        ]);
+        for (raw, read, active) in [
+            ("\u{ff43}orp.example.com", "corp.example.com", true),
+            ("CORP.example.com.", "corp.example.com", true),
+            ("corp%2eexample.com", "corp.example.com", false),
+            ("b\u{fc}cher.example.com", "xn--bcher-kva.example.com", true),
+        ] {
+            let v = judge(&s, TargetKind::Zone, raw, active);
+            assert_eq!((v.host.as_deref(), v.entry), (Some(read), None), "{raw}");
+            let v = judge(&s, TargetKind::Host, &format!("vpn.{raw}"), false);
+            let host = format!("vpn.{read}");
+            assert_eq!((v.host, v.entry), (Some(host), None), "{raw}");
+        }
+        let v = judge(&s, TargetKind::Host, "0x0a.20.0.5", false);
+        assert_eq!((v.host.as_deref(), v.entry), (Some("10.20.0.5"), None));
+        let v = judge(&s, TargetKind::Zone, "m\u{fc}ller.example.com", true);
+        assert_eq!(v.host.as_deref(), Some("xn--mller-kva.example.com"));
+        assert!(v.admitted());
+        for raw in ["app.example.com\\.evil.test", "app example.com", "", "."] {
+            let v = judge(&s, TargetKind::Host, raw, false);
+            assert!(v.error.is_some(), "{raw:?}: {v:?}");
+        }
     }
 
     #[test]

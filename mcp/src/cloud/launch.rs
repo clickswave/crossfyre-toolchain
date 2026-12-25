@@ -12,7 +12,7 @@ use crate::core::{CallNote, Done, Mcp, Reason, Refusal, RefusedDest};
 use crate::peer::ClientPeer;
 use crate::tools::{in_range, parse_args};
 use crate::untrusted;
-use cfx_cloud_wire::{self as wire, IdKind, LaunchType, ReconMode, StartOptions};
+use cfx_cloud_wire::{self as wire, IdKind, LaunchType, ReconMode, StartOptions, TargetKind};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -239,15 +239,16 @@ fn ask(tool: &str, args: &Value) -> Result<Ask, Refusal> {
     })
 }
 
-/// Every target read as its type reads it, and, when the scope file has entries,
+/// Every target read as its type reads it, a host or a domain replaced by the form it was
+/// read in, so that what is sent is what was judged, and, when the scope file has entries,
 /// admitted by it. Nothing is sent when any is not: the refusal names each one. When all
 /// are, each way the launch can reach past the file, once, since the platform is not told
 /// what the file keeps out.
-fn narrow_locally(mcp: &Mcp, a: &Ask) -> Result<Vec<String>, Refusal> {
+fn narrow_locally(mcp: &Mcp, a: &mut Ask) -> Result<Vec<String>, Refusal> {
     let active = a.options.mode == Some(ReconMode::Active);
     let mut refused = Vec::new();
     let mut past = Vec::new();
-    for t in &a.targets {
+    for t in &mut a.targets {
         let kind = narrow::launch_kind(a.kind, t);
         let v = narrow::judge(&mcp.scope.scope, kind, t, active);
         if let Some(e) = &v.error {
@@ -256,6 +257,9 @@ fn narrow_locally(mcp: &Mcp, a: &Ask) -> Result<Vec<String>, Refusal> {
                 untrusted::clean(t, 200),
                 untrusted::clean(e, 200)
             )));
+        }
+        if let (TargetKind::Host | TargetKind::Zone, Some(read)) = (kind, &v.host) {
+            t.clone_from(read);
         }
         if !mcp.scope.has_entries() {
             continue;
@@ -331,8 +335,8 @@ pub(super) async fn run(
              made in Settings, Agent access.",
         ));
     }
-    let a = ask(tool, args)?;
-    let past = narrow_locally(mcp, &a)?;
+    let mut a = ask(tool, args)?;
+    let past = narrow_locally(mcp, &mut a)?;
     // The platform does not say how many requests a scan sent, so what a launch sends to
     // the file's hosts could never be counted against its budget.
     if mcp.budget.is_set() && mcp.scope.has_entries() {

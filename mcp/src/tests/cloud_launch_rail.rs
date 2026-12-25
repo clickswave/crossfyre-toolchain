@@ -165,6 +165,46 @@ async fn a_launch_outside_the_scope_file_sends_nothing() {
     assert_eq!(starts(&cloud).len(), 1);
 }
 
+/// A name is judged in the form the nodes look it up by, and sent in it, so a spelling of
+/// an excluded name that maps to it is refused as the plain one is.
+#[tokio::test]
+async fn a_name_is_judged_and_sent_in_the_form_it_is_looked_up_by() {
+    let mut world = World::new("launch");
+    world.scope.push(("*.example.com".into(), true));
+    let exclude = "exclude = [\"*.corp.example.com\", \"*.xn--bcher-kva.example.com\"]";
+    let (t, cloud, _) = fake_cloud::server_with(&["*.example.com"], exclude, world).await;
+    let peer = FakePeer::new(Elicit::Accept);
+    let before = cloud.requests().len();
+    for name in [
+        "corp.example.com",
+        "\u{ff43}orp.example.com",
+        "b\u{fc}cher.example.com",
+    ] {
+        for (tool, args) in [
+            ("start_recon", json!({"domain": name, "mode": "active"})),
+            ("start_recon", json!({"domain": name})),
+            (
+                "start_port_scan",
+                json!({"targets": [format!("vpn.{name}")], "ports": "443"}),
+            ),
+        ] {
+            let r = t.call(&peer, tool, args.clone()).await;
+            assert_eq!(reason(&r), "out_of_local_scope", "{args}: {}", r.text);
+        }
+    }
+    assert_eq!(cloud.requests().len(), before, "{:?}", cloud.routes());
+
+    let sent = "xn--mller-kva.example.com";
+    let recon = json!({"domain": "m\u{fc}ller.example.com"});
+    ok(&t.call(&peer, "start_recon", recon).await);
+    let scan = json!({"targets": ["m\u{fc}ller.example.com"], "ports": "443"});
+    ok(&t.call(&peer, "start_port_scan", scan).await);
+    for req in starts(&cloud) {
+        assert_eq!(req.body["targets"], json!([sent]));
+    }
+    assert_eq!(starts(&cloud).len(), 2);
+}
+
 /// A target its launch type cannot read is named with why, in a sentence that is whole
 /// for a host named `auth`.
 #[tokio::test]
