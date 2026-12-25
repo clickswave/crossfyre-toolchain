@@ -4050,6 +4050,9 @@ async fn probe_nosql(client: &Client, site: &Site, baseline: &Resp) -> Option<Va
 /// A request carrying an attacker `Origin` that the server reflects into `Access-Control-Allow-Origin`
 /// while also allowing credentials means any site can read this endpoint's authenticated responses
 /// cross-origin. Confirmed by reproducing the reflection. Endpoint-level, deduped per URL.
+///
+/// `*` is not a reflection, whether credentials are allowed or not: a browser refuses a
+/// credentialed response that carries it, so no other site reads the authenticated answer.
 async fn probe_cors(client: &Client, ep: &InjEndpoint, seen: &SeenSet) -> Option<Value> {
     if !seen_once(seen, ep.url.clone()) {
         return None;
@@ -4057,25 +4060,19 @@ async fn probe_cors(client: &Client, ep: &InjEndpoint, seen: &SeenSet) -> Option
     let method = ep.method.to_uppercase();
     let evil = "https://cfx-cors.example".to_string();
     let hdrs = vec![("Origin".to_string(), evil.clone())];
-    let check = |r: &Option<Resp>| -> Option<String> {
-        let r = r.as_ref()?;
-        let acao = r.header("access-control-allow-origin")?;
-        let acac = r
-            .header("access-control-allow-credentials")
-            .map(|v| v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false);
-        // Exploitable: attacker origin reflected + credentials allowed, or wildcard + credentials.
-        if acac && (acao == evil || acao == "*") {
-            Some(acao.to_string())
-        } else {
-            None
-        }
+    let reflects = |r: Option<Resp>| {
+        r.is_some_and(|r| {
+            r.header("access-control-allow-origin") == Some(evil.as_str())
+                && r.header("access-control-allow-credentials")
+                    .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+        })
     };
-    let r1 = send_with(client, &method, &ep.url, None, &hdrs).await;
-    let acao = check(&r1)?;
-    let r2 = send_with(client, &method, &ep.url, None, &hdrs).await;
     // Require the reflection to reproduce before reporting (confirm-before-report).
-    check(&r2)?;
+    for _ in 0..2 {
+        if !reflects(send_with(client, &method, &ep.url, None, &hdrs).await) {
+            return None;
+        }
+    }
     Some(
         Finding::new(
             "plessor-inject",
@@ -4086,7 +4083,7 @@ async fn probe_cors(client: &Client, ep: &InjEndpoint, seen: &SeenSet) -> Option
         )
         .method(&method)
         .location("header")
-        .describe(format!("The endpoint reflects an arbitrary request `Origin` into `Access-Control-Allow-Origin` (`{acao}`) while allowing credentials - so any attacker-controlled site can read this endpoint's authenticated cross-origin responses (account takeover / data theft)."))
+        .describe(format!("The endpoint reflects an arbitrary request `Origin` into `Access-Control-Allow-Origin` (`{evil}`) while allowing credentials - so any attacker-controlled site can read this endpoint's authenticated cross-origin responses (account takeover / data theft)."))
         .build(),
     )
 }

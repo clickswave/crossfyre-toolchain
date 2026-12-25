@@ -16,6 +16,8 @@ use tokio::sync::mpsc;
 struct Asked {
     /// The path and query, as sent.
     path: String,
+    /// The header block, lowercased.
+    head: String,
     body: String,
 }
 
@@ -74,14 +76,15 @@ async fn target_at(
 fn whole_request(read: &[u8]) -> Option<(Asked, usize)> {
     let text = String::from_utf8_lossy(read);
     let (head, rest) = text.split_once("\r\n\r\n")?;
-    let len: usize = head
-        .to_lowercase()
+    let head_l = head.to_lowercase();
+    let len: usize = head_l
         .lines()
         .find_map(|l| l.strip_prefix("content-length:"))
         .map_or(0, |v| v.trim().parse().expect("length"));
     let body = rest.get(..len)?.to_string();
     let asked = Asked {
         path: head.split_whitespace().nth(1)?.to_string(),
+        head: head_l.clone(),
         body,
     };
     Some((asked, head.len() + 4 + len))
@@ -337,4 +340,26 @@ async fn a_privileged_field_that_is_bound_is_reported() {
         "tentative".to_string(),
     );
     assert_eq!(assigned(once).await, [lead]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wildcard_origin_is_not_a_reflected_one() {
+    const CREDENTIALS: &str = "Access-Control-Allow-Credentials: true\r\n";
+    let page = json!([{"method": "GET", "url": "BASE/api/me"}]);
+    let cors = async |allows: fn(&str) -> String| {
+        let (base, _) = target(move |a, _| {
+            let origin = a.head.lines().find_map(|l| l.strip_prefix("origin: "));
+            (200, allows(origin.unwrap_or("none")), "{}".to_string())
+        })
+        .await;
+        let events = run(crate::inject::run, &base, "cors", page.clone()).await;
+        found(&events, "cors")
+    };
+    let wildcard = cors(|_| format!("Access-Control-Allow-Origin: *\r\n{CREDENTIALS}")).await;
+    assert_eq!(wildcard, [""; 0]);
+    let bare = cors(|o| format!("Access-Control-Allow-Origin: {o}\r\n")).await;
+    assert_eq!(bare, [""; 0]);
+    let reflected = cors(|o| format!("Access-Control-Allow-Origin: {o}\r\n{CREDENTIALS}")).await;
+    assert_eq!(reflected.len(), 1);
+    assert_eq!(reflected[0]["severity"], "high");
 }
