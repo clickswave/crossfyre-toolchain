@@ -345,6 +345,10 @@ fn fixed_page(body: &str) -> String {
 pub struct Answer {
     /// Zero for a step that was left out.
     pub status: u16,
+    /// The address of the step itself in this replay, also of one that was left out.
+    pub address: String,
+    /// The address it redirects to.
+    pub target: String,
     /// Where it redirects to, as [`fixed_text`].
     pub place: String,
     /// The body, as [`fixed_page`].
@@ -354,20 +358,44 @@ pub struct Answer {
 }
 
 impl Answer {
-    fn of(r: &probe::Resp) -> Self {
+    /// What the step sent to `url` was answered with.
+    fn of(url: &str, r: &probe::Resp) -> Self {
+        let to = r.location.as_deref();
         Self {
             status: r.status,
-            place: fixed_text(r.location.as_deref().unwrap_or_default()),
+            address: address(url, ""),
+            target: to.map(|to| address(url, to)).unwrap_or_default(),
+            place: fixed_text(to.unwrap_or_default()),
             page: fixed_page(&r.body),
             signs_in: asks_for_a_password(&r.body),
         }
     }
+}
 
-    /// The same status class and the same place to go next: a redirect to the sign-in page
-    /// is not the redirect to the receipt.
-    fn went_where(&self, other: &Self) -> bool {
-        same_outcome(self.status, other.status) && self.place == other.place
-    }
+/// Where `to`, read on the page at `url`, leads. Without the fragment, which is not sent.
+fn address(url: &str, to: &str) -> String {
+    let Ok(mut there) = reqwest::Url::parse(url).and_then(|u| u.join(to)) else {
+        return to.to_string();
+    };
+    there.set_fragment(None);
+    there.into()
+}
+
+/// The first step, up to and including step `i`, that step `i` redirects to.
+fn sent_back_to(run: &[Answer], i: usize) -> Option<usize> {
+    run[..=i].iter().position(|a| a.address == run[i].target)
+}
+
+/// Did step `i` go where it did in the clean replay? The same status class and the same
+/// place to go next: a redirect to the sign-in page is not the redirect to the receipt.
+///
+/// Two places that differ in a number are the same one, since an order gets a new number
+/// each time. `/checkout/step1` and `/checkout/step4` differ in no more than that, so a
+/// redirect back to a step of the flow has to go back to the same step in both.
+fn went_alike(clean: &[Answer], run: &[Answer], i: usize) -> bool {
+    same_outcome(clean[i].status, run[i].status)
+        && clean[i].place == run[i].place
+        && sent_back_to(clean, i) == sent_back_to(run, i)
 }
 
 fn asks_for_a_password(body: &str) -> bool {
@@ -452,23 +480,30 @@ pub fn reproduced(steps: &[Step], replayed: &[Answer]) -> Result<(), Diverged> {
     }
     // The recording does not say where its redirects went, so a session that is signed out
     // shows in a flow of nothing else only by every one going to the same place, whatever
-    // page the query says to come back to.
-    let path = |a: &Answer| a.place.split('?').next().unwrap_or_default().to_string();
+    // page the query says to come back to and whatever session id follows a `;`. Numbers
+    // count, since a form in steps goes to /step2 and then to /step3, and so does the query
+    // of an address the flow itself goes to, which may be ?step=2 and then ?step=3.
+    let path = |address: &str| {
+        let path = address.split(['?', ';']).next();
+        path.unwrap_or_default().to_string()
+    };
     if let [first, rest @ ..] = replayed
         && !rest.is_empty()
         && class(first.status) == 3
-        && rest
-            .iter()
-            .all(|a| class(a.status) == 3 && path(a) == path(first))
     {
-        return Err(Diverged {
-            step: 0,
-            how: format!(
-                "answered with a redirect to {}, as every other step was, which is what a \
-                 session that is not signed in gets",
-                path(first)
-            ),
-        });
+        let place = path(&first.target);
+        let in_the_flow = replayed.iter().any(|a| path(&a.address) == place);
+        let same =
+            |a: &Answer| a.target == first.target || (!in_the_flow && path(&a.target) == place);
+        if rest.iter().all(|a| class(a.status) == 3 && same(a)) {
+            return Err(Diverged {
+                step: 0,
+                how: format!(
+                    "answered with a redirect to {place}, as every other step was, which is \
+                     what a session that is not signed in gets"
+                ),
+            });
+        }
     }
     Ok(())
 }
@@ -494,7 +529,7 @@ pub enum After {
 pub fn steps_after(k: usize, clean: &[Answer], variant: &[Answer]) -> After {
     let mut seen = After::Changed;
     for (i, (c, v)) in clean.iter().zip(variant).enumerate().skip(k + 1) {
-        if !accepted(c.status) || !v.went_where(c) {
+        if !accepted(c.status) || !went_alike(clean, variant, i) {
             return After::Changed;
         }
         if seen == After::Changed {
@@ -709,6 +744,7 @@ mod tests {
     fn sent_to(place: &str) -> Answer {
         Answer {
             status: 302,
+            target: address("http://shop.test/", place),
             place: fixed_text(place),
             ..Answer::default()
         }
@@ -744,6 +780,29 @@ mod tests {
         let to_sign_in = [sent_to("/login?next=/a"), sent_to("/login?next=/b")];
         assert!(reproduced(&steps, &to_sign_in).is_err());
         assert!(reproduced(&steps, &[sent_to("/b"), sent_to("/done")]).is_ok());
+        let to_sign_in = [
+            sent_to("/login;jsessionid=8A21"),
+            sent_to("/login;jsessionid=7C04"),
+        ];
+        assert!(reproduced(&steps, &to_sign_in).is_err());
+        // A form in numbered steps, where each redirect goes on to the next.
+        let onwards = [sent_to("/checkout/step2"), sent_to("/checkout/step3")];
+        assert_eq!(reproduced(&steps, &onwards), Ok(()));
+        // One address for everything: the query tells the steps apart, or the sign-in.
+        let posted_to = |step: &str, place: &str| Answer {
+            address: address("http://shop.test/", step),
+            ..sent_to(place)
+        };
+        let onwards = [
+            posted_to("/checkout?step=1", "/checkout?step=2"),
+            posted_to("/checkout?step=2", "/checkout?step=3"),
+        ];
+        assert_eq!(reproduced(&steps, &onwards), Ok(()));
+        let to_sign_in = [
+            posted_to("/index.php?route=address", "/index.php?route=login"),
+            posted_to("/index.php?route=pay", "/index.php?route=login"),
+        ];
+        assert!(reproduced(&steps, &to_sign_in).is_err());
     }
 
     #[test]
@@ -1010,6 +1069,11 @@ impl<'a> Replay<'a> {
         })
     }
 
+    /// The URL of step `i`, with the values this replay has for the recorded ones.
+    fn url(&self, i: usize) -> String {
+        substitute(&self.steps[i].url, &links_for(self.steps, i), &self.fresh)
+    }
+
     /// Send step `i`, with the values this replay has for the recorded ones, and keep what
     /// it answers for the steps after it.
     ///
@@ -1019,7 +1083,7 @@ impl<'a> Replay<'a> {
     async fn send(&mut self, i: usize) -> Result<probe::Resp, Stopped> {
         let s = &self.steps[i];
         let links = links_for(self.steps, i);
-        let url = substitute(&s.url, &links, &self.fresh);
+        let url = self.url(i);
         let origin = crate::verify::origin_of(&url);
         if origin != crate::verify::origin_of(&s.url) {
             return Err(Stopped::LeftOrigin {
@@ -1055,13 +1119,16 @@ impl<'a> Replay<'a> {
 
 /// A single replay of the flow, optionally with one step left out.
 ///
-/// Returns the answer to every step, an empty one for the omitted step.
+/// Returns the answer to every step, one with only an address for the omitted step.
 async fn replay(p: &FlowParams, skip: Option<usize>) -> Result<Vec<Answer>, Stopped> {
     let mut run = Replay::new(p, &p.steps)?;
     let mut answers = vec![Answer::default(); p.steps.len()];
     for (i, answer) in answers.iter_mut().enumerate() {
-        if Some(i) != skip {
-            *answer = Answer::of(&run.send(i).await?);
+        let url = run.url(i);
+        if Some(i) == skip {
+            answer.address = address(&url, "");
+        } else {
+            *answer = Answer::of(&url, &run.send(i).await?);
         }
     }
     Ok(answers)
@@ -1092,8 +1159,9 @@ async fn replay_values(
     let mut answers = Vec::new();
     let mut bodies = Vec::new();
     for i in 0..steps.len() {
+        let url = run.url(i);
         let r = run.send(i).await?;
-        answers.push(Answer::of(&r));
+        answers.push(Answer::of(&url, &r));
         bodies.push(r.body);
         // Poison the one value under test, so every later step that correlates
         // against it carries the other identity's object instead of its own.
@@ -1330,11 +1398,11 @@ pub async fn run(p: FlowParams, tx: mpsc::UnboundedSender<Value>) {
     };
     // Accepted means answered both times as in the clean replay. A second order that is
     // sent back to the cart, or told it was already placed, was not.
-    if let Some((once, again)) = twice
+    if let Some([once, again]) = twice
         && accepted(clean[last].status)
         && [&once, &again]
             .iter()
-            .all(|a| a.went_where(&clean[last]) && a.page == clean[last].page)
+            .all(|run| went_alike(&clean, run, last) && run[last].page == clean[last].page)
     {
         let f = Finding::new(
             "plessor-flow",
@@ -1351,7 +1419,7 @@ pub async fn run(p: FlowParams, tx: mpsc::UnboundedSender<Value>) {
              Accepted twice, it can be accepted as many times as it is sent. This is the \
              sequential case; whether the same limit survives concurrent requests is what the \
              `race` class asks, and the two have different fixes.",
-            p.steps[last].method, p.steps[last].url, once.status, again.status
+            p.steps[last].method, p.steps[last].url, once[last].status, again[last].status
         ))
         .with("repeated_step", json!(last + 1))
         .build();
@@ -1583,16 +1651,20 @@ async fn cross_identity(p: &FlowParams, label: &str, tx: &mpsc::UnboundedSender<
 }
 
 /// Replay the flow, then send its last step a second time on the same session.
-/// Returns the two answers to that final step.
-async fn replay_with_repeat(p: &FlowParams) -> Result<(Answer, Answer), Stopped> {
+/// Returns the answers of the replay, and the same with the second answer to that final
+/// step in place of the first.
+async fn replay_with_repeat(p: &FlowParams) -> Result<[Vec<Answer>; 2], Stopped> {
     let mut run = Replay::new(p, &p.steps)?;
     let last = p.steps.len() - 1;
-    for i in 0..last {
-        run.send(i).await?;
+    let mut once = Vec::new();
+    for i in 0..=last {
+        let url = run.url(i);
+        once.push(Answer::of(&url, &run.send(i).await?));
     }
-    let first = Answer::of(&run.send(last).await?);
     // Same session, same body, immediately again.
-    Ok((first, Answer::of(&run.send(last).await?)))
+    let mut again = once.clone();
+    again[last] = Answer::of(&run.url(last), &run.send(last).await?);
+    Ok([once, again])
 }
 
 #[cfg(test)]
@@ -1833,6 +1905,42 @@ mod replay_tests {
         let address = ("POST", "/address", none, 302, "");
         let (skipped, _, said) = run_steps(port, &[address, pay, thanks]).await;
         assert_eq!(skipped, [1], "{said}");
+    }
+
+    /// A checkout in numbered steps. One that sends the caller back to the step that is
+    /// missing enforces its order, although only the number in the address says so.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_redirect_back_to_a_numbered_step_is_not_a_step_that_worked() {
+        for enforced in [true, false] {
+            for at in ["/checkout/step", "/checkout?step="] {
+                let (port, _) = app(move |head| {
+                    let path = head.split(' ').nth(1).unwrap_or_default();
+                    let n: usize = path.trim_start_matches(at).parse().unwrap();
+                    let done = header(head, "cookie")
+                        .and_then(|c| c.strip_prefix("done="))
+                        .and_then(|c| c.parse::<usize>().ok())
+                        .unwrap_or(0);
+                    // After the third the cart is empty, and the first is next again.
+                    let next = done % 3 + 1;
+                    if enforced && n != next {
+                        return redirect(&format!("{at}{next}"));
+                    }
+                    let on = format!("Location: {at}{}\r\nSet-Cookie: done={n}\r\n", n + 1);
+                    reply("302 Found", &on, "")
+                });
+                let paths = [1, 2, 3].map(|n| format!("{at}{n}"));
+                let steps = [0, 1, 2].map(|i| ("POST", paths[i].as_str(), json!([]), 302, ""));
+                let (skipped, repeated, said) = run_steps(port, &steps).await;
+                assert!(said.contains("replayed cleanly"), "{said}");
+                let (skippable, twice): (&[u64], &[u64]) = if enforced {
+                    (&[], &[])
+                } else {
+                    (&[1, 2], &[3])
+                };
+                assert_eq!(skipped, skippable, "enforced: {enforced}, {at}: {said}");
+                assert_eq!(repeated, twice, "enforced: {enforced}, {at}: {said}");
+            }
+        }
     }
 
     /// A bearer token is the recorded session. Without the step that hands one out, the
