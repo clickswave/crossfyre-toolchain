@@ -32,6 +32,10 @@ use serde_json::{Map, Value};
 const RECURSION_LIMIT: usize = 64;
 const TOKEN_LIMIT: usize = 70_000;
 
+/// How many lines of a multipart body are read as the start of a part. Each is parsed up
+/// to the end of its part, which can be the end of the body.
+const PART_STARTS_LIMIT: usize = 100;
+
 /// The last path segment of a GraphQL endpoint, ignoring case.
 const ENDPOINTS: [&str; 3] = ["graphql", "graphql.json", "gql"];
 
@@ -117,6 +121,13 @@ fn is_json(content_type: &str) -> bool {
                 || p.eq_ignore_ascii_case("charset=utf-8")
                 || p.eq_ignore_ascii_case("charset=\"utf-8\"")
         })
+}
+
+fn is_multipart(content_type: &str) -> bool {
+    content_type
+        .trim_start()
+        .to_ascii_lowercase()
+        .starts_with("multipart/")
 }
 
 fn parse(doc: &str) -> apollo_parser::SyntaxTree {
@@ -261,35 +272,32 @@ fn in_body(url: &str, headers: &[(String, String)], body: &str) -> Option<&'stat
         .chain(overrides::pairs(body));
     if value_writes(body)
         || form.into_iter().any(|(_, v)| value_writes(&v))
-        || content_types(headers).any(|t| parts(t, body).any(value_writes))
+        || (content_types(headers).any(is_multipart) && part_writes(body))
     {
         return Some(MUTATION);
     }
     endpoint.then_some(NOT_A_QUERY_BODY)
 }
 
-/// The contents of the parts of a multipart body, by the boundary its Content-Type gives.
-fn parts<'a>(content_type: &str, body: &'a str) -> impl Iterator<Item = &'a str> {
-    let lower = content_type.to_ascii_lowercase();
-    let boundary = lower
-        .trim_start()
-        .starts_with("multipart/")
-        .then(|| lower.find("boundary="))
-        .flatten()
-        .map(|i| content_type[i + "boundary=".len()..].trim_start())
-        .and_then(|b| match b.strip_prefix('"') {
-            Some(quoted) => quoted.split('"').next(),
-            None => b.split(';').next().map(str::trim_end),
-        });
-    let pieces: Vec<&str> = match boundary {
-        Some(b) => body.split(&format!("--{b}")).skip(1).collect(),
-        None => Vec::new(),
-    };
-    pieces.into_iter().filter_map(|p| {
-        p.split_once("\r\n\r\n")
-            .or_else(|| p.split_once("\n\n"))
-            .map(|(_, content)| content)
-    })
+/// Whether a part of a multipart body holds a mutation or a subscription, or the body has
+/// more lines a part could start at than are read. Servers differ on which parameter of
+/// the Content-Type they take the boundary from, so every line that starts with `--` is
+/// taken as one: the part is what follows its headers, up to the next line that starts
+/// the same.
+fn part_writes(body: &str) -> bool {
+    let body = format!("\n{}", body.replace("\r\n", "\n").replace('\r', "\n"));
+    let starts: Vec<usize> = body.match_indices("\n--").map(|(i, _)| i).collect();
+    starts.len() > PART_STARTS_LIMIT
+        || starts.into_iter().any(|i| {
+            let (start, rest) = body[i + 1..].split_once('\n').unwrap_or_default();
+            let boundary = format!("\n{}", start.trim_end());
+            // A part with no headers has its empty line right after the boundary.
+            let content = match rest.strip_prefix('\n') {
+                Some(content) => content,
+                None => rest.split_once("\n\n").map_or("", |(_, content)| content),
+            };
+            content.split(&boundary).next().is_some_and(value_writes)
+        })
 }
 
 const MUTATION: &str = "a GraphQL mutation or subscription";
@@ -484,6 +492,49 @@ mod unit {
             ] {
                 assert_eq!(sent(path, t, b), Some(MUTATION), "{path} {t} {b}");
             }
+        }
+    }
+
+    /// The part names here are unquoted, so only reading the parts finds the mutation.
+    #[test]
+    fn a_multipart_mutation_is_found_whichever_boundary_the_server_takes() {
+        let json = "{\"query\":\"mutation{b}\"}";
+        let headers = "Content-Disposition: form-data; name=operations";
+        let body = format!("--xy\r\n{headers}\r\n\r\n{json}\r\n--xy--\r\n");
+        for t in [
+            "multipart/form-data; boundary=xy",
+            "multipart/form-data; xboundary=zz; boundary=xy",
+            "multipart/form-data; boundary = xy",
+            "multipart/form-data; boundary*=utf-8''xy",
+            "multipart/form-data; boundary*0=x; boundary*1=y",
+            "multipart/form-data; boundary=zz; boundary=xy",
+        ] {
+            assert_eq!(sent("/api", t, &body), Some(MUTATION), "{t}");
+        }
+        let t = "multipart/form-data; boundary=xy";
+        for b in [
+            // A line before the first part that looks like a boundary and is not one.
+            format!(
+                "--zz\r\n--xy\r\n{headers}\r\n\r\n1\r\n--xy\r\n{headers}\r\n\r\n{json}\r\n--xy--"
+            ),
+            // Space after the boundary, no headers, and lines that end in a bare CR.
+            format!("--xy \t\r\n{headers}\r\n\r\n{json}\r\n--xy--"),
+            format!("--xy\r\n\r\n{json}\r\n--xy--"),
+            format!("--xy\r{headers}\r\r{json}\r--xy--"),
+            "--a\n".repeat(PART_STARTS_LIMIT + 1),
+        ] {
+            assert_eq!(sent("/api", t, &b), Some(MUTATION), "{b}");
+        }
+        for b in [
+            format!("--xy\r\n{headers}\r\n\r\n{{\"query\":\"{{a}}\"}}\r\n--xy--\r\n"),
+            // A query whose argument quotes a mutation, with another part after it.
+            format!(
+                "--xy\r\n{headers}\r\n\r\n{{a(x:\"mutation{{b}}\")}}\r\n--xy\r\n{headers}\r\n\r\n1\r\n--xy--"
+            ),
+            "--xy".to_string(),
+            "--a\n".repeat(PART_STARTS_LIMIT),
+        ] {
+            assert_eq!(sent("/api", t, &b), None, "{b}");
         }
     }
 
