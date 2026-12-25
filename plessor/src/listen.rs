@@ -120,9 +120,12 @@ impl Listening {
         pending: &[PendingOob],
         tx: &tokio::sync::mpsc::UnboundedSender<serde_json::Value>,
     ) -> Heard {
-        // Held, so the task is not stopped between a read's answer and keeping it.
-        let mut heard = std::mem::take(&mut *self.heard.lock().await);
+        // Held until the task is stopped, so it is not stopped between a read's answer and
+        // keeping it, and starts no other read whose answer would be lost.
+        let mut held = self.heard.lock().await;
         self.keeping.abort_all();
+        let mut heard = std::mem::take(&mut *held);
+        drop(held);
         if !pending.is_empty() {
             for wait in [0, 2000, 4000] {
                 tokio::time::sleep(Duration::from_millis(wait)).await;
