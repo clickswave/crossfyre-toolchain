@@ -69,6 +69,17 @@ impl Template {
                     "plessor does not fill {{{{{name}}}}} where a request of it has it"
                 ));
             }
+            if let Some(name) = h.empty_payload() {
+                return Some(format!(
+                    "its payload list {name:?} is empty, so no request of it would be sent"
+                ));
+            }
+            let method = h.method.to_uppercase();
+            if transport::Method::from_bytes(method.as_bytes()).is_err()
+                || (method == "CONNECT" && !h.unsafe_raw)
+            {
+                return Some(format!("plessor does not send the method {:?}", h.method));
+            }
             let unjudged = |m: &Matcher| m.unknown().or_else(|| m.unjudged());
             let why = if references_oob(h) {
                 h.matchers.iter().find_map(Matcher::unknown)
@@ -262,6 +273,23 @@ impl HttpReq {
         (self.path.iter().find_map(|p| first(p, &in_path)))
             .or_else(|| (self.headers.values().chain(&self.body)).find_map(|t| first(t, &payload)))
             .or_else(|| judged_by.iter().find_map(looked_for))
+    }
+}
+
+impl HttpReq {
+    /// The payload list it sends the values of and that has none.
+    fn empty_payload(&self) -> Option<&str> {
+        let sends = |name: &str| {
+            let placeholder = format!("{{{{{name}}}}}");
+            let mut texts = self
+                .path
+                .iter()
+                .chain(self.headers.values())
+                .chain(&self.body);
+            texts.any(|t| t.contains(&placeholder))
+        };
+        let mut empty = self.payloads.iter().filter(|(_, values)| values.is_empty());
+        empty.find(|(name, _)| sends(name)).map(|(name, _)| &**name)
     }
 }
 
@@ -2431,6 +2459,18 @@ pub(crate) mod tests {
                 "`variables`",
             ),
             (
+                then("body: \"{{p}}\"\n    payloads: {p: []}"),
+                "payload list \"p\" is empty",
+            ),
+            (
+                judged(OK).replace("method: GET", "method: G ET"),
+                "the method \"G ET\"",
+            ),
+            (
+                judged(OK).replace("method: GET", "method: connect"),
+                "the method \"connect\"",
+            ),
+            (
                 http("      - \"{{BaseURL}}/{{randstr}}\"\n    matchers:"),
                 "{{randstr}}",
             ),
@@ -2448,6 +2488,8 @@ pub(crate) mod tests {
         // What only adds to a finding, or is sent for the target to evaluate, is no reason.
         for text in [
             then("extractors: [{type: regex}]"),
+            then("payloads: {p: []}"),
+            judged(OK).replace("method: GET", "method: PROPFIND"),
             then("body: \"a={{7*191}}&b={{config}}&c={{p}}\"\n    payloads: {p: [a]}"),
             judged("{type: word, case-insensitive: false, words: [x]}"),
             judged("{type: status, part: location, status: [200]}"),

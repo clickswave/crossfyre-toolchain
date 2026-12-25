@@ -71,8 +71,11 @@ A few rules keep templates useful instead of noisy:
 Templates may use:
 
 - `http[].method`, `http[].path`, `headers`, `body`, `payloads` with `attack`, and
-  `matchers-condition`. A path begins `{{BaseURL}}` or `{{RootURL}}` and then has a `/`
-  or ends there, so that it cannot leave the target. `{{Hostname}}` may be used after that.
+  `matchers-condition`, which is `or` when a request does not give one. The method goes out
+  as written. Payloads make at most 256 requests of a path, and a template with more is
+  named as not settled when those find nothing. A path begins `{{BaseURL}}` or
+  `{{RootURL}}` and then has a `/` or ends there, so that it cannot leave the target.
+  `{{Hostname}}` may be used after that.
 - matcher `type`: `status`, `word`, `regex`, `dsl`, `size`.
 - matcher `part`: `body`, `header` or `all_headers`, `all` or `raw` or `response`.
 - out-of-band via `{{interactsh-url}}`, when an OAST endpoint is set (see the
@@ -83,12 +86,12 @@ Templates may use:
   the client.
 
 A template that would be sent or judged other than as written is not loaded: one with a
-matcher type or part not in the lists above, a matcher that lists nothing, a `dsl`
-expression with a name or function plessor does not have, `raw`, `fuzzing`, `flow`,
-`variables` or `pre-condition`, `encoding` or `case-insensitive` on a matcher, a value of
-nuclei's own such as `{{randstr}}`, or several documents in a file. An extractor is not run:
-a template that depends on what one finds, as an `internal` one or a request with no
-matcher, is not loaded, and any other extractor is ignored. `info.classification` and the
+matcher type or part not in the lists above, a matcher or a payload list that is empty, a
+method that is not one or is `CONNECT` without `unsafe: true`, a `dsl` expression with a
+name or function plessor does not have, `raw`, `fuzzing`, `flow`, `variables` or
+`pre-condition`, `encoding` or `case-insensitive` on a matcher, a value of nuclei's own such
+as `{{randstr}}`, or several documents in a file. An extractor is not run: a template that
+depends on what one finds, as an `internal` one or a request with no matcher, is not loaded, and any other extractor is ignored. `info.classification` and the
 rest of `info.metadata` are kept for readability and ignored when running.
 
 `info.tags` gives a finding its class, and says who a template asks as. One about what
