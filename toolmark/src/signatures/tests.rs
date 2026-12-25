@@ -1264,6 +1264,25 @@ fn evidence_cut_short_shows_what_matched() {
         let matched = shown.find(&text).unwrap();
         assert_eq!(around(&text, matched, 80), expected, "{text}");
     }
+    // A pattern that matches the name alone shows the version after it as well.
+    let named = Regex::new("Php").unwrap();
+    for (text, expected) in [
+        (
+            format!("{filler} Php/8.3.4, b"),
+            format!("…{} Php/8.3.4…", "a".repeat(70)),
+        ),
+        (
+            format!("{filler} Php 8.3.4 1 b"),
+            format!("…{} Php 8.3.4…", "a".repeat(70)),
+        ),
+        (
+            format!("{filler} Php b"),
+            format!("…{} Php…", "a".repeat(76)),
+        ),
+    ] {
+        let matched = named.find(&text).unwrap();
+        assert_eq!(around(&text, matched, 80), expected, "{text}");
+    }
 }
 
 /// Each kind of evidence that quotes the page shows a match that comes late in its text.

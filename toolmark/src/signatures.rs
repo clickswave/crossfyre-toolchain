@@ -1429,15 +1429,20 @@ fn first_group<'t>(captures: &regex::Captures<'t>) -> Option<(usize, &'t str)> {
 
 /// At most `max` bytes of `text` that show `matched`, with an ellipsis where it was cut:
 /// its start, or when the match, or the version it runs into, ends past that, the part
-/// that ends there.
+/// that ends there. A slash or a space may stand between a name and its version.
 fn around(text: &str, matched: regex::Match, max: usize) -> String {
-    let rest = &text[matched.end()..];
-    let run = rest
-        .find(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '.' | '-' | '+' | '~' | '_'))
-        .unwrap_or(rest.len());
-    let mut start = (matched.end() + run)
-        .saturating_sub(max)
-        .min(matched.start());
+    let run = |from: usize| {
+        let version =
+            |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+' | '~' | '_');
+        text[from..]
+            .find(|c| !version(c))
+            .map_or(text.len(), |n| from + n)
+    };
+    let mut end = run(matched.end());
+    if let [b'/' | b' ', b'0'..=b'9', ..] = text.as_bytes()[end..] {
+        end = run(end + 1);
+    }
+    let mut start = end.saturating_sub(max).min(matched.start());
     while !text.is_char_boundary(start) {
         start += 1;
     }
