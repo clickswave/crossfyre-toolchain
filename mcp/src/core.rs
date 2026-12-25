@@ -1269,7 +1269,7 @@ impl Mcp {
     /// engine's list of scans cannot be read, since those on it would not be counted.
     pub(crate) async fn check_scan_caps(&self) -> Result<(), Refusal> {
         let now = jobs::now_ms();
-        let (scans, unread) = crate::kept::listed(self).await;
+        let crate::kept::Listed { scans, unread, .. } = crate::kept::listed(self).await;
         if let Some((engine, why)) = unread.first() {
             return Err(Refusal::new(
                 Reason::EngineError,

@@ -213,7 +213,7 @@ async fn findings_that_could_not_be_read_are_said_to_be_missing() {
         let v = ok(&r);
         assert_eq!(names(v), ["f1", "f2", "f3"], "{args}");
         assert_eq!((&v["more"], &v["unread"]), (&json!(true), &unread), "{v}");
-        assert!(r.text.contains("Not every finding"), "{}", r.text);
+        assert!(r.text.contains("Not every engine"), "{}", r.text);
         cursor = v["next_cursor"].clone();
         args["cursor"] = cursor.clone();
         let v = ok(&t.call(&peer, "list_findings", args).await).clone();
@@ -245,6 +245,89 @@ async fn findings_that_could_not_be_read_are_said_to_be_missing() {
     let v = ok(&r);
     assert_eq!((&v["count"], &v["more"]), (&json!(5), &json!(false)), "{v}");
     assert!(v.get("unread").is_none(), "{v}");
+}
+
+/// When an engine a list was reading stops, between two calls or during one, the answer
+/// says so. That holds for one that had findings to give and had given none yet, and not
+/// for one that had none to give.
+#[tokio::test]
+async fn an_engine_that_stops_part_way_through_a_list_is_said_to_be_missing() {
+    let peer = FakePeer::new(Elicit::None);
+    let gone = json!([{"engine": "plessor", "why": "it is no longer running"}]);
+    // plessor's five findings, and before them `first` of toolmark's.
+    let build = async |first: u64, size: usize| {
+        let plessor = stub_engine(StubOpts::default()).await;
+        let toolmark = stub_engine(StubOpts::default()).await;
+        let voyage = stub_engine(StubOpts::default()).await;
+        let id = {
+            let mut k = plessor.kept.lock().unwrap();
+            let id = k.scan("http://a.test", "completed", json!({}), &at(1));
+            for i in 1..=5 {
+                k.finding(&id, finding(i, "low"), &at(1000 + i));
+            }
+            format!("s_plessor_{id}")
+        };
+        if first > 0 {
+            let mut k = toolmark.kept.lock().unwrap();
+            let id = k.scan("http://a.test", "completed", json!({}), &at(1));
+            for i in 1..=first {
+                let long = "x ".repeat(size);
+                let data = json!({"type": "vulnerability", "name": format!("t{i} {long}"),
+                                  "source": format!("s{long}"), "description": long,
+                                  "target": format!("http://a.test/{long}")});
+                k.finding(&id, data, &at(10 + i));
+            }
+        }
+        let t = scope(&["a.test".into()], "")
+            .plessor(plessor.port)
+            .toolmark(toolmark.port)
+            .engine("voyage", voyage.port)
+            .build();
+        (t, plessor, voyage, id)
+    };
+
+    // Between two calls. In the second case the first page holds only toolmark's findings,
+    // and in the third plessor's were read and cut from an answer that had no room.
+    for (first, size, limit) in [(0, 0, 2), (3, 0, 2), (48, 500, 50)] {
+        let (t, plessor, voyage, _) = build(first, size).await;
+        let mut args = json!({"limit": limit});
+        let v = ok(&t.call(&peer, "list_findings", args.clone()).await).clone();
+        assert_eq!(v["more"], true, "{first}");
+        assert!(v.get("unread").is_none(), "{first}: {}", v["unread"]);
+        if first > 0 {
+            let source = |f: &Value| f["id"].as_str().unwrap().starts_with("f_toolmark_");
+            assert!(v["findings"].as_array().unwrap().iter().all(source));
+        }
+        plessor.stop().await;
+        voyage.stop().await;
+        args["cursor"] = v["next_cursor"].clone();
+        let r = t.call(&peer, "list_findings", args).await;
+        let v = ok(&r);
+        assert_eq!((&v["more"], &v["unread"]), (&json!(true), &gone), "{first}");
+        assert!(r.text.contains("no longer running"), "{}", r.text);
+    }
+
+    // During one call: after its first page of findings, none of them severe enough, and
+    // after it listed its scans.
+    for (answers, cursor) in [(2, "k_plessor-2"), (1, "k_plessor-0")] {
+        let (t, plessor, ..) = build(0, 0).await;
+        plessor.kept.lock().unwrap().answers_left = Some(answers);
+        let args = json!({"severity_min": "high", "limit": 2});
+        let v = ok(&t.call(&peer, "list_findings", args).await).clone();
+        assert_eq!((&v["more"], &v["unread"]), (&json!(true), &gone), "{v}");
+        assert_eq!(v["next_cursor"], cursor, "{v}");
+    }
+    // And after it said what the scan is, for one of a single scan.
+    for (tool, mut args) in [
+        ("list_findings", json!({})),
+        ("export_findings", json!({"field": "name"})),
+    ] {
+        let (t, plessor, _, id) = build(0, 0).await;
+        plessor.kept.lock().unwrap().answers_left = Some(1);
+        args["scan_id"] = json!(id);
+        let v = ok(&t.call(&peer, tool, args).await).clone();
+        assert_eq!((&v["more"], &v["unread"]), (&json!(true), &gone), "{v}");
+    }
 }
 
 /// A scan made from the command line of a target in the scope file is listed, with what

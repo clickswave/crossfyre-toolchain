@@ -213,6 +213,10 @@ pub(crate) struct FakeKept {
     pub no_list: bool,
     /// No answer can hold a finding past this id, as when one is too large to read.
     pub unread_past: Option<i64>,
+    /// How many more reads are answered before the engine stops, when it does.
+    pub answers_left: Option<usize>,
+    /// The task that takes the engine's connections.
+    accepting: Option<tokio::task::AbortHandle>,
 }
 
 impl FakeKept {
@@ -370,7 +374,20 @@ pub(crate) fn now_utc() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }
 
+/// Stop the engine that keeps `kept`: once this returns, its port takes no connection.
+async fn stop(kept: &Mutex<FakeKept>) {
+    let accepting = kept.lock().unwrap().accepting.take();
+    let Some(accepting) = accepting else { return };
+    accepting.abort();
+    while !accepting.is_finished() {
+        tokio::task::yield_now().await;
+    }
+}
+
 impl Stub {
+    pub(crate) async fn stop(&self) {
+        stop(&self.kept).await;
+    }
     pub(crate) fn ops(&self) -> Vec<Value> {
         self.ops.lock().unwrap().clone()
     }
@@ -418,7 +435,7 @@ pub(crate) async fn stub_engine(opts: StubOpts) -> Stub {
     let cancels = Arc::new(AtomicUsize::new(0));
     let kept = Arc::new(Mutex::new(FakeKept::default()));
     let (o, c, k) = (Arc::clone(&ops), Arc::clone(&cancels), Arc::clone(&kept));
-    tokio::spawn(async move {
+    let accepting = tokio::spawn(async move {
         loop {
             let Ok((sock, _)) = l.accept().await else {
                 return;
@@ -494,8 +511,15 @@ pub(crate) async fn stub_engine(opts: StubOpts) -> Stub {
                 ]
                 .contains(&op["operation"].as_str().unwrap_or_default());
                 if local {
-                    let mut a = k.lock().unwrap().answer(&op).to_string();
+                    let (mut a, last) = {
+                        let mut k = k.lock().unwrap();
+                        k.answers_left = k.answers_left.map(|n| n.saturating_sub(1));
+                        (k.answer(&op).to_string(), k.answers_left == Some(0))
+                    };
                     a.push('\n');
+                    if last {
+                        stop(&k).await;
+                    }
                     let _ = w.write_all(a.as_bytes()).await;
                     return;
                 }
@@ -614,6 +638,7 @@ pub(crate) async fn stub_engine(opts: StubOpts) -> Stub {
             });
         }
     });
+    kept.lock().unwrap().accepting = Some(accepting.abort_handle());
     Stub {
         port,
         ops,

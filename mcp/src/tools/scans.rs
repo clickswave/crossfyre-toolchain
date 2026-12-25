@@ -248,7 +248,7 @@ pub(crate) async fn list_findings(mcp: &Mcp, args: &Value) -> Result<Done, Refus
     let mut items: Vec<Value> = Vec::new();
     let mut at = after.clone();
     let (more, unread) = loop {
-        let page = kept::findings(mcp, scan.as_ref(), &at, limit).await;
+        let page = kept::findings(mcp, scan.as_ref(), &mut at, limit).await;
         let mut found = page.found.into_iter();
         for f in found.by_ref() {
             at.pass(&f);
@@ -276,6 +276,9 @@ pub(crate) async fn list_findings(mcp: &Mcp, args: &Value) -> Result<Done, Refus
         if k == shown.len() {
             next = at.clone();
         }
+        for engine in at.0.keys() {
+            next.place(engine);
+        }
         let more = more || k < shown.len();
         let mut value = json!({
             "findings": shown[..k],
@@ -289,7 +292,8 @@ pub(crate) async fn list_findings(mcp: &Mcp, args: &Value) -> Result<Done, Refus
         if !unread.is_empty() {
             value["unread"] = unread_json(&unread);
             summary.push_str(&format!(
-                " Not every finding could be read: {}. next_cursor reads them once they can be.",
+                " Not every engine could be read to the end: {}. next_cursor reads the rest once it \
+                 can be.",
                 unread_text(&unread)
             ));
         }
@@ -414,7 +418,7 @@ pub(crate) async fn export_findings(mcp: &Mcp, args: &Value) -> Result<Done, Ref
     let mut seen = HashSet::new();
     let mut values: Vec<String> = Vec::new();
     let (more, unread) = loop {
-        let page = kept::findings(mcp, Some(&scan), &at, EXPORT_PAGE).await;
+        let page = kept::findings(mcp, Some(&scan), &mut at, EXPORT_PAGE).await;
         read += page.found.len();
         for f in &page.found {
             at.pass(f);

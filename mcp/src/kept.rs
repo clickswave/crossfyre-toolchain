@@ -245,11 +245,21 @@ fn meta_of(mcp: &Mcp, engine: &str, row: &Value) -> JobMeta {
 
 /// The scans the engines list whose target is in scope, newest first.
 pub(crate) async fn scans(mcp: &Mcp) -> Vec<JobMeta> {
-    listed(mcp).await.0
+    listed(mcp).await.scans
 }
 
-/// [`scans`], with each engine that is running and whose list could not be read, and why.
-pub(crate) async fn listed(mcp: &Mcp) -> (Vec<JobMeta>, Vec<(&'static str, String)>) {
+/// What the engines answered when asked to list their scans.
+pub(crate) struct Listed {
+    /// The scans whose target is in scope, newest first.
+    pub scans: Vec<JobMeta>,
+    /// Each engine that is running and whose list could not be read, and why.
+    pub unread: Vec<(&'static str, String)>,
+    /// The engines that are not installed or not running.
+    pub stopped: Vec<&'static str>,
+}
+
+/// [`scans`], with the engines that did not list theirs.
+pub(crate) async fn listed(mcp: &Mcp) -> Listed {
     // The engines are asked together, so one that is not running costs one refused
     // connect and not one each. On Windows a refused connect is tried again before it
     // fails, which took half a second an engine when they were asked in turn.
@@ -261,10 +271,14 @@ pub(crate) async fn listed(mcp: &Mcp) -> (Vec<JobMeta>, Vec<(&'static str, Strin
     let (a, b, c, d, e) = tokio::join!(list(a), list(b), list(c), list(d), list(e));
     let mut all = Vec::new();
     let mut unread = Vec::new();
+    let mut stopped = Vec::new();
     for (engine, answer) in [a, b, c, d, e] {
         let answer = match answer {
             Ok(Some(answer)) => answer,
-            Ok(None) => continue,
+            Ok(None) => {
+                stopped.push(engine);
+                continue;
+            }
             Err(why) => {
                 unread.push((engine, why));
                 continue;
@@ -277,7 +291,11 @@ pub(crate) async fn listed(mcp: &Mcp) -> (Vec<JobMeta>, Vec<(&'static str, Strin
         }
     }
     all.sort_by(|x, y| (y.created_ms, &y.id).cmp(&(x.created_ms, &x.id)));
-    (all, unread)
+    Listed {
+        scans: all,
+        unread,
+        stopped,
+    }
 }
 
 /// What the scans of each installed engine sent, in scope or not, or None for an engine
@@ -404,7 +422,8 @@ fn captured(of: &JobMeta, mut f: Value) -> Value {
     f
 }
 
-/// Where a list of findings stands in each engine's: the last finding read of each.
+/// Where a list of findings stands in each engine's: the last finding read of each, or 0
+/// for one with none read yet.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct FindingsCursor(pub BTreeMap<&'static str, i64>);
 
@@ -431,6 +450,11 @@ impl FindingsCursor {
         Some(Self(at))
     }
 
+    /// Where the list stands in `engine`'s findings, which has a place in it from now on.
+    pub(crate) fn place(&mut self, engine: &'static str) -> i64 {
+        *self.0.entry(engine).or_insert(0)
+    }
+
     /// Stand after `f`, a finding as this server shows it.
     pub(crate) fn pass(&mut self, f: &Value) {
         if let Some((engine, id)) = f["id"].as_str().and_then(parse_finding_id) {
@@ -451,12 +475,17 @@ pub(crate) struct FindingsPage {
 /// The most findings an engine answers one `findings` request with, as `cfx_db` caps it.
 const ENGINE_FINDINGS_AT_MOST: usize = 500;
 
-/// The findings of `scan`, or of every scan listed in scope, oldest first, after `after`,
-/// at most `limit`, each as this server shows it.
+/// Why the findings of an engine a list was reading could not be read on.
+const STOPPED: &str = "it is no longer running";
+
+/// The findings of `scan`, or of every scan listed in scope, oldest first, after `at`, at
+/// most `limit`, each as this server shows it. Each engine that has a scan to read, or that
+/// could not say, is given a place in `at`, so a later read from there says so when the
+/// engine has stopped, and with it whatever it still had to give.
 pub(crate) async fn findings(
     mcp: &Mcp,
     scan: Option<&JobMeta>,
-    after: &FindingsCursor,
+    at: &mut FindingsCursor,
     limit: usize,
 ) -> FindingsPage {
     // The scans in scope, so a finding of one out of it is never shown, and those of a
@@ -464,7 +493,19 @@ pub(crate) async fn findings(
     // scan asked for is not looked for on its engine's list, as an old one is on none.
     let (all, mut unread) = match scan {
         Some(_) => (Vec::new(), Vec::new()),
-        None => listed(mcp).await,
+        None => {
+            let Listed {
+                scans,
+                mut unread,
+                stopped,
+            } = listed(mcp).await;
+            for (engine, _) in &unread {
+                at.place(engine);
+            }
+            let read_before = stopped.into_iter().filter(|e| at.0.contains_key(e));
+            unread.extend(read_before.map(|e| (e, STOPPED.to_string())));
+            (scans, unread)
+        }
     };
     let in_scope = scan.map_or(all.as_slice(), std::slice::from_ref);
     let own = scan.and_then(|m| parse_scan_id(&m.id)).map(|(_, own)| own);
@@ -475,7 +516,7 @@ pub(crate) async fn findings(
         if !in_scope.iter().any(|m| m.engine == engine) {
             continue;
         }
-        let mut from = after.0.get(engine).copied().unwrap_or(0);
+        let mut from = at.place(engine);
         // How many to ask for at once: no more than an engine answers one request with, so
         // an answer shorter than asked for is the end, and fewer when an answer was too long
         // to read, as one of findings this large can be.
@@ -498,7 +539,7 @@ pub(crate) async fn findings(
                     break;
                 }
                 Ok(None) => {
-                    unread.push((engine, "it is no longer running".to_string()));
+                    unread.push((engine, STOPPED.to_string()));
                     break;
                 }
             };
