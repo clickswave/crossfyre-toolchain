@@ -99,12 +99,96 @@ pub const PYTHON_MIN: (u32, u32) = (3, 10);
 /// from nowhere else, through the `$ORIGIN/python/lib` rpath it is linked with.
 pub const BUNDLED_PYTHON_DIR: &str = "python";
 
+/// The Python a release's helper loads on macOS: the first of these that is there, by the
+/// rpaths the release build gives it (.github/workflows/release.yml).
+const MACOS_PYTHONS: [&str; 3] = [
+    "/Library/Frameworks/Python.framework/Versions/Current/Python",
+    "/opt/homebrew/opt/python3/Frameworks/Python.framework/Versions/Current/Python",
+    "/usr/local/opt/python3/Frameworks/Python.framework/Versions/Current/Python",
+];
+
+/// The Pythons outside its own folder that the helper loads by itself. None on Linux,
+/// where it brings its own, nor on Windows, where `python_env` chooses one.
+const HOST_PYTHONS: &[&str] = if cfg!(target_os = "macos") {
+    &MACOS_PYTHONS
+} else {
+    &[]
+};
+
 /// The variable that names the directory the caller was in. The helper starts in a
-/// folder of its own (see `helper_command`) and moves to this one once its libraries
+/// folder of its own (see `start_command`) and moves to this one once its libraries
 /// are loaded, so a script's relative paths are still the caller's.
 pub const WORKING_DIR_ENV: &str = "CFX_SCRIPT_WORKING_DIR";
 
-/// A command that starts the helper at `helper`, with what it needs to find a Python.
+/// A command that starts the helper at `helper`, with what it needs to find a Python. As
+/// root, an error that says why when the Python it would load is one another user could
+/// change: see `root_may_load`.
+pub fn helper_command(helper: &Path) -> Result<std::process::Command, String> {
+    helper_command_for(
+        helper,
+        crate::toolchain::sudo_user::root_guards(),
+        HOST_PYTHONS,
+    )
+}
+
+/// [`helper_command`] for a process that is `root` or not, where the helper loads the
+/// first of `pythons` that is there.
+fn helper_command_for(
+    helper: &Path,
+    root: bool,
+    pythons: &[&str],
+) -> Result<std::process::Command, String> {
+    if root {
+        root_may_load(pythons)?;
+    }
+    Ok(start_command(helper))
+}
+
+/// [`helper_command`] for the installer, which only asks the helper for its version or
+/// whether it starts. Under sudo on macOS it runs as the user crossfyre was run for:
+/// Homebrew's Python is theirs to change, and starts for them.
+pub fn probe_command(helper: &Path) -> Result<std::process::Command, String> {
+    #[cfg(unix)]
+    if cfg!(target_os = "macos")
+        && let Some(user) = crate::toolchain::sudo_user::sudo_user_info()
+    {
+        return Ok(command_as(helper, &user));
+    }
+    helper_command(helper)
+}
+
+/// A command that starts the helper at `helper` as `user`.
+#[cfg(unix)]
+fn command_as(
+    helper: &Path,
+    user: &crate::toolchain::sudo_user::SudoUser,
+) -> std::process::Command {
+    let mut command = start_command(helper);
+    crate::toolchain::sudo_user::become_user(&mut command, user);
+    command
+}
+
+/// Refuse to start the helper as root when a user other than root could change the Python
+/// it would load, the first of `pythons` that is there: whatever that user put in it would
+/// run as root. Homebrew's belongs to the user who installed Homebrew.
+fn root_may_load(pythons: &[&str]) -> Result<(), String> {
+    if pythons.is_empty() {
+        return Ok(());
+    }
+    let fix = "As root, cfx-script needs python.org's Python 3.10 or later, changeable by root \
+               alone: once it is installed, run `sudo chown -R root:wheel \
+               /Library/Frameworks/Python.framework` and `sudo chmod -R go-w \
+               /Library/Frameworks/Python.framework`";
+    match pythons.iter().map(Path::new).find(|p| p.exists()) {
+        Some(python) => crate::toolchain::service::root_may_run(python)
+            .map_err(|why| format!("cfx-script was not started: {why}. {fix}")),
+        None => Err(format!(
+            "cfx-script was not started: no Python was found for it. {fix}"
+        )),
+    }
+}
+
+/// The command [`helper_command`] and [`probe_command`] give.
 ///
 /// It starts in the Python folder `python_env` chose, or else in the helper's own
 /// folder, and not in the caller's working directory. Windows looks for the python3.dll
@@ -114,7 +198,7 @@ pub const WORKING_DIR_ENV: &str = "CFX_SCRIPT_WORKING_DIR";
 /// of Python's. The caller's directory goes to the helper in `WORKING_DIR_ENV`. A
 /// relative `helper` is made absolute first, because it names a file from the caller's
 /// directory and the child would otherwise look for it from the new one.
-pub fn helper_command(helper: &Path) -> std::process::Command {
+fn start_command(helper: &Path) -> std::process::Command {
     let folder = |p: &Path| {
         p.parent()
             .filter(|d| !d.as_os_str().is_empty())
@@ -147,7 +231,7 @@ pub fn helper_command(helper: &Path) -> std::process::Command {
 /// What the helper at `helper` has to be started with to find a Python, and the folder
 /// that Python is in. Nothing outside Windows: on Linux the helper finds the Python
 /// beside it by its rpath, and on macOS the framework by the rpaths the release build
-/// gives it.
+/// gives it (`MACOS_PYTHONS`).
 ///
 /// On Windows the helper loads python3.dll, the stable-ABI library every CPython
 /// install has, and Windows looks for it beside the helper, in the working directory
@@ -307,7 +391,10 @@ pub async fn run_helper(
     toolchain_dir: Option<&Path>,
     mut on_message: impl FnMut(serde_json::Value),
 ) -> (ExecutionResult, bool) {
-    let mut command = tokio::process::Command::from(helper_command(helper));
+    let mut command = match helper_command(helper) {
+        Ok(command) => tokio::process::Command::from(command),
+        Err(message) => return (ExecutionResult::Error { message }, false),
+    };
     match toolchain_dir {
         Some(dir) => command.env(TOOLCHAIN_DIR_ENV, dir),
         None => command.env_remove(TOOLCHAIN_DIR_ENV),
@@ -603,6 +690,68 @@ mod tests {
             helper_path_from(false, env),
             Some(PathBuf::from("/nonexistent/named-helper"))
         );
+    }
+
+    /// As root, the helper is not started when the Python it would load is one another user
+    /// could change, and is when only root can. The first that is there is the one judged,
+    /// since that is the one loaded.
+    #[test]
+    fn as_root_the_helper_loads_no_python_another_user_could_change() {
+        let helper = fake_helper("python", "exit 0");
+        let theirs = helper.with_file_name("Python");
+        std::fs::write(&theirs, "").unwrap();
+        // Refused whoever the tests run as, root included.
+        std::fs::set_permissions(&theirs, std::fs::Permissions::from_mode(0o666)).unwrap();
+        let theirs = theirs.to_str().unwrap();
+        let (absent, roots) = ("/nonexistent/Python", "/bin/sh");
+
+        for pythons in [vec![theirs], vec![absent, theirs], vec![theirs, roots]] {
+            let refused = helper_command_for(&helper, true, &pythons)
+                .expect_err("a Python another user could change was accepted");
+            assert!(refused.contains(theirs), "{refused}");
+        }
+        let refused = helper_command_for(&helper, true, &[absent]).expect_err("no Python");
+        assert!(refused.contains("no Python was found"), "{refused}");
+        helper_command_for(&helper, true, &[absent, roots, theirs]).expect("root's own Python");
+        helper_command_for(&helper, false, &[theirs]).expect("not root");
+        helper_command_for(&helper, true, &[]).expect("a helper with a Python of its own");
+    }
+
+    /// The installer starts the helper as the user sudo was run by. A process that is not
+    /// root cannot become another user, so there the start is refused.
+    #[test]
+    fn the_installer_starts_the_helper_as_the_user_behind_sudo() {
+        let helper = fake_helper("probe", "id -u; echo \"$USER $HOME\"");
+        let nobody = (65534, 65534, PathBuf::from("/"), "nobody".to_string());
+        let run = loop {
+            match command_as(&helper, &nobody).output() {
+                Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                run => break run,
+            }
+        };
+        if crate::os::is_elevated() {
+            let out = run.expect("start");
+            assert_eq!(String::from_utf8_lossy(&out.stdout), "65534\nnobody /\n");
+        } else {
+            let e = run.expect_err("the helper ran as this user");
+            assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied);
+        }
+    }
+
+    #[test]
+    fn the_pythons_judged_on_macos_are_the_ones_the_release_build_names() {
+        let workflow =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../.github/workflows/release.yml");
+        let workflow = std::fs::read_to_string(workflow).expect("release.yml");
+        let rpaths: Vec<String> = workflow
+            .split("-add_rpath ")
+            .skip(1)
+            .filter_map(|rest| rest.split_whitespace().next())
+            .map(|dir| format!("{dir}/Python"))
+            .collect();
+        assert_eq!(rpaths, MACOS_PYTHONS);
     }
 
     async fn collect(helper: &Path) -> (ExecutionResult, bool, Vec<serde_json::Value>) {

@@ -6,11 +6,14 @@
 use std::path::PathBuf;
 use std::process::Command;
 
+/// The user behind sudo: uid, gid, home and name.
+pub type SudoUser = (u32, u32, PathBuf, String);
+
 /// Returns Some((uid, gid, home, name)) if running as root via sudo, else None.
 /// Plain root with no SUDO_USER returns None and callers fall back to the
 /// root identity, which is what they want for non-user-scoped operations.
 #[cfg(unix)]
-pub fn sudo_user_info() -> Option<(u32, u32, PathBuf, String)> {
+pub fn sudo_user_info() -> Option<SudoUser> {
     let euid = unsafe { libc::geteuid() };
     if euid != 0 {
         return None;
@@ -43,7 +46,7 @@ pub fn sudo_user_info() -> Option<(u32, u32, PathBuf, String)> {
 }
 
 #[cfg(not(unix))]
-pub fn sudo_user_info() -> Option<(u32, u32, PathBuf, String)> {
+pub fn sudo_user_info() -> Option<SudoUser> {
     None
 }
 
@@ -108,23 +111,29 @@ pub fn operator_account() -> Result<String, String> {
 /// scope bus via local transport".
 #[cfg(unix)]
 pub fn cmd_as_invoking_user<S: AsRef<std::ffi::OsStr>>(program: S) -> Command {
-    use std::os::unix::process::CommandExt;
     let mut cmd = Command::new(program);
-    if let Some((uid, gid, home, name)) = sudo_user_info() {
-        cmd.uid(uid).gid(gid);
-        cmd.env("HOME", &home);
-        cmd.env("USER", &name);
-        cmd.env("LOGNAME", &name);
-        // systemd --user finds the right bus via these two. Both live under
-        // /run/user/<uid> on every modern systemd setup.
-        let runtime_dir = format!("/run/user/{uid}");
-        cmd.env("XDG_RUNTIME_DIR", &runtime_dir);
-        cmd.env(
-            "DBUS_SESSION_BUS_ADDRESS",
-            format!("unix:path={runtime_dir}/bus"),
-        );
+    if let Some(user) = sudo_user_info() {
+        become_user(&mut cmd, &user);
     }
     cmd
+}
+
+/// Have `cmd` run as `user`, with the environment [`cmd_as_invoking_user`] describes.
+#[cfg(unix)]
+pub fn become_user(cmd: &mut Command, (uid, gid, home, name): &SudoUser) {
+    use std::os::unix::process::CommandExt;
+    cmd.uid(*uid).gid(*gid);
+    cmd.env("HOME", home);
+    cmd.env("USER", name);
+    cmd.env("LOGNAME", name);
+    // systemd --user finds the right bus via these two. Both live under
+    // /run/user/<uid> on every modern systemd setup.
+    let runtime_dir = format!("/run/user/{uid}");
+    cmd.env("XDG_RUNTIME_DIR", &runtime_dir);
+    cmd.env(
+        "DBUS_SESSION_BUS_ADDRESS",
+        format!("unix:path={runtime_dir}/bus"),
+    );
 }
 
 /// Without sudo there is nobody else to act for: the command runs as this process.

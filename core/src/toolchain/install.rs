@@ -166,7 +166,7 @@ fn installed_helper_version() -> Option<String> {
     if !bin.exists() {
         return None;
     }
-    let command = crate::executor::helper_command(&bin);
+    let command = crate::executor::probe_command(&bin).ok()?;
     recorded_or_reported(&ext_version_file(CFX_SCRIPT), CFX_SCRIPT, command)
 }
 
@@ -574,7 +574,7 @@ fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
 fn helper_starts(path: &Path) -> Result<(), String> {
     let mut busy = 0;
     let out = loop {
-        let run = crate::executor::helper_command(path)
+        let run = crate::executor::probe_command(path)?
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())

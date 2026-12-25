@@ -416,7 +416,9 @@ jobs:
           if [ "${{ runner.os }}" = "macOS" ]; then
             # cfx-script is linked against the Python this runner has. It is made to
             # load @rpath/Python instead, found in the framework python.org installs
-            # or the one Homebrew does, so it runs on any Mac with either.
+            # or the one Homebrew does, so it runs on any Mac with either. Crossfyre
+            # judges the same three, in this order, before root starts it
+            # (MACOS_PYTHONS in core/src/executor.rs).
             lib="$(otool -L "$out/cfx-script" | awk 'NR > 1 && /Python\.framework|libpython3/ { print $1; exit }')"
             test -n "$lib"
             install_name_tool -change "$lib" @rpath/Python \
@@ -634,9 +636,10 @@ jobs:
             whatever Python the host has or lacks; keep the folder beside the binary
             when you move it. `THIRD-PARTY-NOTICES-PYTHON.txt` holds the licences of
             that CPython and what it compiles in. On macOS it loads CPython 3.10 or
-            later from python.org's framework or Homebrew's. On Windows the zip
-            carries python.org's embeddable Python in a `python` folder beside it,
-            which it loads first.
+            later from python.org's framework or Homebrew's, and as root, which is
+            what the node service runs as, only one that root alone can change. On
+            Windows the zip carries python.org's embeddable Python in a `python`
+            folder beside it, which it loads first.
 
             Every archive carries `THIRD-PARTY-NOTICES.txt`, the licences of the
             open source code compiled into its binaries, with those of the C
