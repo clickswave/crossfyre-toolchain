@@ -520,7 +520,8 @@ pub(crate) fn load(path: &Path) -> Result<LoadedScope, String> {
         let named: Vec<String> = refused.iter().map(|e| format!("{e:?}")).collect();
         return Err(format!(
             "the scope file {shown} has entries that are not destinations: {}. An entry is a \
-             host, host:port, *.domain or an address range such as 10.0.0.0/24; nothing was \
+             host, host:port, *.domain with no port or an address range such as 10.0.0.0/24, \
+             and a name with letters outside ASCII is written in its xn-- form; nothing was \
              started, so fix or remove these and start again",
             named.join(", ")
         ));
@@ -623,6 +624,14 @@ mod unit {
         assert!(s.scope.admits("api.a.test", Some(443)));
         assert!(!s.scope.admits("admin.a.test", Some(443)));
         assert!(!s.per_entry[0].1.admits("x.corp.a.test", Some(443)));
+        // A name written with the dot that ends it is the same name.
+        let s = load(&write(
+            &d,
+            "entries = [\"*.a.test\"]\nexclude = [\"admin.a.test.\"]\n",
+        ))
+        .unwrap();
+        assert!(s.scope.admits("api.a.test", Some(443)));
+        assert!(!s.scope.admits("admin.a.test", Some(443)));
     }
 
     #[test]
@@ -632,6 +641,10 @@ mod unit {
             (
                 "entries = [\"a.test\"]\nexclude = [\"https://b.test/\"]\n",
                 "https://b.test/",
+            ),
+            (
+                "entries = [\"*.a.test\"]\nexclude = [\"*.a.test:8443\"]\n",
+                "*.a.test:8443",
             ),
             ("entries = [\"*.a.test\", \"!b.a.test\"]\n", "!b.a.test"),
             (

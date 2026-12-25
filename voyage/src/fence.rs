@@ -33,10 +33,7 @@ pub fn url_to(
                 .chars()
                 .all(|c| !c.is_ascii() || c.is_ascii_alphanumeric() || "-_.".contains(c))
     };
-    // An exclusion can be written in either form.
-    let refused =
-        |s: &cfx_scope::Scope| !s.admits(to, Some(at)) || s.excluding(host, Some(at)).is_some();
-    if !itself || port.is_some_and(|p| p != at) || scope.is_some_and(refused) {
+    if !itself || port.is_some_and(|p| p != at) || scope.is_some_and(|s| !s.admits(to, Some(at))) {
         return None;
     }
     Some(url)
@@ -116,8 +113,10 @@ mod tests {
             url_to("https", "b\u{fc}cher.other.test", None, Some(&s)),
             None
         );
-        // An exclusion written with the letters themselves, on one port.
-        let out = scope(&["*.example.com", "!b\u{fc}cher.example.com:8080"]);
+        // One port of it kept out. A scope takes a name only in its ASCII form.
+        let letters = "!b\u{fc}cher.example.com:8080".to_string();
+        assert_eq!(cfx_scope::parse(&[letters.clone()]).1, [letters]);
+        let out = scope(&["*.example.com", "!xn--bcher-kva.example.com:8080"]);
         let on = |port| url_to("http", "b\u{fc}cher.example.com", Some(port), Some(&out));
         assert_eq!(on(8080), None);
         assert!(on(8081).is_some());

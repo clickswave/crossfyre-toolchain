@@ -154,10 +154,11 @@ fn parse_one(raw: &str) -> Option<Rule> {
         // `*.com` is not an authorisation, it is an accident. Nor is `*.0.0.1`: a
         // host ending in a number is an address to a URL parser, so that base could
         // only ever match addresses, whichever network they are on.
-        if !rest.contains('.') || rest.starts_with('.') || ends_in_number(rest) {
+        let base = name_in(rest)?;
+        if !base.contains('.') || ends_in_number(base) {
             return None;
         }
-        return Some(Rule::Suffix(rest.to_string()));
+        return Some(Rule::Suffix(base.to_string()));
     }
     if e.contains('*') {
         return None;
@@ -182,10 +183,7 @@ fn parse_one(raw: &str) -> Option<Rule> {
     }
     if let Some((host, port)) = e.rsplit_once(':') {
         let port: u16 = port.parse().ok()?;
-        if host.is_empty() {
-            return None;
-        }
-        return Some(Rule::HostPort(host.to_string(), port));
+        return Some(Rule::HostPort(name_in(host)?.to_string(), port));
     }
     // A single label is a destination. `jira`, `intranet`, `wiki`, `gitlab`: on an
     // internal engagement these are the most common scope entries there are, and
@@ -200,13 +198,21 @@ fn parse_one(raw: &str) -> Option<Rule> {
     // operator on an internal network with no way to write their scope down at all.
     //
     // The loudness moves to where it belongs, which is a list the operator reads back.
-    if !e
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.' || c == '_')
-    {
-        return None;
-    }
-    Some(Rule::Host(e))
+    Some(Rule::Host(name_in(&e)?.to_string()))
+}
+
+/// The name an entry holds, without the one dot that can end it, or `None` when it is not
+/// a name a host is asked about by. A rule keeping anything else, such as the port in
+/// `*.example.com:8443` or letters outside ASCII, would match nothing, and an exclusion
+/// that matches nothing leaves in what it was written to keep out.
+fn name_in(text: &str) -> Option<&str> {
+    let name = text.strip_suffix('.').unwrap_or(text);
+    let label = |l: &str| {
+        !l.is_empty()
+            && l.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    };
+    name.split('.').all(label).then_some(name)
 }
 
 /// Does this name end in a label a URL parser reads as a number, decimal or hex
@@ -812,6 +818,63 @@ mod tests {
             "!*.corp.example.org",
         ]);
         assert_eq!(names.excluding_an_address(), None);
+    }
+
+    /// An exclusion that could match nothing is refused, not kept.
+    #[test]
+    fn an_exclusion_no_host_could_match_is_refused() {
+        for bad in [
+            "!*.example.com:8443",
+            "!*.example.com,b.test",
+            "!*.b\u{fc}cher.example.com",
+            "!b\u{fc}cher.example.com:8080",
+            "!a:b:80",
+            "!.example.com",
+            "!admin..example.com",
+            "!admin.example.com..",
+            "!*.com.",
+            "!.",
+        ] {
+            let (s, refused) = parse(&["*.example.com".to_string(), bad.to_string()]);
+            assert_eq!(refused, [bad]);
+            assert_eq!(s.entries(), ["*.example.com"]);
+        }
+    }
+
+    /// `admin.example.com.` is the same name as `admin.example.com`.
+    #[test]
+    fn a_dot_that_ends_a_name_in_an_entry_is_not_kept() {
+        let s = scope(&[
+            "*.example.com.",
+            "example.org.",
+            "10.0.0.0/24",
+            "!admin.example.com.",
+            "!*.corp.example.com.",
+            "!api.example.com.:8443",
+            "!10.0.0.5.",
+        ]);
+        assert_eq!(
+            s.entries(),
+            [
+                "*.example.com",
+                "example.org",
+                "10.0.0.0/24",
+                "!admin.example.com",
+                "!*.corp.example.com",
+                "!api.example.com:8443",
+                "!10.0.0.5",
+            ]
+        );
+        assert!(s.admits("example.org", Some(443)));
+        assert!(s.admits("api.example.com", Some(443)));
+        assert!(!s.admits("api.example.com", Some(8443)));
+        assert!(!s.admits("admin.example.com", Some(443)));
+        assert!(!s.admits("git.corp.example.com", Some(443)));
+        assert!(!s.admits("10.0.0.5", Some(443)));
+        assert_eq!(
+            s.excluding_in_zone("example.com").as_deref(),
+            Some("!admin.example.com")
+        );
     }
 
     #[test]
