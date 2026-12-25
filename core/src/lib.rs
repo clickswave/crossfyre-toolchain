@@ -1125,6 +1125,9 @@ pub fn spawn_node_daemon(
     // Pin children to the same config root so a custom --data-dir propagates
     // (resolve_data_dir would otherwise re-derive it).
     cmd.arg("--data-dir").arg(base);
+    // What the supervisor was started again with is for it alone, not for a supervisor
+    // that someone starts from the node's shell.
+    cmd.env_remove(RAN_BEFORE_ENV);
     os::make_stoppable(&mut cmd);
     match cmd.spawn() {
         Ok(child) => {
@@ -1143,34 +1146,64 @@ pub fn spawn_node_daemon(
 /// (see [`run_boot`]) and not the one daemon.
 const UPDATED_EXIT: i32 = 7;
 
+/// The nodes that ran under a supervisor until an update had it start itself again, by
+/// id with a comma between them, for the supervisor that takes its place.
+const RAN_BEFORE_ENV: &str = "CFX_NODES_RAN_BEFORE_UPDATE";
+
 /// Why the supervisor's loop ended.
 #[derive(Debug, PartialEq, Eq)]
 enum Ended {
     /// It was asked to stop.
     Asked,
-    /// A node was updated, and everything here is to run the new version.
-    Updated,
+    /// A node was updated, and everything here is to run the new version. These nodes ran
+    /// until then, the updated ones among them.
+    Updated(Vec<String>),
 }
 
-/// Start this supervisor again from `exe`, which an update replaced. On Unix the new one
-/// takes this process's place, so it goes on under a service manager and in a terminal
-/// alike, and this returns only when it could not. On Windows it returns the error this
-/// process ends with, on which the service manager starts the service again.
-fn start_again(exe: &std::path::Path) -> Box<dyn std::error::Error> {
+/// Start this supervisor again from `exe`, which an update replaced, and tell the new one
+/// which nodes `ran` under this one. On Unix the new one takes this process's place, so
+/// it goes on under a service manager and in a terminal alike, and this returns only when
+/// it could not. On Windows it returns the error this process ends with, on which the
+/// service manager starts the service again, and the new one is not told.
+fn start_again(exe: &std::path::Path, ran: &[String]) -> Box<dyn std::error::Error> {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
         let err = std::process::Command::new(exe)
             .args(std::env::args_os().skip(1))
+            .env(RAN_BEFORE_ENV, ran.join(","))
             .exec();
         format!("could not start {} again: {err}", exe.display()).into()
     }
     #[cfg(not(unix))]
-    format!(
-        "{} was updated and has to be started again (in a console, with `crossfyre node up`)",
-        exe.display()
-    )
-    .into()
+    {
+        let _ = ran;
+        format!(
+            "{} was updated and has to be started again (in a console, with `crossfyre node up`)",
+            exe.display()
+        )
+        .into()
+    }
+}
+
+/// Start the daemon of each node in `ids`, with `--force` where `force` asks for it or the
+/// node is in `ran_before`, the nodes a supervisor stopped to start itself again as this
+/// one. One of those that was busy was killed before it could say it was ending, so the
+/// platform still has it as online, and without `--force` refuses it as running
+/// elsewhere. A node that did not run here is not taken from where it may be running.
+fn start_nodes(
+    exe: &std::path::Path,
+    base: &std::path::Path,
+    ids: &[String],
+    force: bool,
+    ran_before: &[String],
+) -> std::collections::HashMap<String, std::process::Child> {
+    ids.iter()
+        .filter_map(|id| {
+            let child = spawn_node_daemon(exe, base, id, force || ran_before.contains(id))?;
+            Some((id.clone(), child))
+        })
+        .collect()
 }
 
 /// Validate the crossfyre config layout, then keep every registered node
@@ -1225,9 +1258,11 @@ pub async fn run_boot(
     println!("Found {} node(s): {}", node_ids.len(), node_ids.join(", "));
 
     let exe = std::env::current_exe()?;
+    let ran_before: Vec<String> = std::env::var(RAN_BEFORE_ENV)
+        .map(|ids| ids.split(',').map(str::to_string).collect())
+        .unwrap_or_default();
     // node-id -> running daemon child.
-    let mut children: std::collections::HashMap<String, std::process::Child> =
-        std::collections::HashMap::new();
+    let mut children = std::collections::HashMap::new();
 
     // An offline machine runs no node: the supervisor waits, and starts them once the
     // machine leaves offline.
@@ -1235,11 +1270,7 @@ pub async fn run_boot(
     if let Some(why) = &offline {
         println!("[boot] {why}");
     } else {
-        for id in &node_ids {
-            if let Some(child) = spawn_node_daemon(&exe, base, id, force) {
-                children.insert(id.clone(), child);
-            }
-        }
+        children = start_nodes(&exe, base, &node_ids, force, &ran_before);
         if children.is_empty() {
             return Err("no node daemons could be started".into());
         }
@@ -1250,7 +1281,7 @@ pub async fn run_boot(
     engines.stop();
     match ended {
         Ended::Asked => Ok(()),
-        Ended::Updated => Err(start_again(&exe)),
+        Ended::Updated(ran) => Err(start_again(&exe, &ran)),
     }
 }
 
@@ -1315,12 +1346,12 @@ async fn supervise(
 
                 // 1. Reap children that exited on their own; park them in
                 //    `dead` so we don't respawn a flapping node every tick.
-                let mut updated = false;
+                let mut updated = Vec::new();
                 let exited: Vec<String> = children.iter_mut()
                     .filter_map(|(id, child)| match child.try_wait() {
                         Ok(Some(status)) if status.code() == Some(UPDATED_EXIT) => {
                             println!("[boot] Node {id} was updated. Starting everything here again as the new version...");
-                            updated = true;
+                            updated.push(id.clone());
                             Some(id.clone())
                         }
                         Ok(Some(status)) => {
@@ -1334,8 +1365,9 @@ async fn supervise(
                     children.remove(&id);
                     dead.insert(id);
                 }
-                if updated {
-                    break Ended::Updated;
+                if !updated.is_empty() {
+                    updated.extend(children.keys().cloned());
+                    break Ended::Updated(updated);
                 }
 
                 // 2. Re-scan nodes.d. A read error (e.g. nodes.d briefly gone)
@@ -6150,41 +6182,125 @@ mod node_update_tests {
         )
         .await
         .expect("the supervisor goes on with the updated node held");
-        assert_eq!(ended, Ended::Updated);
+        let Ended::Updated(mut ran) = ended else {
+            panic!("{ended:?}");
+        };
+        ran.sort();
+        assert_eq!(ran, ["alpha", "beta"]);
         assert_eq!(
             fs::read_to_string(base.join("beta")).unwrap().trim(),
             "stopped"
         );
     }
 
+    /// A node that is busy when the one beside it updates does not hear that it is to stop,
+    /// and is killed without saying it ends. The platform goes on having it as online, so
+    /// it is started again with --force. Without that it was refused as running elsewhere
+    /// and held. A node that had ended on its own, as one that does run elsewhere does, is
+    /// not taken over.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_node_killed_for_an_update_beside_it_is_started_again_with_force() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        fs::create_dir_all(nodes_dir(base)).unwrap();
+        let ids = ["alpha", "busy", "elsewhere"].map(String::from);
+        for id in &ids {
+            fs::write(
+                nodes_dir(base).join(format!("{id}.toml")),
+                format!("api_key = \"k\"\nnode_id = \"{id}\"\napi_url = \"http://127.0.0.1:1\"\n"),
+            )
+            .unwrap();
+        }
+        // Run as `node daemon <id> [--force] --data-dir <base>`. The updated node ends once
+        // the one that is refused has been held.
+        let old = base.join("old");
+        script(
+            &old,
+            &format!(
+                "case \"$2\" in\n\
+                 elsewhere) exit 1;;\n\
+                 alpha) sleep 3; exit {UPDATED_EXIT};;\n\
+                 esac\n\
+                 trap '' TERM\n\
+                 : >\"$4/busy\"\n\
+                 while :; do sleep 0.1; done"
+            ),
+        );
+        let children = start_nodes(&old, base, &ids, false, &[]);
+        assert_eq!(children.len(), 3);
+        let ended = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            supervise(&old, base, false, children, None, || ()),
+        )
+        .await
+        .expect("ends");
+        assert!(
+            base.join("busy").exists(),
+            "it was not yet ignoring the stop"
+        );
+        let Ended::Updated(ran) = ended else {
+            panic!("{ended:?}");
+        };
+
+        // The supervisor that takes over, with the replaced binary.
+        let new = base.join("new");
+        script(&new, "echo \"$*\" >\"$0.$2\"");
+        for (id, mut child) in start_nodes(&new, base, &ids, false, &ran) {
+            assert!(child.wait().unwrap().success());
+            let force = if id == "elsewhere" { "" } else { "--force " };
+            assert_eq!(
+                fs::read_to_string(base.join(format!("new.{id}")))
+                    .unwrap()
+                    .trim(),
+                format!("daemon {id} {force}--data-dir {}", base.display())
+            );
+        }
+    }
+
     /// The new supervisor has the process id and the arguments of the one it replaces, so
-    /// a service manager and a terminal see one that never stopped.
+    /// a service manager and a terminal see one that never stopped. It is told which nodes
+    /// ran under that one, and does not pass that on to the daemons it starts.
     #[cfg(unix)]
     #[test]
     fn a_supervisor_started_again_keeps_its_process_id_and_arguments() {
         const NEW: &str = "CFX_TEST_START_AGAIN";
         const NAME: &str =
             "node_update_tests::a_supervisor_started_again_keeps_its_process_id_and_arguments";
-        // This test again, in a process of its own, is the supervisor that is replaced.
+        // This test again, in a process of its own, is the supervisor that is replaced,
+        // which an update before had started again too.
         if let Some(new) = std::env::var_os(NEW) {
-            panic!("{}", start_again(std::path::Path::new(&new)));
+            let new = std::path::Path::new(&new);
+            let mut daemon = spawn_node_daemon(new, new.parent().unwrap(), "alpha", false).unwrap();
+            assert!(daemon.wait().unwrap().success());
+            let ran = ["alpha", "beta"].map(String::from);
+            panic!("{}", start_again(new, &ran));
         }
         let dir = tempfile::tempdir().unwrap();
         let new = dir.path().join("node");
-        script(&new, "echo \"$$ $*\" >\"$0.ran\"");
+        script(
+            &new,
+            &format!("echo \"$$ $* <${RAN_BEFORE_ENV}>\" >\"$0.$1\""),
+        );
         let mut old = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", NAME, "--nocapture"])
             .env(NEW, &new)
+            .env(RAN_BEFORE_ENV, "gone")
             .stdout(std::process::Stdio::null())
             .spawn()
             .unwrap();
         assert!(old.wait().unwrap().success());
+        let ran_as = |first: &str| {
+            let said = fs::read_to_string(dir.path().join(format!("node.{first}"))).unwrap();
+            said.trim().to_string()
+        };
         assert_eq!(
-            fs::read_to_string(dir.path().join("node.ran"))
-                .unwrap()
-                .trim(),
-            format!("{} --exact {NAME} --nocapture", old.id())
+            ran_as("--exact"),
+            format!("{} --exact {NAME} --nocapture <alpha,beta>", old.id())
         );
+        let daemon = ran_as("daemon");
+        let args = format!("daemon alpha --data-dir {} <>", dir.path().display());
+        assert!(daemon.ends_with(&args), "{daemon}");
     }
 }
 
