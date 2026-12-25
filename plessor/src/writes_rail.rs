@@ -34,8 +34,8 @@
 //! delete against a live wger.
 
 use serde_json::json;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
@@ -208,5 +208,110 @@ async fn and_every_one_of_them_still_works_when_asked() {
             sent > 0,
             "{name} sent nothing even with writes ON, so the rail is not what was stopping it"
         );
+    }
+}
+
+/// A listener that answers every request with the same page and keeps the decoded form
+/// body of each POST.
+async fn form_target() -> (String, Arc<Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&seen);
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let log = Arc::clone(&log);
+            tokio::spawn(async move {
+                let mut got = Vec::new();
+                let mut buf = [0u8; 8192];
+                // The head, then as much body as it declares.
+                let (head, start) = loop {
+                    match sock.read(&mut buf).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => got.extend_from_slice(&buf[..n]),
+                    }
+                    if let Some(end) = got.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break (
+                            String::from_utf8_lossy(&got[..end]).to_ascii_lowercase(),
+                            end + 4,
+                        );
+                    }
+                };
+                let length = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:"))
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                while got.len() < start + length {
+                    match sock.read(&mut buf).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => got.extend_from_slice(&buf[..n]),
+                    }
+                }
+                if head.starts_with("post ") {
+                    let body = String::from_utf8_lossy(&got[start..]).replace('+', " ");
+                    log.lock().unwrap().push(crate::probe::pct_decode(&body));
+                }
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 7\r\n\
+                          Connection: close\r\n\r\nremoved",
+                    )
+                    .await;
+            });
+        }
+    });
+    (format!("http://{addr}"), seen)
+}
+
+/// Every form body the injection pass sent to a POST that removes one row by id.
+async fn bodies_sent(writes: bool) -> Vec<String> {
+    let (base, seen) = form_target().await;
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let params = serde_json::from_value(json!({
+        "target": base, "evasive": false, "timeout_ms": 2000, "tasks": 1,
+        "test_writes": writes, "classes": ["sqli", "cmdi"],
+        "endpoints": [{
+            "method": "POST",
+            "url": format!("{base}/cart/remove"),
+            "body": [{"name": "id", "value": "5"}],
+            "body_type": "form",
+        }],
+    }))
+    .expect("inject params");
+    crate::inject::run(params, tx).await;
+    let mut said = String::new();
+    while let Ok(event) = rx.try_recv() {
+        said.push_str(event["message"].as_str().unwrap_or_default());
+    }
+    assert_eq!(said.contains("reach more rows"), !writes, "{said}");
+    seen.lock().unwrap().clone()
+}
+
+/// `id` may sit in `DELETE FROM items WHERE id=5 AND owner=3`. With writes off, nothing
+/// sent there adds rows to the condition or cuts the rest of the statement off.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_post_is_not_sent_a_payload_that_reaches_other_rows_by_default() {
+    let widens = |b: &&String| {
+        let b = b.to_ascii_uppercase();
+        b.contains(" OR ") || b.contains("-- ") || b.contains('#') || b.contains(';')
+    };
+    let sent = bodies_sent(false).await;
+    let wide: Vec<&String> = sent.iter().filter(widens).collect();
+    assert!(wide.is_empty(), "{wide:#?}");
+    // The parameter is still tested: with conditions that narrow, delays and commands.
+    for payload in [
+        "id=5 AND 1=2",
+        "id=5' AND '1'='2",
+        "id=5 AND SLEEP(5)",
+        "id=5' AND SLEEP(5) AND '1'='1",
+        "id=5|sleep 5",
+    ] {
+        assert!(sent.iter().any(|b| b == payload), "{payload}: {sent:#?}");
+    }
+
+    let sent = bodies_sent(true).await;
+    for payload in ["id=5 OR 1=1-- -", "id=5 AND 1=1-- -", "id=5;sleep 5"] {
+        assert!(sent.iter().any(|b| b == payload), "{payload}: {sent:#?}");
     }
 }

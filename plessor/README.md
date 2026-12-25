@@ -68,7 +68,9 @@ plessor inject https://example.com/search -d 'q=shoes&page=1' -H 'Authorization:
 
 With no URLs it reads them from stdin, one per line, so another engine's output can
 be piped in. It only sends GET and POST: a DELETE, PUT or PATCH could change or
-remove what it tests, and the engine needs a separate opt-in for those.
+remove what it tests, and the engine needs a separate opt-in for those. A POST is
+tested without the SQL payloads that can make a DELETE or UPDATE behind it reach other
+rows (an `OR`, or a comment or `;` that ends the statement early), and the pass says so.
 
 ## Out-of-band confirmation
 

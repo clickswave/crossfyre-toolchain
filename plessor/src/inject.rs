@@ -71,7 +71,9 @@ pub struct InjectParams {
     /// POST is deliberately NOT gated. It is the main injection surface (forms,
     /// search, login) and what it usually creates is recoverable, where an
     /// overwrite and a delete are not. Narrowing it to nothing would trade most
-    /// of this engine's value for safety it does not need.
+    /// of this engine's value for safety it does not need. What a POST is not sent
+    /// is a payload that can make a DELETE or UPDATE behind it reach more rows than
+    /// the request names: see `reaches_more_rows`.
     #[serde(default)]
     pub test_writes: bool,
     /// Which classes to run (sqli/xss/cmdi/lfi); empty/null = all.
@@ -762,6 +764,23 @@ pub async fn run(mut params: InjectParams, tx: mpsc::UnboundedSender<Value>) {
                 "race-condition checks are ON for up to {MAX_RACE_ENDPOINTS} endpoints. Each one sends {} identical requests at once and then two more, and every one of them is a real state change on the target: this check cannot ask its question without doing so.",
                 crate::race::BURST
             )
+        }));
+    }
+    // Said once a pass, since it is true of every POST in the list.
+    if (classes.is_empty() || classes.iter().any(|c| c == "sqli" || c == "cmdi"))
+        && params.endpoints.iter().any(|ep| {
+            reads_only(&ep.method) && !may_reach_more_rows(&ep.method, params.test_writes)
+        })
+    {
+        let _ = tx.send(json!({
+            "type": "log",
+            "message": "POST endpoints are tested without the payloads that can make a DELETE or \
+                        UPDATE reach more rows than the request names: an SQL OR, and anything \
+                        that ends the statement early with a comment or a `;`. Errors, narrowing \
+                        conditions and most delays are still tried. An injection only those \
+                        payloads show (a query that matches nothing for the value sent, a delay \
+                        on SQL Server) is untested there, not absent. Re-run with writes enabled \
+                        against a target you are willing to change."
         }));
     }
     let mut tasks = params.tasks.clamp(1, 16);
@@ -1455,6 +1474,7 @@ async fn run_endpoint(mut ep: InjEndpoint, ctx: EndpointCtx) -> EndpointOutcome 
         tx,
     } = ctx;
     let want = |c: &str| classes.is_empty() || classes.iter().any(|x| x == c);
+    let more_rows = may_reach_more_rows(&ep.method, test_writes);
     let oast = oast.as_deref();
     let mut found = 0i64;
     // Before anything is sent. The first version of this check sat further down,
@@ -1705,7 +1725,7 @@ async fn run_endpoint(mut ep: InjEndpoint, ctx: EndpointCtx) -> EndpointOutcome 
         };
         if want("sqli") {
             if let Some(f) =
-                crate::probe::spent("sqli", probe_sqli(&client, &site, &baseline)).await
+                crate::probe::spent("sqli", probe_sqli(&client, &site, &baseline, more_rows)).await
             {
                 emit(f, &mut hits);
             }
@@ -1713,7 +1733,14 @@ async fn run_endpoint(mut ep: InjEndpoint, ctx: EndpointCtx) -> EndpointOutcome 
         if want("cmdi") {
             if let Some(f) = crate::probe::spent(
                 "cmdi",
-                probe_cmdi(&client, &site, oast, oob_reg.as_deref(), Some(&oob_queue)),
+                probe_cmdi(
+                    &client,
+                    &site,
+                    more_rows,
+                    oast,
+                    oob_reg.as_deref(),
+                    Some(&oob_queue),
+                ),
             )
             .await
             {
@@ -1938,6 +1965,28 @@ fn reads_only(method: &str) -> bool {
 
 pub(crate) fn destroys_a_resource(method: &str) -> bool {
     !reads_only(method)
+}
+
+/// May a request of this method carry a payload that [`reaches_more_rows`]?
+///
+/// On a read the worst it does is return more. On a POST the statement may be a
+/// DELETE or an UPDATE, so it waits for `test_writes`.
+fn may_reach_more_rows(method: &str, test_writes: bool) -> bool {
+    test_writes || (reads_only(method) && !method.eq_ignore_ascii_case("POST"))
+}
+
+/// Can this payload make a SQL statement touch rows it would have left alone?
+///
+/// An OR adds rows to a WHERE. A comment or a `;` cuts off what follows the value:
+/// in `UPDATE t SET age=<value> WHERE id=3` that is the whole WHERE, and in
+/// `DELETE ... WHERE id=<value> AND owner=3` it is the owner check. An AND that
+/// leaves the rest of the statement in place can only narrow it.
+fn reaches_more_rows(payload: &str) -> bool {
+    payload.contains("--")
+        || payload.contains(['#', ';'])
+        || payload
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|w| w.eq_ignore_ascii_case("or"))
 }
 
 /// a noun. Testing a button can find a real bug, and it can also log the scan
@@ -2467,7 +2516,12 @@ async fn send_site(client: &Client, site: &Site, value: &str) -> Option<Resp> {
 }
 
 // ---------------------------------------------------------------- SQLi
-async fn probe_sqli(client: &Client, site: &Site, baseline: &Resp) -> Option<Value> {
+async fn probe_sqli(
+    client: &Client,
+    site: &Site,
+    baseline: &Resp,
+    more_rows: bool,
+) -> Option<Value> {
     // 1) error-based: an unbalanced quote yields a DB error the baseline lacks; a
     //    balanced-quote control must NOT error (else the app just always errors).
     let base = &site.base_value;
@@ -2566,7 +2620,7 @@ async fn probe_sqli(client: &Client, site: &Site, baseline: &Resp) -> Option<Val
     // normally returns NOTHING (search boxes, login fields), where the tautology is what reveals it.
     // The `/**/`-comment pair is a WAF-evasion variant of the numeric AND-pair: inline comments for
     // whitespace slip past filters that block ` AND `/`OR ` with spaces.
-    let pairs = [
+    let mut pairs = vec![
         (" AND 1=1", " AND 1=2"),
         (" AND 1=1-- -", " AND 1=2-- -"),
         ("/**/AND/**/1=1", "/**/AND/**/1=2"),
@@ -2574,6 +2628,9 @@ async fn probe_sqli(client: &Client, site: &Site, baseline: &Resp) -> Option<Val
         ("' OR '1'='1", "' OR '1'='2"),
         (" OR 1=1-- -", " OR 1=2-- -"),
     ];
+    if !more_rows {
+        pairs.retain(|(t, f)| !reaches_more_rows(t) && !reaches_more_rows(f));
+    }
     // Noise floor: sample the base once more and require the true/false split to clear its jitter, so
     // a page that just wobbles run-to-run (CSRF token, timestamp, ad slot) is not misread as an oracle.
     let jitter = send_site(client, site, base)
@@ -2614,7 +2671,7 @@ async fn probe_sqli(client: &Client, site: &Site, baseline: &Resp) -> Option<Val
     // an ASP.NET / .aspx back-end is almost always MSSQL, which has neither SLEEP() nor pg_sleep() -
     // it needs `WAITFOR DELAY` (as a stacked statement), and Oracle needs DBMS_LOCK.SLEEP. Without
     // these, a blind SQLi on a SQL Server target is completely invisible to timing.
-    let payloads = [
+    let mut payloads = vec![
         // MySQL / MariaDB
         format!("' AND SLEEP({SLEEP_SECS})-- -"),
         format!("\" AND SLEEP({SLEEP_SECS})-- -"),
@@ -2630,6 +2687,18 @@ async fn probe_sqli(client: &Client, site: &Site, baseline: &Resp) -> Option<Val
         // Oracle
         format!("' AND DBMS_LOCK.SLEEP({SLEEP_SECS})-- -"),
     ];
+    if !more_rows {
+        payloads.retain(|p| !reaches_more_rows(p));
+        // The quoted forms again, closing the literal instead of commenting out what
+        // follows it. WAITFOR has none: it is a statement of its own.
+        payloads.extend([
+            format!("' AND SLEEP({SLEEP_SECS}) AND '1'='1"),
+            format!("\" AND SLEEP({SLEEP_SECS}) AND \"1\"=\"1"),
+            format!(
+                "' AND {SLEEP_SECS}=(SELECT {SLEEP_SECS} FROM PG_SLEEP({SLEEP_SECS})) AND '1'='1"
+            ),
+        ]);
+    }
     // As in `probe_cmdi`: the bar comes from this host's own responses.
     let bar = match crate::probe::timing(&site.url, SLEEP_SECS, SLEEP_THRESHOLD_MS) {
         crate::probe::Timing::Above(ms) => ms,
@@ -2671,11 +2740,19 @@ async fn probe_sqli(client: &Client, site: &Site, baseline: &Resp) -> Option<Val
 async fn probe_cmdi(
     client: &Client,
     site: &Site,
+    more_rows: bool,
     oast: Option<&crate::oast::OastClient>,
     oob_reg: Option<&crate::oast::OastReg>,
     oob_queue: Option<&OobQueue>,
 ) -> Option<Value> {
     let base = &site.base_value;
+    // A `;` ends a SQL statement as well as a shell command, and a driver that runs
+    // several statements in one call runs the first one as cut. `|` starts a command
+    // in the same places.
+    let mut separators = vec![";", "|", "&&", "$(", "`"];
+    if !more_rows {
+        separators.retain(|sep| !reaches_more_rows(sep));
+    }
 
     // Fast, zero-FP oracle for the common reflected case: when the target echoes command output,
     // a shell-EVALUATED arithmetic marker shows up computed in the response, while the literal
@@ -2685,7 +2762,7 @@ async fn probe_cmdi(
     {
         let prod = CMDI_ECHO_A * CMDI_ECHO_B; // computed here; the target's shell must reproduce it
         let marker = format!("zZcx{prod}xcZz");
-        for sep in [";", "|", "&&", "$(", "`"] {
+        for &sep in &separators {
             let close = match sep {
                 "$(" => ")",
                 "`" => "`",
@@ -2713,7 +2790,7 @@ async fn probe_cmdi(
     // of the pass rather than waited on here. See `PendingOob`.
     if let (Some(oc), Some(reg), Some(q)) = (oast, oob_reg, oob_queue) {
         let (host, marker) = oc.host_marked(reg);
-        for sep in [";", "|", "&&", "$(", "`"] {
+        for &sep in &separators {
             let close = if sep == "$(" {
                 ")"
             } else if sep == "`" {
@@ -2756,7 +2833,7 @@ async fn probe_cmdi(
         crate::probe::Timing::Above(ms) => ms,
         crate::probe::Timing::Hopeless { .. } => return None,
     };
-    for sep in [";", "|", "&&", "$(", "`"] {
+    for sep in separators {
         let close = if sep == "$(" {
             ")"
         } else if sep == "`" {
@@ -5970,6 +6047,42 @@ mod hint_tests {
                 destroys_a_resource(m),
                 "{m} is not a method we know is a read, so it needs asking"
             );
+        }
+    }
+
+    #[test]
+    fn a_payload_that_can_touch_other_rows_is_told_from_one_that_narrows() {
+        for p in [
+            " OR 1=1",
+            "' or '1'='1",
+            "/**/OR/**/1=1",
+            " AND 1=1-- -",
+            "' AND SLEEP(5)#",
+            ";WAITFOR DELAY '0:0:5'",
+            ";",
+        ] {
+            assert!(reaches_more_rows(p), "{p:?}");
+        }
+        for p in [
+            " AND 1=1",
+            "/**/AND/**/1=2",
+            "' AND '1'='1",
+            " AND SLEEP(5)",
+            "' cfx '",
+            "|",
+        ] {
+            assert!(!reaches_more_rows(p), "{p:?}");
+        }
+    }
+
+    #[test]
+    fn only_a_post_waits_for_writes_before_it_reaches_more_rows() {
+        for m in ["GET", "get", "HEAD", "OPTIONS", "QUERY", ""] {
+            assert!(may_reach_more_rows(m, false), "{m:?} reads");
+        }
+        for m in ["POST", "post", "DELETE", "MOVE"] {
+            assert!(!may_reach_more_rows(m, false), "{m:?} may write");
+            assert!(may_reach_more_rows(m, true), "{m:?} with writes enabled");
         }
     }
 
