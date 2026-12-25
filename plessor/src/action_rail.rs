@@ -23,8 +23,12 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 
-/// A listener that answers everything and keeps every request it saw, body and all.
-async fn recording_target() -> (String, Arc<Mutex<Vec<String>>>) {
+/// An answer that says nothing of the request's fields.
+const OK: &str = r#"{"ok":true,"id":1}"#;
+
+/// A listener that answers everything with `answer` and keeps every request it saw, body
+/// and all.
+async fn recording_target(answer: &'static str) -> (String, Arc<Mutex<Vec<String>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -43,15 +47,14 @@ async fn recording_target() -> (String, Arc<Mutex<Vec<String>>>) {
                         Ok(n) => {
                             let said = String::from_utf8_lossy(&buf[..n]).into_owned();
                             kept.lock().expect("lock").push(said);
-                            let body = br#"{"ok":true,"id":1}"#;
                             let resp = format!(
                                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
                                  Access-Control-Allow-Origin: *\r\n\
                                  Content-Length: {}\r\nConnection: keep-alive\r\n\r\n",
-                                body.len()
+                                answer.len()
                             );
                             if sock.write_all(resp.as_bytes()).await.is_err()
-                                || sock.write_all(body).await.is_err()
+                                || sock.write_all(answer.as_bytes()).await.is_err()
                             {
                                 return;
                             }
@@ -64,15 +67,20 @@ async fn recording_target() -> (String, Arc<Mutex<Vec<String>>>) {
     (format!("http://{addr}"), seen)
 }
 
-/// What the target saw of one engine, run by `engine` over `endpoints`, in whose URLs BASE
-/// stands for the target.
-async fn run_engine<P, F, Fut>(endpoints: serde_json::Value, engine: F) -> Vec<String>
+/// The requests a target that answers everything with `answer` saw of one engine, run by
+/// `engine` over `endpoints`, in whose URLs BASE stands for the target, and the messages of
+/// the engine's log.
+async fn run_engine<P, F, Fut>(
+    answer: &'static str,
+    endpoints: serde_json::Value,
+    engine: F,
+) -> (Vec<String>, Vec<String>)
 where
     P: serde::de::DeserializeOwned,
     F: FnOnce(P, mpsc::UnboundedSender<serde_json::Value>) -> Fut,
     Fut: std::future::Future<Output = ()>,
 {
-    let (base, seen) = recording_target().await;
+    let (base, seen) = recording_target(answer).await;
     let endpoints: serde_json::Value =
         serde_json::from_str(&endpoints.to_string().replace("BASE", &base)).expect("endpoints");
     // No classes named, so every default probe runs, which is the case that
@@ -84,12 +92,16 @@ where
     .expect("params");
     let (tx, mut rx) = mpsc::unbounded_channel();
     engine(params, tx).await;
-    while rx.try_recv().is_ok() {}
-    seen.lock().expect("lock").clone()
+    let mut said = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        said.extend(event["message"].as_str().map(str::to_string));
+    }
+    let seen = seen.lock().expect("lock").clone();
+    (seen, said)
 }
 
 async fn run_pass(endpoints: serde_json::Value) -> Vec<String> {
-    run_engine(endpoints, crate::inject::run).await
+    run_engine(OK, endpoints, crate::inject::run).await.0
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -140,7 +152,8 @@ async fn a_password_change_link_never_carries_its_password_fields() {
 /// requested at all.
 #[tokio::test(flavor = "multi_thread")]
 async fn structure_fuzzing_changes_no_password_and_requests_no_action() {
-    let seen = run_engine(
+    let (seen, _) = run_engine(
+        OK,
         json!([
             {"method": "POST", "url": "BASE/api/users/me", "body_type": "json", "body": [
                 {"name": "name", "value": "a"},
@@ -171,16 +184,20 @@ async fn structure_fuzzing_changes_no_password_and_requests_no_action() {
 }
 
 /// Discovery sends a body or a query of every field it knows, so a password and its
-/// confirmation among them set the password. They are left out, wherever they came from,
-/// and an endpoint whose query names an action is not requested at all.
+/// confirmation among them set the password. They are left out, whether the endpoint came
+/// with them as known fields, in its URL or one in each, and the log names them. An endpoint
+/// whose query names an action is not requested at all.
 #[tokio::test(flavor = "multi_thread")]
 async fn discovery_changes_no_password_and_requests_no_action() {
-    let seen = run_engine(
+    let (seen, said) = run_engine(
+        OK,
         json!([
             {"method": "POST", "url": "BASE/api/users/me",
              "known_fields": ["name", "password", "password_confirmation"]},
             {"method": "GET", "url": "BASE/csrf/?password_new=x1&password_conf=x1&Change=Change",
              "known_fields": ["password_new", "password_conf", "Change"]},
+            {"method": "GET", "url": "BASE/split/?password_conf=x1&lang=en",
+             "known_fields": ["password"]},
             {"method": "GET", "url": "BASE/admin/users?action=delete&id=5"},
         ]),
         crate::discover::run,
@@ -191,10 +208,45 @@ async fn discovery_changes_no_password_and_requests_no_action() {
         .filter(|r| r.contains("password") || r.contains("action=delete"))
         .collect();
     assert!(bad.is_empty(), "{bad:?}");
-    for (path, field) in [("/api/users/me", "\"name\""), ("/csrf/", "Change=Change")] {
+    for (path, field, left_out) in [
+        (
+            "/api/users/me",
+            "\"name\"",
+            "(password, password_confirmation)",
+        ),
+        ("/csrf/", "Change=Change", "(password_conf, password_new)"),
+        ("/split/", "lang=en", "(password, password_conf)"),
+    ] {
         assert!(
             seen.iter().any(|r| r.contains(path) && r.contains(field)),
             "{path} was not probed, so this proves nothing: {seen:?}"
         );
+        let named = said
+            .iter()
+            .filter(|m| m.contains(path) && m.contains(left_out))
+            .count();
+        assert_eq!(named, 1, "{path}: {said:?}");
     }
+}
+
+/// A target that answers that a password and its confirmation are required is not then sent
+/// them, and the log names both.
+#[tokio::test(flavor = "multi_thread")]
+async fn discovery_sends_no_password_pair_an_error_asked_for() {
+    let (seen, said) = run_engine(
+        r#"{"errors":["password is required","password_confirmation is required"]}"#,
+        json!([{"method": "POST", "url": "BASE/api/users/me", "known_fields": ["name"]}]),
+        crate::discover::run,
+    )
+    .await;
+    let bad: Vec<&String> = seen.iter().filter(|r| r.contains("password")).collect();
+    assert!(bad.is_empty(), "{bad:?}");
+    // The second round of the error mining is the first request that could carry them.
+    let probes = seen.iter().filter(|r| r.contains("\"name\"")).count();
+    assert!(probes > 1, "nothing was sent after the answer: {seen:?}");
+    assert!(
+        said.iter()
+            .any(|m| m.contains("(password, password_confirmation)")),
+        "{said:?}"
+    );
 }

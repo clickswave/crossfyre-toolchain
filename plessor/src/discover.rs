@@ -172,12 +172,14 @@ pub async fn run(mut params: DiscoverParams, tx: mpsc::UnboundedSender<Value>) {
             continue;
         }
         // A password-change link carries the new password in its own query, which every
-        // probe keeps. The known fields are held back as they are rendered: see `sendable`.
+        // probe keeps, so it goes from the URL. It joins the known fields, which are held
+        // back as they are rendered: see `sendable`.
         let mut ep = ep.clone();
         let mut names = crate::inject::query_param_names(&ep.url);
         names.extend(ep.known_fields.iter().cloned());
         for name in crate::inject::credential_change(&names) {
             ep.url = crate::inject::drop_param(&ep.url, &name);
+            ep.known_fields.push(name);
         }
         let orig = ep.method.to_uppercase();
         if orig == "GET" || orig == "HEAD" {
@@ -192,6 +194,7 @@ pub async fn run(mut params: DiscoverParams, tx: mpsc::UnboundedSender<Value>) {
             // it those parameters took SQL injection from 0/9 to 4/9 with no
             // other change.
             let known: HashSet<String> = ep.known_fields.iter().cloned().collect();
+            say_left_out(&orig, &ep.url, &known, &tx);
             let cal = calibrate_query(&client, &orig, &ep.url, &known).await;
             if let QueryCal::EchoesAnything = cal {
                 // Report one usable name rather than nothing. Any name reaches
@@ -411,6 +414,9 @@ pub async fn run(mut params: DiscoverParams, tx: mpsc::UnboundedSender<Value>) {
                 break;
             }
         }
+
+        // Said here because the errors may have named the fields that make it a change.
+        say_left_out(&method, &ep.url, &known, &tx);
 
         // ---- 2. calibrated field brute-force ----
         if discovered.len() < MAX_NEW_PER_EP {
@@ -875,12 +881,33 @@ fn render_body(fields: &HashSet<String>, is_json: bool, only: Option<&str>) -> S
 
 /// Those of `names` a request may carry together: all of them, or, when they are a form that
 /// changes a credential, all but the fields that would set it. A name learned from an error
-/// is reported either way.
+/// is reported either way, and [`say_left_out`] says which are left out.
 fn sendable(names: &HashSet<String>) -> Vec<String> {
     let mut names: Vec<String> = names.iter().cloned().collect();
     let dropped = crate::inject::credential_change(&names);
     names.retain(|n| !dropped.contains(n));
     names
+}
+
+/// Say on `tx` which of the `known` fields [`sendable`] leaves out, when it leaves any out.
+fn say_left_out(
+    method: &str,
+    url: &str,
+    known: &HashSet<String>,
+    tx: &mpsc::UnboundedSender<Value>,
+) {
+    let known: Vec<String> = known.iter().cloned().collect();
+    let mut dropped = crate::inject::credential_change(&known);
+    if dropped.is_empty() {
+        return;
+    }
+    dropped.sort();
+    let _ = tx.send(json!({"type":"log","message": format!(
+        "{method} {url}: this is a credential-change form, so {} field(s) that could set the \
+         secret were left out of the requests ({}), and no other field that could was tried. A \
+         request without them cannot change the credential. The other fields are probed as usual.",
+        dropped.len(), dropped.join(", ")
+    )}));
 }
 
 /// Whether `candidate` is one [`sendable`] leaves out beside the `known` fields, and so one
