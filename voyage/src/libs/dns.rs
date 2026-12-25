@@ -35,6 +35,20 @@ impl IntoName for Asked<'_> {
     }
 }
 
+/// A name from a DNS answer as text that [`Asked`] reads back as the same name, without the
+/// root's dot. Each label is as it was sent, an `xn--` one too. One that holds anything
+/// but a host's characters, such as a dot, keeps its escaped form.
+pub fn written(name: &Name) -> String {
+    let labels: Vec<String> = name
+        .iter()
+        .map(|l| match std::str::from_utf8(l) {
+            Ok(text) if is_host_label(text) => text.to_string(),
+            _ => Label::from_raw_bytes(l).map_or_else(|_| String::new(), |l| l.to_utf8()),
+        })
+        .collect();
+    labels.join(".")
+}
+
 /// Letters, digits, '-' and '_', 1 to 63 of them.
 pub fn is_host_label(label: &str) -> bool {
     (1..=63).contains(&label.len())
@@ -135,6 +149,22 @@ mod tests {
         }
         for name in ["a b.corp.test", "my_app..corp.test", "my_app/.corp.test"] {
             assert!(Asked(name).into_name().is_err(), "{name}");
+        }
+    }
+
+    /// A name a DNS answer gave is written so that a lookup of it asks for the same one.
+    #[test]
+    fn a_name_from_an_answer_is_written_as_it_is_asked_for() {
+        for (labels, text) in [
+            (vec!["-gone", "cdn", "test"], "-gone.cdn.test"),
+            (vec!["my_app", "cdn", "test"], "my_app.cdn.test"),
+            (vec!["xn--bcher-kva", "test"], "xn--bcher-kva.test"),
+            (vec!["a.b", "test"], "a\\.b.test"),
+        ] {
+            let name = Name::from_labels(labels.iter().map(|l| l.as_bytes())).unwrap();
+            assert_eq!(written(&name), text);
+            let asked = Asked(text).into_name().expect(text);
+            assert!(asked.iter().eq(name.iter()), "{text}");
         }
     }
 

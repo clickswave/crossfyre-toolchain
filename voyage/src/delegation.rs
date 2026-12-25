@@ -33,7 +33,7 @@ use hickory_resolver::proto::rr::{IntoName, Name, RData, Record, RecordType};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::OnceCell;
 
-use crate::libs::dns::Asked;
+use crate::libs::dns::{Asked, written};
 
 /// The most labels the check climbs from a name looking for the zone above it.
 const MAX_CLIMB: usize = 8;
@@ -327,6 +327,11 @@ pub async fn find(
     probe: &Probe,
     host: &str,
 ) -> Result<Delegation, Unfound> {
+    // As the name servers write it, to compare with the names they answer with.
+    let host = &Asked(host)
+        .into_name()
+        .map(|n| plain(&n))
+        .map_err(|_| Unfound::Unknown(format!("{host} is not a name to query")))?;
     let (parent, parent_ns) = zone_above(resolver, host).await.map_err(Unfound::Unknown)?;
     let r = referral(resolver, probe, &parent, &parent_ns, host).await?;
     let servers = probe.servers_of(resolver, &r.zone, r.named).await;
@@ -348,9 +353,9 @@ struct Referral {
     named: Vec<(String, Vec<IpAddr>)>,
 }
 
-/// A name as it is compared: lowercase, without the root's dot.
-fn bare(name: &str) -> String {
-    name.trim_end_matches('.').to_ascii_lowercase()
+/// A name as it is compared: as it is asked for, in lowercase.
+fn plain(name: &Name) -> String {
+    written(name).to_ascii_lowercase()
 }
 
 /// `name` is `zone` or a name under it.
@@ -376,7 +381,7 @@ fn ns_names(records: &[Record]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for r in records {
         if let RData::NS(ns) = &r.data {
-            let n = bare(&ns.0.to_utf8());
+            let n = plain(&ns.0);
             if !n.is_empty() && !out.contains(&n) {
                 out.push(n);
             }
@@ -459,7 +464,7 @@ async fn referral(
             if !matches!(r.data, RData::NS(_)) {
                 continue;
             }
-            let owner = bare(&r.name.to_utf8());
+            let owner = plain(&r.name);
             if owner != parent
                 && under(&owner, parent)
                 && under(host, &owner)
@@ -475,7 +480,7 @@ async fn referral(
         let in_zone: Vec<Record> = reply
             .authorities
             .iter()
-            .filter(|r| bare(&r.name.to_utf8()) == zone)
+            .filter(|r| plain(&r.name) == zone)
             .cloned()
             .collect();
         let named = ns_names(&in_zone)
@@ -485,7 +490,7 @@ async fn referral(
                 let glue: Vec<IpAddr> = reply
                     .additionals
                     .iter()
-                    .filter(|r| bare(&r.name.to_utf8()) == n)
+                    .filter(|r| plain(&r.name) == n)
                     .filter_map(|r| match &r.data {
                         RData::A(a) => Some(IpAddr::V4(a.0)),
                         RData::AAAA(a) => Some(IpAddr::V6(a.0)),
@@ -867,7 +872,7 @@ pub(crate) mod lab {
     ) -> Option<Vec<u8>> {
         let req = Message::from_vec(bytes).ok()?;
         let q = req.queries.first()?.clone();
-        let qname = bare(&q.name().to_utf8());
+        let qname = plain(q.name());
         let qtype = q.query_type();
         let mut resp = Message::response(req.metadata.id, OpCode::Query);
         resp.add_query(q.clone());
@@ -1039,8 +1044,11 @@ mod tests {
     #[tokio::test]
     async fn names_with_an_underscore_inside_a_label_are_asked_about() {
         let lab = Lab::start(&["ns1.dns.test"], Delegated::Serve, true).await;
-        let d = find(&lab.resolver(), &lab.probe(), "my_app.sea.corp.test").await;
-        assert_eq!(d.unwrap().zone, DELEGATED);
+        // However it is spelled, as it is compared with the names the servers answer with.
+        for host in ["my_app.sea.corp.test", "My_App.Sea.Corp.Test."] {
+            let d = find(&lab.resolver(), &lab.probe(), host).await;
+            assert_eq!(d.expect(host).zone, DELEGATED);
+        }
 
         let at = "127.0.0.1".parse().unwrap();
         let lab = Lab::with_zone(&[

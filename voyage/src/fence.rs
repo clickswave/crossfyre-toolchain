@@ -66,14 +66,7 @@ pub fn kept_out(
 pub fn excluded(name: &str, scope: Option<&cfx_scope::Scope>) -> bool {
     let name = name.trim().trim_end_matches('.');
     let asked = crate::libs::dns::Asked(name).into_name();
-    let asked = asked.map_or_else(
-        |_| name.to_string(),
-        // Its labels as they are sent, as the text form of a name escapes some of them.
-        |n| {
-            let labels: Vec<_> = n.iter().map(String::from_utf8_lossy).collect();
-            labels.join(".")
-        },
-    );
+    let asked = asked.map_or_else(|_| name.to_string(), |n| crate::libs::dns::written(&n));
     scope.is_some_and(|s| s.excluding(&asked, None).is_some())
 }
 

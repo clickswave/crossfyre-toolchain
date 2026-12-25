@@ -21,7 +21,7 @@ use std::net::SocketAddr;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use crate::libs::dns::Asked;
+use crate::libs::dns::{Asked, written};
 
 /// One server's answer to an AXFR request.
 pub struct Transfer {
@@ -46,7 +46,7 @@ pub async fn authoritative(
         let hickory_proto::rr::RData::NS(target) = &rec.data else {
             continue;
         };
-        let host = target.0.to_utf8().trim_end_matches('.').to_string();
+        let host = written(&target.0);
         if let Ok(ips) = resolver.lookup_ip(Asked(&host)).await {
             for ip in ips.iter() {
                 out.push((host.clone(), SocketAddr::new(ip, port)));
@@ -141,7 +141,7 @@ pub async fn transfer(
             if rec.record_type() == RecordType::SOA {
                 soa_seen += 1;
             }
-            let n = rec.name.to_utf8().trim_end_matches('.').to_string();
+            let n = written(&rec.name);
             if !n.is_empty() {
                 names.push(n);
             }
@@ -186,11 +186,15 @@ mod tests {
         let lab = Lab::with_zone(&[
             ("my_zone.test", Rec::Ns("my_ns.corp.test")),
             ("my_ns.corp.test", Rec::A("127.0.0.1".parse().unwrap())),
+            ("odd.test", Rec::Ns("-ns.corp.test")),
+            ("-ns.corp.test", Rec::A("127.0.0.1".parse().unwrap())),
         ])
         .await;
         let at = SocketAddr::from(([127, 0, 0, 1], lab.port));
         let found = authoritative(&lab.resolver(), "my_zone.test", lab.port).await;
         assert_eq!(found, [("my_ns.corp.test".to_string(), at)]);
+        let found = authoritative(&lab.resolver(), "odd.test", lab.port).await;
+        assert_eq!(found, [("-ns.corp.test".to_string(), at)]);
         let t = transfer(
             "my_zone.test",
             at,
