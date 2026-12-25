@@ -378,9 +378,12 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_toolchain_directory_too_long_for_a_socket_makes_no_cluster() {
+        // A held port, so that no cluster is made here either way.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
         let root = tempfile::tempdir().unwrap();
         let account = ThisAccount::new().unwrap();
-        let socket = |dir: &Path| dir.join("postgres/.s.PGSQL.4440");
+        let socket = |dir: &Path| dir.join(format!("postgres/.s.PGSQL.{port}"));
         let room = |dir: &Path| std::os::unix::net::SocketAddr::from_pathname(socket(dir)).is_ok();
         // The longest directory whose socket this system takes, and one byte more.
         let longest = (1..200)
@@ -389,10 +392,16 @@ mod tests {
             .last()
             .unwrap();
         let over = PathBuf::from(format!("{}d", longest.display()));
-        let fits = |dir: &Path| Cluster::in_toolchain(dir).socket_fits(4440);
+        let fits = |dir: &Path| Cluster::in_toolchain(dir).socket_fits(port);
         assert_eq!(fits(&longest), Ok(()));
 
         std::fs::create_dir(&over).unwrap();
+        let local = Settings {
+            port,
+            password: Some("pw".to_string()),
+            ..Settings::default()
+        };
+        std::fs::write(over.join(CONFIG_FILE), local.to_file()).unwrap();
         let toolchain = Toolchain::new(over.clone(), &account);
         let e = toolchain.up().unwrap_err();
         assert!(e.problem().contains("too long by 1 bytes"), "{e}");
