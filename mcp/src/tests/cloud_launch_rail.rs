@@ -882,6 +882,12 @@ async fn the_files_answer_does_not_stand_for_a_launch_that_reaches_past_it() {
             "{}",
             r.text
         );
+        assert!(
+            r.text
+                .contains("a list of ports with none the file excludes"),
+            "{}",
+            r.text
+        );
         assert!(starts(&cloud).is_empty(), "{tool} {args}");
 
         let (t, cloud, _) = fake_cloud::server_with(entries, &file, World::new("launch")).await;
