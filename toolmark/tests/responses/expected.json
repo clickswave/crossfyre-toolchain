@@ -190,7 +190,7 @@
       "cpe_names": [
         "a:apache:http_server"
       ],
-      "distro": null,
+      "distro": "Debian",
       "evidence": [
         "header server: Apache/2.2.22 (Debian) PHP/5.4.45-0+deb7u14 mod_ssl/2.2.22 OpenSSL/1.0.1t"
       ],
