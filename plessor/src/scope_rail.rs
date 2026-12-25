@@ -118,14 +118,21 @@ async fn authz(target: String, other: String, tx: mpsc::UnboundedSender<serde_js
     crate::authz::run(params, tx).await;
 }
 
-/// A flow of `steps`, and whether it could be tested.
-async fn run_flow(target: &str, scope: serde_json::Value, steps: &[String]) -> Vec<String> {
-    let steps: Vec<serde_json::Value> = steps
-        .iter()
-        .map(|url| json!({"method": "GET", "url": url, "status": 200}))
-        .collect();
+/// A flow of `steps`, and of `other_steps` as a second user, and what the engine said of it.
+async fn run_flow(
+    target: &str,
+    scope: serde_json::Value,
+    steps: &[String],
+    other_steps: &[String],
+) -> Vec<String> {
+    let recorded = |urls: &[String]| -> Vec<serde_json::Value> {
+        urls.iter()
+            .map(|url| json!({"method": "GET", "url": url, "status": 200}))
+            .collect()
+    };
     let mut params: crate::flow::FlowParams = serde_json::from_value(json!({
-        "target": target, "scope": scope, "steps": steps, "timeout_ms": 2000,
+        "target": target, "scope": scope, "steps": recorded(steps),
+        "other_steps": recorded(other_steps), "timeout_ms": 2000,
     }))
     .expect("flow params");
     params.egress = transport::Egress::Direct;
@@ -148,17 +155,20 @@ async fn a_flow_with_a_step_outside_the_scope_is_not_run() {
     let target = format!("http://127.0.0.1:{tport}");
     let other = format!("http://localhost:{oport}");
     let steps = [format!("{target}/a"), format!("{other}/pay")];
-    // A caller with no scope list sends null, which reads as an empty one.
-    let said = run_flow(&target, json!(null), &steps).await;
-    assert_eq!(oseen.load(Ordering::SeqCst), 0, "{said:?}");
-    assert_eq!(tseen.load(Ordering::SeqCst), 0, "{said:?}");
-    assert!(
-        said.iter()
-            .any(|m| m.contains("UNTESTABLE") && m.contains(&other)),
-        "{said:?}"
-    );
+    let on_target = [format!("{target}/a"), format!("{target}/pay")];
+    for (first, second) in [(&steps, &[][..]), (&on_target, &steps[..])] {
+        // A caller with no scope list sends null, which reads as an empty one.
+        let said = run_flow(&target, json!(null), first, second).await;
+        assert_eq!(oseen.load(Ordering::SeqCst), 0, "{said:?}");
+        assert_eq!(tseen.load(Ordering::SeqCst), 0, "{said:?}");
+        assert!(
+            said.iter()
+                .any(|m| m.contains("UNTESTABLE") && m.contains(&other)),
+            "{said:?}"
+        );
+    }
 
-    let said = run_flow(&target, json!(["localhost"]), &steps).await;
+    let said = run_flow(&target, json!(["localhost"]), &steps, &[]).await;
     assert!(oseen.load(Ordering::SeqCst) > 0, "{said:?}");
     assert!(tseen.load(Ordering::SeqCst) > 0, "{said:?}");
 }
