@@ -23,7 +23,7 @@ fn check(label: &str, is_ok: bool, fix: &str) -> bool {
     is_ok
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 fn has_binary(name: &str) -> bool {
     let Some(path) = std::env::var_os("PATH") else {
         return false;
@@ -37,7 +37,7 @@ fn can_unpack() -> bool {
     #[cfg(windows)]
     return super::win::system_tar().is_ok_and(|tar| tar.is_file());
     #[cfg(not(windows))]
-    has_binary("tar")
+    crate::os::system_program("tar").is_some()
 }
 
 fn port_open(port: u16) -> bool {

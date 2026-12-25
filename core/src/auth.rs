@@ -112,7 +112,11 @@ fn hostname() -> String {
         .ok()
         .filter(|s| !s.is_empty())
         .or_else(|| {
-            std::process::Command::new("hostname")
+            #[cfg(unix)]
+            let program = crate::os::system_program("hostname")?;
+            #[cfg(not(unix))]
+            let program = "hostname";
+            std::process::Command::new(program)
                 .output()
                 .ok()
                 .and_then(|o| String::from_utf8(o.stdout).ok())
@@ -987,6 +991,44 @@ mod tests {
         );
         assert_eq!(load_account(&dir).as_ref(), Some(&short));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `node init` runs as root and asks for this machine's name. The `hostname` that comes
+    /// first on the PATH root was handed is not what it runs. Run again in a child process,
+    /// which has that PATH.
+    #[cfg(unix)]
+    #[test]
+    fn the_name_of_this_machine_is_not_asked_of_a_hostname_planted_on_path() {
+        use std::os::unix::fs::PermissionsExt;
+        const NAME: &str =
+            "auth::tests::the_name_of_this_machine_is_not_asked_of_a_hostname_planted_on_path";
+        const CHILD: &str = "CFX_TEST_PRINT_HOSTNAME";
+        if std::env::var_os(CHILD).is_some() {
+            println!("name={}", hostname());
+            return;
+        }
+        if !["/usr/bin/hostname", "/bin/hostname"]
+            .map(Path::new)
+            .iter()
+            .any(|p| p.is_file())
+        {
+            eprintln!("not checked: this system has no hostname program");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let planted = dir.path().join("hostname");
+        std::fs::write(&planted, "#!/bin/sh\necho planted\n").unwrap();
+        std::fs::set_permissions(&planted, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
+            .env(CHILD, "1")
+            .env("PATH", dir.path())
+            .env_remove("HOSTNAME")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains("name="), "{text}");
+        assert!(!text.contains("name=planted"), "{text}");
     }
 
     /// The approval page shows this version beside the host asking to sign in. Read with
