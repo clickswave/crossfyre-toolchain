@@ -103,24 +103,30 @@ pub fn replayable_header(name: &str) -> bool {
 /// Does this header say who is calling? A CSRF header does not: it is a value to
 /// re-correlate, and one with no fresh source is the server's to refuse.
 fn carries_a_credential(name: &str) -> bool {
-    let n = name.to_ascii_lowercase();
-    if ["csrf", "xsrf", "authenticity"]
-        .iter()
-        .any(|w| n.contains(w))
-    {
+    if crate::inject::is_anti_forgery(name) {
         return false;
     }
-    matches!(n.as_str(), "token" | "x-token")
-        || [
-            "auth",
-            "session",
-            "api-key",
-            "apikey",
-            "access-token",
-            "jwt",
-        ]
-        .iter()
-        .any(|w| n.contains(w))
+    let n = name.to_ascii_lowercase();
+    [
+        "auth",
+        "session",
+        "api-key",
+        "apikey",
+        "access-token",
+        "jwt",
+    ]
+    .iter()
+    .any(|w| n.contains(w))
+        || names_a_token(name)
+        || names_a_session(name)
+}
+
+/// Is this a token of some kind, such as `client_token` or `PRIVATE-TOKEN`, and not a form's own?
+fn names_a_token(name: &str) -> bool {
+    !crate::inject::is_anti_forgery(name)
+        && crate::inject::path_words(name)
+            .last()
+            .is_some_and(|w| w.ends_with("token"))
 }
 
 /// Did this replay hand out the credential in a header's recorded `value`?
@@ -143,7 +149,7 @@ fn is_the_secret_of(value: &str, original: &str) -> bool {
 }
 
 /// Does a value called `name` say who is calling, whichever part of a request carries it? A
-/// `checkout_session_id` does not, and a bare `token` may be a cart's: see [`Sessions::holds`].
+/// `checkout_session_id` does not, and a `token` may be a cart's: see [`Sessions::holds`].
 fn names_a_session(name: &str) -> bool {
     let words = crate::inject::path_words(name);
     let whole = words.concat();
@@ -181,8 +187,8 @@ fn names_a_session(name: &str) -> bool {
 struct Sessions {
     /// What each step is signed with: the values its credential headers carry.
     signed: Vec<Vec<Link>>,
-    /// Whether each step sends a password. What it answers with as no more than a `token` is
-    /// the session.
+    /// Whether each step sends a password. A token of any name that it answers with is the
+    /// session.
     signs_in: Vec<bool>,
     /// The values, by step and name, that a later step sends as a session.
     sent: HashSet<(usize, String)>,
@@ -239,7 +245,7 @@ impl Sessions {
     /// Is the value step `step` answered with under `key` one?
     fn holds(&self, step: usize, key: &str) -> bool {
         names_a_session(key)
-            || (key.eq_ignore_ascii_case("token") && self.signs_in[step])
+            || (self.signs_in[step] && names_a_token(key))
             || self.sent.contains(&(step, key.to_string()))
     }
 }
@@ -1028,6 +1034,31 @@ mod tests {
             &links,
             &fresh_for("user-7")
         ));
+    }
+
+    #[test]
+    fn a_header_with_a_token_or_a_session_in_its_name_is_a_credential() {
+        for name in [
+            "Authorization",
+            "X-Api-Key",
+            "Token",
+            "X-Vault-Token",
+            "PRIVATE-TOKEN",
+            "usertoken",
+            "SID",
+        ] {
+            assert!(carries_a_credential(name), "{name}");
+        }
+        for name in [
+            "X-CSRF-Token",
+            "X-XSRF-TOKEN",
+            "RequestVerificationToken",
+            "X-Request-Id",
+            "X-Cart-Id",
+            "Content-Type",
+        ] {
+            assert!(!carries_a_credential(name), "{name}");
+        }
     }
 
     #[test]
@@ -2415,7 +2446,7 @@ mod replay_tests {
 
     /// An API where each user signs in for a token. `/me` shows whoever the token names, and
     /// so does everything else but `/cart/<id>`, which shows the cart's owner to any user.
-    /// The token is taken from the Authorization header, the query or the body.
+    /// The token is taken from a header that carries one, the query or the body.
     fn api_with_tokens() -> String {
         let signed_in = std::sync::atomic::AtomicUsize::new(10);
         let (port, _) = app_that_reads(move |head, body| {
@@ -2431,6 +2462,7 @@ mod replay_tests {
             if let Some(user) = path.strip_prefix("/login/") {
                 return ok(json!({
                     "token": format!("a-tok-{user}-{n}"), "refresh_token": format!("ref-{user}-{n}"),
+                    "client_token": format!("a-tok-{user}-2{n}"),
                     "grant": format!("gra-{user}-{n}"), "key": format!("a-tok-{user}-1{n}"),
                     "profile": format!("pro-{user}-77"),
                 }));
@@ -2445,8 +2477,11 @@ mod replay_tests {
                 };
             }
             let query = path.split_once('?').map_or("", |(_, q)| q);
-            let authorization = header(head, "authorization").unwrap_or_default();
-            let Some(user) = [authorization, query, body]
+            let signed = ["authorization", "x-vault-token", "private-token"]
+                .iter()
+                .find_map(|name| header(head, name))
+                .unwrap_or_default();
+            let Some(user) = [signed, query, body]
                 .iter()
                 .find_map(|part| user_of(part, "a-tok"))
             else {
@@ -2501,6 +2536,30 @@ mod replay_tests {
                 me(format!("?t={token}"), json!([]))
             ])
         };
+        // In a header that has a name of the application's own. The sign-in calls the first a
+        // key, so that only the header says so.
+        let in_a_header_of_its_own: Flow = &|user| {
+            let token = format!("a-tok-{user}-0");
+            json!([
+                login(user, json!({"key": token})),
+                me(String::new(), json!([["X-Vault-Token", token]]))
+            ])
+        };
+        let in_a_header_in_capitals: Flow = &|user| {
+            let token = format!("a-tok-{user}-0");
+            json!([
+                login(user, json!({"key": token})),
+                me(String::new(), json!([["PRIVATE-TOKEN", token]]))
+            ])
+        };
+        // Sent under a name that says nothing.
+        let a_client_token: Flow = &|user| {
+            let token = format!("a-tok-{user}-0");
+            json!([
+                login(user, json!({"client_token": token})),
+                me(format!("?t={token}"), json!([]))
+            ])
+        };
         // Neither the sign-in nor what it calls the value says so, and what takes it does.
         let by_the_name_it_is_sent_as: Flow = &|user| {
             let token = format!("a-tok-{user}-0");
@@ -2534,7 +2593,10 @@ mod replay_tests {
         };
         for flow in [
             in_a_header,
+            in_a_header_of_its_own,
+            in_a_header_in_capitals,
             in_the_query,
+            a_client_token,
             by_the_name_it_is_sent_as,
             renewed,
             traded,
