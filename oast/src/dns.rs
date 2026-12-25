@@ -7,7 +7,7 @@
 //! dropped without a response rather than trusted.
 
 use crate::Config;
-use crate::store::{Interaction, Store, now_unix};
+use crate::store::{Interaction, Store};
 use std::sync::Arc;
 use tokio::net::UdpSocket;
 use tokio::sync::Semaphore;
@@ -41,14 +41,8 @@ pub async fn serve(
             tracing::warn!(corr = %corr, "oast dns callback dropped: too many being sealed");
             continue;
         };
-        let interaction = Interaction {
-            protocol: "dns".to_string(),
-            full_host: ql,
-            remote_addr: peer.ip().to_string(),
-            at_unix: now_unix(),
-            detail: format!("DNS {qname}"),
-            raw: String::new(),
-        };
+        let detail = format!("DNS {qname}");
+        let interaction = Interaction::new("dns", ql, peer.ip(), detail, String::new());
         let store = Arc::clone(&store);
         tokio::task::spawn_blocking(move || {
             store.capture(&corr, &interaction);

@@ -172,15 +172,10 @@ mod tests {
             .decode(PUBKEY_09)
             .unwrap();
         let pubkey = PublicKey::from_pkcs1_der(&der).expect("the key parses");
-        let interaction = serde_json::to_vec(&crate::store::Interaction {
-            protocol: "dns".into(),
-            full_host: "abcdefghij0123456789q8w4e7r1t5y2u.oast.example".into(),
-            remote_addr: "192.0.2.7".into(),
-            at_unix: 1_765_500_000,
-            detail: "A".into(),
-            raw: String::new(),
-        })
-        .unwrap();
+        let interaction = concat!(
+            r#"{"protocol":"dns","full_host":"abcdefghij0123456789q8w4e7r1t5y2u.oast.example","#,
+            r#""remote_addr":"192.0.2.7","at_unix":1765500000,"detail":"A","raw":""}"#
+        );
         let aes_key: Vec<u8> = (0..32).collect();
         let nonce: Vec<u8> = (0xa0..0xac).collect();
         let sealed = seal(
@@ -188,7 +183,7 @@ mod tests {
             Key::<Aes256Gcm>::from_slice(&aes_key),
             Nonce::<Aes256Gcm>::from_slice(&nonce),
             &mut Fixed((0x40..0x60).collect()),
-            &interaction,
+            interaction.as_bytes(),
         )
         .expect("sealed");
         let sealed: serde_json::Value = serde_json::from_str(&sealed).unwrap();
