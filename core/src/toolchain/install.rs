@@ -39,12 +39,21 @@ pub const BASE_URL: &str = match option_env!("CROSSFYRE_BINS_ORIGIN") {
 /// can reach only an origin it serves itself, never the published releases.
 pub(crate) fn bins_origin() -> &'static str {
     #[cfg(test)]
-    panic!(
-        "a test asked for the bins origin {BASE_URL}: a test reaches only an origin it \
-         serves itself"
-    );
+    return TEST_ORIGIN.get().unwrap_or_else(|| {
+        panic!(
+            "a test asked for the bins origin {BASE_URL}: a test reaches only an origin it \
+             serves itself"
+        )
+    });
     #[cfg(not(test))]
     BASE_URL
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The origin a test serves itself, for the thread it runs on.
+    static TEST_ORIGIN: std::cell::Cell<Option<&'static str>> =
+        const { std::cell::Cell::new(None) };
 }
 
 // Terminal styling now lives in the shared `super::ui` module so every command
@@ -2156,7 +2165,7 @@ fn sibling_of_this_binary(name: &str) -> Option<PathBuf> {
 /// What the dashboard's update did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DashboardUpdate {
-    /// The CLI was replaced, and the node should restart to run it.
+    /// The node worker or the CLI was replaced, and the node should restart to run it.
     pub restart: bool,
     /// The package manager the CLI belongs to, when one does. The update left the CLI
     /// alone, and the dashboard can say which manager updates it.
@@ -2165,16 +2174,35 @@ pub struct DashboardUpdate {
     pub data: super::data_update::Status,
 }
 
-/// The update the dashboard asks a node for: the crossfyre CLI and the cfx-script helper,
-/// from the release manifest, and then the data the engines read. A component a package
-/// manager installed is left to it. A new helper needs no restart, since every job starts
-/// it afresh.
+/// The update the dashboard asks a node for: the node worker, the crossfyre CLI and the
+/// cfx-script helper, from the release manifest, and then the data the engines read.
 pub async fn update_for_dashboard() -> Result<DashboardUpdate, Box<dyn std::error::Error>> {
     let manifest = fetch_manifest().await?;
+    let (restart, cli_managed_by) = update_binaries_for_dashboard(&manifest).await?;
+    // Then the data, as `crossfyre update` takes it after the components.
+    let (data, lines) = super::data_update::refresh_here().await;
+    for line in lines {
+        println!("[update] data: {line}");
+    }
+    Ok(DashboardUpdate {
+        restart,
+        cli_managed_by,
+        data,
+    })
+}
+
+/// The binaries of [`update_for_dashboard`]: whether the node should restart to run what
+/// was replaced, and the package manager the CLI belongs to, when one does. A component a
+/// package manager installed is left to it. A new helper needs no restart, since every job
+/// starts it afresh. An error leaves what was already replaced in place, and the next
+/// update goes on from there.
+async fn update_binaries_for_dashboard(
+    manifest: &Manifest,
+) -> Result<(bool, Option<Manager>), Box<dyn std::error::Error>> {
     // The dashboard has no --allow-downgrade: an older release is taken by hand.
     let rules = Rules::default();
     let older = |name: &str, have: Option<&str>| {
-        let want = manifest_version(&manifest, name);
+        let want = manifest_version(manifest, name);
         (rules.verdict(have, &want) == Verdict::Downgrade).then(|| {
             format!(
                 "the release's {name} {want} is older than the {} installed here, so the \
@@ -2185,32 +2213,36 @@ pub async fn update_for_dashboard() -> Result<DashboardUpdate, Box<dyn std::erro
     };
     match older(CFX_SCRIPT, installed_helper_version().as_deref()) {
         Some(why) => println!("[update] {why}"),
-        None => report_cfx_script(install_cfx_script(&manifest, false).await),
+        None => report_cfx_script(install_cfx_script(manifest, false).await),
     }
-    let managed = packaging::owner("crossfyre");
-    let restart = match managed {
-        Some(m) => {
-            println!("[update] crossfyre is {}", update_note(m));
-            false
-        }
-        None => {
-            let have = installed_cli_version();
-            if let Some(why) = older("crossfyre", Some(&have)) {
-                return Err(why.into());
-            }
-            self_update(&manifest, &have, false, false).await?
-        }
-    };
-    // Then the data, as `crossfyre update` takes it after the components.
-    let (data, lines) = super::data_update::refresh_here().await;
-    for line in lines {
-        println!("[update] data: {line}");
+
+    let node_managed = packaging::owner("node");
+    let cli_managed = packaging::owner("crossfyre");
+    // As in `crossfyre update`, a node that is not in the bin directory is not put there.
+    let update_node = node_managed.is_none() && ext_bin_path("node").exists();
+    let cli_have = installed_cli_version();
+    // Both are looked at before either is replaced, so a refusal leaves both as they were.
+    if update_node && let Some(why) = older("node", installed_node_version().as_deref()) {
+        return Err(why.into());
     }
-    Ok(DashboardUpdate {
-        restart,
-        cli_managed_by: managed,
-        data,
-    })
+    if cli_managed.is_none()
+        && let Some(why) = older("crossfyre", Some(&cli_have))
+    {
+        return Err(why.into());
+    }
+
+    let mut restart = false;
+    if let Some(m) = node_managed {
+        println!("[update] node is {}", update_note(m));
+    } else if update_node {
+        restart |= download_node(manifest, false, false).await?;
+    }
+    if let Some(m) = cli_managed {
+        println!("[update] crossfyre is {}", update_note(m));
+    } else {
+        restart |= self_update(manifest, &cli_have, false, false).await?;
+    }
+    Ok((restart, cli_managed))
 }
 
 #[cfg(test)]
@@ -2879,6 +2911,150 @@ exit 127"#;
             "a node that reports the release's version is current"
         );
         assert_eq!(installed_node_version().as_deref(), Some("9.9.9"));
+    }
+
+    /// A loopback origin for this test's thread, with a release at `v` whose crossfyre and
+    /// node print that version, and the release's manifest.
+    #[cfg(unix)]
+    async fn release_origin(s: &Scratch, v: &str) -> Manifest {
+        use tokio::io::AsyncWriteExt;
+        let mut manifest = full_manifest(v);
+        let mut files = std::collections::HashMap::new();
+        for name in ["crossfyre", "node"] {
+            let src = s.join(&format!("release-{name}"));
+            fs::create_dir_all(&src).expect("mkdir");
+            reports(&src, name, v);
+            let archive = s.join(&format!("{name}.tar.gz"));
+            let made = Command::new("tar")
+                .arg("-czf")
+                .arg(&archive)
+                .arg("-C")
+                .arg(&src)
+                .arg(name)
+                .status()
+                .expect("tar");
+            assert!(made.success());
+            let bytes = fs::read(&archive).expect("archive");
+            let sha = format!("{:x}", Sha256::digest(&bytes));
+            let file = format!("{name}.tar.gz");
+            let of = manifest.components.get_mut(name).expect("component");
+            of.artifacts.insert(platform_key(), artifact(&file, &sha));
+            files.insert(format!("/{file}"), bytes);
+        }
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let base = format!("http://{}", l.local_addr().expect("addr"));
+        TEST_ORIGIN.set(Some(base.leak()));
+        tokio::spawn(async move {
+            while let Ok((mut c, _)) = l.accept().await {
+                let Some((path, _)) = crate::egress::testkit::read_http_request(&mut c).await
+                else {
+                    continue;
+                };
+                let (code, body) = match files.get(&path) {
+                    Some(b) => (200, b.as_slice()),
+                    None => (404, &b""[..]),
+                };
+                let head = format!(
+                    "HTTP/1.1 {code} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = c.write_all(head.as_bytes()).await;
+                let _ = c.write_all(body).await;
+            }
+        });
+        manifest
+    }
+
+    /// What the binary called `name` in the bin directory says its version is.
+    #[cfg(unix)]
+    fn says(name: &str) -> Option<String> {
+        reported_version(Command::new(ext_bin_path(name)), name)
+    }
+
+    /// The dashboard's update replaced the CLI alone, said it had updated the node and
+    /// restarted it into the worker it already was.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_dashboards_update_replaces_the_node_and_the_cli() {
+        let s = Scratch::new("dashboard-update");
+        bin_dir_at(&s.0);
+        reports(&s.0, "crossfyre", "0.1.0");
+        reports(&s.0, "node", "0.1.0");
+        reports(&s.0, CFX_SCRIPT, "9.9.9");
+        let release = release_origin(&s, "9.9.9").await;
+        let update = || async { update_binaries_for_dashboard(&release).await.expect("runs") };
+        assert_eq!(update().await, (true, None));
+        assert_eq!(says("node").as_deref(), Some("9.9.9"));
+        assert_eq!(says("crossfyre").as_deref(), Some("9.9.9"));
+        assert_eq!(installed_node_version().as_deref(), Some("9.9.9"));
+        // Asked again, there is nothing to replace or to restart for.
+        assert_eq!(update().await, (false, None));
+
+        // A node left behind by an update that replaced the CLI alone.
+        reports(&s.0, "node", "0.1.0");
+        fs::write(s.join("node.version"), "0.1.0").expect("its version");
+        assert_eq!(update().await, (true, None));
+        assert_eq!(says("node").as_deref(), Some("9.9.9"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_dashboards_update_leaves_what_a_package_installed_and_a_node_not_there() {
+        let s = Scratch::new("dashboard-packaged");
+        let owned = |name: &str| {
+            packaged(&format!(
+                r#"{{"manager":"brew","owns":["{name}"],"bin_dir":"{}"}}"#,
+                s.0.display()
+            ))
+        };
+        reports(&s.0, "crossfyre", "0.1.0");
+        reports(&s.0, "node", "0.1.0");
+        reports(&s.0, CFX_SCRIPT, "9.9.9");
+        let release = release_origin(&s, "9.9.9").await;
+        let update = || async { update_binaries_for_dashboard(&release).await.expect("runs") };
+
+        // The node is the release's to replace where only the CLI is the package's.
+        owned("crossfyre");
+        assert_eq!(update().await, (true, Some(Manager::Brew)));
+        assert_eq!(says("node").as_deref(), Some("9.9.9"));
+        assert_eq!(says("crossfyre").as_deref(), Some("0.1.0"));
+
+        owned("node");
+        reports(&s.0, "node", "0.1.0");
+        fs::remove_file(s.join("node.version")).expect("its record");
+        assert_eq!(update().await, (true, None));
+        assert_eq!(says("node").as_deref(), Some("0.1.0"));
+        assert_eq!(says("crossfyre").as_deref(), Some("9.9.9"));
+
+        // A worker that runs from elsewhere is not put in the bin directory.
+        bin_dir_at(&s.0);
+        fs::remove_file(s.join("node")).expect("remove");
+        assert_eq!(update().await, (false, None));
+        assert!(!s.join("node").exists());
+    }
+
+    /// A node newer than the release is left, and so is the CLI beside it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_dashboards_update_takes_no_older_node() {
+        let s = Scratch::new("dashboard-older");
+        bin_dir_at(&s.0);
+        reports(&s.0, "crossfyre", "0.1.0");
+        reports(&s.0, "node", "9.9.9");
+        reports(&s.0, CFX_SCRIPT, "9.9.8");
+        let release = release_origin(&s, "9.9.8").await;
+        let err = update_binaries_for_dashboard(&release)
+            .await
+            .expect_err("refused");
+        assert_eq!(
+            err.to_string(),
+            "the release's node 9.9.8 is older than the 9.9.9 installed here, so the \
+             dashboard's update does not take it"
+        );
+        assert_eq!(says("node").as_deref(), Some("9.9.9"));
+        assert_eq!(says("crossfyre").as_deref(), Some("0.1.0"));
     }
 
     /// What update does with a component: current when it is the release's, refused when
