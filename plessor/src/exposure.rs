@@ -16,13 +16,21 @@
 //!
 //!   1. **Credentials in an unauthenticated response.** A `password`,
 //!      `password_hash`, `ssn` or `credit_card` field in a body served to
-//!      nobody in particular is not a judgement call.
+//!      nobody in particular. The name alone says nothing: a translation file
+//!      holds `{"password": "Password"}` and a list of rules `"min:8"`. So the
+//!      value has to be a hash, a number of the right shape, or a plain
+//!      password in the record of an account.
 //!   2. **Two identifiers, two people.** Fetch the endpoint with the
 //!      identifier it came with, then with a different identifier the crawl
 //!      actually observed at the same position. If both answer with the same
 //!      personal fields carrying *different* values, then the endpoint serves
 //!      arbitrary users' records to an unauthenticated caller. One record could
-//!      be the caller's own; two different ones cannot be.
+//!      be the caller's own; two different ones cannot be. An address and a
+//!      phone number are a shop's as often as a person's, so the record also
+//!      has to say who.
+//!
+//! Either one is read a second time before it is reported, so an answer that
+//! makes its values up for each request is not a record.
 //!
 //! Deliberately not flagged: a single record with no credential field (it could
 //! be a public profile the site intends to publish), any response when the scan
@@ -55,20 +63,55 @@ const PERSONAL: &[&str] = &[
     "family_name",
 ];
 
-/// Fields that are a finding on their own, in any unauthenticated response.
-const SECRET: &[&str] = &[
+/// The [`PERSONAL`] fields that say who a record is of. The others are a branch's or a
+/// warehouse's as well.
+const EMAIL: &[&str] = &["email", "e_mail", "mail"];
+const BORN: &[&str] = &["dob", "date_of_birth", "birthdate"];
+const PERSON_NAME: &[&str] = &[
+    "first_name",
+    "last_name",
+    "full_name",
+    "given_name",
+    "family_name",
+];
+const PHONE: &[&str] = &["phone", "phone_number", "mobile"];
+
+/// Fields whose value, when it is what the name says, is a finding on its own in any
+/// unauthenticated response.
+const PASSWORD: &[&str] = &[
     "password",
     "passwd",
     "password_hash",
     "pwd_hash",
     "hashed_password",
-    "ssn",
-    "social_security",
-    "credit_card",
-    "card_number",
-    "cvv",
-    "national_id",
-    "passport_number",
+];
+const CARD: &[&str] = &["credit_card", "card_number"];
+const DOCUMENT: &[&str] = &["ssn", "social_security", "national_id", "passport_number"];
+
+/// Fields that hold the name an account signs in with.
+const LOGIN: &[&str] = &["username", "user_name", "user", "login"];
+
+/// Fields that hold a record's key.
+const RECORD_ID: &[&str] = &["id", "_id", "uuid", "guid", "uid", "user_id", "userid"];
+
+/// Words that stand where a value would: a type, a label or a rule.
+const NOT_A_VALUE: &[&str] = &[
+    "password",
+    "passwd",
+    "string",
+    "text",
+    "required",
+    "optional",
+    "hidden",
+    "protected",
+    "redacted",
+    "filtered",
+    "removed",
+    "null",
+    "none",
+    "undefined",
+    "true",
+    "false",
 ];
 
 fn norm(k: &str) -> String {
@@ -113,6 +156,207 @@ fn scalar(v: &Value) -> Option<String> {
     }
 }
 
+/// One object of a document, and whether it or an object around it has a record's key. The
+/// ancestors count because JSON:API writes `{"id": 1, "attributes": {...}}`.
+struct Record<'a> {
+    fields: &'a Map<String, Value>,
+    keyed: bool,
+}
+
+impl Record<'_> {
+    /// The values of the fields named in `names`.
+    fn values(&self, names: &'static [&'static str]) -> impl Iterator<Item = (String, String)> {
+        self.fields.iter().filter_map(move |(k, v)| {
+            let k = norm(k);
+            let v = scalar(v).filter(|v| !v.is_empty())?;
+            names.contains(&k.as_str()).then_some((k, v))
+        })
+    }
+
+    fn has(&self, names: &'static [&'static str], is: impl Fn(&str) -> bool) -> bool {
+        self.values(names).any(|(_, v)| is(&v))
+    }
+
+    /// Whether `value`, under a password's name, is a password or the hash of one.
+    fn holds_password(&self, value: &str) -> bool {
+        if is_hash(value) {
+            return true;
+        }
+        if value.chars().count() < 4 || value.contains(char::is_whitespace) || !is_filled(value) {
+            return false;
+        }
+        // In plain text nothing tells `letmein` from a label in another language, except that
+        // it stands in the record of an account.
+        if self.has(EMAIL, is_email) {
+            return true;
+        }
+        let known_by = self.keyed
+            || self.has(LOGIN, |v| {
+                is_filled(v) && !v.contains(|c: char| c.is_whitespace() || ":|".contains(c))
+            });
+        known_by && !value.contains([':', '|']) && value.contains(|c: char| c.is_ascii_digit())
+    }
+
+    /// Whether this is the record of a person.
+    fn is_of_a_person(&self) -> bool {
+        let phone = || self.has(PHONE, |v| digits(v) >= 7);
+        self.has(EMAIL, is_email)
+            || self.has(BORN, |v| digits(v) >= 6)
+            || (self.has(PERSON_NAME, is_filled) && (self.keyed || phone()))
+    }
+}
+
+/// Every object in the document. An `example` in an API description is nobody's record.
+fn records(doc: &Value) -> Vec<Record<'_>> {
+    fn walk<'a>(v: &'a Value, keyed: bool, depth: usize, out: &mut Vec<Record<'a>>) {
+        if depth > 6 || out.len() > 500 {
+            return;
+        }
+        match v {
+            Value::Object(fields) => {
+                let mut record = Record { fields, keyed };
+                record.keyed |= record.has(RECORD_ID, is_record_id);
+                let keyed = record.keyed;
+                out.push(record);
+                for (k, v) in fields {
+                    if !matches!(norm(k).as_str(), "example" | "examples") {
+                        walk(v, keyed, depth + 1, out);
+                    }
+                }
+            }
+            Value::Array(items) => {
+                for it in items.iter().take(50) {
+                    walk(it, keyed, depth + 1, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    walk(doc, false, 0, &mut out);
+    out
+}
+
+/// The name of every field in the document that holds a secret, once for each.
+fn secrets_in(doc: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    for r in records(doc) {
+        let passwords = r.values(PASSWORD).filter(|(_, v)| r.holds_password(v));
+        let cards = r.values(CARD).filter(|(_, v)| is_card(v));
+        let documents = r.values(DOCUMENT).filter(|(_, v)| is_document(v));
+        // Three digits are a security code only beside a card or in a record.
+        let codes = r.values(&["cvv"]).filter(|(_, v)| {
+            matches!(v.len(), 3 | 4) && digits(v) == v.len() && (r.keyed || r.has(CARD, is_card))
+        });
+        out.extend(
+            passwords
+                .chain(cards)
+                .chain(documents)
+                .chain(codes)
+                .map(|(k, _)| k),
+        );
+    }
+    out
+}
+
+/// The personal fields, with their values, of every record in the document that is a
+/// person's.
+fn people_in(doc: &Value) -> Vec<(String, String)> {
+    records(doc)
+        .iter()
+        .filter(|r| r.is_of_a_person())
+        .flat_map(|r| r.values(PERSONAL))
+        .collect()
+}
+
+fn digits(s: &str) -> usize {
+    s.chars().filter(char::is_ascii_digit).count()
+}
+
+/// Whether `s` is a value, and not a mask or a word that stands where one would.
+fn is_filled(s: &str) -> bool {
+    let masked = s.contains("***")
+        || s.contains("\u{2022}\u{2022}")
+        || s.chars().all(|c| "*\u{2022}xX.-_# ".contains(c));
+    let word = s
+        .trim_matches(|c: char| !c.is_alphanumeric())
+        .to_lowercase();
+    !masked && !NOT_A_VALUE.contains(&word.as_str())
+}
+
+fn is_email(s: &str) -> bool {
+    s.split_once('@').is_some_and(|(who, host)| {
+        !who.is_empty()
+            && !s.contains(char::is_whitespace)
+            && host.contains('.')
+            && host
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '.' | '-'))
+    })
+}
+
+/// A number, or a long identifier in hexadecimal such as a UUID.
+fn is_record_id(s: &str) -> bool {
+    digits(s) == s.len() || (s.len() >= 16 && s.chars().all(|c| c.is_ascii_hexdigit() || c == '-'))
+}
+
+/// The hash of a password, as the usual libraries write one, or a bare digest.
+fn is_hash(s: &str) -> bool {
+    const SCHEMES: &[&str] = &[
+        "$2", "$1$", "$5$", "$6$", "$y$", "$p$", "$h$", "$argon2", "$pbkdf2", "$scrypt", "pbkdf2",
+        "scrypt:", "argon2", "bcrypt", "{ssha", "{sha", "{bcrypt}", "{pbkdf2",
+    ];
+    if s.contains(char::is_whitespace) {
+        return false;
+    }
+    let low = s.to_ascii_lowercase();
+    (s.len() >= 30 && digits(s) > 0 && SCHEMES.iter().any(|p| low.starts_with(p)))
+        // A digest, alone or with its salt beside it.
+        || s.split([':', '$', '*', '.'])
+            .any(|p| p.len() >= 32 && p.chars().all(|c| c.is_ascii_hexdigit()))
+        // The same in base64, whose padding tells it from a long name.
+        || (s.len() >= 24
+            && s.len() % 4 == 0
+            && s.ends_with('=')
+            && s.trim_end_matches('=')
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/')))
+}
+
+/// A payment card's number: its length, and the check digit every card has.
+fn is_card(s: &str) -> bool {
+    let bare: Vec<u32> = s
+        .chars()
+        .filter(|c| !matches!(c, ' ' | '-'))
+        .map(|c| c.to_digit(10).unwrap_or(10))
+        .collect();
+    let sum: u32 = bare
+        .iter()
+        .rev()
+        .enumerate()
+        .map(|(i, d)| match i % 2 {
+            0 => *d,
+            _ => d * 2 / 10 + d * 2 % 10,
+        })
+        .sum();
+    (13..=19).contains(&bare.len())
+        && bare.iter().all(|d| *d < 10)
+        && bare.iter().any(|d| *d > 0)
+        && sum % 10 == 0
+}
+
+/// The number of an identity document: letters are allowed, and most of it is digits.
+fn is_document(s: &str) -> bool {
+    let bare: Vec<char> = s
+        .chars()
+        .filter(|c| !matches!(c, ' ' | '-' | '.' | '/'))
+        .collect();
+    (6..=20).contains(&bare.len())
+        && bare.iter().all(char::is_ascii_alphanumeric)
+        && digits(s) >= 5
+        && bare.iter().any(|c| *c != bare[0])
+}
+
 fn parse(body: &str) -> Option<Value> {
     // A body big enough to be a data dump is still worth reading; one that is
     // not JSON at all is not our business.
@@ -122,8 +366,8 @@ fn parse(body: &str) -> Option<Value> {
     serde_json::from_str::<Value>(body).ok()
 }
 
-/// Fields shared by both bodies whose values differ: the same record shape
-/// filled in for two different people.
+/// Fields shared by both bodies whose values differ, when one of them says who the record is
+/// of: the same record shape filled in for two different people.
 fn differing(a: &[(String, String)], b: &[(String, String)]) -> Vec<String> {
     let index = |pairs: &[(String, String)]| {
         let mut m: Map<String, Value> = Map::new();
@@ -133,10 +377,55 @@ fn differing(a: &[(String, String)], b: &[(String, String)]) -> Vec<String> {
         m
     };
     let (ia, ib) = (index(a), index(b));
-    ia.iter()
+    let changed: Vec<String> = ia
+        .iter()
         .filter(|(k, va)| ib.get(*k).map(|vb| vb != *va).unwrap_or(false))
         .map(|(k, _)| k.clone())
-        .collect()
+        .collect();
+    if changed.iter().any(|k| {
+        [EMAIL, BORN, PERSON_NAME]
+            .iter()
+            .any(|n| n.contains(&k.as_str()))
+    }) {
+        changed
+    } else {
+        Vec::new()
+    }
+}
+
+/// The document `url` answers with, when it answers with one.
+async fn read(client: &Client, url: &str) -> Option<Value> {
+    let r = crate::probe::send(client, "GET", url, None).await?;
+    if !(200..300).contains(&r.status) {
+        return None;
+    }
+    parse(&r.body)
+}
+
+/// The fields that tell the people at `a` and `b` apart, given what each answered. Both are
+/// read again, and only what each says a second time counts.
+async fn two_people(
+    client: &Client,
+    a: (&str, &[(String, String)]),
+    b: (&str, &[(String, String)]),
+) -> Vec<String> {
+    if differing(a.1, b.1).is_empty() {
+        return Vec::new();
+    }
+    let mut kept = Vec::new();
+    for (url, said) in [a, b] {
+        let Some(doc) = read(client, url).await else {
+            return Vec::new();
+        };
+        let again = people_in(&doc);
+        kept.push(
+            said.iter()
+                .filter(|f| again.contains(f))
+                .cloned()
+                .collect::<Vec<_>>(),
+        );
+    }
+    differing(&kept[0], &kept[1])
 }
 
 /// Replace path segment `idx` with `value`.
@@ -205,13 +494,7 @@ async fn learn_identifiers(client: &Client, url: &str, idx: usize) -> Vec<String
         return Vec::new();
     }
     let collection = format!("{scheme}://{}", segs[..idx].join("/"));
-    let Some(resp) = crate::probe::send(client, "GET", &collection, None).await else {
-        return Vec::new();
-    };
-    if !(200..300).contains(&resp.status) {
-        return Vec::new();
-    }
-    let Some(doc) = parse(&resp.body) else {
+    let Some(doc) = read(client, &collection).await else {
         return Vec::new();
     };
     let mut found = Vec::new();
@@ -246,23 +529,24 @@ pub async fn probe(
     if !method.eq_ignore_ascii_case("GET") {
         return None; // reading somebody's record is a GET
     }
-    let first = crate::probe::send(client, "GET", url, None).await?;
     // A 404 here is not an answer about the endpoint, it is an answer about the
     // identifier we were handed. A spec-declared path parameter arrives filled
     // with a made-up sample, so the common case is that we asked for a record
     // that does not exist. Fall through to the collection lookup rather than
     // treating "no such user" as "no such problem".
-    let doc = if (200..300).contains(&first.status) {
-        parse(&first.body).unwrap_or(Value::Null)
-    } else {
-        Value::Null
-    };
+    let doc = read(client, url).await.unwrap_or(Value::Null);
 
     // --- 1. credentials in a response served to nobody in particular --------
-    let mut secrets = Vec::new();
-    collect(&doc, SECRET, &mut secrets, 0);
+    let mut secrets = secrets_in(&doc);
     if !secrets.is_empty() {
-        let mut names: Vec<String> = secrets.iter().map(|(k, _)| k.clone()).collect();
+        let again = read(client, url)
+            .await
+            .map(|d| secrets_in(&d))
+            .unwrap_or_default();
+        secrets.retain(|k| again.contains(k));
+    }
+    if !secrets.is_empty() {
+        let mut names = secrets.clone();
         names.sort();
         names.dedup();
         return Some(
@@ -289,8 +573,7 @@ pub async fn probe(
     }
 
     // --- 2. two identifiers, two people -------------------------------------
-    let mut personal = Vec::new();
-    collect(&doc, PERSONAL, &mut personal, 0);
+    let personal = people_in(&doc);
 
     // Nothing personal came back. Before concluding the endpoint is safe, check
     // whether we simply asked for a record that does not exist: a spec-declared
@@ -313,26 +596,15 @@ pub async fn probe(
                 ) else {
                     continue;
                 };
-                let (Some(ra), Some(rb)) = (
-                    crate::probe::send(client, "GET", &ua, None).await,
-                    crate::probe::send(client, "GET", &ub, None).await,
-                ) else {
+                let (Some(da), Some(db)) = (read(client, &ua).await, read(client, &ub).await)
+                else {
                     continue;
                 };
-                if !(200..300).contains(&ra.status) || !(200..300).contains(&rb.status) {
+                let (pa, pb) = (people_in(&da), people_in(&db));
+                let mut fields = two_people(client, (&ua, &pa), (&ub, &pb)).await;
+                if fields.is_empty() {
                     continue;
                 }
-                let (Some(da), Some(db)) = (parse(&ra.body), parse(&rb.body)) else {
-                    continue;
-                };
-                let (mut pa, mut pb) = (Vec::new(), Vec::new());
-                collect(&da, PERSONAL, &mut pa, 0);
-                collect(&db, PERSONAL, &mut pb, 0);
-                let changed = differing(&pa, &pb);
-                if changed.is_empty() {
-                    continue;
-                }
-                let mut fields = changed;
                 fields.sort();
                 return Some(
                     Finding::new(
@@ -393,22 +665,14 @@ pub async fn probe(
             if other == url {
                 continue;
             }
-            let Some(second) = crate::probe::send(client, "GET", &other, None).await else {
+            let Some(doc2) = read(client, &other).await else {
                 continue;
             };
-            if !(200..300).contains(&second.status) {
+            let personal2 = people_in(&doc2);
+            let mut fields = two_people(client, (url, &personal), (&other, &personal2)).await;
+            if fields.is_empty() {
                 continue;
             }
-            let Some(doc2) = parse(&second.body) else {
-                continue;
-            };
-            let mut personal2 = Vec::new();
-            collect(&doc2, PERSONAL, &mut personal2, 0);
-            let changed = differing(&personal, &personal2);
-            if changed.is_empty() {
-                continue;
-            }
-            let mut fields = changed.clone();
             fields.sort();
             return Some(
                 Finding::new(
@@ -448,9 +712,7 @@ mod tests {
             {"username": "a", "email": "a@x.test"},
             {"username": "b", "email": "b@x.test"}
         ]});
-        let mut out = Vec::new();
-        collect(&doc, PERSONAL, &mut out, 0);
-        assert_eq!(out.len(), 2);
+        assert_eq!(people_in(&doc).len(), 2);
     }
 
     #[test]
@@ -459,13 +721,9 @@ mod tests {
         let doc = json!({"env": "production", "api_key": "not-a-real-key-0000",
                          "database_url": "postgres://user:pass@localhost/none",
                          "debug": false});
-        let mut personal = Vec::new();
-        collect(&doc, PERSONAL, &mut personal, 0);
-        let mut secret = Vec::new();
-        collect(&doc, SECRET, &mut secret, 0);
-        assert!(personal.is_empty());
+        assert!(people_in(&doc).is_empty());
         assert!(
-            secret.is_empty(),
+            secrets_in(&doc).is_empty(),
             "api_key/database_url are not per-person secrets"
         );
     }
@@ -493,5 +751,156 @@ mod tests {
             "http://h/users/v1/name2?x=1"
         );
         assert!(with_segment("http://h/users", 9, "z").is_none());
+    }
+
+    #[test]
+    fn a_secret_is_judged_by_its_value() {
+        let bcrypt = "$2b$12$KIXQ4S9mZ1b2e5n0rXb1uO8m3Cq7l0hYw2Vd6fT5sR4pN1aB9cE8G";
+        for doc in [
+            json!({"password": bcrypt}),
+            json!({"password_hash": "5f4dcc3b5aa765d61d8327deb882cf99"}),
+            json!({"hashed_password": "pbkdf2_sha256$600000$c2FsdA$8b1a9953c4611296a827abf8c47804d7"}),
+            json!({"password": "W6ph5Mm5Pz8GgiULbPgzG37mj9g="}),
+            // VAmPI's debug endpoint, which keeps them in plain text.
+            json!({"users": [{"username": "name1", "email": "mail1@mail.com", "password": "pass1"}]}),
+            json!({"email": "ann@corp.test", "password": "letmein"}),
+            json!({"username": "admin", "password": "admin123"}),
+            json!({"data": [{"id": "7", "attributes": {"passwd": "summer24"}}]}),
+            json!({"ssn": "123-45-6780"}),
+            json!({"passport_number": "K1234567"}),
+            json!({"credit_card": "4539 1488 0343 6467"}),
+            json!({"card_number": 4539148803436467u64, "cvv": "123"}),
+            json!({"id": 3, "cvv": 123}),
+        ] {
+            assert!(!secrets_in(&doc).is_empty(), "{doc}");
+        }
+        for doc in [
+            json!({"login": {"password": "Password"}}),
+            json!({"login": {"username": "Benutzername", "email": "E-Mail", "password": "Passwort"}}),
+            json!({"password": "Must be at least 8 characters"}),
+            json!({"username": "required|min:3", "password": "required|min:8"}),
+            json!({"id": 4, "password": "min:8"}),
+            json!({"email": "ann@corp.test", "password": "********"}),
+            json!({"email": "ann@corp.test", "password": "[FILTERED]"}),
+            json!({"id": 4, "email": "ann@corp.test", "password": "string"}),
+            json!({"id": 4, "password": 8}),
+            json!({"password_hash": "Password hash"}),
+            json!({"password": "auth.login.fields.password.placeholder1"}),
+            json!({"components": {"schemas": {"Login": {"example":
+                {"email": "ann@corp.test", "password": "hunter2"}}}}}),
+            json!({"ssn": "XXX-XX-6789"}),
+            json!({"ssn": "Social security number"}),
+            json!({"card_number": "1234 5678 9012 3456", "cvv": "123"}),
+            json!({"card_number": "Card number", "cvv": "CVV"}),
+        ] {
+            assert_eq!(secrets_in(&doc), Vec::<String>::new(), "{doc}");
+        }
+    }
+
+    #[test]
+    fn a_record_is_a_persons_only_when_it_says_who() {
+        for doc in [
+            json!({"username": "ann", "email": "ann@corp.test"}),
+            json!({"id": 1, "first_name": "Ann", "address": "1 High St"}),
+            json!({"data": {"id": "1", "attributes": {"last_name": "Lee"}}}),
+            json!({"full_name": "Ann Lee", "phone": "+44 20 7946 0958"}),
+            json!({"date_of_birth": "1990-04-01"}),
+        ] {
+            assert!(!people_in(&doc).is_empty(), "{doc}");
+        }
+        for doc in [
+            json!({"id": 1, "name": "Riverside", "address": "1 High St", "phone": "020 7946 0958"}),
+            json!({"first_name": "Vorname", "last_name": "Nachname", "email": "E-Mail"}),
+            json!({"id": 1, "zip": "10115", "street": "Main St"}),
+        ] {
+            assert_eq!(people_in(&doc), Vec::new(), "{doc}");
+        }
+    }
+
+    #[test]
+    fn two_branches_of_one_mailbox_are_not_two_people() {
+        let at = |street: &str| {
+            people_in(&json!({"id": 1, "email": "info@shop.test", "address": street}))
+        };
+        assert!(differing(&at("1 High St"), &at("2 Low St")).is_empty());
+    }
+
+    /// A target that answers each path with what `answer` makes of it and of how many
+    /// requests came before.
+    async fn target(answer: fn(&str, usize) -> Value) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            for n in 0.. {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 8192];
+                let len = sock.read(&mut buf).await.unwrap_or(0);
+                let said = String::from_utf8_lossy(&buf[..len]).into_owned();
+                let body = answer(said.split(' ').nth(1).unwrap_or(""), n).to_string();
+                let _ = sock
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                             Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+            }
+        });
+        base
+    }
+
+    /// The severity `probe` reports for `path` on a target that answers with `answer`.
+    async fn severity(answer: fn(&str, usize) -> Value, path: &str) -> Option<String> {
+        let base = target(answer).await;
+        let egress = transport::Egress::Inherit;
+        let client = crate::probe::build_client(crate::probe::ClientOpts {
+            evasive: false,
+            identify: None,
+            auth: None,
+            target: &base,
+            timeout_ms: 3000,
+            min_timeout_ms: 0,
+            block_internal: false,
+            egress: &egress,
+            verify_certs: false,
+        })
+        .expect("client");
+        let last = path.split('/').count() - 1;
+        probe(&client, "GET", &format!("{base}{path}"), &[], &[last])
+            .await
+            .map(|f| f["severity"].as_str().unwrap_or("").to_string())
+    }
+
+    #[tokio::test]
+    async fn a_label_is_not_reported_and_a_hash_or_two_people_are() {
+        let labels = |_: &str, _| json!({"login": {"password": "Password"}});
+        assert_eq!(severity(labels, "/locales/en.json").await, None);
+
+        let hash =
+            |_: &str, _| json!({"login": {"password": "$2b$12$KIXQ4S9mZ1b2e5n0rXb1uO8m3Cq7l0hYw"}});
+        assert_eq!(severity(hash, "/me").await.as_deref(), Some("critical"));
+
+        let shops = |p: &str, _| json!({"id": 1, "address": format!("{p} High St"), "phone": p});
+        assert_eq!(severity(shops, "/stores/7").await, None);
+
+        let users = |p: &str, _| json!({"email": format!("u{}@corp.test", p.replace('/', ""))});
+        assert_eq!(severity(users, "/users/7").await.as_deref(), Some("high"));
+    }
+
+    /// What is answered once and not again is not a record.
+    #[tokio::test]
+    async fn values_made_up_for_each_request_are_not_reported() {
+        let once = |_: &str, n: usize| match n {
+            0 => json!({"password": "$2b$12$KIXQ4S9mZ1b2e5n0rXb1uO8m3Cq7l0hYw"}),
+            _ => json!({"password": "Password"}),
+        };
+        assert_eq!(severity(once, "/sample").await, None);
+
+        let random = |_: &str, n: usize| json!({"email": format!("u{n}@corp.test")});
+        assert_eq!(severity(random, "/fake/7").await, None);
     }
 }
