@@ -367,14 +367,8 @@ async fn stream_scan(
     // so the output stays parseable. The ack is part of that stream, so it goes
     // out too rather than being swallowed by the line that read it.
     println!("{ack_line}");
-    while let Some(line) = lines.next_line().await? {
-        println!("{line}");
-        if dguard::is_error(&line) {
-            std::process::exit(1);
-        }
-        if serde_json::from_str::<StreamEvent>(&line).is_ok_and(|ev| ev.kind == "done") {
-            break;
-        }
+    if !dguard::follow(&mut lines, |line| println!("{line}")).await? {
+        std::process::exit(1);
     }
 
     Ok(())
@@ -434,14 +428,13 @@ async fn handle_fuzz_exec(
     writer.write_all(req_str.as_bytes()).await?;
 
     let mut lines = BufReader::new(reader).lines();
-    if let Some(line) = lines.next_line().await? {
-        println!("{line}");
-        // The reply already says what went wrong, so exit non-zero without
-        // printing a second time: stdout stays pure JSON for the caller, and a
-        // script can read `$?` instead of parsing it.
-        if dguard::is_error(&line) {
-            std::process::exit(1);
-        }
+    let line = lines.next_line().await?.ok_or(dguard::BROKEN_OFF)?;
+    println!("{line}");
+    // The reply already says what went wrong, so exit non-zero without
+    // printing a second time: stdout stays pure JSON for the caller, and a
+    // script can read `$?` instead of parsing it.
+    if dguard::is_error(&line) {
+        std::process::exit(1);
     }
 
     Ok(())
@@ -470,5 +463,38 @@ mod exec_tests {
         assert_eq!(req["operation_id"], "mine");
         assert_eq!(req["response"], "stream");
         assert!(exec_request("[1,2]").is_err());
+    }
+}
+
+#[cfg(test)]
+mod broken_off_tests {
+    use super::*;
+
+    /// A command whose daemon goes away before it says it is done fails with that, and not
+    /// one whose daemon goes away after.
+    #[tokio::test]
+    async fn a_command_whose_daemon_goes_away_fails() {
+        for (said, ended) in [
+            (
+                "{\"type\":\"ack\",\"total\":2}\n{\"type\":\"result\"}\n",
+                Err(dguard::BROKEN_OFF.to_string()),
+            ),
+            (
+                "{\"type\":\"ack\",\"total\":2}\n{\"type\":\"done\"}\n",
+                Ok(()),
+            ),
+        ] {
+            let daemon = dguard::testing::daemon_saying(said).await;
+            let request = serde_json::json!({"operation": "scan"});
+            let ran = stream_scan(&daemon, &request, "t", None, false, 50).await;
+            assert_eq!(ran.map_err(|e| e.to_string()), ended);
+        }
+        // `exec` reads one line, and none is no answer.
+        let daemon = dguard::testing::daemon_saying("").await;
+        let args = ExecArgs {
+            json: "{}".to_string(),
+        };
+        let ran = handle_fuzz_exec(args, &daemon).await;
+        assert_eq!(ran.unwrap_err().to_string(), dguard::BROKEN_OFF);
     }
 }

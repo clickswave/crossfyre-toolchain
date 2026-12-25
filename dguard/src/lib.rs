@@ -17,15 +17,19 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 mod db;
+mod follow;
 mod idle;
 mod lines;
 pub mod listener;
 pub mod ports;
 pub mod secret;
 mod start;
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
 mod words;
 
 pub use db::{DbAction, PurgeArgs, answer, ask, exchange, list_scans, resume_request, run_db};
+pub use follow::{BROKEN_OFF, follow};
 pub use idle::{IDLE_EXIT_ENV, exit_when_idle, spawn_busy};
 pub use lines::{Lines, MAX_LINE};
 pub use start::{Daemon, LOG_LIMIT, NO_AUTOSTART_ENV, daemon_args, not_running, unit_name};

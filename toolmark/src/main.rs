@@ -217,52 +217,28 @@ async fn send_stream(
     writer.write_all(s.as_bytes()).await?;
 
     let mut lines = BufReader::new(reader).lines();
-    // Set when the daemon reports an error, so the exit code can carry it.
-    let mut failed = false;
-
     // Only take over the terminal when there is one. Under the node stdout is
     // a pipe, and drawing into it would put escape sequences in a log file.
-    if tui {
+    let done = if tui {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let dashboard = tokio::spawn(client_tui::run(rx, target));
-
-        while let Some(line) = lines.next_line().await? {
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
-                let t = v["type"].as_str().unwrap_or("").to_string();
+        let done = dguard::follow(&mut lines, |line| {
+            if let Ok(v) = serde_json::from_str(line) {
                 let _ = tx.send(v);
-                if t == "error" {
-                    failed = true;
-                }
-                if t == "done" || t == "error" {
-                    break;
-                }
             }
-        }
+        })
+        .await;
         // Drop the sender so the dashboard stops pumping, then let the user
         // read the results for as long as they want before it returns.
         drop(tx);
         dashboard.await??;
-        if failed {
-            std::process::exit(1);
-        }
-        return Ok(());
-    }
-
-    while let Some(line) = lines.next_line().await? {
-        println!("{line}");
-        if dguard::is_error(&line) {
-            failed = true;
-            break;
-        }
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
-            if v["type"].as_str() == Some("done") {
-                break;
-            }
-        }
-    }
+        done
+    } else {
+        dguard::follow(&mut lines, |line| println!("{line}")).await
+    };
     // Exit non-zero without a second message: the error line is already on
     // stdout, and the caller should be able to read `$?` instead of parsing it.
-    if failed {
+    if !done? {
         std::process::exit(1);
     }
     Ok(())
@@ -321,5 +297,31 @@ mod tests {
         assert!(err.to_string().starts_with("1 problem(s)"), "{err}");
         std::fs::remove_file(dir.path().join("broken.yaml")).unwrap();
         super::check(&args).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod broken_off_tests {
+    use super::*;
+
+    /// A command whose daemon goes away before it says it is done fails with that, and not
+    /// one whose daemon goes away after.
+    #[tokio::test]
+    async fn a_command_whose_daemon_goes_away_fails() {
+        for (said, ended) in [
+            (
+                "{\"type\":\"ack\",\"total\":2}\n{\"type\":\"result\"}\n",
+                Err(dguard::BROKEN_OFF.to_string()),
+            ),
+            (
+                "{\"type\":\"ack\",\"total\":2}\n{\"type\":\"done\"}\n",
+                Ok(()),
+            ),
+        ] {
+            let daemon = dguard::testing::daemon_saying(said).await;
+            let request = serde_json::json!({"operation": "scan"});
+            let ran = send_stream(&daemon, request, false, "t".to_string()).await;
+            assert_eq!(ran.map_err(|e| e.to_string()), ended);
+        }
     }
 }
