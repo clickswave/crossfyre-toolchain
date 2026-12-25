@@ -111,6 +111,11 @@ pub struct ScanArgs {
     /// --products, toolmark is not asked
     #[arg(long, value_name = "PORT")]
     pub toolmark_port: Option<u16>,
+
+    /// Run every template again, rather than carry on the same scan when it was stopped
+    /// part way in the last 24 hours
+    #[arg(long)]
+    pub fresh_start: bool,
 }
 
 #[derive(Parser, Clone)]

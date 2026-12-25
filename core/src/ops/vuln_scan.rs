@@ -4,6 +4,45 @@
 use super::{OpEnv, Relay};
 use crate::*;
 
+/// What plessor is asked to do for a template scan of `target`.
+fn scan_request(data: &serde_json::Value, target: &str) -> serde_json::Value {
+    serde_json::json!({
+        "operation": "scan",
+        "response": "stream",
+        "target": target,
+        // An op is a run of its own: one stopped before it, with the same settings, is not
+        // carried on, or what that one found would be reported as found by this one.
+        "fresh_start": !data["resume"].as_bool().unwrap_or(false),
+        "timeout_ms": data["timeout_ms"].as_i64().unwrap_or(10000),
+        "follow_redirects": data["follow_redirects"].as_bool().unwrap_or(true),
+        "severity": data["severity"].as_array().cloned().unwrap_or_default(),
+        "templates_dir": data["templates_dir"].clone(),
+        // The template pack, crossfyre-templates' plessor folder as `crossfyre update`
+        // last brought it or the release compiled it in, beside the built-in checks.
+        // A workflow asks for it; absent is built-in checks only, as every workflow
+        // before it got.
+        "pack": data["pack"].as_bool().unwrap_or(false),
+        // Template-id allowlist. Empty/absent = every template the severity
+        // filter admits, which is the behaviour every existing workflow got.
+        // The public free tools set it so a checker that advertises one thing
+        // cannot fire an unrelated probe at a stranger's host.
+        // `as_array().unwrap_or_default()` rather than a bare clone: an absent
+        // key clones to JSON null, and serde's `default` only fills a MISSING
+        // field, so null would fail to deserialize into Vec<String>.
+        "only": data["only"].as_array().cloned().unwrap_or_default(),
+        // Passive header checks only, no template requests at all.
+        "passive_only": data["passive_only"].as_bool().unwrap_or(false),
+        // Announce ourselves under this exact User-Agent instead of
+        // presenting as a browser, and drop emulation with it. Empty leaves
+        // the engine's own posture, which is what every existing workflow
+        // gets. The public free tools set it.
+        "user_agent": data["user_agent"].as_str().unwrap_or(""),
+        // Refuse private / reserved destinations at connect time. Absent =
+        // false, which is the behaviour every existing workflow gets.
+        "block_internal": data["block_internal"].as_bool().unwrap_or(false),
+    })
+}
+
 pub async fn handle(env: OpEnv) {
     let OpEnv {
         op_id,
@@ -29,7 +68,6 @@ pub async fn handle(env: OpEnv) {
         .or_else(|| data["seed"].as_str())
         .unwrap_or("")
         .to_string();
-    let sev_arr = data["severity"].as_array().cloned().unwrap_or_default();
 
     let host = target_host(&target);
     let mode = data["mode"].as_str().unwrap_or("scan");
@@ -142,39 +180,7 @@ pub async fn handle(env: OpEnv) {
             "block_internal": data["block_internal"].as_bool().unwrap_or(false),
         })
     } else {
-        // Standard vuln scan (templates).
-        serde_json::json!({
-            "operation": "scan",
-            "response": "stream",
-            "target": target,
-            "timeout_ms": data["timeout_ms"].as_i64().unwrap_or(10000),
-            "follow_redirects": data["follow_redirects"].as_bool().unwrap_or(true),
-            "severity": sev_arr,
-            "templates_dir": data["templates_dir"].clone(),
-            // The template pack, crossfyre-templates' plessor folder as `crossfyre update`
-            // last brought it or the release compiled it in, beside the built-in checks.
-            // A workflow asks for it; absent is built-in checks only, as every workflow
-            // before it got.
-            "pack": data["pack"].as_bool().unwrap_or(false),
-            // Template-id allowlist. Empty/absent = every template the severity
-            // filter admits, which is the behaviour every existing workflow got.
-            // The public free tools set it so a checker that advertises one thing
-            // cannot fire an unrelated probe at a stranger's host.
-            // `as_array().unwrap_or_default()` rather than a bare clone: an absent
-            // key clones to JSON null, and serde's `default` only fills a MISSING
-            // field, so null would fail to deserialize into Vec<String>.
-            "only": data["only"].as_array().cloned().unwrap_or_default(),
-            // Passive header checks only, no template requests at all.
-            "passive_only": data["passive_only"].as_bool().unwrap_or(false),
-            // Announce ourselves under this exact User-Agent instead of
-            // presenting as a browser, and drop emulation with it. Empty leaves
-            // the engine's own posture, which is what every existing workflow
-            // gets. The public free tools set it.
-            "user_agent": data["user_agent"].as_str().unwrap_or(""),
-            // Refuse private / reserved destinations at connect time. Absent =
-            // false, which is the behaviour every existing workflow gets.
-            "block_internal": data["block_internal"].as_bool().unwrap_or(false),
-        })
+        scan_request(&data, &target)
     };
 
     // Both the template scan and the injection engine reach the target directly, so both may need
@@ -442,6 +448,21 @@ async fn toolmark_inventory() -> Option<serde_json::Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A template scan the node runs starts afresh, so that an earlier run's findings are
+    /// not reported as this one's, unless the op says to carry on.
+    #[test]
+    fn a_template_scan_is_a_fresh_one_unless_the_op_resumes() {
+        for (data, fresh) in [
+            (serde_json::json!({"severity": ["high"]}), true),
+            (serde_json::json!({"resume": true}), false),
+        ] {
+            let req = scan_request(&data, "http://app.test/");
+            assert_eq!(req["operation"], "scan");
+            assert_eq!(req["target"], "http://app.test/");
+            assert_eq!(req["fresh_start"], fresh, "{data}");
+        }
+    }
 
     /// A log line, the templates a scan held back and its answers to the leads reach the
     /// workflow as notes; a finding is not one.

@@ -361,6 +361,7 @@ fn scan_request(
         "target": args.target,
         "pack": true,
         "all_templates": args.all_templates,
+        "fresh_start": args.fresh_start,
     });
     if let Some(products) = &args.products {
         req["products"] = serde_json::json!(products);
@@ -680,6 +681,9 @@ mod tests {
             "with no products, every template runs"
         );
         assert_eq!(req["all_templates"], false);
+        assert_eq!(req["fresh_start"], false);
+        let req = scan_request(&scan(&["http://h", "--fresh-start"]), None).unwrap();
+        assert_eq!(req["fresh_start"], true);
     }
 
     /// The products toolmark names go to the daemon with where they came from, and

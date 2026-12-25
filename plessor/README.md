@@ -13,14 +13,16 @@ The checks run in plessor's daemon, on 127.0.0.1:4445, and the commands here are
 clients. The first command starts the daemon when none is running, and a daemon
 started that way exits after 30 minutes with no client and no scan. `plessor daemon`
 runs one by hand, and `--no-autostart` turns the starting off. It keeps each scan in
-PostgreSQL with what it found, and for a template scan where each template got to, so a
-scan stopped part way carries on from there when the same scan is asked for again, and
-reports what it had found before. The first daemon makes the database, so install
-PostgreSQL's programs before the first scan (`sudo apt install postgresql` on Debian,
-Ubuntu or Kali), or point it at a database you run with `crossfyre db external`.
-`plessor scans` lists the scans it keeps, the latest first, and Enter on a stopped
-template scan takes it up again. `plessor db purge --scan ID` deletes one scan, and
-`plessor db reset` everything it keeps. The root [README](../#how-the-engines-run) has the details.
+PostgreSQL with what it found, and for a template scan where each template got to, so
+a scan stopped part way carries on from there when the same scan is asked for again
+within 24 hours, says when it was started, and reports what it had found before. With
+`--fresh-start`, or later than that, every template runs again. The first daemon makes
+the database, so install PostgreSQL's programs before the first scan (`sudo apt
+install postgresql` on Debian, Ubuntu or Kali), or point it at a database you run with
+`crossfyre db external`. `plessor scans` lists the scans it keeps, the latest first,
+and Enter on a stopped template scan takes it up again, however old it is. `plessor db
+purge --scan ID` deletes one scan, and `plessor db reset` everything it keeps. The
+root [README](../#how-the-engines-run) has the details.
 
 ```sh
 # scan a target

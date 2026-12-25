@@ -414,13 +414,26 @@ pub async fn start(
     key: Key<'_>,
     fresh: bool,
 ) -> Result<Running, sqlx::Error> {
+    start_within(pool, asked, key, fresh, None).await
+}
+
+/// [`start`], taking up only a scan that last changed within `within`, when it is given.
+pub async fn start_within(
+    pool: &PgPool,
+    asked: Asked<'_>,
+    key: Key<'_>,
+    fresh: bool,
+    within: Option<std::time::Duration>,
+) -> Result<Running, sqlx::Error> {
     let mut lock = pool.acquire().await?.detach();
     if let (Key::Settings(hash), false) = (key, fresh) {
         let candidates: Vec<String> = sqlx::query_scalar(
             "SELECT id FROM scans WHERE config_hash = md5($1) AND status IN ('stopped', 'running') \
+             AND ($2::float8 IS NULL OR updated_at > now() - make_interval(secs => $2)) \
              ORDER BY updated_at DESC",
         )
         .bind(hash)
+        .bind(within.map(|w| w.as_secs_f64()))
         .fetch_all(&mut lock)
         .await?;
         for id in candidates {
@@ -855,11 +868,12 @@ async fn let_go(mut lock: sqlx::PgConnection, held: Option<&str>) -> Result<(), 
 /// taken up again: a scan whose lock nobody holds, and the operations it ran. A daemon
 /// calls this as it starts, before it takes any request. A scan another daemon on the same
 /// database is running is left as it is. An operation that ran no scan has no lock to
-/// tell, so it is taken for stopped once nothing has moved it for a day.
+/// tell, so it is taken for stopped once nothing has moved it for a day. When a scan last
+/// changed is left as it was, since the daemon can start long after the scan broke off.
 pub async fn stop_abandoned(pool: &PgPool) -> Result<u64, sqlx::Error> {
     let mut tx = pool.begin().await?;
     let stopped = sqlx::query(&format!(
-        "UPDATE scans SET status = 'stopped', updated_at = now() \
+        "UPDATE scans SET status = 'stopped' \
          WHERE status IN ('queued', 'running') \
          AND pg_try_advisory_xact_lock({})",
         SCAN_LOCK.replace("$1", "id")

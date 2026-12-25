@@ -56,6 +56,8 @@ pub struct Planning {
     /// The scan was taken up again, but the templates it started with are gone, so its
     /// plan was made again and it starts over.
     pub replanned: bool,
+    /// When the scan taken up again was first started, in UTC, unless it starts over.
+    pub started: Option<String>,
 }
 
 /// Where a template scan's plan and the state of each of its templates are kept.

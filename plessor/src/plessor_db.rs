@@ -10,6 +10,10 @@ use serde_json::Value;
 const NOT_A_TEMPLATE_SCAN: &str =
     "keeps nothing to carry on from, as only a template scan does: run it again";
 
+/// How long after a template scan last changed the same request still takes it up again.
+/// Later, what it had found is old news, and the request is a new scan.
+const TAKEN_UP_WITHIN: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+
 /// plessor's part of the database: its schema, and the files that make its tables.
 pub const ENGINE: cfx_db::Engine = cfx_db::Engine {
     name: "plessor",
@@ -59,17 +63,17 @@ impl PlessorDb {
 
     /// Start keeping an `operation` asked for with `params`, kept as its settings with the
     /// operation in them. One with credentials is known by its id alone; one without, by
-    /// its settings. A template scan with the same settings as a stopped one takes it up
-    /// again and carries on with what it had not run, and so does one that names a
-    /// stopped scan to take up in `resume`, giving its settings again, credentials
-    /// included. Any other operation keeps nothing it could carry on from, so it is a new
+    /// its settings. A template scan with the same settings as one stopped in the last
+    /// [`TAKEN_UP_WITHIN`] takes it up again and carries on with what it had not run,
+    /// unless it asks for a `fresh_start`, and so does one that names a stopped scan of any
+    /// age to take up in `resume`, giving its settings again, credentials included. Any other operation keeps nothing it could carry on from, so it is a new
     /// scan every time. An operation runs whether or not it could be kept, so a failure is
     /// only said, and so is a scan to take up that cannot be.
     pub async fn start(&self, operation: &str, params: &Value) -> Option<Running> {
         let mut settings = params.clone();
-        let resume = settings.as_object_mut().and_then(|s| {
+        let (resume, fresh) = settings.as_object_mut().map_or((None, None), |s| {
             s.insert("operation".to_string(), operation.into());
-            s.remove("resume")
+            (s.remove("resume"), s.remove("fresh_start"))
         });
         let asked = settings.to_string();
         let hash = cfx_db::scans::without_secrets(&asked);
@@ -100,8 +104,10 @@ impl PlessorDb {
                 }
             };
         }
-        let fresh = operation != "scan";
-        match cfx_db::scans::start(&self.pool, asked, key, fresh).await {
+        let fresh = operation != "scan" || fresh == Some(Value::Bool(true));
+        match cfx_db::scans::start_within(&self.pool, asked, key, fresh, Some(TAKEN_UP_WITHIN))
+            .await
+        {
             Ok(scan) => Some(scan),
             Err(e) => {
                 eprintln!("[plessor] could not keep a record of the {operation}: {e}");
@@ -205,11 +211,19 @@ impl ScanLedger {
             .bind(scan)
             .fetch_all(&mut *tx)
             .await?;
+            let started: String = sqlx::query_scalar(
+                "SELECT to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI') \
+                 FROM scans WHERE id = $1",
+            )
+            .bind(scan)
+            .fetch_one(&mut *tx)
+            .await?;
             tx.commit().await?;
             return Ok(Planning {
                 done: done.into_iter().collect(),
                 found,
                 replanned: false,
+                started: Some(started),
             });
         }
         // Starting over: what the templates of the old plan found goes with it.
@@ -287,6 +301,74 @@ impl Ledger for ScanLedger {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A stopped template scan is carried on by the same request for a day, and says when it
+    /// was started. After that, or when a fresh start is asked for, the request is a new
+    /// scan with nothing found, also when the daemon of the old one had died and only the
+    /// next to start said it stopped. By its id it is taken up whatever its age.
+    #[tokio::test]
+    #[ignore = "needs PostgreSQL's programs"]
+    async fn an_old_stopped_scan_is_not_carried_on_by_the_same_request() {
+        let scratch = cfx_db::testing::Scratch::new(&ENGINE).await;
+        let db = PlessorDb::new(scratch.pool.clone());
+        let asked = serde_json::json!({"target": "http://app.test/", "fresh_start": false});
+        let templates = [Planned {
+            id: "a".into(),
+            state: State::Queued,
+            reason: None,
+        }];
+        let plan = async |scan: &Running| {
+            let ledger = db.ledger(Some(scan.id.clone()));
+            ledger.plan("pack", &templates).await
+        };
+        let first = db.start("scan", &asked).await.expect("kept");
+        let id = first.id.clone();
+        assert_eq!(plan(&first).await, Planning::default());
+        let mut keeper = cfx_db::found::Keeper::new(db.pool(), Some(&id));
+        keeper
+            .event(&serde_json::json!({"type": "finding", "data": {
+                "name": "n", "template": "a", "matched_at": "http://app.test/a",
+            }}))
+            .await;
+        db.ledger(Some(id.clone()))
+            .state("a", State::Confirmed)
+            .await;
+        db.finish(Some(first), Status::Stopped).await;
+
+        let again = db.start("scan", &asked).await.expect("kept");
+        assert_eq!(again.id, id, "stopped just now");
+        let planning = plan(&again).await;
+        assert_eq!((planning.done.len(), planning.found.len()), (1, 1));
+        assert!(planning.started.is_some());
+        db.finish(Some(again), Status::Stopped).await;
+
+        let fresh = serde_json::json!({"target": "http://app.test/", "fresh_start": true});
+        let new = db.start("scan", &fresh).await.expect("kept");
+        assert_ne!(new.id, id, "a fresh start was asked for");
+        db.finish(Some(new), Status::Completed).await;
+
+        // As a daemon killed a week ago left it, found by the one that starts now.
+        sqlx::query(
+            "UPDATE scans SET status = 'running', updated_at = now() - interval '7 days' \
+             WHERE id = $1",
+        )
+        .bind(&id)
+        .execute(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(cfx_db::scans::stop_abandoned(db.pool()).await.unwrap(), 1);
+        let new = db.start("scan", &asked).await.expect("kept");
+        assert_ne!(new.id, id, "last week's scan was carried on");
+        assert_eq!(plan(&new).await, Planning::default());
+        db.finish(Some(new), Status::Completed).await;
+
+        let mut by_id = asked.clone();
+        by_id["resume"] = id.clone().into();
+        let taken = db.start("scan", &by_id).await.expect("taken up by its id");
+        assert_eq!(taken.id, id);
+        db.finish(Some(taken), Status::Stopped).await;
+        scratch.done().await;
+    }
 
     /// plessor-authz starts, makes its tables and keeps a scan in a schema of its own,
     /// a plain identifier where its name is not one, and none of it lands in plessor's.

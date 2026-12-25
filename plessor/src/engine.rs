@@ -605,6 +605,17 @@ pub async fn run<L: crate::ledger::Ledger>(
                 "the templates this scan started with are gone, so it was planned again and \
                  starts over"}));
         }
+        if let Some(started) = &planning.started
+            && !planning.done.is_empty()
+        {
+            let _ = tx.send(json!({"type":"log","message": format!(
+                "this carries on a scan started {started} UTC that stopped part way: the {} \
+                 template(s) it ran are not run again, and the {} finding(s) they made are \
+                 reported again as they were then",
+                planning.done.len(),
+                planning.found.len()
+            )}));
+        }
         for data in &planning.found {
             found += 1;
             let _ = tx.send(json!({"type":"finding","data": data}));
@@ -1346,6 +1357,8 @@ mod ledger_tests {
         /// what they found.
         done: Vec<String>,
         found: Vec<Value>,
+        /// When that scan was started.
+        started: Option<String>,
     }
 
     impl Ledger for Kept {
@@ -1359,6 +1372,7 @@ mod ledger_tests {
                 done: self.done.iter().cloned().collect(),
                 found: self.found.clone(),
                 replanned: false,
+                started: self.started.clone(),
             }
         }
         async fn state(&self, id: &str, state: State) {
@@ -1526,9 +1540,18 @@ mod ledger_tests {
         let again = Arc::new(Kept {
             done: vec![ASKED[0].to_string()],
             found: vec![earlier.clone()],
+            started: Some("2026-12-24 09:30".into()),
             ..Kept::default()
         });
         let said = scan(port, again.clone()).await;
+        assert_eq!(
+            logged(&said),
+            [
+                "this carries on a scan started 2026-12-24 09:30 UTC that stopped part way: the \
+                 1 template(s) it ran are not run again, and the 1 finding(s) they made are \
+                 reported again as they were then"
+            ]
+        );
         assert_eq!(
             *again.states.lock().unwrap(),
             [(ASKED[1].to_string(), State::Sent)],
