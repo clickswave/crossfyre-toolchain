@@ -384,7 +384,11 @@ async fn next_hop(
     if bare.parse::<std::net::IpAddr>().is_ok() {
         return Ok((next, None));
     }
-    let pinned = pinned_on(pins, &bare, port);
+    // The caller's own pins are asked first: `pins` holds one a name, for the port the name
+    // was last dialled on.
+    let pinned = pinned_on(&params.resolve, &bare, port)
+        .filter(|(_, cleared)| *cleared)
+        .or_else(|| pinned_on(pins, &bare, port));
     if let Some((addr, true)) = pinned {
         return Ok((next, Some((bare, addr))));
     }
@@ -1477,6 +1481,36 @@ mod redirect_tests {
         )
         .await;
         assert_eq!(asked(&other_asked), 0, "{events:?}");
+    }
+
+    /// A hop to another port of a name pinned for both ports goes to the pin its own port
+    /// was cleared with, though the target was dialled at the other. The pins are to
+    /// loopback, which nothing else here allows.
+    #[tokio::test]
+    async fn a_hop_to_a_names_other_pinned_port_uses_the_pin_for_it() {
+        let (b, b_asked) = serve(|_, _| (200, String::new(), "<title>Inside</title>".into()));
+        let (a, _) = serve(move |_, _| {
+            (
+                302,
+                format!("Location: http://pinned.test:{b}/\r\n"),
+                String::new(),
+            )
+        });
+        let events = fenced_pinned(
+            format!("http://pinned.test:{a}/"),
+            vec!["pinned.test".into()],
+            false,
+            false,
+            json!([
+                ["pinned.test", format!("127.0.0.1:{a}")],
+                ["pinned.test", format!("127.0.0.1:{b}")]
+            ]),
+        )
+        .await;
+        let s = service(&events);
+        assert_eq!(s["redirect_stopped"], Value::Null, "{s}");
+        assert_eq!(asked(&b_asked), 1, "{s}");
+        assert_eq!(s["title"], "Inside", "{s}");
     }
 
     /// The connect check of a list dials a target as its request will: at the name's pin
