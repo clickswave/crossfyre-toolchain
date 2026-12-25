@@ -19,8 +19,10 @@
 //! two releases ago, so the difference is carried on the result rather than inferred by
 //! whoever reads it.
 
+use serde::de::{DeserializeSeed, Deserializer, Error, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
 use std::collections::HashSet;
+use std::time::{Duration, Instant};
 
 /// One parameter of a request, wherever it travels.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -68,11 +70,12 @@ pub fn parse(content: &str, format: &str, base_url: Option<&str>) -> Result<Pars
     } else {
         format.to_string()
     };
+    let budget = Budget::new(MAX_READS, "schemas, properties and values");
     match fmt.as_str() {
-        "openapi" | "swagger" => parse_openapi(&doc, base),
-        "postman" => parse_postman(&doc, base),
+        "openapi" | "swagger" => parse_openapi(&doc, base, budget),
+        "postman" => parse_postman(&doc, base, budget),
         "har" => parse_har(&doc),
-        "insomnia" => parse_insomnia(&doc, base),
+        "insomnia" => parse_insomnia(&doc, base, budget),
         other => Err(format!("unsupported format: {other}")),
     }
 }
@@ -82,7 +85,100 @@ fn parse_doc(content: &str) -> Result<Value, String> {
     if let Ok(v) = serde_json::from_str::<Value>(content) {
         return Ok(v);
     }
-    serde_yaml::from_str::<Value>(content).map_err(|e| format!("not valid JSON or YAML: {e}"))
+    read_yaml(content, MAX_YAML_TIME).map_err(|e| format!("cannot be read as JSON or YAML: {e}"))
+}
+
+fn read_yaml(content: &str, time: Duration) -> Result<Value, serde_yaml::Error> {
+    let mut limits = YamlLimits {
+        budget: Budget::new(MAX_YAML_VALUES, "values"),
+        until: Instant::now() + time,
+    };
+    YamlValue(&mut limits).deserialize(serde_yaml::Deserializer::from_str(content))
+}
+
+struct YamlLimits {
+    budget: Budget,
+    until: Instant,
+}
+
+/// Reads one YAML value into the `Value` serde_json would make of it, within the limits. An alias
+/// is read again at every place that names it.
+struct YamlValue<'b>(&'b mut YamlLimits);
+
+impl YamlValue<'_> {
+    /// A number arrives without its text, so a long one that aliases repeat is held by the clock.
+    fn number<E: Error>(self, v: impl Into<Value>) -> Result<Value, E> {
+        if Instant::now() > self.0.until {
+            return Err(E::custom("the numbers in it take too long to read"));
+        }
+        Ok(v.into())
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for YamlValue<'_> {
+    type Value = Value;
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Value, D::Error> {
+        self.0.budget.take(1, 0).map_err(D::Error::custom)?;
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for YamlValue<'_> {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("any valid JSON value")
+    }
+
+    fn visit_bool<E: Error>(self, v: bool) -> Result<Value, E> {
+        Ok(v.into())
+    }
+
+    fn visit_i64<E: Error>(self, v: i64) -> Result<Value, E> {
+        self.number(v)
+    }
+
+    fn visit_u64<E: Error>(self, v: u64) -> Result<Value, E> {
+        self.number(v)
+    }
+
+    fn visit_f64<E: Error>(self, v: f64) -> Result<Value, E> {
+        self.number(v)
+    }
+
+    fn visit_none<E: Error>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_unit<E: Error>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_str<E: Error>(self, v: &str) -> Result<Value, E> {
+        self.0.budget.take(0, v.len()).map_err(E::custom)?;
+        Ok(v.into())
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> Result<Value, A::Error> {
+        let mut out = Vec::new();
+        while let Some(v) = items.next_element_seed(YamlValue(self.0))? {
+            out.push(v);
+        }
+        Ok(out.into())
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut entries: A) -> Result<Value, A::Error> {
+        let mut out = serde_json::Map::new();
+        while let Some(name) = entries.next_key::<String>()? {
+            self.0
+                .budget
+                .take(0, name.len())
+                .map_err(A::Error::custom)?;
+            out.insert(name, entries.next_value_seed(YamlValue(self.0))?);
+        }
+        Ok(out.into())
+    }
 }
 
 fn detect(doc: &Value) -> Option<String> {
@@ -105,6 +201,87 @@ fn detect(doc: &Value) -> Option<String> {
     None
 }
 
+// --------------------------------------------------------------------------- limits
+
+/// How much one document may have read, following every reference: each schema, property, required
+/// name, enum value, parameter and media type counts each time it is read. Four thousand operations
+/// with a hundred properties each still fit.
+const MAX_READS: usize = 500_000;
+
+/// How many values a YAML document may hold, those an alias repeats counted at each place.
+const MAX_YAML_VALUES: usize = 1_000_000;
+
+/// How long after its first value a YAML document may still hold a number to read.
+const MAX_YAML_TIME: Duration = Duration::from_secs(5);
+
+/// How many bytes of text one document may have read, following every reference and alias.
+const MAX_TEXT: usize = 64 << 20;
+
+/// What a document may still have read. References, aliases and a base URL that every operation
+/// carries let a small document ask for more than could be read or held, both in the number of
+/// things and in the length of their text.
+struct Budget {
+    max: usize,
+    counted: &'static str,
+    left: usize,
+    text_left: usize,
+}
+
+impl Budget {
+    fn new(max: usize, counted: &'static str) -> Self {
+        Budget {
+            max,
+            counted,
+            left: max,
+            text_left: MAX_TEXT,
+        }
+    }
+
+    fn take(&mut self, things: usize, text: usize) -> Result<(), String> {
+        let (Some(left), Some(text_left)) = (
+            self.left.checked_sub(things),
+            self.text_left.checked_sub(text),
+        ) else {
+            return Err(format!(
+                "the document is too large to read: with everything it repeats written out it \
+                 passes {} {} or {} MB of text",
+                self.max,
+                self.counted,
+                MAX_TEXT >> 20
+            ));
+        };
+        self.left = left;
+        self.text_left = text_left;
+        Ok(())
+    }
+
+    /// The text of a schema's `key`, when it has one.
+    fn text(&mut self, schema: &Value, key: &str) -> Result<Option<String>, String> {
+        let Some(text) = schema.get(key).and_then(|v| v.as_str()) else {
+            return Ok(None);
+        };
+        self.take(0, text.len())?;
+        Ok(Some(text.to_string()))
+    }
+
+    /// Join a base origin (`https://api.x.com` or with a base path) and a spec path
+    /// (`/users/{id}`).
+    fn join_url(&mut self, base: &str, path: &str) -> Result<String, String> {
+        self.take(0, base.len() + path.len())?;
+        if path.starts_with("http://") || path.starts_with("https://") {
+            return Ok(path.to_string());
+        }
+        let b = base.trim_end_matches('/');
+        Ok(if path.is_empty() {
+            b.to_string()
+        } else if path.starts_with('/') {
+            format!("{b}{path}")
+        } else {
+            format!("{b}/{path}")
+        })
+    }
+}
+
 // --------------------------------------------------------------------------- shared helpers
 
 /// Convert a JSON scalar to a display string for enum values.
@@ -115,36 +292,18 @@ fn val_str(v: &Value) -> String {
     }
 }
 
-/// Join a base origin (`https://api.x.com` or with a base path) and a spec path (`/users/{id}`).
-fn join_url(base: &str, path: &str) -> String {
-    if path.starts_with("http://") || path.starts_with("https://") {
-        return path.to_string();
-    }
-    let b = base.trim_end_matches('/');
-    if path.is_empty() {
-        return b.to_string();
-    }
-    if path.starts_with('/') {
-        format!("{b}{path}")
-    } else {
-        format!("{b}/{path}")
-    }
-}
-
 const METHODS: &[&str] = &[
     "get", "post", "put", "patch", "delete", "head", "options", "trace",
 ];
 
 // --------------------------------------------------------------------------- OpenAPI / Swagger
 
-/// How much of its schemas one document may have read, following every reference: each schema,
-/// property, required name, enum value and media type counts each time it is read. References let
-/// a document of a kilobyte ask for more than could ever be read. Four thousand operations with
-/// a hundred properties each still fit.
-const MAX_SCHEMA_READS: usize = 500_000;
-
-fn parse_openapi(doc: &Value, base_url: Option<&str>) -> Result<ParseResult, String> {
-    let base = openapi_base(doc, base_url)?;
+fn parse_openapi(
+    doc: &Value,
+    base_url: Option<&str>,
+    mut budget: Budget,
+) -> Result<ParseResult, String> {
+    let base = openapi_base(doc, base_url, &mut budget)?;
     let paths = doc
         .get("paths")
         .and_then(|v| v.as_object())
@@ -152,7 +311,7 @@ fn parse_openapi(doc: &Value, base_url: Option<&str>) -> Result<ParseResult, Str
 
     let mut schemas = Schemas {
         doc,
-        reads_left: MAX_SCHEMA_READS,
+        budget,
         open: Vec::new(),
     };
     let mut ops = Vec::new();
@@ -168,7 +327,7 @@ fn parse_openapi(doc: &Value, base_url: Option<&str>) -> Result<ParseResult, Str
             if !op.is_object() {
                 continue;
             }
-            let url = join_url(&base, path);
+            let url = schemas.budget.join_url(&base, path)?;
             let mut fields: Vec<ImportedField> = Vec::new();
             let mut content_type: Option<String> = None;
 
@@ -178,7 +337,8 @@ fn parse_openapi(doc: &Value, base_url: Option<&str>) -> Result<ParseResult, Str
                 param_list.extend(arr.iter());
             }
             for p in param_list {
-                let p = deref(doc, p, 0);
+                schemas.budget.take(1, 0)?;
+                let p = schemas.deref(p, 0)?;
                 let loc = p.get("in").and_then(|v| v.as_str()).unwrap_or("");
                 match loc {
                     // Swagger 2.0 body parameter: a schema of properties.
@@ -206,18 +366,19 @@ fn parse_openapi(doc: &Value, base_url: Option<&str>) -> Result<ParseResult, Str
 
             // OpenAPI 3.x requestBody: content: { <media>: { schema } }
             if let Some(rb) = op.get("requestBody") {
-                let rb = deref(doc, rb, 0);
+                let rb = schemas.deref(rb, 0)?;
                 if let Some(content) = rb.get("content").and_then(|v| v.as_object()) {
-                    schemas.count(content.len())?;
+                    for mt in content.keys() {
+                        schemas.budget.take(1, mt.len())?;
+                    }
                     // prefer JSON, else the first declared media type
                     let media = content
-                        .keys()
-                        .find(|k| k.contains("json"))
-                        .cloned()
-                        .or_else(|| content.keys().next().cloned());
-                    if let Some(mt) = media {
+                        .iter()
+                        .find(|(mt, _)| mt.contains("json"))
+                        .or_else(|| content.iter().next());
+                    if let Some((mt, described)) = media {
                         content_type = Some(mt.clone());
-                        if let Some(schema) = content.get(&mt).and_then(|v| v.get("schema")) {
+                        if let Some(schema) = described.get("schema") {
                             fields.extend(schemas.body_fields(schema, 0)?);
                         }
                     }
@@ -263,14 +424,18 @@ fn parse_openapi(doc: &Value, base_url: Option<&str>) -> Result<ParseResult, Str
 
 /// Absolute base origin for a spec: explicit `base_url` wins; else OpenAPI 3.x `servers[0].url`
 /// (with `{var}` defaults substituted); else Swagger 2.0 `schemes+host+basePath`.
-fn openapi_base(doc: &Value, base_url: Option<&str>) -> Result<String, String> {
+fn openapi_base(
+    doc: &Value,
+    base_url: Option<&str>,
+    budget: &mut Budget,
+) -> Result<String, String> {
     if let Some(b) = base_url {
         return Ok(b.trim_end_matches('/').to_string());
     }
     if let Some(servers) = doc.get("servers").and_then(|v| v.as_array()) {
         if let Some(server) = servers.first() {
             if let Some(url) = server.get("url").and_then(|v| v.as_str()) {
-                let resolved = subst_server_vars(url, server);
+                let resolved = subst_server_vars(url, server, budget)?;
                 if resolved.starts_with("http://") || resolved.starts_with("https://") {
                     return Ok(resolved.trim_end_matches('/').to_string());
                 }
@@ -293,83 +458,82 @@ fn openapi_base(doc: &Value, base_url: Option<&str>) -> Result<String, String> {
     Err("the spec's server URL is relative or templated; provide a base URL (e.g. https://api.example.com)".into())
 }
 
-fn subst_server_vars(url: &str, server: &Value) -> String {
-    let mut out = url.to_string();
-    if let Some(vars) = server.get("variables").and_then(|v| v.as_object()) {
-        for (name, def) in vars {
-            if let Some(d) = def.get("default").and_then(|v| v.as_str()) {
-                out = out.replace(&format!("{{{name}}}"), d);
-            }
+/// `url` with each `{name}` replaced by that variable's default. A default is taken as it is
+/// written: braces in it name nothing.
+fn subst_server_vars(url: &str, server: &Value, budget: &mut Budget) -> Result<String, String> {
+    let default_of = |name: &str| server.get("variables")?.get(name)?.get("default")?.as_str();
+    let mut out = String::new();
+    let mut rest = url;
+    while let Some(close) = rest.find('}') {
+        let named = rest[..close]
+            .rfind('{')
+            .and_then(|open| Some((open, default_of(&rest[open + 1..close])?)));
+        if let Some((open, default)) = named {
+            budget.take(0, default.len())?;
+            out.push_str(&rest[..open]);
+            out.push_str(default);
+        } else {
+            out.push_str(&rest[..=close]);
         }
+        rest = &rest[close + 1..];
     }
-    out
+    out.push_str(rest);
+    Ok(out)
 }
 
-/// Resolve a single `$ref` (`#/components/schemas/X`) one hop; returns the pointed value or the
-/// input unchanged. `depth` guards against ref cycles.
-fn deref<'a>(doc: &'a Value, v: &'a Value, depth: usize) -> &'a Value {
-    if depth > 8 {
-        return v;
-    }
-    if let Some(r) = v.get("$ref").and_then(|r| r.as_str()) {
-        if let Some(p) = r.strip_prefix('#') {
-            if let Some(target) = doc.pointer(p) {
-                return deref(doc, target, depth + 1);
-            }
-        }
-    }
-    v
-}
-
-/// Reads the schemas of one document, within `MAX_SCHEMA_READS` for all of its operations.
+/// Reads the schemas of one document, within one budget for all of its operations.
 struct Schemas<'a> {
     doc: &'a Value,
-    reads_left: usize,
+    budget: Budget,
     /// The schemas being read, outermost first. One that refers back to any of them adds nothing.
     open: Vec<&'a Value>,
 }
 
 impl<'a> Schemas<'a> {
-    fn count(&mut self, reads: usize) -> Result<(), String> {
-        self.reads_left = self.reads_left.checked_sub(reads).ok_or_else(|| {
-            format!(
-                "the spec's schemas are too large to read: with every reference followed they pass \
-                 {MAX_SCHEMA_READS} schemas, properties and values"
-            )
-        })?;
-        Ok(())
+    /// Follow a `$ref` (`#/components/schemas/X`) to what it points at; a value without one, or
+    /// with one that points nowhere, is returned unchanged. `depth` guards against ref cycles.
+    fn deref(&mut self, mut v: &'a Value, depth: usize) -> Result<&'a Value, String> {
+        for _ in depth..=8 {
+            let Some(pointer) = v
+                .get("$ref")
+                .and_then(|r| r.as_str())
+                .and_then(|r| r.strip_prefix('#'))
+            else {
+                break;
+            };
+            self.budget.take(0, pointer.len())?;
+            let Some(target) = self.doc.pointer(pointer) else {
+                break;
+            };
+            v = target;
+        }
+        Ok(v)
     }
 
     fn enum_of(&mut self, schema: &Value) -> Result<Vec<String>, String> {
         let Some(values) = schema.get("enum").and_then(|v| v.as_array()) else {
             return Ok(Vec::new());
         };
-        self.count(values.len())?;
-        Ok(values.iter().map(val_str).collect())
+        self.budget.take(values.len(), 0)?;
+        let mut out = Vec::new();
+        for v in values {
+            let v = val_str(v);
+            self.budget.take(0, v.len())?;
+            out.push(v);
+        }
+        Ok(out)
     }
 
     /// A query/path/header/cookie/formData parameter -> one field. 3.x carries type on `schema`;
     /// 2.0 carries it inline on the parameter.
-    fn simple_param(
-        &mut self,
-        p: &'a Value,
-        location: &str,
-    ) -> Result<Option<ImportedField>, String> {
-        let p = deref(self.doc, p, 0);
-        let Some(name) = p.get("name").and_then(|v| v.as_str()) else {
+    fn simple_param(&mut self, p: &Value, location: &str) -> Result<Option<ImportedField>, String> {
+        let Some(name) = self.budget.text(p, "name")? else {
             return Ok(None);
         };
         let schema = p.get("schema");
-        let ty = schema
-            .and_then(|s| s.get("type"))
-            .or_else(|| p.get("type"))
-            .and_then(|v| v.as_str())
-            .map(String::from);
-        let format = schema
-            .and_then(|s| s.get("format"))
-            .or_else(|| p.get("format"))
-            .and_then(|v| v.as_str())
-            .map(String::from);
+        let on = |key: &str| schema.filter(|s| s.get(key).is_some()).unwrap_or(p);
+        let ty = self.budget.text(on("type"), "type")?;
+        let format = self.budget.text(on("format"), "format")?;
         let mut enum_values = match schema {
             Some(s) => self.enum_of(s)?,
             None => Vec::new(),
@@ -382,7 +546,7 @@ impl<'a> Schemas<'a> {
             .and_then(|v| v.as_bool())
             .unwrap_or(location == "path");
         Ok(Some(ImportedField {
-            name: name.to_string(),
+            name,
             location: location.to_string(),
             ty,
             required,
@@ -397,11 +561,11 @@ impl<'a> Schemas<'a> {
         schema: &'a Value,
         depth: usize,
     ) -> Result<Vec<ImportedField>, String> {
-        self.count(1)?;
+        self.budget.take(1, 0)?;
         if depth > 8 {
             return Ok(Vec::new());
         }
-        let schema = deref(self.doc, schema, depth);
+        let schema = self.deref(schema, depth)?;
         if self.open.iter().any(|s| std::ptr::eq(*s, schema)) {
             return Ok(Vec::new());
         }
@@ -422,15 +586,17 @@ impl<'a> Schemas<'a> {
         self.open.pop();
         let mut required: HashSet<&str> = HashSet::new();
         if let Some(names) = schema.get("required").and_then(|v| v.as_array()) {
-            self.count(names.len())?;
-            required.extend(names.iter().filter_map(|x| x.as_str()));
+            for name in names {
+                self.budget.take(1, name.as_str().map_or(0, str::len))?;
+                required.extend(name.as_str());
+            }
         }
         if let Some(props) = schema.get("properties").and_then(|v| v.as_object()) {
-            self.count(props.len())?;
             for (name, ps) in props {
-                let ps = deref(self.doc, ps, depth);
-                let ty = ps.get("type").and_then(|v| v.as_str()).map(String::from);
-                let format = ps.get("format").and_then(|v| v.as_str()).map(String::from);
+                self.budget.take(1, name.len())?;
+                let ps = self.deref(ps, depth)?;
+                let ty = self.budget.text(ps, "type")?;
+                let format = self.budget.text(ps, "format")?;
                 out.push(ImportedField {
                     name: name.clone(),
                     location: "body".into(),
@@ -455,7 +621,11 @@ fn dedup_fields(fields: Vec<ImportedField>) -> Vec<ImportedField> {
 
 // --------------------------------------------------------------------------- Postman v2.x
 
-fn parse_postman(doc: &Value, base_url: Option<&str>) -> Result<ParseResult, String> {
+fn parse_postman(
+    doc: &Value,
+    base_url: Option<&str>,
+    mut budget: Budget,
+) -> Result<ParseResult, String> {
     let items = doc
         .get("item")
         .and_then(|v| v.as_array())
@@ -471,7 +641,7 @@ fn parse_postman(doc: &Value, base_url: Option<&str>) -> Result<ParseResult, Str
             continue;
         }
         if let Some(req) = it.get("request") {
-            if let Some(op) = postman_request(req, base_url) {
+            if let Some(op) = postman_request(req, base_url, &mut budget)? {
                 ops.push(op);
             }
         }
@@ -487,14 +657,20 @@ fn parse_postman(doc: &Value, base_url: Option<&str>) -> Result<ParseResult, Str
     })
 }
 
-fn postman_request(req: &Value, base_url: Option<&str>) -> Option<ImportedOperation> {
+fn postman_request(
+    req: &Value,
+    base_url: Option<&str>,
+    budget: &mut Budget,
+) -> Result<Option<ImportedOperation>, String> {
     let method = req
         .get("method")
         .and_then(|v| v.as_str())
         .unwrap_or("GET")
         .to_uppercase();
     let (raw_url, query_keys) = postman_url(req.get("url"));
-    let url = rebase(&raw_url, base_url)?;
+    let Some(url) = rebase(&raw_url, base_url, budget)? else {
+        return Ok(None);
+    };
     let mut fields: Vec<ImportedField> = query_keys
         .into_iter()
         .map(|k| ImportedField {
@@ -517,14 +693,14 @@ fn postman_request(req: &Value, base_url: Option<&str>) -> Option<ImportedOperat
     }
     let auth_required =
         req.get("auth").is_some() || header_value(req.get("header"), "authorization").is_some();
-    Some(ImportedOperation {
+    Ok(Some(ImportedOperation {
         method,
         url,
         content_type,
         auth_required,
         summary: None,
         fields: dedup_fields(fields),
-    })
+    }))
 }
 
 /// Postman url is a string or `{raw, host[], path[], query:[{key}]}`. Returns (raw_url, query_keys).
@@ -689,18 +865,18 @@ fn query_keys_from_url(url: &str) -> Vec<String> {
         .collect()
 }
 
-fn rebase(raw: &str, base_url: Option<&str>) -> Option<String> {
+fn rebase(
+    raw: &str,
+    base_url: Option<&str>,
+    budget: &mut Budget,
+) -> Result<Option<String>, String> {
     let raw = raw.trim();
     if raw.is_empty() {
-        return None;
+        return Ok(None);
     }
     let Some(base) = base_url else {
         // no override: keep only if it has a real host
-        return if raw.starts_with("http") {
-            Some(raw.to_string())
-        } else {
-            None
-        };
+        return Ok(raw.starts_with("http").then(|| raw.to_string()));
     };
     // strip scheme+authority from raw, keep the path+query
     let path = if let Some(rest) = raw
@@ -714,7 +890,7 @@ fn rebase(raw: &str, base_url: Option<&str>) -> Option<String> {
     } else {
         "/"
     };
-    Some(join_url(base, path))
+    budget.join_url(base, path).map(Some)
 }
 
 // --------------------------------------------------------------------------- HAR
@@ -820,7 +996,11 @@ fn parse_har(doc: &Value) -> Result<ParseResult, String> {
 
 // --------------------------------------------------------------------------- Insomnia v4
 
-fn parse_insomnia(doc: &Value, base_url: Option<&str>) -> Result<ParseResult, String> {
+fn parse_insomnia(
+    doc: &Value,
+    base_url: Option<&str>,
+    mut budget: Budget,
+) -> Result<ParseResult, String> {
     let resources = doc
         .get("resources")
         .and_then(|v| v.as_array())
@@ -838,7 +1018,7 @@ fn parse_insomnia(doc: &Value, base_url: Option<&str>) -> Result<ParseResult, St
         let Some(raw_url) = r.get("url").and_then(|v| v.as_str()) else {
             continue;
         };
-        let Some(url) = rebase(raw_url, base_url) else {
+        let Some(url) = rebase(raw_url, base_url, &mut budget)? else {
             continue;
         };
         let mut fields: Vec<ImportedField> = r
@@ -1099,12 +1279,18 @@ mod tests {
                 )
             })
             .collect();
+        let plain = serde_json::json!({ "name": "p", "in": "query" });
+        let mut every_method = serde_json::json!({ "parameters": vec![plain; 70_000] });
+        for m in METHODS {
+            every_method[m] = serde_json::json!({});
+        }
         for (what, paths) in [
             (
                 "parameter enums",
                 serde_json::json!({ "/": { "get": { "parameters": shared } } }),
             ),
             ("media types", Value::Object(bodies)),
+            ("parameters", serde_json::json!({ "/": every_method })),
         ] {
             let spec = serde_json::json!({
                 "openapi": "3.0.0",
@@ -1120,6 +1306,235 @@ mod tests {
             }
         }
         assert!(read.is_empty(), "not counted: {read:?}");
+    }
+
+    /// One small document for each text that repeating something repeats, with `text` as that text.
+    fn documents_that_repeat(text: &str) -> Vec<(&'static str, String, Option<String>)> {
+        const TIMES: usize = 100;
+        let api = |servers: &str, paths: Value, components: Value| {
+            serde_json::json!({
+                "openapi": "3.0.0",
+                "servers": [{ "url": servers }],
+                "paths": paths,
+                "components": components,
+            })
+            .to_string()
+        };
+        let site = "https://api.example.com";
+        let mut docs = Vec::new();
+        for (what, x) in [
+            (
+                "reference",
+                serde_json::json!({ "$ref": format!("#/{text}") }),
+            ),
+            ("required name", serde_json::json!({ "required": [text] })),
+            (
+                "property name",
+                serde_json::json!({ "properties": { text: {} } }),
+            ),
+            (
+                "property reference",
+                serde_json::json!({ "properties": { "p": { "$ref": format!("#/{text}") } } }),
+            ),
+            (
+                "property type",
+                serde_json::json!({ "properties": { "p": { "type": text } } }),
+            ),
+            (
+                "property format",
+                serde_json::json!({ "properties": { "p": { "format": text } } }),
+            ),
+            (
+                "enum value",
+                serde_json::json!({ "properties": { "p": { "enum": [text] } } }),
+            ),
+            (
+                "enum object",
+                serde_json::json!({ "properties": { "p": { "enum": [{ "k": text }] } } }),
+            ),
+        ] {
+            let body = json_body(serde_json::json!({ "allOf": refs("X", TIMES) }));
+            let spec = spec_with_bodies(body, serde_json::json!({ "schemas": { "X": x } }));
+            docs.push((what, spec, None));
+        }
+        for (what, p) in [
+            (
+                "parameter reference",
+                serde_json::json!({ "$ref": format!("#/{text}") }),
+            ),
+            (
+                "parameter name",
+                serde_json::json!({ "name": text, "in": "query" }),
+            ),
+            (
+                "parameter type",
+                serde_json::json!({ "name": "p", "in": "query", "type": text }),
+            ),
+            (
+                "parameter schema's format",
+                serde_json::json!({ "name": "p", "in": "query", "schema": { "format": text } }),
+            ),
+        ] {
+            let shared = vec![serde_json::json!({ "$ref": "#/components/parameters/P" }); TIMES];
+            let paths = serde_json::json!({ "/": { "get": { "parameters": shared } } });
+            let spec = api(site, paths, serde_json::json!({ "parameters": { "P": p } }));
+            docs.push((what, spec, None));
+        }
+        let every_path = |op: Value| -> Value {
+            let paths = (0..TIMES).map(|i| (format!("/{i}"), serde_json::json!({ "post": op })));
+            Value::Object(paths.collect())
+        };
+        for (what, b) in [
+            (
+                "request body reference",
+                serde_json::json!({ "$ref": format!("#/{text}") }),
+            ),
+            ("media type", serde_json::json!({ "content": { text: {} } })),
+        ] {
+            let body = serde_json::json!({ "$ref": "#/components/requestBodies/B" });
+            let paths = every_path(serde_json::json!({ "requestBody": body }));
+            let spec = api(
+                site,
+                paths,
+                serde_json::json!({ "requestBodies": { "B": b } }),
+            );
+            docs.push((what, spec, None));
+        }
+        let url = format!("{site}/{text}");
+        let get = every_path(serde_json::json!({}));
+        docs.push(("server URL", api(&url, get, Value::Null), None));
+        let requests = vec![serde_json::json!({ "request": { "url": "{{base}}/a" } }); TIMES];
+        let postman = serde_json::json!({ "info": {}, "item": requests }).to_string();
+        docs.push(("base URL of a collection", postman, Some(url.clone())));
+        let requests = vec![serde_json::json!({ "_type": "request", "url": "{{base}}/a" }); TIMES];
+        let insomnia = serde_json::json!({ "_type": "export", "resources": requests }).to_string();
+        docs.push(("base URL of an export", insomnia, Some(url)));
+        docs
+    }
+
+    #[test]
+    fn every_text_a_document_repeats_is_counted_by_its_length() {
+        for (what, doc, base) in documents_that_repeat("short") {
+            let read = parse(&doc, "auto", base.as_deref());
+            assert!(read.is_ok(), "{what}: {:?}", read.err());
+        }
+        let mut read = Vec::new();
+        for (what, doc, base) in documents_that_repeat(&"a".repeat(1 << 20)) {
+            match parse(&doc, "auto", base.as_deref()) {
+                Ok(_) => read.push(what),
+                Err(e) => assert!(e.contains("or 64 MB of text"), "{what}: {e}"),
+            }
+        }
+        assert!(read.is_empty(), "not counted: {read:?}");
+    }
+
+    #[test]
+    fn a_long_reference_followed_many_times_is_refused_in_time() {
+        let long = format!("#/{}", "a".repeat(4 << 20));
+        let spec = spec_with_bodies(
+            json_body(serde_json::json!({ "allOf": refs("L1", 700) })),
+            serde_json::json!({ "schemas": {
+                "L1": { "allOf": refs("X", 700) },
+                "X": { "$ref": long },
+            }}),
+        );
+        let e = parse_in_time(spec).err().expect("refused");
+        assert!(e.contains("too large to read"), "{e}");
+    }
+
+    fn spec_on_server(server: Value) -> String {
+        serde_json::json!({
+            "openapi": "3.0.0",
+            "servers": [server],
+            "paths": { "/a": { "get": {} } },
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn a_server_variable_becomes_its_default_as_written() {
+        let spec = spec_on_server(serde_json::json!({
+            "url": "https://{region}.example.com/{{version}}/{missing}/{region}",
+            "variables": {
+                "region": { "default": "{version}" },
+                "version": { "default": "v2" },
+            },
+        }));
+        let r = parse(&spec, "auto", None).expect("parse");
+        assert_eq!(
+            r.operations[0].url,
+            "https://{version}.example.com/{v2}/{missing}/{version}/a"
+        );
+    }
+
+    #[test]
+    fn server_variables_that_name_each_other_do_not_multiply() {
+        let variables: serde_json::Map<String, Value> = (b'a'..=b'v')
+            .map(|c| {
+                let next = (c + 1) as char;
+                let twice = format!("{{{next}}}{{{next}}}");
+                (
+                    (c as char).to_string(),
+                    serde_json::json!({ "default": twice }),
+                )
+            })
+            .collect();
+        let spec = spec_on_server(serde_json::json!({
+            "url": "https://{a}",
+            "variables": variables,
+        }));
+        let r = parse(&spec, "auto", None).expect("parse");
+        assert_eq!(r.operations[0].url, "https://{b}{b}/a");
+    }
+
+    #[test]
+    fn a_long_default_named_many_times_is_refused() {
+        let spec = spec_on_server(serde_json::json!({
+            "url": format!("https://{}", "{a}".repeat(100)),
+            "variables": { "a": { "default": "a".repeat(1 << 20) } },
+        }));
+        let e = parse(&spec, "auto", None).err().expect("refused");
+        assert!(e.contains("too large to read"), "{e}");
+    }
+
+    #[test]
+    fn a_yaml_alias_repeats_what_it_names() {
+        let yaml = "a: &x {200: [1, -2, 1.5, true, ~, .inf, text, '7']}\nb: *x\nc:\n";
+        let x = serde_json::json!({ "200": [1, -2, 1.5, true, null, null, "text", "7"] });
+        assert_eq!(
+            parse_doc(yaml).expect("parse"),
+            serde_json::json!({ "a": x, "b": x, "c": null })
+        );
+    }
+
+    #[test]
+    fn yaml_aliases_that_multiply_are_refused() {
+        let mb = "a".repeat(1 << 20);
+        for (what, anchored, times) in [
+            ("values", format!("[{}]", "1,".repeat(2000)), 2000),
+            ("text", mb.clone(), 100),
+            ("names", format!("{{? {mb} : 1}}"), 100),
+        ] {
+            let yaml = format!("a: &x {anchored}\nb: [{}]\n", "*x,".repeat(times));
+            let e = parse(&yaml, "auto", None).err().expect(what);
+            assert!(
+                e.contains("too large to read: ") && e.contains("1000000 values"),
+                "{what}: {e}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_long_number_that_yaml_aliases_repeat_is_stopped_by_the_clock() {
+        let zeros = "0".repeat(4 << 20);
+        let yaml = format!("a: &x 0.{zeros}1\nb: [{}]\n", "*x,".repeat(200_000));
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(read_yaml(&yaml, Duration::from_millis(100))));
+        let e = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the document was not read in ten seconds")
+            .expect_err("refused");
+        assert!(e.to_string().contains("take too long to read"), "{e}");
     }
 
     #[test]
