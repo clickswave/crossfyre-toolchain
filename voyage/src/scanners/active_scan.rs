@@ -1,5 +1,5 @@
 use crate::scanners::techniques;
-use crate::scanners::wildcard::{Family, Wildcards};
+use crate::scanners::wildcard::{Family, Whose, Wildcards};
 use hickory_resolver::TokioResolver;
 use transport::Client;
 
@@ -27,6 +27,25 @@ pub struct ActiveScanResult {
     /// The name whose wildcard record answered in its place, for one that is not found
     /// because of that.
     pub wildcard: Option<String>,
+    /// Whether the name is found with no telling whether a wildcard answered in its place.
+    pub untold: bool,
+}
+
+impl ActiveScanResult {
+    /// Take in that `technique` got an answer, and whose it is. Gives back whether that
+    /// finds the name.
+    fn answered(&mut self, technique: &str, whose: Whose) -> bool {
+        self.untold = whose == Whose::Untold;
+        self.wildcard = match whose {
+            Whose::Wildcard(under) => Some(under),
+            Whose::Own | Whose::Untold => None,
+        };
+        self.found = self.wildcard.is_none();
+        if self.found {
+            self.source = technique.to_string();
+        }
+        self.found
+    }
 }
 
 /// Whether the operator asked for `technique` to be skipped.
@@ -82,6 +101,7 @@ pub async fn execute(
         source: String::new(),
         negatives: vec![],
         wildcard: None,
+        untold: false,
     };
 
     // ipv4 lookup
@@ -89,12 +109,10 @@ pub async fn execute(
         let ipv4_lookup = techniques::ipv4_lookup::execute(resolver, &domain).await;
         match ipv4_lookup {
             Ok(lookup) => {
-                scan_result.wildcard = wildcards
-                    .behind(resolver, &domain, Family::V4, &lookup)
+                let whose = wildcards
+                    .whose(resolver, &domain, Family::V4, &lookup)
                     .await;
-                if scan_result.wildcard.is_none() {
-                    scan_result.found = true;
-                    scan_result.source = IPV4_LOOKUP.to_string();
+                if scan_result.answered(IPV4_LOOKUP, whose) {
                     return scan_result;
                 }
             }
@@ -107,12 +125,10 @@ pub async fn execute(
         let ipv6_lookup = techniques::ipv6_lookup::execute(resolver, &domain).await;
         match ipv6_lookup {
             Ok(lookup) => {
-                scan_result.wildcard = wildcards
-                    .behind(resolver, &domain, Family::V6, &lookup)
+                let whose = wildcards
+                    .whose(resolver, &domain, Family::V6, &lookup)
                     .await;
-                if scan_result.wildcard.is_none() {
-                    scan_result.found = true;
-                    scan_result.source = IPV6_LOOKUP.to_string();
+                if scan_result.answered(IPV6_LOOKUP, whose) {
                     return scan_result;
                 }
             }
@@ -137,11 +153,8 @@ pub async fn execute(
             techniques::http_probing::execute(reqwest_client, &domain, &http_probing_ports).await;
         match http_probing {
             Ok(_) => {
-                scan_result.wildcard = probed_wildcard(resolver, wildcards, &domain).await;
-                if scan_result.wildcard.is_none() {
-                    scan_result.found = true;
-                    scan_result.source = HTTP_PROBING.to_string();
-                }
+                let whose = whose_probed(resolver, wildcards, &domain).await;
+                scan_result.answered(HTTP_PROBING, whose);
                 return scan_result;
             }
             Err(e) => scan_result.negatives.extend(e),
@@ -161,11 +174,8 @@ pub async fn execute(
             techniques::https_probing::execute(reqwest_client, &domain, &https_probing_ports).await;
         match https_probing {
             Ok(_) => {
-                scan_result.wildcard = probed_wildcard(resolver, wildcards, &domain).await;
-                if scan_result.wildcard.is_none() {
-                    scan_result.found = true;
-                    scan_result.source = HTTPS_PROBING.to_string();
-                }
+                let whose = whose_probed(resolver, wildcards, &domain).await;
+                scan_result.answered(HTTPS_PROBING, whose);
                 return scan_result;
             }
             Err(e) => scan_result.negatives.extend(e),
@@ -175,24 +185,24 @@ pub async fn execute(
     scan_result
 }
 
-/// The name whose wildcard a probe of `name` reached, when `name` has no answer of its own.
-/// A probe comes after the lookups, so the ones here are of a name whose lookups were
-/// excluded or failed. A name they do not answer for has nothing to be compared by.
-async fn probed_wildcard(
-    resolver: &TokioResolver,
-    wildcards: &Wildcards,
-    name: &str,
-) -> Option<String> {
+/// Whose answer led a probe to `name`: its own when it has one for either family. A probe
+/// comes after the lookups, so the ones here are of a name whose lookups were excluded or
+/// failed. A name they do not answer for has nothing to be compared by.
+async fn whose_probed(resolver: &TokioResolver, wildcards: &Wildcards, name: &str) -> Whose {
     if name.parse::<std::net::IpAddr>().is_ok() {
-        return None;
+        return Whose::Own;
     }
-    let mut wildcard = None;
+    let mut probed = None;
     for family in [Family::V4, Family::V6] {
         if let Ok(lookup) = family.lookup(resolver, name).await {
-            wildcard = Some(wildcards.behind(resolver, name, family, &lookup).await?);
+            match wildcards.whose(resolver, name, family, &lookup).await {
+                Whose::Own => return Whose::Own,
+                Whose::Untold => probed = Some(Whose::Untold),
+                wildcard => probed = probed.or(Some(wildcard)),
+            }
         }
     }
-    wildcard
+    probed.unwrap_or(Whose::Own)
 }
 
 #[cfg(test)]

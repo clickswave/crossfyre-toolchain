@@ -4,22 +4,31 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use hickory_resolver::TokioResolver;
 use hickory_resolver::lookup::Lookup;
 use hickory_resolver::net::NetError;
 use hickory_resolver::proto::rr::RData;
-use tokio::sync::OnceCell;
 
 use crate::libs::dns::Asked;
 
-/// Made-up names are asked for until this many in a row are answered as earlier ones were,
-/// so that a wildcard whose answers take turns is known by all of them.
-const SAME_IN_A_ROW: usize = 3;
+/// How many made-up names in a row, for each different answer a wildcard has given, have to
+/// bring no other before an answer they never got is taken for the name's own. A wildcard
+/// can give one of several addresses at random.
+const SAME_IN_A_ROW: usize = 10;
 
-/// The most made-up names asked for under one name, for each kind of address.
-const MOST_ASKED: usize = 20;
+/// The fewest made-up names asked for before an answer is taken for a name's own, however
+/// many came before it, as a wildcard can give one of its addresses seldom.
+const FEWEST_ASKED: usize = 3;
+
+/// The most different answers a wildcard is followed through.
+const MOST_ANSWERS: usize = 50;
+
+/// How many lookups of made-up names in a row may fail before the name they were for goes
+/// without the check. The next name asks again.
+const MOST_FAILED: usize = 3;
 
 /// Which addresses a name is looked up for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -69,23 +78,51 @@ impl Answer {
     }
 }
 
-/// What made-up names beside each other are answered: nothing, where there is no wildcard.
+/// Whose answer a name got.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Whose {
+    /// The name's own.
+    Own,
+    /// That of the wildcard under this name.
+    Wildcard(String),
+    /// A wildcard may have given it: the lookups of made-up names failed, or gave more
+    /// different answers than are followed.
+    Untold,
+}
+
+/// What made-up names beside each other were answered so far.
 #[derive(Debug, Default)]
 struct Given {
     cnames: HashSet<String>,
     addresses: HashSet<IpAddr>,
+    /// How many answers held something new.
+    different: usize,
+    /// How many since the last of those did not.
+    same: usize,
+    /// Whether the first was that there is no such name, so that there is no wildcard.
+    nothing: bool,
 }
 
 impl Given {
-    /// Take in one more answer, and say whether it holds anything new.
-    fn add(&mut self, answer: Answer) -> bool {
-        match answer {
-            Answer::Cname(to) => self.cnames.insert(to),
-            Answer::Addresses(ips) => {
+    /// Take in what one more made-up name was answered, or none when it has no records.
+    fn add(&mut self, answer: Option<Answer>) {
+        let new = match answer {
+            Some(Answer::Cname(to)) => self.cnames.insert(to),
+            Some(Answer::Addresses(ips)) => {
                 let before = self.addresses.len();
                 self.addresses.extend(ips);
                 self.addresses.len() > before
             }
+            None => {
+                self.nothing |= self.different == 0;
+                false
+            }
+        };
+        if new {
+            self.different += 1;
+            self.same = 0;
+        } else {
+            self.same += 1;
         }
     }
 
@@ -99,63 +136,92 @@ impl Given {
         }
     }
 
-    /// What names nobody would have made get under `parent`.
-    async fn under(resolver: &TokioResolver, parent: &str, family: Family) -> Self {
-        let mut given = Self::default();
-        let mut same = 0;
-        for _ in 0..MOST_ASKED {
-            let made_up = uuid::Uuid::new_v4().simple().to_string();
-            let name = format!("{}.{parent}", &made_up[..16]);
-            match family.lookup(resolver, &name).await {
-                Ok(l) if given.add(Answer::of(&l)) => same = 0,
-                // No such name: nothing answers for names that are not there.
-                Err(e) if e.is_no_records_found() => break,
-                Ok(_) | Err(_) => same += 1,
-            }
-            if same == SAME_IN_A_ROW {
-                break;
-            }
+    /// Whose `answer` is, to a name under `parent` that `asked` made-up names were asked
+    /// for, or none when it takes more of them to tell.
+    fn whose(&self, answer: &Answer, parent: &str, asked: usize) -> Option<Whose> {
+        if self.nothing {
+            Some(Whose::Own)
+        } else if self.holds(answer) {
+            Some(Whose::Wildcard(parent.to_string()))
+        } else if self.different >= MOST_ANSWERS {
+            Some(Whose::Untold)
+        } else if asked >= FEWEST_ASKED && self.same >= SAME_IN_A_ROW * self.different.max(1) {
+            Some(Whose::Own)
+        } else {
+            None
         }
-        given
     }
 }
 
-/// What made-up names under one name are given, asked for by the first worker to need it.
-type Shared = Arc<OnceCell<Given>>;
+/// The made-up names asked for under one name.
+#[derive(Default)]
+struct MadeUp {
+    given: Mutex<Given>,
+    /// Held by the worker that asks for more of them, so that the others wait for what it
+    /// learns rather than ask the same.
+    asking: tokio::sync::Mutex<()>,
+}
 
-/// The wildcards an enumeration has met, each asked about once, and how many names were
-/// left out for each. Shared by its workers.
+/// The wildcards an enumeration has met, how many names were left out for each, and how
+/// many were listed with no telling whether one gave their answer. Shared by its workers.
 #[derive(Default)]
 pub struct Wildcards {
-    met: Mutex<HashMap<(String, Family), Shared>>,
+    met: Mutex<HashMap<(String, Family), Arc<MadeUp>>>,
     left_out: Mutex<BTreeMap<String, usize>>,
+    untold: AtomicUsize,
 }
 
 impl Wildcards {
-    /// The name whose wildcard gave `name` the answer `lookup`, or none when the answer is
-    /// `name`'s own. A name with a record of its own that says the same as the wildcard
-    /// cannot be told from one with none.
-    pub async fn behind(
+    /// Whose answer `lookup` is, which `name` got. A name with a record of its own that
+    /// says the same as the wildcard cannot be told from one with none.
+    pub async fn whose(
         &self,
         resolver: &TokioResolver,
         name: &str,
         family: Family,
         lookup: &Lookup,
-    ) -> Option<String> {
-        let (_, parent) = name.trim_end_matches('.').split_once('.')?;
+    ) -> Whose {
+        let Some((_, parent)) = name.trim_end_matches('.').split_once('.') else {
+            return Whose::Own;
+        };
         let parent = parent.to_ascii_lowercase();
-        let given = Arc::clone(
+        let made_up = Arc::clone(
             self.met
                 .lock()
                 .unwrap()
                 .entry((parent.clone(), family))
                 .or_default(),
         );
-        given
-            .get_or_init(|| Given::under(resolver, &parent, family))
-            .await
-            .holds(&Answer::of(lookup))
-            .then_some(parent)
+        let answer = Answer::of(lookup);
+        let whose = |asked| {
+            let given = made_up.given.lock().unwrap();
+            given.whose(&answer, &parent, asked)
+        };
+        if let Some(whose) = whose(0) {
+            return whose;
+        }
+        let _asking = made_up.asking.lock().await;
+        let (mut asked, mut failed) = (0, 0);
+        loop {
+            if let Some(whose) = whose(asked) {
+                return whose;
+            }
+            let label = uuid::Uuid::new_v4().simple().to_string();
+            let nobody_s = format!("{}.{parent}", &label[..16]);
+            let given = match family.lookup(resolver, &nobody_s).await {
+                Ok(l) => Some(Answer::of(&l)),
+                Err(e) if e.is_no_records_found() => None,
+                Err(_) => {
+                    failed += 1;
+                    if failed == MOST_FAILED {
+                        return Whose::Untold;
+                    }
+                    continue;
+                }
+            };
+            made_up.given.lock().unwrap().add(given);
+            (asked, failed) = (asked + 1, 0);
+        }
     }
 
     /// Count a name left out for the wildcard under `parent`.
@@ -166,6 +232,16 @@ impl Wildcards {
             .unwrap()
             .entry(parent.to_string())
             .or_default() += 1;
+    }
+
+    /// Count a name listed with no telling whether a wildcard gave its answer.
+    pub fn listed_untold(&self) {
+        self.untold.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// How many names were listed so.
+    pub fn untold(&self) -> usize {
+        self.untold.load(Ordering::Relaxed)
     }
 
     /// Each name whose wildcard names were left out for, with how many, the most first.
@@ -179,18 +255,29 @@ impl Wildcards {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::delegation::lab::{Lab, Rec};
+    use crate::delegation::lab::{Lab, Rec, Turns};
+    use hickory_resolver::proto::rr::RecordType;
 
     fn a(ip: &str) -> Rec {
         Rec::A(ip.parse().unwrap())
     }
 
-    async fn behind(lab: &Lab, family: Family, name: &str) -> Option<String> {
+    /// What `wildcards` says of each of `names` in turn.
+    async fn whose(wildcards: &Wildcards, lab: &Lab, family: Family, names: &[&str]) -> Vec<Whose> {
         let resolver = lab.resolver();
-        let lookup = family.lookup(&resolver, name).await.expect(name);
-        Wildcards::default()
-            .behind(&resolver, name, family, &lookup)
-            .await
+        let mut got = Vec::new();
+        for name in names {
+            let lookup = family.lookup(&resolver, name).await.expect(name);
+            got.push(wildcards.whose(&resolver, name, family, &lookup).await);
+        }
+        got
+    }
+
+    /// A wildcard that gives one address at each query: `203.0.113.` and the next of
+    /// `last`, or REFUSED for a zero.
+    fn turns(last: impl IntoIterator<Item = u8>) -> Arc<Turns> {
+        let at = |n| (n > 0).then(|| IpAddr::from([203, 0, 113, n]));
+        Turns::of(last.into_iter().map(at).collect())
     }
 
     /// A name is a wildcard's when its answer is the one made-up names beside it get, by
@@ -228,12 +315,60 @@ mod tests {
             (Family::V6, "www.six.test", None),
             (Family::V4, "www.plain.test", None),
         ] {
-            let got = behind(&lab, family, name).await;
-            assert_eq!(got.as_deref(), wildcard, "{name}");
+            let got = whose(&Wildcards::default(), &lab, family, &[name]).await;
+            let expected = wildcard.map_or(Whose::Own, |w| Whose::Wildcard(w.into()));
+            assert_eq!(got, [expected], "{name}");
         }
     }
 
-    /// A wildcard whose answers take turns is known by all of those seen.
+    /// A name that gets an address the wildcard has not given yet is the wildcard's when
+    /// more made-up names get it too, and one with an address of its own is still its own.
+    #[tokio::test]
+    async fn a_wildcard_that_gives_one_of_several_addresses_answers_for_no_name() {
+        let given = turns([5, 5, 5, 5, 5, 6, 5, 5, 5, 6, 7, 5, 6, 6, 5, 7, 6]);
+        let lab = Lab::with_zone(&[
+            ("*.corp.test", Rec::Turns(RecordType::A, given)),
+            ("www.corp.test", a("203.0.113.9")),
+        ])
+        .await;
+        let names: Vec<String> = (0..9).map(|n| format!("w{n}.corp.test")).collect();
+        let mut names: Vec<&str> = names.iter().map(String::as_str).collect();
+        names.push("www.corp.test");
+        let mut expected = vec![Whose::Wildcard("corp.test".into()); 9];
+        expected.push(Whose::Own);
+        let got = whose(&Wildcards::default(), &lab, Family::V4, &names).await;
+        assert_eq!(got, expected);
+    }
+
+    /// A wildcard with a new address for every query is followed only so far, and nothing
+    /// is made of the names after that.
+    #[tokio::test]
+    async fn a_wildcard_of_too_many_addresses_is_not_followed_for_ever() {
+        let given = turns(1..=250);
+        let zone = [("*.corp.test", Rec::Turns(RecordType::A, Arc::clone(&given)))];
+        let lab = Lab::with_zone(&zone).await;
+        let names = ["one.corp.test", "two.corp.test", "three.corp.test"];
+        let got = whose(&Wildcards::default(), &lab, Family::V4, &names).await;
+        assert_eq!(got, [Whose::Untold, Whose::Untold, Whose::Untold]);
+        let asked = given.taken.load(Ordering::Relaxed);
+        assert_eq!(asked, names.len() + MOST_ANSWERS);
+    }
+
+    /// Lookups of made-up names that fail say nothing: the name they were for is not told
+    /// from a wildcard's, and the next one asks again.
+    #[tokio::test]
+    async fn the_check_is_made_again_after_its_lookups_failed() {
+        let failed = [0; MOST_FAILED * Turns::FAIL_A_LOOKUP];
+        let given = turns([5].into_iter().chain(failed).chain([5]));
+        let zone = [("*.corp.test", Rec::Turns(RecordType::A, given))];
+        let lab = Lab::with_zone(&zone).await;
+        let names = ["one.corp.test", "two.corp.test", "three.corp.test"];
+        let got = whose(&Wildcards::default(), &lab, Family::V4, &names).await;
+        let wildcard = Whose::Wildcard("corp.test".into());
+        assert_eq!(got, [Whose::Untold, wildcard.clone(), wildcard]);
+    }
+
+    /// An answer is a wildcard's when made-up names got every address in it.
     #[test]
     fn an_answer_is_held_when_every_address_in_it_was_given() {
         let ips = |last: &[u8]| {
@@ -245,11 +380,15 @@ mod tests {
         };
         let mut given = Given::default();
         assert!(!given.holds(&ips(&[])) && !given.holds(&ips(&[1])));
-        assert!(given.add(ips(&[1, 2])));
-        assert!(given.add(ips(&[2, 3])));
-        assert!(!given.add(ips(&[3, 1])));
+        for (last, different, same) in [(&[1, 2], 1, 0), (&[2, 3], 2, 0), (&[3, 1], 2, 1)] {
+            given.add(Some(ips(last)));
+            assert_eq!((given.different, given.same), (different, same), "{last:?}");
+        }
         assert!(given.holds(&ips(&[1])) && given.holds(&ips(&[3, 2])));
         assert!(!given.holds(&ips(&[1, 4])) && !given.holds(&ips(&[])));
         assert!(!given.holds(&Answer::Cname("edge.cdn.test.".into())));
+        // No records for one name does not undo what the others got.
+        given.add(None);
+        assert_eq!((given.nothing, given.same), (false, 2));
     }
 }

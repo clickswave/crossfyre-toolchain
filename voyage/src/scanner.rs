@@ -266,6 +266,7 @@ impl<S: Store> Scanner<S> {
         }
 
         left_out.wildcards = wildcards.counts();
+        left_out.untold = wildcards.untold();
         for (level, line) in left_out.lines() {
             emit_log(&Some(Arc::clone(&arc_tx)), level, &line);
         }
@@ -304,7 +305,7 @@ impl<S: Store> Scanner<S> {
     }
 }
 
-/// How many names an enum did not try or look up, by why. Said at its end: each word
+/// How many names an enum did not try, look up or check, by why. Said at its end: each word
 /// tried has lines of its own, and whoever reads a scan back is given only the latest.
 #[derive(Default)]
 struct LeftOut {
@@ -314,6 +315,8 @@ struct LeftOut {
     names_late: usize,
     /// Names not listed for each wildcard, by the name it is under, the most first.
     wildcards: Vec<(String, usize)>,
+    /// Names listed with no telling whether a wildcard gave their answer.
+    untold: usize,
 }
 
 /// How many wildcards have a line of their own at an enum's end.
@@ -354,6 +357,12 @@ impl LeftOut {
                 "warn",
                 "names not listed, as other wildcards give every name their answer",
                 others,
+            ),
+            (
+                "warn",
+                "names listed that a wildcard may have answered for, as the lookups to check \
+                 it failed or its answers are too many",
+                self.untold,
             ),
         ]
         .map(|(level, what, n)| (level, what.to_string(), n));
@@ -550,7 +559,7 @@ async fn task_handle<S: Store>(
         for neg in &scan_result.negatives {
             emit_log(&Some(event_tx.clone()), &neg.level, &neg.description);
         }
-        leave_out(&scan_result, &work.full_subdomain, &wildcards, &event_tx);
+        note_wildcard(&scan_result, &work.full_subdomain, &wildcards, &event_tx);
 
         let status = if scan_result.found {
             "found"
@@ -591,8 +600,9 @@ async fn task_handle<S: Store>(
     }
 }
 
-/// Say and count that `name` is not listed, when what answered for it is a wildcard.
-fn leave_out(
+/// Say and count that `name` is not listed, when what answered for it is a wildcard, or
+/// that it is listed with no telling whether one did.
+fn note_wildcard(
     result: &active_scan::ActiveScanResult,
     name: &str,
     wildcards: &Wildcards,
@@ -604,6 +614,13 @@ fn leave_out(
             &Some(Arc::clone(event_tx)),
             "info",
             &format!("{name} gets the answer *.{under} gives every name"),
+        );
+    } else if result.untold {
+        wildcards.listed_untold();
+        emit_log(
+            &Some(Arc::clone(event_tx)),
+            "info",
+            &format!("{name} is listed, though a wildcard may have answered for it"),
         );
     }
 }
@@ -837,7 +854,7 @@ async fn adaptive_task_handle<S: Store>(
         for neg in &scan_result.negatives {
             emit_log(&Some(event_tx.clone()), &neg.level, &neg.description);
         }
-        leave_out(&scan_result, &work.full_subdomain, &wildcards, &event_tx);
+        note_wildcard(&scan_result, &work.full_subdomain, &wildcards, &event_tx);
         let status = if scan_result.found {
             "found"
         } else {
@@ -1412,6 +1429,25 @@ mod tests {
                 "names not listed, as *.corp.test gives every name their answer: 2"
             );
         }
+    }
+
+    /// A word whose check for a wildcard could not be made is listed, and the log says so of
+    /// the word and at its end.
+    #[tokio::test]
+    async fn a_word_listed_without_the_check_for_a_wildcard_is_said_to_be() {
+        use hickory_resolver::proto::rr::RecordType::A;
+        let refused = Rec::Turns(A, Turns::of(vec![None]));
+        let at = Rec::A("203.0.113.5".parse().unwrap());
+        let lab = Lab::with_zone(&[("*.corp.test", refused), ("www.corp.test", at)]).await;
+        let (names, log) = tried(config(lab.dns_server(), false), &["www.corp.test"]).await;
+        assert_eq!(names, [("www.corp.test".to_string(), true)], "{log:?}");
+        let word = "www.corp.test is listed, though a wildcard may have answered for it";
+        assert!(log.iter().any(|l| l == word), "{log:?}");
+        assert_eq!(
+            log.last().unwrap(),
+            "names listed that a wildcard may have answered for, as the lookups to check it \
+             failed or its answers are too many: 1"
+        );
     }
 
     /// With the controller, a name that gets the wildcard's address for one family, and
