@@ -186,8 +186,9 @@ impl Record<'_> {
             return false;
         }
         // In plain text nothing tells `letmein` from a label in another language, except that
-        // it stands in the record of an account.
-        if self.has(EMAIL, is_email) {
+        // it stands in the record of an account. A sample address is what a form shows before
+        // it is filled in, and the account of a test system when the record has a key.
+        if self.has(EMAIL, |v| is_email(v) && (self.keyed || !is_sample(v))) {
             return true;
         }
         let known_by = self.keyed
@@ -293,6 +294,17 @@ fn is_email(s: &str) -> bool {
                 .chars()
                 .all(|c| c.is_alphanumeric() || matches!(c, '.' | '-'))
     })
+}
+
+/// Whether an e-mail address is at one of the domains reserved for examples.
+fn is_sample(email: &str) -> bool {
+    let host = email.rsplit('@').next().unwrap_or("").to_ascii_lowercase();
+    let mut labels = host.rsplit('.');
+    match labels.next() {
+        Some("example" | "invalid") => true,
+        Some("com" | "org" | "net") => labels.next() == Some("example"),
+        _ => false,
+    }
 }
 
 /// A number, or a long identifier in hexadecimal such as a UUID.
@@ -764,6 +776,7 @@ mod tests {
             // VAmPI's debug endpoint, which keeps them in plain text.
             json!({"users": [{"username": "name1", "email": "mail1@mail.com", "password": "pass1"}]}),
             json!({"email": "ann@corp.test", "password": "letmein"}),
+            json!({"id": 2, "email": "ann@example.com", "password": "letmein"}),
             json!({"username": "admin", "password": "admin123"}),
             json!({"data": [{"id": "7", "attributes": {"passwd": "summer24"}}]}),
             json!({"ssn": "123-45-6780"}),
@@ -777,6 +790,8 @@ mod tests {
         for doc in [
             json!({"login": {"password": "Password"}}),
             json!({"login": {"username": "Benutzername", "email": "E-Mail", "password": "Passwort"}}),
+            json!({"placeholder": {"email": "you@example.com", "password": "Passwort"}}),
+            json!({"placeholder": {"email": "vous@mail.Example.org", "password": "motdepasse"}}),
             json!({"password": "Must be at least 8 characters"}),
             json!({"username": "required|min:3", "password": "required|min:8"}),
             json!({"id": 4, "password": "min:8"}),
