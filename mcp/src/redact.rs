@@ -275,30 +275,53 @@ pub(crate) fn redact_text(s: &str) -> String {
         if !p.re.is_match(&out) {
             continue;
         }
-        out =
-            p.re.replace_all(&out, |c: &regex::Captures| {
-                let name = c.name("name").map_or("", |m| m.as_str());
-                // A mask an earlier pattern wrote is no name, though `token` is in some.
-                if (p.named && !sensitive_name(name)) || is_mask(name) {
-                    return c[0].to_string();
+        let mut to = String::with_capacity(out.len());
+        // How far `out` is written to `to`, and where the next match is looked for.
+        let (mut written, mut from) = (0, 0);
+        while let Some(c) = p.re.captures_at(&out, from) {
+            let whole = c.get_match();
+            let name = c.name("name").map_or("", |m| m.as_str());
+            if (p.named && !sensitive_name(name)) || named_by_mask(name) {
+                // A JSON value that does not close where it should runs up to the quote
+                // that opens the next name, so that name is looked for from this one on.
+                from = match c.name("name") {
+                    Some(m) if !p.named => m.end(),
+                    _ => whole.end(),
+                };
+                continue;
+            }
+            to.push_str(&out[written..whole.start()]);
+            c.expand(p.pre, &mut to);
+            let val = c.name("val").map_or("", |m| m.as_str());
+            match &p.mask {
+                Some(m) => {
+                    made(m);
+                    to.push_str(m)
                 }
-                let mut to = String::new();
-                c.expand(p.pre, &mut to);
-                let val = c.name("val").map_or("", |m| m.as_str());
-                match &p.mask {
-                    Some(m) => {
-                        made(m);
-                        to.push_str(m)
-                    }
-                    None if p.shape => to.push_str(&hidden_under(name, val)),
-                    None => to.push_str(&hidden_as(val, false, p.pre)),
-                }
-                c.expand(p.post, &mut to);
-                to
-            })
-            .into_owned();
+                None if p.shape => to.push_str(&hidden_under(name, val)),
+                None => to.push_str(&hidden_as(val, false, p.pre)),
+            }
+            c.expand(p.post, &mut to);
+            written = whole.end();
+            from = written;
+        }
+        to.push_str(&out[written..]);
+        out = to;
     }
     mask_nested_members(&out)
+}
+
+/// Whether `name` reads as a secret one only for the label of a mask an earlier pattern
+/// wrote in it, as `token` is in `[redacted:github-token]`.
+fn named_by_mask(name: &str) -> bool {
+    let bare = SHOWN.replace_all(name, |c: &regex::Captures| {
+        if shown_in(&c[0]).next().is_some() {
+            String::new()
+        } else {
+            c[0].to_string()
+        }
+    });
+    bare.len() < name.len() && !sensitive_name(&bare)
 }
 
 /// `"name":` with one of those names, followed by the start of an object or an array.
@@ -320,7 +343,7 @@ fn mask_nested_members(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut from = 0;
     while let Some(m) = NESTED_MEMBER.find_at(s, from) {
-        if is_mask(m.as_str()[1..].split('"').next().unwrap_or_default()) {
+        if named_by_mask(m.as_str()[1..].split('"').next().unwrap_or_default()) {
             out.push_str(&s[from..m.end()]);
             from = m.end();
             continue;
@@ -1368,6 +1391,19 @@ mod unit {
         assert!(!r.contains(&ghp), "{r}");
         let r = redact_text(&format!(r#"{{"{ghp}": {{"a": "shown"}}}}"#));
         assert_eq!(r, r#"{"[redacted:github-token]": {"a": "shown"}}"#);
+        let r = redact_text(&format!(r#"{{"by {ghp}": {{"a": "shown"}}}}"#));
+        assert_eq!(r, r#"{"by [redacted:github-token]": {"a": "shown"}}"#);
+        // The same text as JSON, with the credential as the whole name or a part of it.
+        for name in [ghp.clone(), format!("by {ghp}"), format!("Bearer {ghp}")] {
+            let r = redact_text(&format!(
+                "{{\"note\": \"{name}\": \"x\r\n{{\"password\":\"hunter2\"}}"
+            ));
+            assert!(!r.contains(&ghp), "{r}");
+            assert!(r.ends_with("{\"password\":\"[redacted]\"}"), "{r}");
+        }
+        // A name that is a secret one without the credential in it still is.
+        let r = redact_text(&format!(r#"{{"password {ghp}":"hunter2"}}"#));
+        assert_eq!(r, r#"{"password [redacted:github-token]":"[redacted]"}"#);
     }
 
     #[test]
