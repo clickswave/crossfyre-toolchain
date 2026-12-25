@@ -790,6 +790,25 @@ impl RouteSense {
     }
 }
 
+/// Tell `routes` what `url` served, and queue the values it was holding back if that settles
+/// a parameter as one that routes content.
+fn judge_params(
+    routes: &mut RouteSense,
+    url: &Url,
+    structure: u64,
+    frontier: &mut VecDeque<Queued>,
+    tx: &mpsc::UnboundedSender<CrawlEvent>,
+) {
+    let (release, note) = routes.observe(url, structure);
+    if let Some(n) = note {
+        let _ = tx.send(CrawlEvent::note(n));
+    }
+    // Already registered in `visited` when the link was first seen - holding it back was a
+    // queueing decision, not a dedup one - so it goes straight to the frontier. `RouteSense`
+    // has already dropped duplicate values.
+    frontier.extend(release);
+}
+
 /// A hash of what a page IS rather than what it says: status, the set of link
 /// paths, and the set of form actions and field names. Two renderings of one
 /// template hash the same however different their text; two different pages
@@ -891,9 +910,9 @@ pub async fn run_stream(params: CrawlParams, tx: mpsc::UnboundedSender<CrawlEven
     let mut client_routes: Vec<Url> = Vec::new();
     visited.insert(routes.norm_key(&seed));
     frontier.push_back((seed.clone(), 0, None));
-    // The addresses that answered. One can be reached by a redirect as well as by a link,
-    // and is read once.
-    let mut read: HashSet<String> = HashSet::new();
+    // The addresses that answered, and what each served. One can be reached by a redirect as
+    // well as by a link, and is read once.
+    let mut read: HashMap<String, u64> = HashMap::new();
 
     let mut pages_crawled: u32 = 0;
     // Links that name an action: reported, never requested, and the verbs that
@@ -936,10 +955,14 @@ pub async fn run_stream(params: CrawlParams, tx: mpsc::UnboundedSender<CrawlEven
         // Take a wave of up to `tasks` URLs without exceeding the page budget.
         let mut wave: Vec<Queued> = Vec::new();
         while wave.len() < tasks && pages_crawled + (wave.len() as u32) < max_pages {
-            match frontier.pop_front() {
-                Some((u, _, _)) if read.contains(u.as_str()) => {}
-                Some(x) => wave.push(x),
-                None => break,
+            let Some(next) = frontier.pop_front() else {
+                break;
+            };
+            match read.get(next.0.as_str()) {
+                // Read under the address that redirected to it. Its parameter values are
+                // still among those admitted, and what they served counts all the same.
+                Some(&print) => judge_params(&mut routes, &next.0, print, &mut frontier, &tx),
+                None => wave.push(next),
             }
         }
         if wave.is_empty() {
@@ -983,11 +1006,11 @@ pub async fn run_stream(params: CrawlParams, tx: mpsc::UnboundedSender<CrawlEven
                 ev.params = query_keys(&page.asked);
                 let _ = tx.send(ev);
             }
-            let known = if page.error.is_some() {
-                read.contains(page.url.as_str())
-            } else {
-                !read.insert(page.url.to_string())
-            };
+            let print = structure_print(&page);
+            let known = read.contains_key(page.url.as_str());
+            if !known && page.error.is_none() {
+                read.insert(page.url.to_string(), print);
+            }
             // The scope was asked about the first address only, and an exclusion can
             // name the other.
             let left_scope = page.url != page.asked
@@ -998,17 +1021,7 @@ pub async fn run_stream(params: CrawlParams, tx: mpsc::UnboundedSender<CrawlEven
             }
 
             // What did the parameter values asked for actually serve?
-            let (release, note) = routes.observe(&page.asked, structure_print(&page));
-            if let Some(n) = note {
-                let _ = tx.send(CrawlEvent::note(n));
-            }
-            for (u, d, parent) in release {
-                // Already registered in `visited` when the link was first seen -
-                // holding it back was a queueing decision, not a dedup one - so
-                // push straight to the frontier. `RouteSense` has already
-                // dropped duplicate values.
-                frontier.push_back((u, d, parent));
-            }
+            judge_params(&mut routes, &page.asked, print, &mut frontier, &tx);
             if skip {
                 let _ = tx.send(CrawlEvent::progress(pages_crawled, max_pages));
                 continue;
@@ -1191,7 +1204,7 @@ pub async fn run_stream(params: CrawlParams, tx: mpsc::UnboundedSender<CrawlEven
     }
 
     // Budget exhausted: surface the remaining known-but-unfetched URLs as candidates.
-    frontier.retain(|(u, _, _)| !read.contains(u.as_str()));
+    frontier.retain(|(u, _, _)| !read.contains_key(u.as_str()));
     while let Some((u, d, parent)) = frontier.pop_front() {
         let _ = tx.send(CrawlEvent::url_candidate(&u, parent, d));
     }
@@ -2714,6 +2727,47 @@ mod redirect_tests {
         let urls = paths_from(port, "/", serde_json::json!({})).await;
         for n in 1..=6 {
             let want = got("GET", &format!("/s{n}"), Some(200));
+            assert!(urls.contains(&want), "{want:?} is not in {urls:?}");
+        }
+    }
+
+    /// A front controller with six pages, whose first is also where `/home` leads.
+    #[tokio::test]
+    async fn a_probe_value_read_through_a_redirect_still_counts_towards_its_parameter() {
+        let (port, seen) = listener("127.0.0.1", |path| match path {
+            "/" => {
+                let links = (1..=6).map(|n| format!(r#"<a href="/i?p={n}">{n}</a>"#));
+                let links = links.collect::<String>();
+                html(&format!(r#"<a href="/home">h</a>{links}"#))
+            }
+            "/home" => moved("/i?p=1"),
+            p if p.starts_with("/i?p=") => html(&format!(r#"<a href="/leaf{}">l</a>"#, &p[5..])),
+            _ => html("leaf"),
+        });
+        let urls = paths_from(port, "/", serde_json::json!({"tasks": 1})).await;
+        for n in 1..=6 {
+            let want = got("GET", &format!("/i?p={n}"), Some(200));
+            assert!(urls.contains(&want), "{want:?} is not in {urls:?}");
+        }
+        assert_eq!(asked(&seen, "/i?p=1"), 1);
+    }
+
+    /// Two pages that send a visitor to sign in are two values that served the sign-in page,
+    /// not three: where they lead is not a value the crawl asked for.
+    #[tokio::test]
+    async fn a_value_only_a_redirect_named_is_not_one_of_the_probes() {
+        let (port, _) = listener("127.0.0.1", |path| match path {
+            "/" => {
+                let links = (1..=6).map(|n| format!(r#"<a href="/i?p={n}">{n}</a>"#));
+                html(&links.collect::<String>())
+            }
+            "/i?p=1" | "/i?p=2" => moved("/i?p=login"),
+            p if p.starts_with("/i?p=") => html(&format!(r#"<a href="/leaf{}">l</a>"#, &p[5..])),
+            _ => html("leaf"),
+        });
+        let urls = paths_from(port, "/", serde_json::json!({"tasks": 1})).await;
+        for n in 3..=6 {
+            let want = got("GET", &format!("/i?p={n}"), Some(200));
             assert!(urls.contains(&want), "{want:?} is not in {urls:?}");
         }
     }
