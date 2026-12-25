@@ -674,6 +674,8 @@ pub async fn run<L: crate::ledger::Ledger>(
         // Templates that found nothing and had a request refused or with no answer, named
         // for the same reason.
         let mut unanswered: Vec<String> = Vec::new();
+        // Templates that matched an answer, which no missing callback takes back.
+        let mut matched: std::collections::HashSet<&str> = Default::default();
         // How many were sent without the scan's credential.
         let mut as_anyone = 0usize;
 
@@ -809,6 +811,9 @@ pub async fn run<L: crate::ledger::Ledger>(
                 if !confirmed && fence.refused().is_none() && ran.unanswered {
                     unanswered.push(tmpl.id.clone());
                 }
+                if confirmed {
+                    matched.insert(&tmpl.id);
+                }
                 // One waiting on a callback ran; the callbacks say at the end if it found.
                 leads.record(
                     tmpl,
@@ -871,23 +876,25 @@ pub async fn run<L: crate::ledger::Ledger>(
                 .map(|mut v| std::mem::take(&mut *v))
                 .unwrap_or_default();
             let heard = listening.collect(&pending, &tx).await;
-            // Each template waited on: confirmed when one of its callbacks came, and only
-            // sent when none did. When a callback can be missing it is left as waiting, and
-            // when a request of it was refused or not answered it is queued, for a scan taken
-            // up again to run.
+            // Each template waited on: confirmed when an answer to it matched or one of its
+            // callbacks came, and only sent when neither did. When a callback can be missing
+            // it is left as waiting, and when a request of it was refused or not answered it
+            // is queued, for a scan taken up again to run.
             let mut waited: std::collections::BTreeMap<String, bool> = Default::default();
             for p in &pending {
                 let proven = p.proven(&heard.callbacks);
                 if let Some(id) = p.finding["template"].as_str() {
-                    *waited.entry(id.to_string()).or_default() |= proven.is_some();
+                    *waited
+                        .entry(id.to_string())
+                        .or_insert_with(|| matched.contains(id)) |= proven.is_some();
                 }
                 if let Some(proven) = proven {
                     found += 1;
                     let _ = tx.send(json!({"type":"finding","data": proven}));
                 }
             }
-            for (id, called_back) in waited {
-                if called_back {
+            for (id, confirmed) in waited {
+                if confirmed {
                     ledger.state(&id, State::Confirmed).await;
                     leads.update(&id, crate::leads::Outcome::Found);
                     unanswered.retain(|t| *t != id);
@@ -1787,6 +1794,12 @@ http:
             .replace("WORD", "http")
     }
 
+    /// [`T1`] with a second request, which waits on a callback to a URL it sends.
+    fn matched_and_blind(text: String) -> String {
+        let request = T1.split_once("http:\n").unwrap().1;
+        text + &blind(request.to_string())
+    }
+
     /// The answer a scan gave its one lead, and why.
     fn answer_of(said: &[Value]) -> (&str, &str) {
         let event = said.iter().find(|e| e["type"] == "lead_answers").unwrap();
@@ -1965,6 +1978,31 @@ http:
             assert_eq!(answer_of(&said).0, answer);
             let incomplete = logged(&said).iter().any(|m| m.contains("INCOMPLETE"));
             assert_eq!(incomplete, lost, "{said:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A template that matched an answer to one request and waits on a callback for another
+    /// stays confirmed when no callback came, whether or not every one could be read.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_template_that_matched_stays_confirmed_without_its_callback() {
+        let port = answering(|path, _| match path {
+            "/p/t1" => Some(("200 OK", "WORD")),
+            _ => Some(("404 Not Found", "nothing here")),
+        })
+        .await;
+        let (dir, mut asked) = asked_for_t1("matched-and-blind", matched_and_blind);
+        for lost in [true, false] {
+            let api = crate::oast::fake::Api::default();
+            api.lost.store(lost, Ordering::SeqCst);
+            asked["oast"] = json!({"domains": ["oast.example"], "api_url": api.serve()});
+            let kept = Arc::new(Kept::default());
+            let said = scan_with(port, asked.clone(), kept.clone()).await;
+            let incomplete = logged(&said).iter().any(|m| m.contains("INCOMPLETE"));
+            assert_eq!(incomplete, lost, "a callback was waited on: {said:?}");
+            let last = kept.states.lock().unwrap().last().cloned();
+            assert_eq!(last, Some(("t1".to_string(), State::Confirmed)), "{lost}");
+            assert_eq!(answer_of(&said), ("confirmed", ""), "{lost}");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
