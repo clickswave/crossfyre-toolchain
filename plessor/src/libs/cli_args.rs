@@ -137,6 +137,11 @@ pub struct InjectArgs {
     /// tests these fields as well as the query.
     #[arg(short = 'd', long, value_name = "FORM")]
     pub data: Option<String>,
+
+    /// Test what can change or remove data too: a form whose _method is DELETE, and on a
+    /// POST the payloads that make a DELETE or UPDATE behind it reach other rows
+    #[arg(long)]
+    pub test_writes: bool,
 }
 
 #[derive(Parser, Clone)]

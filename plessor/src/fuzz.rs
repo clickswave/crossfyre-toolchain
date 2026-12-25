@@ -8,7 +8,7 @@
 //! that have one (from a spec, capture, or discovery).
 
 use crate::engine::AuthSpec;
-use crate::inject::InjEndpoint;
+use crate::inject::{InjEndpoint, WITH_WRITES};
 use crate::probe::{self, is_server_error, json_typed, typed_default};
 use cfx_finding::Finding;
 use serde::Deserialize;
@@ -125,7 +125,7 @@ pub async fn run(mut params: FuzzParams, tx: mpsc::UnboundedSender<Value>) {
     for ep in params.endpoints.iter().take(MAX_ENDPOINTS) {
         if crate::inject::destroys_a_resource(&ep.method) && !params.test_writes {
             let _ = tx.send(json!({"type":"log","message": format!(
-                "skipped {} {} without sending anything at it: the method overwrites or destroys                  the resource, so every mutated body is the damage rather than a test of how the                  server binds it. Untested here, not clean. Re-run with writes enabled against a                  target you are willing to change.",
+                "skipped {} {} without sending anything at it: the method overwrites or destroys                  the resource, so every mutated body is the damage rather than a test of how the                  server binds it. Untested here, not clean. {WITH_WRITES}",
                 ep.method, ep.url
             )}));
             done += 1;

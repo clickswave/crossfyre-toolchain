@@ -16,6 +16,7 @@
 //! requests (including writes) - the caller has opted into that.
 
 use crate::engine::AuthSpec;
+use crate::inject::WITH_WRITES;
 use crate::probe::{self, Resp};
 use regex::Regex;
 use serde::Deserialize;
@@ -163,7 +164,7 @@ pub async fn run(mut params: DiscoverParams, tx: mpsc::UnboundedSender<Value>) {
     for ep in params.endpoints.iter().take(MAX_ENDPOINTS) {
         if crate::inject::destroys_a_resource(&ep.method) && !params.test_writes {
             let _ = tx.send(json!({"type":"log","message": format!(
-                "skipped {} {} without sending anything at it: discovery learns a body shape by                  sending bodies, and on a method that overwrites or destroys the resource every                  one of those is the damage rather than a test. Its shape is untested here, not                  clean. Re-run with writes enabled against a target you are willing to change.",
+                "skipped {} {} without sending anything at it: discovery learns a body shape by                  sending bodies, and on a method that overwrites or destroys the resource every                  one of those is the damage rather than a test. Its shape is untested here, not                  clean. {WITH_WRITES}",
                 ep.method, ep.url
             )}));
             done += 1;
@@ -439,8 +440,7 @@ pub async fn run(mut params: DiscoverParams, tx: mpsc::UnboundedSender<Value>) {
                         "{} were not tried as body fields on any endpoint that did not declare \
                          them: an endpoint that updates the scan's own account from what it is \
                          sent would store the probe's value in them. A field an endpoint's error \
-                         names is still reported. Re-run with writes enabled against a target you \
-                         are willing to change.",
+                         names is still reported. {WITH_WRITES}",
                         ACCOUNT_FIELDS.join(", ")
                     )}));
                 }
@@ -962,8 +962,7 @@ fn say_held(
     let _ = tx.send(json!({"type":"log","message": format!(
         "{method} {url}: an error named {}, which is reported and was not sent: on an endpoint \
          that updates an account, a request with it sets the account's credential. What the \
-         endpoint takes beside it may be untested here. Re-run with writes enabled against a \
-         target you are willing to change.",
+         endpoint takes beside it may be untested here. {WITH_WRITES}",
         held.join(", ")
     )}));
 }

@@ -7,6 +7,7 @@
 //! out-of-band callback, never a destructive payload.
 
 use crate::engine::{AuthSpec, OastSpec};
+use crate::inject::WITH_WRITES;
 use crate::probe::{self, de_null_seq, is_sql_error};
 use cfx_finding::Finding;
 use serde::Deserialize;
@@ -785,8 +786,7 @@ pub async fn run(params: GraphqlParams, tx: mpsc::UnboundedSender<Value>) {
                 "{} privileged operation(s) were found and NOT invoked: {}. Their names say they \
                  perform an action, and the only way to prove an authorization check is missing on \
                  one is to call it, which on this schema means running it. Whether they are \
-                 protected is therefore untested here, not clean. Re-run with writes enabled \
-                 against a target you are willing to change.",
+                 protected is therefore untested here, not clean. {WITH_WRITES}",
                 declined.len(),
                 declined.join(", ")
             )}));
@@ -1174,8 +1174,8 @@ pub async fn run(params: GraphqlParams, tx: mpsc::UnboundedSender<Value>) {
             let _ = tx.send(json!({"type":"log","message": format!(
                 "{} operation(s) with injectable arguments were NOT tested for injection: {}. \
                  Each one performs an action, and putting a payload in its arguments means \
-                 running it. Whether they are injectable is untested here, not clean. Re-run \
-                 with writes enabled against a target you are willing to change.",
+                 running it. Whether they are injectable is untested here, not clean. \
+                 {WITH_WRITES}",
                 injection_declined.len(),
                 injection_declined.join(", ")
             )}));

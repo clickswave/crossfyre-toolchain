@@ -194,6 +194,12 @@ impl InjEndpoint {
     }
 }
 
+/// How what was held back is tested after all, for the end of the log line that says it was
+/// not. It names the way there is, since whoever reads the line may have started the scan
+/// where writes cannot be enabled, and tells nobody to re-run it with an option it lacks.
+pub(crate) const WITH_WRITES: &str = "Testing it takes \"test_writes\": true in a request sent \
+     with `plessor exec`, against a target you are willing to change.";
+
 /// How many endpoints get a race burst in one scan. Small on purpose: see
 /// `race`, where every probe is a state change that cannot be undone.
 const MAX_RACE_ENDPOINTS: usize = 3;
@@ -911,8 +917,9 @@ pub async fn run(mut params: InjectParams, tx: mpsc::UnboundedSender<Value>) {
                         another row. One that goes into such a list without looking like it is \
                         sent them. An injection only the payloads left out show (a query that \
                         matches nothing for the value sent, a delay on SQL Server) is untested \
-                        there, not absent. Re-run with writes enabled against a target you are \
-                        willing to change."
+                        there, not absent. `plessor inject --test-writes` sends them, and so \
+                        does test_injection of crossfyre mcp with test_writes, against a target \
+                        you are willing to change."
         }));
     }
     let mut tasks = params.tasks.clamp(1, 16);
@@ -1597,8 +1604,8 @@ async fn run_endpoint(mut ep: InjEndpoint, ctx: EndpointCtx) -> EndpointOutcome 
         let _ = tx.send(json!({"type":"log","message": format!(
             "skipped {} {} without sending anything at it: the method itself overwrites or \
              destroys the resource, so the request IS the damage and there is no version of it \
-             that is only a test. Whether it is injectable is untested here, not clean. Re-run \
-             with writes enabled against a target you are willing to change.",
+             that is only a test. Whether it is injectable is untested here, not clean. \
+             {WITH_WRITES}",
             ep.method, ep.url
         )}));
         return EndpointOutcome {
@@ -2201,8 +2208,7 @@ pub(crate) fn is_an_action(
     if overridden && !test_writes {
         let _ = tx.send(json!({"type":"log","message": format!(
             "skipped {method} {url} without sending anything at it: its `_method` field asks for \
-             DELETE, so the request IS the damage. Untested here, not clean. Re-run with writes \
-             enabled against a target you are willing to change."
+             DELETE, so the request IS the damage. Untested here, not clean. {WITH_WRITES}"
         )}));
         return true;
     }

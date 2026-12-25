@@ -70,12 +70,13 @@ plessor inject https://example.com/search -d 'q=shoes&page=1' -H 'Authorization:
 
 With no URLs it reads them from stdin, one per line, so another engine's output can
 be piped in. It only sends GET and POST: a DELETE, PUT or PATCH could change or
-remove what it tests, and the engine needs a separate opt-in for those. A POST is
-tested without the SQL payloads that can make a DELETE or UPDATE behind it reach other
-rows (an `OR`, or a comment or `;` that ends the statement early), and the pass says so.
+remove what it tests, and those go through `plessor exec`, with `"test_writes": true`. A
+POST is tested without the SQL payloads that can make a DELETE or UPDATE behind it reach
+other rows (an `OR`, or a comment or `;` that ends the statement early), and the pass says
+so. `--test-writes` sends them too, for a target you are willing to change.
 Inside an SQL `IN (...)` an `AND` selects another row too, so a parameter that looks like
 a list of ids (`ids`, `id[]`, or a value such as `5,6`) is sent no `AND` condition or
-delay. One that goes into such a list without looking like it still is.
+delay without that flag. One that goes into such a list without looking like it still is.
 
 ## Out-of-band confirmation
 

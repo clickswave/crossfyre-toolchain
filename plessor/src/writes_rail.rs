@@ -289,6 +289,8 @@ async fn bodies_sent(method: Option<&str>, name: &str, value: &str, writes: bool
         said.push_str(event["message"].as_str().unwrap_or_default());
     }
     assert_eq!(said.contains("reach more rows"), !writes, "{said}");
+    // And it names an option there is.
+    assert_eq!(said.contains("inject --test-writes`"), !writes, "{said}");
     seen.lock().unwrap().clone()
 }
 

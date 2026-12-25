@@ -7,6 +7,7 @@
 //! asset graph. OAST-backed blind detection, the full DSL, and the generative
 //! API mode are the documented next milestones (docs/tier1-engines-plan.md).
 
+use crate::inject::WITH_WRITES;
 use crate::template;
 use cfx_finding::Finding;
 use serde::Deserialize;
@@ -853,7 +854,7 @@ pub async fn run<L: crate::ledger::Ledger>(
                     "{} template(s) were NOT run: {}. Each one uses a method that overwrites or \
                      destroys the resource, so sending it IS the change rather than a test of \
                      whether it is possible. Whatever they check is untested here, not clean. \
-                     Re-run with writes enabled against a target you are willing to change.",
+                     {WITH_WRITES}",
                     write_templates.len(),
                     write_templates.join(", ")
                 ),

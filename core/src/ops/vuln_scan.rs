@@ -43,6 +43,15 @@ fn scan_request(data: &serde_json::Value, target: &str) -> serde_json::Value {
     })
 }
 
+/// Put on `request`, what plessor is asked to do in `mode`, whether the op allows tests that
+/// change the target, where plessor asks. Absent is no, for a caller to set only behind a
+/// confirmation of its own.
+fn allow_writes(mode: &str, data: &serde_json::Value, request: &mut serde_json::Value) {
+    if matches!(mode, "inject" | "fuzz" | "discover" | "graphql") {
+        request["test_writes"] = data["test_writes"].as_bool().unwrap_or(false).into();
+    }
+}
+
 pub async fn handle(env: OpEnv) {
     let OpEnv {
         op_id,
@@ -182,6 +191,7 @@ pub async fn handle(env: OpEnv) {
     } else {
         scan_request(&data, &target)
     };
+    allow_writes(mode, &data, &mut plessor_req);
 
     // Both the template scan and the injection engine reach the target directly, so both may need
     // an attached credential (authed testing) and an OAST endpoint (blind/OOB confirmation). Authz
@@ -461,6 +471,29 @@ mod tests {
             assert_eq!(req["operation"], "scan");
             assert_eq!(req["target"], "http://app.test/");
             assert_eq!(req["fresh_start"], fresh, "{data}");
+        }
+    }
+
+    /// Writes are tested only when the op says so in as many words, and in the modes that
+    /// have something to hold back.
+    #[test]
+    fn an_op_allows_writes_only_by_saying_so() {
+        let asked = |mode: &str, data: serde_json::Value| {
+            let mut request = serde_json::json!({"operation": mode});
+            allow_writes(mode, &data, &mut request);
+            request["test_writes"].clone()
+        };
+        for mode in ["inject", "fuzz", "discover", "graphql"] {
+            assert_eq!(asked(mode, serde_json::json!({})), false, "{mode}");
+            assert_eq!(
+                asked(mode, serde_json::json!({"test_writes": "yes"})),
+                false
+            );
+            assert_eq!(asked(mode, serde_json::json!({"test_writes": true})), true);
+        }
+        for mode in ["scan", "authz", "flow"] {
+            let request = asked(mode, serde_json::json!({"test_writes": true}));
+            assert!(request.is_null(), "{mode}");
         }
     }
 

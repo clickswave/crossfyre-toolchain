@@ -188,6 +188,7 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 args.cookie.as_deref(),
                 &args.headers,
                 args.data.as_deref(),
+                args.test_writes,
             )?;
             for (origin, req) in batches {
                 send_stream(&daemon, req, cfx_tui::wanted(cli.no_tui), origin).await?;
@@ -494,6 +495,7 @@ fn inject_requests(
     cookie: Option<&str>,
     headers: &[String],
     data: Option<&str>,
+    test_writes: bool,
 ) -> Result<Vec<(String, serde_json::Value)>, String> {
     let header_map = header_map(headers)?;
     // Decoded as a form is, so `a=b+c` tests the value "b c".
@@ -537,6 +539,7 @@ fn inject_requests(
                 "response": "stream",
                 "target": origin,
                 "endpoints": endpoints,
+                "test_writes": test_writes,
             });
             if cookie.is_some() || !header_map.is_empty() {
                 req["auth"] = serde_json::json!({
@@ -841,6 +844,7 @@ mod tests {
             None,
             &[],
             None,
+            false,
         )
         .unwrap();
         assert_eq!(batches.len(), 2);
@@ -863,13 +867,21 @@ mod tests {
             Some("PHPSESSID=abc; security=low"),
             &["X-Api-Key: k1".to_string()],
             None,
+            false,
         )
         .unwrap();
         let auth = &batches[0].1["auth"];
         assert_eq!(auth["cookies"], "PHPSESSID=abc; security=low");
         assert_eq!(auth["headers"]["X-Api-Key"], "k1");
         assert!(
-            inject_requests(&urls(&["http://a.test/"]), None, &["nocolon".into()], None).is_err()
+            inject_requests(
+                &urls(&["http://a.test/"]),
+                None,
+                &["nocolon".into()],
+                None,
+                false
+            )
+            .is_err()
         );
     }
 
@@ -881,6 +893,7 @@ mod tests {
             None,
             &[],
             Some("user=gordon+b&pass=a%26b"),
+            false,
         )
         .unwrap();
         let ep = &batches[0].1["endpoints"][0];
@@ -891,10 +904,27 @@ mod tests {
         assert_eq!(ep["body"][1]["value"], "a&b");
     }
 
+    /// `plessor inject --test-writes` asks the daemon for what a POST is not sent otherwise.
+    #[test]
+    fn inject_tests_writes_only_when_told_to() {
+        for (argv, writes) in [
+            (vec!["http://a.test/x", "-d", "id=5"], false),
+            (vec!["--test-writes", "http://a.test/x", "-d", "id=5"], true),
+        ] {
+            let parsed = Cli::try_parse_from(["plessor", "inject"].iter().chain(&argv)).unwrap();
+            let Some(Commands::Inject(args)) = parsed.command else {
+                unreachable!("an inject was parsed")
+            };
+            let data = args.data.as_deref();
+            let batches = inject_requests(&args.urls, None, &[], data, args.test_writes).unwrap();
+            assert_eq!(batches[0].1["test_writes"], writes, "{argv:?}");
+        }
+    }
+
     #[test]
     fn only_web_urls_are_accepted() {
-        assert!(inject_requests(&urls(&["ftp://a.test/x"]), None, &[], None).is_err());
-        assert!(inject_requests(&urls(&["not a url"]), None, &[], None).is_err());
-        assert!(inject_requests(&[], None, &[], None).is_err());
+        assert!(inject_requests(&urls(&["ftp://a.test/x"]), None, &[], None, false).is_err());
+        assert!(inject_requests(&urls(&["not a url"]), None, &[], None, false).is_err());
+        assert!(inject_requests(&[], None, &[], None, false).is_err());
     }
 }
