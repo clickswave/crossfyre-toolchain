@@ -3309,7 +3309,7 @@ pub async fn run_daemon(
                                 "reason": "api_key_revoked",
                                 "node_id": &node_id
                             });
-                            let _ = publisher.publish(status_subject.clone(), msg.to_string().into()).await;
+                            say_last(&publisher, &status_subject, &msg).await;
                             break;
                         }
                         eprintln!(
@@ -3330,7 +3330,7 @@ pub async fn run_daemon(
                     "reason": reason,
                     "node_id": &node_id
                 });
-                let _ = publisher.publish(status_subject.clone(), msg.to_string().into()).await;
+                say_last(&publisher, &status_subject, &msg).await;
                 break;
             }
 
@@ -3343,7 +3343,7 @@ pub async fn run_daemon(
                     "reason": reason,
                     "node_id": &node_id
                 });
-                let _ = publisher.publish(status_subject.clone(), msg.to_string().into()).await;
+                say_last(&publisher, &status_subject, &msg).await;
                 break;
             }
 
@@ -3361,7 +3361,7 @@ pub async fn run_daemon(
                                     "reason": reason,
                                     "node_id": &node_id
                                 });
-                                let _ = publisher.publish(status_subject.clone(), msg.to_string().into()).await;
+                                say_last(&publisher, &status_subject, &msg).await;
                                 break;
                             }
                             Some("cancel_workflow") => {
@@ -3678,13 +3678,11 @@ pub async fn run_daemon(
                                     eprintln!("[update] FAIL {e}");
                                 }
                                 for msg in node_updated_events(updated.as_ref().ok(), &node_id) {
-                                    let _ = publisher.publish(status_subject.clone(), msg.to_string().into()).await;
+                                    say_last(&publisher, &status_subject, &msg).await;
                                 }
 
                                 if restarting {
                                     println!("[update] Restarting to run the new version...");
-                                    // Give the publish a moment to flush.
-                                    tokio::time::sleep(tokio::time::Duration::from_millis(300)).await;
                                     run_new_version = true;
                                     break;
                                 }
@@ -3820,6 +3818,23 @@ pub async fn run_daemon(
         std::process::exit(UPDATED_EXIT);
     }
     Ok(())
+}
+
+/// Publish `event`, which a node says as it ends, and see it sent: publishing only queues
+/// it, and a process that ends takes the queue with it. The wait is short, since with the
+/// connection down it would last until that is back, and the supervisor kills a node 2
+/// seconds after asking it to stop.
+async fn say_last(client: &async_nats::Client, subject: &str, event: &serde_json::Value) {
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        if client
+            .publish(subject.to_string(), event.to_string().into())
+            .await
+            .is_ok()
+        {
+            let _ = client.flush().await;
+        }
+    })
+    .await;
 }
 
 /// What a node publishes once the dashboard's update has run: `update` is what it did, or
@@ -6256,6 +6271,48 @@ mod node_update_tests {
                 format!("daemon {id} {force}--data-dir {}", base.display())
             );
         }
+    }
+
+    /// What a node says as it ends is sent before it ends. It was only queued, and the
+    /// process could end before the connection took it off the queue.
+    #[test]
+    fn what_a_node_says_last_is_sent_before_it_ends() {
+        let platform = tokio::runtime::Runtime::new().unwrap();
+        let nats = platform.block_on(egress::testkit::FakeNats::start());
+        // Nothing of the node's runs once `block_on` returns, as after it ended.
+        let node = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        node.block_on(async {
+            let client = nats.client().await;
+            let event = serde_json::json!({"type": "terminated", "node_id": "alpha"});
+            say_last(&client, "cfx.node.alpha.status", &event).await;
+        });
+        let sent = platform.block_on(nats.wait_for("terminated"));
+        assert_eq!(sent.expect("sent")["node_id"], "alpha");
+    }
+
+    /// A node whose connection is down ends all the same.
+    #[test]
+    fn a_node_with_no_connection_does_not_wait_to_say_it_ends() {
+        let platform = tokio::runtime::Runtime::new().unwrap();
+        let nats = platform.block_on(egress::testkit::FakeNats::start());
+        let node = tokio::runtime::Runtime::new().unwrap();
+        let client = node.block_on(nats.client());
+        platform.shutdown_background();
+        node.block_on(async {
+            while client.connection_state() == async_nats::connection::State::Connected {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            let event = serde_json::json!({"type": "terminated"});
+            tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                say_last(&client, "cfx.node.alpha.status", &event),
+            )
+            .await
+            .expect("it waits for the connection");
+        });
     }
 
     /// The new supervisor has the process id and the arguments of the one it replaces, so
