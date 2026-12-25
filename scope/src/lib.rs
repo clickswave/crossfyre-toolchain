@@ -439,10 +439,12 @@ impl Scope {
     }
 }
 
-/// A host as the rules hold one: trimmed, lowercased, and an IPv6 address out of its
-/// brackets.
+/// A host as the rules hold one: trimmed, lowercased, without the one dot that can end a
+/// name, and an IPv6 address out of its brackets.
 fn bare(host: &str) -> String {
-    host.trim()
+    let host = host.trim();
+    host.strip_suffix('.')
+        .unwrap_or(host)
         .trim_start_matches('[')
         .trim_end_matches(']')
         .to_lowercase()
@@ -908,8 +910,15 @@ mod tests {
         assert!(!s.admits("admin.example.com", Some(443)));
         assert!(!s.admits("git.corp.example.com", Some(443)));
         assert!(!s.admits("10.0.0.5", Some(443)));
+        // Nor is it in a host asked about, whichever list answers.
+        assert!(s.admits("example.org.", Some(443)));
+        assert!(s.admits("api.example.com.", Some(443)));
+        assert!(!s.admits("api.example.com.", Some(8443)));
+        assert!(!s.admits("admin.example.com.", Some(443)));
+        assert!(!s.admits("git.corp.example.com.", Some(443)));
+        assert!(!s.admits("10.0.0.5.", Some(443)));
         assert_eq!(
-            s.excluding_in_zone("example.com").as_deref(),
+            s.excluding_in_zone("example.com.").as_deref(),
             Some("!admin.example.com")
         );
     }
