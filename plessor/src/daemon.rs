@@ -1883,6 +1883,72 @@ mod tests {
         scratch.done().await;
     }
 
+    /// A finding whose evidence held a NUL, which no kept text does, is reproduced by its id
+    /// while the target answers as it did, and that is kept beside it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "needs PostgreSQL's programs"]
+    async fn a_finding_on_text_with_a_nul_is_verified_by_its_id() {
+        let scratch = cfx_db::testing::Scratch::new(&crate::plessor_db::ENGINE).await;
+        let db = PlessorDb::new(scratch.pool.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let dport = listener.local_addr().expect("addr").port();
+        tokio::spawn(serve(
+            listener,
+            dguard::Gate::default(),
+            db.clone(),
+            std::sync::Arc::new(Packs::load(None)),
+            Role::Plessor,
+        ));
+        let (tport, _) = settable_target("", "<html>widget\0version 1.2</html>").await;
+        let dir = std::env::temp_dir().join(format!("plessor-nul-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("widget.yaml"),
+            "id: widget-version\ninfo:\n  name: widget version\n  severity: info\n\
+             http:\n  - method: GET\n    path:\n      - \"{{BaseURL}}/about\"\n    \
+             matchers:\n      - type: regex\n        regex:\n          - \"widget.version [0-9.]+\"\n",
+        )
+        .unwrap();
+        run_to_done(
+            dport,
+            &serde_json::json!({
+                "operation": "scan", "response": "stream",
+                "target": format!("http://127.0.0.1:{tport}"),
+                "templates_dir": dir.to_string_lossy(), "only": ["widget-version"],
+                "evasive": false, "timeout_ms": 5000,
+            }),
+        )
+        .await;
+        let _ = std::fs::remove_dir_all(&dir);
+        let listed = verified(
+            dport,
+            &serde_json::json!({"operation": "findings", "response": "instant"}),
+        )
+        .await;
+        let id = listed["findings"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|r| r["check"] == "widget-version"))
+            .and_then(|r| r["id"].as_i64())
+            .unwrap_or_else(|| panic!("{listed}"));
+        let again = verified(
+            dport,
+            &serde_json::json!({"operation": "verify", "response": "instant", "finding": id,
+                                "evasive": false}),
+        )
+        .await;
+        assert_eq!(again["answer"], "reproduced", "{again}");
+        let kept: Vec<(Option<i64>, String, String)> = sqlx::query_as(
+            "SELECT finding_id, answer, evidence->0->>'evidence' FROM verifications",
+        )
+        .fetch_all(db.pool())
+        .await
+        .unwrap();
+        let evidence = "widget\u{FFFD}version 1.2".to_string();
+        assert_eq!(kept, [(Some(id), "reproduced".to_string(), evidence)]);
+        scratch.done().await;
+    }
+
     /// A proof that needs what was not given, or would change the target, is not sent at
     /// all, and the answer says why. Nor is one whose check had an Authorization header of
     /// its own, as a forged token is: the caller's would be let see what the forged one was.

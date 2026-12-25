@@ -97,6 +97,12 @@ pub fn refusal(proof: &Proof, params: &VerifyParams, target: Option<&str>) -> Op
                     "a value in its {slot} was not kept, so it cannot be sent as it was"
                 ));
             }
+            "matchers" => {
+                return Some(
+                    "a value in its matchers was not kept, so an answer cannot be judged as it was"
+                        .to_string(),
+                );
+            }
             other => {
                 // The check's own header, as a forged token or a default login is. One given
                 // in its place would be what the target is asked about instead.
