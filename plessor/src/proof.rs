@@ -222,10 +222,11 @@ fn kept(mut sent: Sent, slots: &mut Vec<String>) -> Sent {
             *value = format!("{{{{slot:{slot}}}}}");
             add(slots, &slot);
         } else {
-            if value.contains('\0') {
+            let safe = without_nul(&cfx_db::scans::safe_text(value));
+            if safe != *value {
                 add(slots, &format!("header.{name}"));
             }
-            *value = without_nul(&cfx_db::scans::safe_text(value));
+            *value = safe;
         }
     }
     if let Some(body) = &mut sent.body {
@@ -252,7 +253,8 @@ fn without_nul(text: &str) -> String {
 /// Evidence as a proof keeps it: at most [`EVIDENCE_CHARS`] characters, with every URL
 /// made safe and the value of anything named as a credential left out, so that what a
 /// target exposed is shown and not kept. A replay's evidence is made the same way, so that
-/// the two are equal when the target answers as it did.
+/// the two are equal when the target answers as it did. What is kept is made safe once more,
+/// which would take one more line end off, so it has no carriage return and none at its end.
 pub fn evidence(text: &str) -> String {
     static NAMED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(
@@ -260,10 +262,11 @@ pub fn evidence(text: &str) -> String {
         )
         .expect("the pattern compiles")
     });
-    let short: String = text.chars().take(EVIDENCE_CHARS).collect();
-    let safe = without_nul(&cfx_db::scans::safe_text(&short));
+    let lines = without_nul(text).replace('\r', "");
+    let short: String = lines.chars().take(EVIDENCE_CHARS).collect();
+    let safe = cfx_db::scans::safe_text(&short);
     NAMED
-        .replace_all(&safe, |c: &regex::Captures| {
+        .replace_all(safe.trim_end_matches('\n'), |c: &regex::Captures| {
             if cfx_db::scans::secret_name(&c[2]) {
                 format!("{}{}{}[not kept]", &c[1], &c[2], &c[3])
             } else {
@@ -473,6 +476,54 @@ mod tests {
             let why = crate::verify::refusal(&proof, &asked, None).expect(slot);
             assert!(why.contains("not kept"), "{slot}: {why}");
         }
+    }
+
+    /// A header value a kept proof holds other than as it was sent, for a credential in it,
+    /// is named as one, so that the proof is not replayed with another.
+    #[test]
+    fn a_header_value_kept_without_its_credential_is_a_slot() {
+        let of = |value: &str| {
+            let sent = sent("http://h/", &[("X-Original-URL", value)]);
+            let (asked, none) = (vec![sent], Vec::new);
+            let fired = Vec::new();
+            Proof::new(
+                &ctx(),
+                "p",
+                Kind::Template,
+                "t",
+                asked,
+                none(),
+                "and",
+                fired,
+                200,
+                "",
+            )
+        };
+        assert!(of("/admin?page=2").slots.is_empty());
+        let proof = of("/admin?token=s3cret");
+        assert_eq!(proof.slots, ["header.X-Original-URL"]);
+        assert_eq!(proof.requests[0].fields[0].1, "/admin?token=");
+        let asked = serde_json::from_value(serde_json::json!({})).unwrap();
+        let why = crate::verify::refusal(&proof, &asked, None).expect("refused");
+        assert!(why.contains("X-Original-URL"), "{why}");
+    }
+
+    /// Evidence is made safe once for a replay and twice for what is kept, and reads the same.
+    #[test]
+    fn evidence_made_safe_twice_is_what_it_was() {
+        for text in [
+            "widget 1.2\n\n",
+            "widget 1.2\r\n\r\n",
+            "widget\r\r\n1.2\r",
+            "widget\0 1.2\n\0\n\n",
+            "Set-Cookie: a=b\n\n",
+            "x\n\ntoken=abc\n",
+            "\n\n",
+        ] {
+            let once = evidence(text);
+            assert_eq!(cfx_db::scans::safe_text(&once), once, "{text:?}");
+        }
+        assert_eq!(evidence("widget 1.2\r\n\r\nb\n\n"), "widget 1.2\n\nb");
     }
 
     /// The answer's body is kept as its hash, and an answer of another body has another.
