@@ -169,7 +169,7 @@ enum Commands {
         /// saved credentials (Arsenal, then Credentials in the dashboard) as encrypted, host-scoped
         /// credentials, ready for authenticated scans
         /// and authz testing. Off by default; only the hosts you actually visit are captured, and
-        /// with --scope only those it names.
+        /// with --scope only the host it names and its subdomains.
         #[arg(long)]
         seed_credentials: bool,
     },

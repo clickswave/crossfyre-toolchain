@@ -60,6 +60,7 @@ cfx_tunnel = { path = "../tunnel" }
 # The gateway's per-op credentials.
 getrandom = "0.3"
 # The gateway's place for a scope check on each connection, unused until that check lands.
+# The Web Tracer's saved auth: whether a request goes to the host --scope names.
 cfx_scope = { path = "../scope" }
 # The privacy policy and policy.toml, read here the way every program on the machine reads
 # them; this crate writes the file.

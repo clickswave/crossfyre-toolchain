@@ -221,9 +221,24 @@ fn target_authority(base: &str, uri: &hyper::Uri) -> String {
 }
 
 /// Whether the auth on a request to `target` may be saved. The scope has to be in the URL, as for a
-/// capture, and its host in the host the request goes to.
+/// capture, and has to name the host the request goes to.
 fn seeds(scope: Option<&str>, target: &str, url: &str) -> bool {
-    scope.is_none_or(|s| url.contains(s) && host_part(s).is_some_and(|h| target.contains(h)))
+    scope.is_none_or(|s| url.contains(s) && host_part(s).is_some_and(|h| names_host(h, target)))
+}
+
+/// Whether `target` (host[:port]) is the host `named` or a subdomain of it, on the port `named`
+/// gives if it gives one. An address has no subdomains: `10.0.0.1` does not name `10.0.0.12`.
+fn names_host(named: &str, target: &str) -> bool {
+    use hyper::http::uri::Authority;
+    let (Ok(named), Ok(target)) = (named.parse::<Authority>(), target.parse::<Authority>()) else {
+        return false;
+    };
+    let host = named.host().trim_start_matches('.');
+    let (listed, _) = cfx_scope::parse(&[host.to_string(), format!("*.{host}")]);
+    named
+        .port_u16()
+        .is_none_or(|p| target.port_u16() == Some(p))
+        && listed.admits(target.host(), None)
 }
 
 /// Record the auth material on one request against its host. No-op when nothing auth-bearing is present.
@@ -691,12 +706,14 @@ pub async fn run_proxy(cfg: TraceConfig) -> Result<(), BoxErr> {
             None => println!(
                 "  --seed-credentials: session auth for the hosts you browse will be saved to the arsenal"
             ),
-            Some(scope) if host_part(scope).is_some() => println!(
-                "  --seed-credentials: session auth for the hosts in scope ({scope}) will be saved to the arsenal"
-            ),
-            Some(scope) => println!(
-                "  --seed-credentials: --scope {scope} names no host, so no session auth will be saved"
-            ),
+            Some(scope) => match host_part(scope) {
+                Some(host) => println!(
+                    "  --seed-credentials: session auth for {host} and its subdomains, on URLs in scope, will be saved to the arsenal"
+                ),
+                None => println!(
+                    "  --seed-credentials: --scope {scope} names no host, so no session auth will be saved"
+                ),
+            },
         }
         Some(Arc::new(Mutex::new(HashMap::new())))
     } else {
@@ -1160,6 +1177,37 @@ mod forward_tests {
         // A scope without a host cannot say whose auth to save.
         assert!(seeded_hosts(Some("/api/")).await.is_empty());
         assert_eq!(seeded_hosts(None).await, ["127.0.0.1:1", "localhost:1"]);
+    }
+
+    #[test]
+    fn a_scope_names_a_host_and_its_subdomains_and_no_neighbour() {
+        let saved = |scope: &str, target: &str| {
+            seeds(Some(scope), target, &format!("https://{target}/api/me"))
+        };
+        for (scope, target) in [
+            ("10.0.0.1", "10.0.0.1"),
+            ("10.0.0.1", "10.0.0.1:8443"),
+            ("example.com", "example.com"),
+            ("example.com", "app.example.com:8443"),
+            (".example.com", "app.example.com"),
+            ("example.com:8443", "app.example.com:8443"),
+            ("https://example.com/api/", "example.com"),
+            ("[::1]:8443", "[::1]:8443"),
+            ("jenkins", "jenkins:8080"),
+        ] {
+            assert!(saved(scope, target), "{scope} {target}");
+        }
+        for (scope, target) in [
+            ("10.0.0.1", "10.0.0.12"),
+            ("10.0.0.1", "110.0.0.1"),
+            ("0.0.1", "10.0.0.1"),
+            ("example.com", "notexample.com"),
+            ("example.com", "example.com.other.net"),
+            ("example.com:844", "example.com:8443"),
+            ("example", "www.example.com"),
+        ] {
+            assert!(!saved(scope, target), "{scope} {target}");
+        }
     }
 
     #[tokio::test]
