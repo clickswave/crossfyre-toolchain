@@ -166,7 +166,8 @@ enum Commands {
         /// Seed the session auth you browse with (cookies, bearer/API-key headers) into the
         /// saved credentials (Arsenal, then Credentials in the dashboard) as encrypted, host-scoped
         /// credentials, ready for authenticated scans
-        /// and authz testing. Off by default; only the hosts you actually visit are captured.
+        /// and authz testing. Off by default; only the hosts you actually visit are captured, and
+        /// with --scope only those it names.
         #[arg(long)]
         seed_credentials: bool,
     },

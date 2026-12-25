@@ -220,6 +220,20 @@ fn target_authority(base: &str, uri: &hyper::Uri) -> String {
     }
 }
 
+/// The host part of a `--scope` value, which may be a host, a host with a path, or a whole URL.
+/// `None` when the scope names no host, as `/api/` does not.
+fn scope_host(scope: &str) -> Option<&str> {
+    let rest = scope.split_once("://").map_or(scope, |(_, rest)| rest);
+    rest.split(['/', '?', '#']).next().filter(|h| !h.is_empty())
+}
+
+/// Whether the auth on a request to `target` may be saved. The scope has to be in the URL, as for a
+/// capture, and its host in the host the request goes to: a sign-in page elsewhere often carries the
+/// scope in its own URL, as the address to come back to.
+fn seeds(scope: Option<&str>, target: &str, url: &str) -> bool {
+    scope.is_none_or(|s| url.contains(s) && scope_host(s).is_some_and(|h| target.contains(h)))
+}
+
 /// Record the auth material on one request against its host. No-op when nothing auth-bearing is present.
 fn capture_auth(store: &SeedStore, host: &str, headers: &hyper::HeaderMap) {
     let cookie = headers
@@ -355,7 +369,9 @@ async fn forward(req: Request<Incoming>, base: &str, ctx: &Ctx) -> Response<Body
     let (parts, body) = req.into_parts();
 
     // Opt-in credential capture (never runs unless --seed-credentials armed the store).
-    if let Some(store) = &ctx.seed {
+    if let Some(store) = &ctx.seed
+        && seeds(ctx.scope.as_deref(), &target, &url)
+    {
         capture_auth(store, &target, &parts.headers);
     }
 
@@ -679,9 +695,17 @@ pub async fn run_proxy(cfg: TraceConfig) -> Result<(), BoxErr> {
 
     // Armed only under --seed-credentials; otherwise no secret is ever read.
     let seed_store: Option<SeedStore> = if cfg.seed_credentials {
-        println!(
-            "  --seed-credentials: session auth for the hosts you browse will be saved to the arsenal"
-        );
+        match cfg.host_filter.as_deref() {
+            None => println!(
+                "  --seed-credentials: session auth for the hosts you browse will be saved to the arsenal"
+            ),
+            Some(scope) if scope_host(scope).is_some() => println!(
+                "  --seed-credentials: session auth for the hosts in scope ({scope}) will be saved to the arsenal"
+            ),
+            Some(scope) => println!(
+                "  --seed-credentials: --scope {scope} names no host, so no session auth will be saved"
+            ),
+        }
         Some(Arc::new(Mutex::new(HashMap::new())))
     } else {
         None
@@ -1028,6 +1052,10 @@ mod forward_tests {
     }
 
     async fn start_proxy() -> Proxy {
+        start_proxy_seeding(None, None).await
+    }
+
+    async fn start_proxy_seeding(scope: Option<String>, seed: Option<SeedStore>) -> Proxy {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let ca = Arc::new(capture::generate_ca().unwrap());
         let (tx, events) = mpsc::channel(16);
@@ -1039,9 +1067,9 @@ mod forward_tests {
                 .unwrap(),
             acceptor: capture::mitm_acceptor(ca.clone()),
             tx,
-            scope: None,
+            scope,
             ca_pem: Arc::new(ca.pem.clone()),
-            seed: None,
+            seed,
             capture: Arc::new(cfx_capture::CaptureConfig::default()),
         };
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1099,6 +1127,46 @@ mod forward_tests {
             let answer = browser(&proxy).get(url).send().await.unwrap();
             assert_eq!(answer.text().await.unwrap(), proxy.ca.pem, "{url}");
         }
+    }
+
+    /// The hosts whose auth is stored after a browse of two hosts, `localhost` and `127.0.0.1`.
+    async fn seeded_hosts(scope: Option<&str>) -> Vec<String> {
+        let store = SeedStore::default();
+        let proxy = start_proxy_seeding(scope.map(str::to_string), Some(store.clone())).await;
+        let browser = browser(&proxy);
+        for url in [
+            "http://localhost:1/api/me",
+            "http://127.0.0.1:1/out",
+            // A sign-in page that names the scope as the address to come back to.
+            "http://127.0.0.1:1/authorize?redirect_uri=http://localhost:1/api/",
+        ] {
+            // Nothing listens on port 1: the proxy answers 502 after it has read the request.
+            let answer = browser
+                .get(url)
+                .header("cookie", "session=1")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(answer.status(), 502);
+        }
+        let mut hosts: Vec<String> = build_seed_creds(&store)
+            .iter()
+            .map(|c| c["host"].as_str().unwrap().to_string())
+            .collect();
+        hosts.sort();
+        hosts
+    }
+
+    #[tokio::test]
+    async fn session_auth_is_saved_only_for_the_hosts_in_scope() {
+        for scope in ["localhost", "localhost:1/api/", "http://localhost:1/api/"] {
+            assert_eq!(seeded_hosts(Some(scope)).await, ["localhost:1"], "{scope}");
+        }
+        // The scope's host is right and its path is not.
+        assert!(seeded_hosts(Some("localhost:1/other/")).await.is_empty());
+        // A scope without a host cannot say whose auth to save.
+        assert!(seeded_hosts(Some("/api/")).await.is_empty());
+        assert_eq!(seeded_hosts(None).await, ["127.0.0.1:1", "localhost:1"]);
     }
 
     #[test]
