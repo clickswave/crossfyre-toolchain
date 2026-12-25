@@ -115,14 +115,6 @@ fn val_str(v: &Value) -> String {
     }
 }
 
-fn enum_of(schema: &Value) -> Vec<String> {
-    schema
-        .get("enum")
-        .and_then(|v| v.as_array())
-        .map(|a| a.iter().map(val_str).collect())
-        .unwrap_or_default()
-}
-
 /// Join a base origin (`https://api.x.com` or with a base path) and a spec path (`/users/{id}`).
 fn join_url(base: &str, path: &str) -> String {
     if path.starts_with("http://") || path.starts_with("https://") {
@@ -145,6 +137,12 @@ const METHODS: &[&str] = &[
 
 // --------------------------------------------------------------------------- OpenAPI / Swagger
 
+/// How much of its schemas one document may have read, following every reference: each schema,
+/// property, required name, enum value and media type counts each time it is read. References let
+/// a document of a kilobyte ask for more than could ever be read. Four thousand operations with
+/// a hundred properties each still fit.
+const MAX_SCHEMA_READS: usize = 500_000;
+
 fn parse_openapi(doc: &Value, base_url: Option<&str>) -> Result<ParseResult, String> {
     let base = openapi_base(doc, base_url)?;
     let paths = doc
@@ -152,6 +150,11 @@ fn parse_openapi(doc: &Value, base_url: Option<&str>) -> Result<ParseResult, Str
         .and_then(|v| v.as_object())
         .ok_or_else(|| "spec has no `paths`".to_string())?;
 
+    let mut schemas = Schemas {
+        doc,
+        reads_left: MAX_SCHEMA_READS,
+        open: Vec::new(),
+    };
     let mut ops = Vec::new();
     for (path, item) in paths {
         // parameters declared at the path-item level apply to every operation.
@@ -181,19 +184,19 @@ fn parse_openapi(doc: &Value, base_url: Option<&str>) -> Result<ParseResult, Str
                     // Swagger 2.0 body parameter: a schema of properties.
                     "body" => {
                         if let Some(schema) = p.get("schema") {
-                            fields.extend(body_fields(doc, schema, 0));
+                            fields.extend(schemas.body_fields(schema, 0)?);
                             content_type.get_or_insert_with(|| "application/json".into());
                         }
                     }
                     "formData" => {
-                        if let Some(f) = simple_param(doc, p, "body") {
+                        if let Some(f) = schemas.simple_param(p, "body")? {
                             fields.push(f);
                         }
                         content_type
                             .get_or_insert_with(|| "application/x-www-form-urlencoded".into());
                     }
                     "query" | "path" | "header" | "cookie" => {
-                        if let Some(f) = simple_param(doc, p, loc) {
+                        if let Some(f) = schemas.simple_param(p, loc)? {
                             fields.push(f);
                         }
                     }
@@ -205,6 +208,7 @@ fn parse_openapi(doc: &Value, base_url: Option<&str>) -> Result<ParseResult, Str
             if let Some(rb) = op.get("requestBody") {
                 let rb = deref(doc, rb, 0);
                 if let Some(content) = rb.get("content").and_then(|v| v.as_object()) {
+                    schemas.count(content.len())?;
                     // prefer JSON, else the first declared media type
                     let media = content
                         .keys()
@@ -214,7 +218,7 @@ fn parse_openapi(doc: &Value, base_url: Option<&str>) -> Result<ParseResult, Str
                     if let Some(mt) = media {
                         content_type = Some(mt.clone());
                         if let Some(schema) = content.get(&mt).and_then(|v| v.get("schema")) {
-                            fields.extend(body_fields(doc, schema, 0));
+                            fields.extend(schemas.body_fields(schema, 0)?);
                         }
                     }
                 }
@@ -317,84 +321,128 @@ fn deref<'a>(doc: &'a Value, v: &'a Value, depth: usize) -> &'a Value {
     v
 }
 
-/// A query/path/header/cookie/formData parameter -> one field. 3.x carries type on `schema`; 2.0
-/// carries it inline on the parameter.
-fn simple_param(doc: &Value, p: &Value, location: &str) -> Option<ImportedField> {
-    let p = deref(doc, p, 0);
-    let name = p.get("name").and_then(|v| v.as_str())?.to_string();
-    let schema = p.get("schema");
-    let ty = schema
-        .and_then(|s| s.get("type"))
-        .or_else(|| p.get("type"))
-        .and_then(|v| v.as_str())
-        .map(String::from);
-    let format = schema
-        .and_then(|s| s.get("format"))
-        .or_else(|| p.get("format"))
-        .and_then(|v| v.as_str())
-        .map(String::from);
-    let enum_values = schema
-        .map(enum_of)
-        .filter(|e| !e.is_empty())
-        .unwrap_or_else(|| enum_of(p));
-    let required = p
-        .get("required")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(location == "path");
-    Some(ImportedField {
-        name,
-        location: location.to_string(),
-        ty,
-        required,
-        enum_values,
-        format,
-    })
+/// Reads the schemas of one document, within `MAX_SCHEMA_READS` for all of its operations.
+struct Schemas<'a> {
+    doc: &'a Value,
+    reads_left: usize,
+    /// The schemas being read, outermost first. One that refers back to any of them adds nothing.
+    open: Vec<&'a Value>,
 }
 
-/// Top-level properties of a (possibly `$ref`/`allOf`) object schema -> body fields.
-fn body_fields(doc: &Value, schema: &Value, depth: usize) -> Vec<ImportedField> {
-    if depth > 8 {
-        return Vec::new();
+impl<'a> Schemas<'a> {
+    fn count(&mut self, reads: usize) -> Result<(), String> {
+        self.reads_left = self.reads_left.checked_sub(reads).ok_or_else(|| {
+            format!(
+                "the spec's schemas are too large to read: with every reference followed they pass \
+                 {MAX_SCHEMA_READS} schemas, properties and values"
+            )
+        })?;
+        Ok(())
     }
-    let schema = deref(doc, schema, depth);
-    let mut out = Vec::new();
-    // allOf composes several schemas; merge their fields.
-    if let Some(all) = schema.get("allOf").and_then(|v| v.as_array()) {
-        for s in all {
-            out.extend(body_fields(doc, s, depth + 1));
+
+    fn enum_of(&mut self, schema: &Value) -> Result<Vec<String>, String> {
+        let Some(values) = schema.get("enum").and_then(|v| v.as_array()) else {
+            return Ok(Vec::new());
+        };
+        self.count(values.len())?;
+        Ok(values.iter().map(val_str).collect())
+    }
+
+    /// A query/path/header/cookie/formData parameter -> one field. 3.x carries type on `schema`;
+    /// 2.0 carries it inline on the parameter.
+    fn simple_param(
+        &mut self,
+        p: &'a Value,
+        location: &str,
+    ) -> Result<Option<ImportedField>, String> {
+        let p = deref(self.doc, p, 0);
+        let Some(name) = p.get("name").and_then(|v| v.as_str()) else {
+            return Ok(None);
+        };
+        let schema = p.get("schema");
+        let ty = schema
+            .and_then(|s| s.get("type"))
+            .or_else(|| p.get("type"))
+            .and_then(|v| v.as_str())
+            .map(String::from);
+        let format = schema
+            .and_then(|s| s.get("format"))
+            .or_else(|| p.get("format"))
+            .and_then(|v| v.as_str())
+            .map(String::from);
+        let mut enum_values = match schema {
+            Some(s) => self.enum_of(s)?,
+            None => Vec::new(),
+        };
+        if enum_values.is_empty() {
+            enum_values = self.enum_of(p)?;
         }
+        let required = p
+            .get("required")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(location == "path");
+        Ok(Some(ImportedField {
+            name: name.to_string(),
+            location: location.to_string(),
+            ty,
+            required,
+            enum_values,
+            format,
+        }))
     }
-    // an array body: describe the element schema's fields.
-    if schema.get("type").and_then(|v| v.as_str()) == Some("array") {
-        if let Some(items) = schema.get("items") {
-            out.extend(body_fields(doc, items, depth + 1));
+
+    /// Top-level properties of a (possibly `$ref`/`allOf`) object schema -> body fields.
+    fn body_fields(
+        &mut self,
+        schema: &'a Value,
+        depth: usize,
+    ) -> Result<Vec<ImportedField>, String> {
+        self.count(1)?;
+        if depth > 8 {
+            return Ok(Vec::new());
         }
-    }
-    let required: HashSet<String> = schema
-        .get("required")
-        .and_then(|v| v.as_array())
-        .map(|a| {
-            a.iter()
-                .filter_map(|x| x.as_str().map(String::from))
-                .collect()
-        })
-        .unwrap_or_default();
-    if let Some(props) = schema.get("properties").and_then(|v| v.as_object()) {
-        for (name, ps) in props {
-            let ps = deref(doc, ps, depth);
-            let ty = ps.get("type").and_then(|v| v.as_str()).map(String::from);
-            let format = ps.get("format").and_then(|v| v.as_str()).map(String::from);
-            out.push(ImportedField {
-                name: name.clone(),
-                location: "body".into(),
-                ty,
-                required: required.contains(name),
-                enum_values: enum_of(ps),
-                format,
-            });
+        let schema = deref(self.doc, schema, depth);
+        if self.open.iter().any(|s| std::ptr::eq(*s, schema)) {
+            return Ok(Vec::new());
         }
+        self.open.push(schema);
+        let mut out = Vec::new();
+        // allOf composes several schemas; merge their fields.
+        if let Some(all) = schema.get("allOf").and_then(|v| v.as_array()) {
+            for s in all {
+                out.extend(self.body_fields(s, depth + 1)?);
+            }
+        }
+        // an array body: describe the element schema's fields.
+        if schema.get("type").and_then(|v| v.as_str()) == Some("array") {
+            if let Some(items) = schema.get("items") {
+                out.extend(self.body_fields(items, depth + 1)?);
+            }
+        }
+        self.open.pop();
+        let mut required: HashSet<&str> = HashSet::new();
+        if let Some(names) = schema.get("required").and_then(|v| v.as_array()) {
+            self.count(names.len())?;
+            required.extend(names.iter().filter_map(|x| x.as_str()));
+        }
+        if let Some(props) = schema.get("properties").and_then(|v| v.as_object()) {
+            self.count(props.len())?;
+            for (name, ps) in props {
+                let ps = deref(self.doc, ps, depth);
+                let ty = ps.get("type").and_then(|v| v.as_str()).map(String::from);
+                let format = ps.get("format").and_then(|v| v.as_str()).map(String::from);
+                out.push(ImportedField {
+                    name: name.clone(),
+                    location: "body".into(),
+                    ty,
+                    required: required.contains(name.as_str()),
+                    enum_values: self.enum_of(ps)?,
+                    format,
+                });
+            }
+        }
+        Ok(dedup_fields(out))
     }
-    dedup_fields(out)
 }
 
 fn dedup_fields(fields: Vec<ImportedField>) -> Vec<ImportedField> {
@@ -926,6 +974,172 @@ mod tests {
         assert_eq!(role.location, "body");
         assert_eq!(role.enum_values, vec!["admin", "user"]);
         assert!(post.fields.iter().any(|f| f.name == "name" && f.required));
+    }
+
+    /// A spec whose POST /a and POST /b both take `body`, beside `components`.
+    fn spec_with_bodies(body: Value, components: Value) -> String {
+        let op = serde_json::json!({ "post": { "requestBody": body } });
+        serde_json::json!({
+            "openapi": "3.0.0",
+            "servers": [{ "url": "https://api.example.com" }],
+            "paths": { "/a": op, "/b": op },
+            "components": components,
+        })
+        .to_string()
+    }
+
+    fn json_body(schema: Value) -> Value {
+        serde_json::json!({ "content": { "application/json": { "schema": schema } } })
+    }
+
+    fn refs(name: &str, n: usize) -> Value {
+        vec![serde_json::json!({ "$ref": format!("#/components/schemas/{name}") }); n].into()
+    }
+
+    /// `parse` on a thread of its own, so a document that never ends fails the test instead of
+    /// holding it.
+    fn parse_in_time(spec: String) -> Result<ParseResult, String> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(parse(&spec, "auto", None)));
+        rx.recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the document was not read in ten seconds")
+    }
+
+    fn field_names(op: &ImportedOperation) -> Vec<&str> {
+        op.fields.iter().map(|f| f.name.as_str()).collect()
+    }
+
+    #[test]
+    fn a_schema_that_refers_to_itself_is_read_once() {
+        let spec = spec_with_bodies(
+            json_body(refs("X", 1)[0].clone()),
+            serde_json::json!({ "schemas": {
+                "X": { "allOf": refs("X", 20), "properties": { "a": { "type": "string" } } },
+            }}),
+        );
+        let r = parse_in_time(spec).expect("parse");
+        assert_eq!(field_names(&r.operations[0]), ["a"]);
+    }
+
+    #[test]
+    fn a_schema_that_refers_to_itself_through_its_items_is_read_once() {
+        let spec = spec_with_bodies(
+            json_body(refs("X", 1)[0].clone()),
+            serde_json::json!({ "schemas": {
+                "X": { "allOf": refs("Y", 200), "properties": { "a": {} } },
+                "Y": { "type": "array", "items": refs("X", 1)[0], "properties": { "b": {} } },
+            }}),
+        );
+        let r = parse_in_time(spec).expect("parse");
+        assert_eq!(field_names(&r.operations[0]), ["b", "a"]);
+    }
+
+    #[test]
+    fn schemas_that_multiply_without_a_cycle_are_refused_with_the_reason() {
+        let mut schemas = serde_json::Map::new();
+        for level in 0..8 {
+            let next = refs(&format!("L{}", level + 1), 20);
+            schemas.insert(format!("L{level}"), serde_json::json!({ "allOf": next }));
+        }
+        let spec = spec_with_bodies(
+            json_body(refs("L0", 1)[0].clone()),
+            serde_json::json!({ "schemas": schemas }),
+        );
+        let e = parse_in_time(spec).err().expect("refused");
+        assert!(
+            e.contains("too large to read") && e.contains("500000"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn everything_a_repeated_reference_reads_is_counted() {
+        let many: Vec<String> = (0..1000).map(|i| format!("v{i}")).collect();
+        let props: serde_json::Map<String, Value> =
+            many.iter().map(|n| (n.clone(), Value::Null)).collect();
+        let of_enum: serde_json::Map<String, Value> = many
+            .iter()
+            .map(|n| (n.clone(), refs("X", 1)[0].clone()))
+            .collect();
+        let all_of_x = json_body(serde_json::json!({ "allOf": refs("X", 1000) }));
+        let mut read = Vec::new();
+        for (what, body, x) in [
+            (
+                "properties",
+                all_of_x.clone(),
+                serde_json::json!({ "properties": props }),
+            ),
+            (
+                "required names",
+                all_of_x,
+                serde_json::json!({ "required": many }),
+            ),
+            (
+                "enum values",
+                json_body(serde_json::json!({ "properties": of_enum })),
+                serde_json::json!({ "enum": many }),
+            ),
+        ] {
+            let spec = spec_with_bodies(body, serde_json::json!({ "schemas": { "X": x } }));
+            if parse(&spec, "auto", None).is_ok() {
+                read.push(what);
+            }
+        }
+
+        let param = serde_json::json!({ "name": "p", "in": "query", "schema": { "enum": many } });
+        let shared = vec![serde_json::json!({ "$ref": "#/components/parameters/P" }); 1000];
+        let media: serde_json::Map<String, Value> =
+            many.iter().map(|n| (n.clone(), Value::Null)).collect();
+        let bodies: serde_json::Map<String, Value> = (0..1000)
+            .map(|i| {
+                let body = serde_json::json!({ "$ref": "#/components/requestBodies/B" });
+                (
+                    format!("/{i}"),
+                    serde_json::json!({ "post": { "requestBody": body } }),
+                )
+            })
+            .collect();
+        for (what, paths) in [
+            (
+                "parameter enums",
+                serde_json::json!({ "/": { "get": { "parameters": shared } } }),
+            ),
+            ("media types", Value::Object(bodies)),
+        ] {
+            let spec = serde_json::json!({
+                "openapi": "3.0.0",
+                "servers": [{ "url": "https://api.example.com" }],
+                "paths": paths,
+                "components": {
+                    "parameters": { "P": param },
+                    "requestBodies": { "B": { "content": media } },
+                },
+            });
+            if parse(&spec.to_string(), "auto", None).is_ok() {
+                read.push(what);
+            }
+        }
+        assert!(read.is_empty(), "not counted: {read:?}");
+    }
+
+    #[test]
+    fn a_schema_used_again_keeps_its_fields() {
+        let base = refs("Base", 1)[0].clone();
+        let spec = spec_with_bodies(
+            json_body(refs("Order", 1)[0].clone()),
+            serde_json::json!({ "schemas": {
+                "Base": { "required": ["id"], "properties": { "id": { "type": "integer" } } },
+                "Left": { "allOf": [base], "properties": { "left": {} } },
+                "Right": { "allOf": [base], "properties": { "right": {} } },
+                "Order": { "allOf": [refs("Left", 1)[0], refs("Right", 1)[0]] },
+            }}),
+        );
+        let r = parse(&spec, "auto", None).expect("parse");
+        assert_eq!(r.operations.len(), 2);
+        for op in &r.operations {
+            assert_eq!(field_names(op), ["id", "left", "right"]);
+            assert!(op.fields[0].required);
+        }
     }
 
     #[test]
