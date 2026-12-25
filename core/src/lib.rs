@@ -2446,11 +2446,21 @@ async fn bench_body(mut r: reqwest::Response) -> (String, bool) {
             Err(_) => break true,
         }
     };
-    // Read as text by the charset its Content-Type names.
+    (
+        body_text(headers, body).await.unwrap_or_default(),
+        truncated,
+    )
+}
+
+/// A response's `body` as text: read by the byte order mark it starts with, which is not
+/// part of the text, or else by the charset its Content-Type names, or else as UTF-8.
+pub(crate) async fn body_text(
+    headers: reqwest::header::HeaderMap,
+    body: Vec<u8>,
+) -> reqwest::Result<String> {
     let mut whole = hyper::Response::new(body);
     *whole.headers_mut() = headers;
-    let text = reqwest::Response::from(whole).text().await;
-    (text.unwrap_or_default(), truncated)
+    reqwest::Response::from(whole).text().await
 }
 
 /// The longest start of `s` that takes at most `room` bytes inside a JSON string.

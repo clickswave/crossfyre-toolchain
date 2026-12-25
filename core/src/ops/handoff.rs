@@ -254,6 +254,7 @@ async fn download(url: &str, max: usize) -> Result<String, String> {
     if !resp.status().is_success() {
         return Err(format!("the storage answered {}", resp.status()));
     }
+    let headers = resp.headers().clone();
     let mut body = Vec::new();
     while let Some(chunk) = resp.chunk().await.map_err(said)? {
         if body.len() + chunk.len() > max {
@@ -261,7 +262,7 @@ async fn download(url: &str, max: usize) -> Result<String, String> {
         }
         body.extend_from_slice(&chunk);
     }
-    Ok(String::from_utf8_lossy(&body).into_owned())
+    crate::body_text(headers, body).await.map_err(said)
 }
 
 /// `name` with anything but letters, digits, `-`, `_` and `.` replaced by `_`, and a
@@ -411,6 +412,47 @@ mod tests {
         let url = format!("http://127.0.0.1:{port}/wl?X-Amz-Signature=abc");
         let why = download(&url, 12).await.unwrap_err();
         assert!(!why.contains("Signature"), "{why}");
+    }
+
+    // A list saved on Windows starts with a byte order mark and is often UTF-16. The engine
+    // is given its words, and not the mark or the bytes between the letters.
+    #[tokio::test]
+    async fn a_list_is_written_as_the_words_its_encoding_spells() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let words = "admin\r\ncaf\u{e9}\r\n\r\nlogin\r\n";
+        let marked = format!("\u{feff}{words}");
+        let utf16 = |bytes: fn(u16) -> [u8; 2]| marked.encode_utf16().flat_map(bytes).collect();
+        let latin1 = words.chars().map(|c| c as u8).collect();
+        let lists: [(&str, &str, Vec<u8>); 5] = [
+            ("UTF-16LE", "text/plain", utf16(u16::to_le_bytes)),
+            ("UTF-16BE", "text/plain", utf16(u16::to_be_bytes)),
+            ("UTF-8 with a mark", "text/plain", marked.clone().into()),
+            ("UTF-8", "text/plain", words.into()),
+            ("Latin-1", "text/plain; charset=iso-8859-1", latin1),
+        ];
+        for (encoding, content_type, body) in lists {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/wl", l.local_addr().unwrap());
+            tokio::spawn(async move {
+                let (mut s, _) = l.accept().await.unwrap();
+                let _ = s.read(&mut [0u8; 4096]).await;
+                let len = body.len();
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {len}\r\n\r\n"
+                );
+                let _ = s.write_all(&[head.as_bytes(), &body].concat()).await;
+            });
+            let list = Wordlist {
+                what: "wordlist",
+                url: &url,
+                words: 3,
+            };
+            let mut slot = None;
+            let (path, got) = fetch(&mut slot, list, "wl.txt", "ambulo").await.unwrap();
+            let written = String::from_utf8(std::fs::read(&path).unwrap());
+            assert_eq!(written.as_deref(), Ok(words), "{encoding}");
+            assert_eq!(got, 3, "{encoding}");
+        }
     }
 
     // The engines still accept the file: the path they are given opens under their own
