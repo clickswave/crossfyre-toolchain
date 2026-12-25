@@ -246,15 +246,17 @@ fn strip(value: &mut serde_json::Value, placeholder: Option<&str>) -> bool {
 /// credentials' values and a header line that carries a credential loses its value, and
 /// the value of a key or of a `[name, value]` pair whose name marks a credential replaced
 /// with `[not kept]`. A pair is one of a list of them, as headers are: two texts right
-/// under a key are a list of their own, such as the names of a form's fields. What the node relays to Cloud is what an engine sends, so this is
-/// what keeps a secret in a target's URL, or in a header a scan sent, off the stream. A
-/// slot a proof names in place of a value (`{{slot:...}}`) is kept, as it is none.
+/// under a key are a list of their own, such as the names of a form's fields. What the node
+/// relays to Cloud is what an engine sends, so this is what keeps a secret in a target's URL,
+/// or in a header a scan sent, off the stream. A slot a proof names in place of a value
+/// (`{{slot:...}}`) is kept, as it is none, and so are its `matchers`: they are the check's
+/// own words and patterns, and a replay is judged by them.
 pub fn safe_stream(event: &serde_json::Value) -> serde_json::Value {
     use serde_json::Value;
     fn hidden(value: &str) -> bool {
         value.is_empty() || value.starts_with("{{slot:") || value == NOT_KEPT
     }
-    fn clean(value: &mut Value, listed: bool) {
+    fn clean(value: &mut Value, listed: bool, of_a_proof: bool) {
         match value {
             Value::String(text) => *text = safe_text(text),
             Value::Array(items) => {
@@ -267,7 +269,7 @@ pub fn safe_stream(event: &serde_json::Value) -> serde_json::Value {
                     *held = NOT_KEPT.to_string();
                     return;
                 }
-                items.iter_mut().for_each(|v| clean(v, true));
+                items.iter_mut().for_each(|v| clean(v, true, false));
             }
             Value::Object(map) => {
                 for (key, v) in map.iter_mut() {
@@ -275,7 +277,8 @@ pub fn safe_stream(event: &serde_json::Value) -> serde_json::Value {
                         Value::String(held) if secret_name(key) && !hidden(held) => {
                             *held = NOT_KEPT.to_string();
                         }
-                        _ => clean(v, false),
+                        Value::Array(_) if of_a_proof && key == "matchers" => {}
+                        _ => clean(v, false, key == "proof"),
                     }
                 }
             }
@@ -283,7 +286,7 @@ pub fn safe_stream(event: &serde_json::Value) -> serde_json::Value {
         }
     }
     let mut event = event.clone();
-    clean(&mut event, false);
+    clean(&mut event, false, false);
     event
 }
 
@@ -1064,6 +1067,9 @@ mod tests {
             "count": 3,
             "auth_checks": false,
             "request": "GET /search?q=1&token=r-secret-7 HTTP/1.1",
+            "matchers": [{"words": ["Set-Cookie: sid=m-secret-8"]}],
+            "proof": {"matchers": [{"regex": ["\"setup-token\"\\s*:\\s*\"[a-f0-9-]{36}\""]}],
+                      "fired": [{"evidence": "Set-Cookie: sid=f-secret-9"}]},
         }});
         let safe = safe_stream(&event);
         let text = safe.to_string();
@@ -1075,6 +1081,8 @@ mod tests {
             "h-secret-5",
             "p-secret-6",
             "r-secret-7",
+            "m-secret-8",
+            "f-secret-9",
         ] {
             assert!(!text.contains(secret), "{secret} in {text}");
         }
@@ -1085,6 +1093,8 @@ mod tests {
         assert_eq!(safe["data"]["fields"][2][1], "{{slot:auth.cookie}}");
         assert_eq!(safe["data"]["count"], 3);
         assert_eq!(safe["data"]["auth_checks"], false);
+        let of_the_check = |v: &serde_json::Value| v["data"]["proof"]["matchers"].clone();
+        assert_eq!(of_the_check(&safe), of_the_check(&event));
         let plain = serde_json::json!({"type": "progress", "processed": 2, "total": 9});
         assert_eq!(safe_stream(&plain), plain);
     }

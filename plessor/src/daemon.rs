@@ -1883,13 +1883,9 @@ mod tests {
         scratch.done().await;
     }
 
-    /// A finding whose evidence held a NUL, which no kept text does, is reproduced by its id
-    /// while the target answers as it did, and that is kept beside it.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    #[ignore = "needs PostgreSQL's programs"]
-    async fn a_finding_on_text_with_a_nul_is_verified_by_its_id() {
-        let scratch = cfx_db::testing::Scratch::new(&crate::plessor_db::ENGINE).await;
-        let db = PlessorDb::new(scratch.pool.clone());
+    /// What a verify by its id says of the finding a template with the matcher `pattern`
+    /// makes of a target whose page is `page`, which goes on answering as it did, and the id.
+    async fn verified_by_its_id(db: &PlessorDb, page: &str, pattern: &str) -> (i64, Value) {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let dport = listener.local_addr().expect("addr").port();
         tokio::spawn(serve(
@@ -1899,15 +1895,17 @@ mod tests {
             std::sync::Arc::new(Packs::load(None)),
             Role::Plessor,
         ));
-        let (tport, _) = settable_target("", "<html>widget\0version 1.2</html>").await;
-        let dir = std::env::temp_dir().join(format!("plessor-nul-{}", std::process::id()));
+        let (tport, _) = settable_target("", page).await;
+        let dir = std::env::temp_dir().join(format!("plessor-by-id-{tport}"));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
             dir.join("widget.yaml"),
-            "id: widget-version\ninfo:\n  name: widget version\n  severity: info\n\
-             http:\n  - method: GET\n    path:\n      - \"{{BaseURL}}/about\"\n    \
-             matchers:\n      - type: regex\n        regex:\n          - \"widget.version [0-9.]+\"\n",
+            format!(
+                "id: widget-version\ninfo:\n  name: widget version\n  severity: info\n\
+                 http:\n  - method: GET\n    path:\n      - \"{{{{BaseURL}}}}/about\"\n    \
+                 matchers:\n      - type: regex\n        regex:\n          - '{pattern}'\n"
+            ),
         )
         .unwrap();
         run_to_done(
@@ -1937,6 +1935,39 @@ mod tests {
                                 "evasive": false}),
         )
         .await;
+        (id, again)
+    }
+
+    /// A finding is judged by its matchers as they were written, one that names a credential
+    /// before a colon included, and what the target showed there is not kept.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "needs PostgreSQL's programs"]
+    async fn a_finding_on_a_pattern_that_names_a_credential_is_verified_by_its_id() {
+        let scratch = cfx_db::testing::Scratch::new(&crate::plessor_db::ENGINE).await;
+        let db = PlessorDb::new(scratch.pool.clone());
+        let token = "2f0b7c1e-55aa-4a0e-9d43-0c6b1f3f9a11";
+        let page = format!(r#"{{"setup-token":"{token}","has-user-setup":false}}"#);
+        let pattern = r#""setup-token"\s*:\s*"[a-f0-9-]{36}""#;
+        let (id, again) = verified_by_its_id(&db, &page, pattern).await;
+        assert_eq!(again["answer"], "reproduced", "{again}");
+        let kept: String = sqlx::query_scalar("SELECT data::text FROM findings WHERE id = $1")
+            .bind(id)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+        assert!(!kept.contains(token), "{kept}");
+        scratch.done().await;
+    }
+
+    /// A finding whose evidence held a NUL, which no kept text does, is reproduced by its id
+    /// while the target answers as it did, and that is kept beside it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "needs PostgreSQL's programs"]
+    async fn a_finding_on_text_with_a_nul_is_verified_by_its_id() {
+        let scratch = cfx_db::testing::Scratch::new(&crate::plessor_db::ENGINE).await;
+        let db = PlessorDb::new(scratch.pool.clone());
+        let page = "<html>widget\0version 1.2</html>";
+        let (id, again) = verified_by_its_id(&db, page, "widget.version [0-9.]+").await;
         assert_eq!(again["answer"], "reproduced", "{again}");
         let kept: Vec<(Option<i64>, String, String)> = sqlx::query_as(
             "SELECT finding_id, answer, evidence->0->>'evidence' FROM verifications",
