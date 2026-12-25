@@ -20,7 +20,8 @@
 //!
 //! The connector does not ask it about a host that is already an address, so a
 //! redirect to `http://10.0.0.5/` is refused by the client's redirect policy
-//! instead, with [`is_internal_literal`].
+//! instead. The policy applies the same rule as the resolver: what `block_internal`,
+//! `block_metadata` and `keep_out` of [`crate::ClientConfig`] refuse between them.
 //!
 //! ## Why filtering rather than rejecting
 //!
