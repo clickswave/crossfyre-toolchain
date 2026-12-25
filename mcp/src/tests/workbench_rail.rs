@@ -2867,6 +2867,15 @@ mod replay {
             // A GraphQL server can run a mutation sent in a GET's query string.
             json!({"query": {"query": "mutation { deleteAll }"}}),
             json!({"path": "/graphql?query=mutation%7BdeleteAll%7D"}),
+            // The Workbench sends a # as written, and not every server ends the target
+            // there. One that does reads the path before it.
+            json!({"path": "/api/items?a=1#&query=mutation{deleteAll}"}),
+            json!({"path": "/api/x#", "query": {"query": "mutation{deleteAll}"}}),
+            json!({"path": "/x#/graphql?documentId=deleteAll"}),
+            json!({"path": "/graphql#x", "body": "id=deleteAll"}),
+            // Two slashes start a path here, not a host name.
+            json!({"path": "//graphql?documentId=deleteAll"}),
+            json!({"path": "//graphql", "body": "id=deleteAll"}),
             // Some read a body on a GET as well.
             json!({"body": "{\"query\":\"mutation{deleteAll}\"}"}),
             json!({"form": {"query": "mutation { deleteAll }"}}),
@@ -2882,6 +2891,27 @@ mod replay {
             assert_eq!(reason(&r), "writes_not_allowed", "{edits}: {}", r.text);
         }
         assert_eq!(b.fake.count(Method::Replay), 0);
+
+        // So is a captured URL with a # in its query.
+        let captured = bench_with(
+            base(""),
+            stored(
+                "GET",
+                "http://app.example.test/api/items?a=1#&query=mutation{deleteAll}",
+                "app.example.test",
+            ),
+        )
+        .await;
+        let r = captured
+            .t
+            .call(
+                &peer,
+                "workbench_replay",
+                json!({"exchange": handle(UID_A, 1)}),
+            )
+            .await;
+        assert_eq!(reason(&r), "writes_not_allowed", "{}", r.text);
+        assert_eq!(captured.fake.count(Method::Replay), 0);
 
         // Asking for a read that way is still a read.
         let r =

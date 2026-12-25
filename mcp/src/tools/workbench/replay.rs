@@ -165,9 +165,13 @@ pub(crate) async fn run(
     };
     // So can a GraphQL server, by a mutation in a GET's query string or body.
     let carried = if safe(&method) {
-        let url = sent_url(&stored, &edits);
+        let url = sent_url(&dest, &stored, &edits);
         match sent_body(&o, &stored, &edits, ct).await? {
-            SentBody::Text(b) => graphql_write(&method, &url, &sent, Some(&b)),
+            // The Workbench sends a `#` in the target as written. Some servers end the
+            // target there and some read on, so it is read both ways.
+            SentBody::Text(b) => [url.replace('#', "%23"), url]
+                .iter()
+                .find_map(|u| graphql_write(&method, u, &sent, Some(&b))),
             SentBody::Unread => Some(Carried::UNREAD),
         }
     } else {
@@ -566,21 +570,15 @@ fn sent_headers(stored: &[(String, String)], edits: &cfx_bridge::Pairs) -> Vec<(
     out
 }
 
-/// The URL as the Workbench will send it: the captured or edited path, with the query
-/// after every edit. A path that cannot be joined to the captured URL is taken as it is.
-fn sent_url(stored: &ExchangeResult, edits: &Edits) -> String {
-    let target = edits.path.as_deref().unwrap_or(&stored.url);
-    let (path, query) = target.split_once('?').unwrap_or((target, ""));
-    let path = transport::Url::parse(&stored.url)
-        .and_then(|base| base.join(path))
-        .map_or_else(
-            |_| path.to_string(),
-            |mut u| {
-                u.set_query(None);
-                u.set_fragment(None);
-                u.to_string()
-            },
-        );
+/// The URL as the Workbench will send it: the captured or edited target, with the query
+/// after every edit. An edited path is put after the captured origin as text, since a
+/// reference such as `//graphql` would name another host, and it is sent as a path.
+fn sent_url(dest: &guard::Dest, stored: &ExchangeResult, edits: &Edits) -> String {
+    let url = match &edits.path {
+        Some(p) => format!("{}{p}", dest.origin()),
+        None => stored.url.clone(),
+    };
+    let (path, query) = url.split_once('?').unwrap_or((&url, ""));
     format!("{path}?{}", sent_query(query, &edits.query))
 }
 
