@@ -37,8 +37,8 @@ always runs. A template that finds the product itself, as a panel check does, na
 and always runs.
 
 Every push is checked the way plessor reads templates: each file parses, has a request,
-uses only the matchers below and patterns that compile, has an id no other file has, and
-names a product toolmark names. A CVE template can also name a container where its product
+keeps every path on the target, uses only the matchers below and patterns that compile,
+has an id no other file has, and names a product toolmark names. A CVE template can also name a container where its product
 is vulnerable and one where it is patched, and is then run against both; see
 [`labs/`](../labs/). To run the check before sending a change:
 
@@ -68,8 +68,9 @@ A few rules keep templates useful instead of noisy:
 
 Templates may use:
 
-- `http[].method`, `http[].path` (with `{{BaseURL}}`, `{{RootURL}}`, `{{Hostname}}`),
-  `headers`, `body`, `payloads` with `attack`, and `matchers-condition`.
+- `http[].method`, `http[].path`, `headers`, `body`, `payloads` with `attack`, and
+  `matchers-condition`. A path begins `{{BaseURL}}` or `{{RootURL}}` and then has a `/`
+  or ends there, so that it cannot leave the target. `{{Hostname}}` may be used after that.
 - matcher `type`: `status`, `word`, `regex`, `dsl`, `size`.
 - matcher `part`: `body`, `header` or `all_headers`, `all` or `raw` or `response`.
 - out-of-band via `{{interactsh-url}}`, when an OAST endpoint is set (see the
