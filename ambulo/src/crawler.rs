@@ -570,12 +570,10 @@ const MAX_PARAMS: usize = 100_000;
 /// development error page has published its whole attack surface to anyone who
 /// mistypes a URL, and that is worth saying even when the routes turn out to be
 /// dull.
-#[allow(clippy::too_many_arguments)]
 async fn harvest_routes(
     client: &transport::Client,
     seed: &Url,
-    params: &CrawlParams,
-    seed_host: &str,
+    place: &mut (impl FnMut(&str, &Url) -> Option<Url> + Send),
     visited: &mut HashSet<String>,
     frontier: &mut VecDeque<Queued>,
     routes: &mut RouteSense,
@@ -603,12 +601,9 @@ async fn harvest_routes(
     let mut queued = 0usize;
     let mut listed = 0usize;
     for (method, path) in &h.routes {
-        let Ok(u) = answered.join(path) else {
+        let Some(u) = place(path, &answered) else {
             continue;
         };
-        if resolve_and_scope(u.as_str(), seed, params, seed_host).is_none() {
-            continue;
-        }
         listed += 1;
         let mut ev = CrawlEvent::url_candidate(&u, Some("route table".into()), 0);
         if !method.is_empty() {
@@ -966,11 +961,13 @@ pub async fn run_stream(params: CrawlParams, tx: mpsc::Sender<CrawlEvent>) {
     // a crawl that ends at one can say where it was sent.
     let mut off_scope_redirects: u32 = 0;
     let mut first_off_scope: Option<(String, String)> = None;
-    // Links, forms and calls whose address is too long to take.
+    // Links, forms, calls and routes whose address is too long to take.
     let mut long_urls: u32 = 0;
+    // Where an address the site names leads, when the crawl takes it. The seed is the
+    // operator's to choose, however long it is.
     let mut place = |raw: &str, base: &Url| {
         let url = in_scope(raw, base, &params, &seed_host)?;
-        if url.as_str().len() > MAX_URL {
+        if url.as_str().len() > MAX_URL && url != seed {
             long_urls += 1;
             return None;
         }
@@ -986,8 +983,7 @@ pub async fn run_stream(params: CrawlParams, tx: mpsc::Sender<CrawlEvent>) {
     harvest_routes(
         &client,
         &seed,
-        &params,
-        &seed_host,
+        &mut place,
         &mut visited,
         &mut frontier,
         &mut routes,
@@ -1248,14 +1244,6 @@ pub async fn run_stream(params: CrawlParams, tx: mpsc::Sender<CrawlEvent>) {
              the first {first}. The first {MAX_MINED} of each were kept and the rest left out.",
         ))).await;
     }
-    if long_urls > 0 {
-        let _ = tx
-            .send(CrawlEvent::note(format!(
-                "{long_urls} link(s), form(s) or call(s) name an address longer than {MAX_URL} \
-             characters. They were left out of the crawl and of its results.",
-            )))
-            .await;
-    }
     let failed: u32 = fetch_errors.values().sum();
     if failed > 0 {
         let mut by: Vec<(&String, &u32)> = fetch_errors.iter().collect();
@@ -1294,12 +1282,22 @@ pub async fn run_stream(params: CrawlParams, tx: mpsc::Sender<CrawlEvent>) {
     // OpenAPI/Swagger doc lists every route; we harvest the spec's quoted path keys
     // as candidates so spec-defined endpoints still enter the asset graph.
     if params.parse_js {
-        probe_specs(&client, &seed, &seed_host, &params, &tx).await;
+        probe_specs(&client, &seed, &mut place, &tx).await;
     }
 
     // The headless tier last, on the routes everything above discovered.
     if params.browser {
-        run_browser_tier(&seed, &seed_host, &params, &client_routes, &tx).await;
+        run_browser_tier(&seed, &seed_host, &params, &client_routes, &mut place, &tx).await;
+    }
+
+    // Last, as every tier above leaves such addresses out.
+    if long_urls > 0 {
+        let _ = tx
+            .send(CrawlEvent::note(format!(
+                "{long_urls} link(s), form(s), call(s) or route(s) name an address longer than \
+                 {MAX_URL} characters. They were left out of the crawl's results.",
+            )))
+            .await;
     }
 
     let _ = tx.send(CrawlEvent::done(pages_crawled)).await;
@@ -1321,6 +1319,7 @@ async fn run_browser_tier(
     seed_host: &str,
     params: &CrawlParams,
     client_routes: &[Url],
+    place: &mut (impl FnMut(&str, &Url) -> Option<Url> + Send),
     tx: &mpsc::Sender<CrawlEvent>,
 ) {
     // Chrome is started with no proxy of its own, and it cannot authenticate to a
@@ -1371,10 +1370,11 @@ async fn run_browser_tier(
     // The browser loads a document only where the crawl itself may go. A
     // redirect, a script navigation or a frame pointing anywhere else is failed
     // before it is sent, so a hostile page cannot use the browser to reach a host
-    // the operator never listed.
+    // the operator never listed. An address longer than [`MAX_URL`] is in scope, and
+    // the page may need it, so it loads and is left out of the results.
     let gate: cfx_browser::Gate = {
         let (base, scope, host) = (seed.clone(), params.clone(), seed_host.to_string());
-        std::sync::Arc::new(move |u: &str| resolve_and_scope(u, &base, &scope, &host).is_some())
+        std::sync::Arc::new(move |u: &str| in_scope(u, &base, &scope, &host).is_some())
     };
 
     let mut seen: HashSet<(String, String)> = HashSet::new();
@@ -1393,16 +1393,12 @@ async fn run_browser_tier(
         // makes different from the one it was sent to. A page off the crawl's
         // scope is dropped whole; one in scope has its links resolved against
         // itself, so nothing it says is filed under the address asked for.
-        let Some(page) = v
-            .final_url
-            .as_deref()
-            .and_then(|f| resolve_and_scope(f, url, params, seed_host))
-        else {
+        let Some(page) = v.final_url.as_deref().and_then(|f| place(f, url)) else {
             continue;
         };
         visited += 1;
         for (method, raw) in v.requests {
-            let Some(child) = resolve_and_scope(&raw, &page, params, seed_host) else {
+            let Some(child) = place(&raw, &page) else {
                 continue;
             };
             if !seen.insert((method.clone(), child.to_string())) {
@@ -1418,7 +1414,7 @@ async fn run_browser_tier(
             let mut links = Vec::new();
             extract_html(&v.dom, &mut links);
             for raw in links {
-                let Some(child) = resolve_and_scope(&raw, &page, params, seed_host) else {
+                let Some(child) = place(&raw, &page) else {
                     continue;
                 };
                 if !seen.insert(("GET".to_string(), child.to_string())) {
@@ -1617,8 +1613,7 @@ impl Page {
 async fn probe_specs(
     client: &Client,
     seed: &Url,
-    seed_host: &str,
-    params: &CrawlParams,
+    place: &mut (impl FnMut(&str, &Url) -> Option<Url> + Send),
     tx: &mpsc::Sender<CrawlEvent>,
 ) {
     const SPEC_PATHS: &[&str] = &[
@@ -1682,7 +1677,7 @@ async fn probe_specs(
             extract_js(&body, &mut links);
             dedup(&mut links);
             for raw in &links {
-                if let Some(child) = resolve_and_scope(raw, &url, params, seed_host) {
+                if let Some(child) = place(raw, &url) {
                     let _ = tx
                         .send(CrawlEvent::url_candidate(&child, Some(url.to_string()), 1))
                         .await;
@@ -1888,14 +1883,7 @@ fn ends_session(url: &Url) -> bool {
 }
 
 /// Resolve a raw link against the page URL and apply scope rules. Returns the
-/// canonical (fragment-stripped) URL if it should be part of the map.
-/// Where `raw`, read at `base`, leads, when that is in the crawl's scope and no longer
-/// than [`MAX_URL`].
-fn resolve_and_scope(raw: &str, base: &Url, params: &CrawlParams, seed_host: &str) -> Option<Url> {
-    in_scope(raw, base, params, seed_host).filter(|url| url.as_str().len() <= MAX_URL)
-}
-
-/// As [`resolve_and_scope`], however long the address is.
+/// canonical (fragment-stripped) URL if it is in the crawl's scope, however long it is.
 fn in_scope(raw: &str, base: &Url, params: &CrawlParams, seed_host: &str) -> Option<Url> {
     let raw = raw.trim();
     if raw.is_empty() {
@@ -2666,7 +2654,10 @@ mod redirect_tests {
         assert_eq!(asked(&seen, &format!("/{long}")), 0);
         // Three links, as the form's action and the call's address are links too, then the
         // call, the form and the page the redirect led to.
-        assert!(mentions(&events, "6 link(s), form(s) or call(s) name"));
+        assert!(mentions(
+            &events,
+            "6 link(s), form(s), call(s) or route(s) name"
+        ));
         assert!(!mentions(&events, "outside this crawl's scope"));
     }
 
@@ -3029,6 +3020,96 @@ mod redirect_tests {
     }
 
     #[tokio::test]
+    async fn the_browser_loads_a_long_address_in_scope_and_the_crawl_leaves_it_out() {
+        // The script builds the addresses, so the static tier sees none of them.
+        let page = format!(
+            "<html><body><script>const to = '/' + 'a'.repeat({MAX_URL});\
+             fetch(to + '?call');\
+             const f = document.createElement('iframe');\
+             f.src = to + '?frame';\
+             document.body.append(f);</script></body></html>"
+        );
+        let (port, seen) = listener("127.0.0.1", move |path| match path {
+            "/" => html(&page),
+            _ => html("here"),
+        });
+        let Some(events) = browser_crawl(&format!("http://127.0.0.1:{port}/"), &[]).await else {
+            eprintln!("no browser on PATH; skipped");
+            return;
+        };
+        let long = "a".repeat(MAX_URL);
+        for path in [format!("/{long}?call"), format!("/{long}?frame")] {
+            assert_eq!(asked(&seen, &path), 1, "{}", &path[MAX_URL..]);
+        }
+        assert!(urls(&events).iter().all(|u| u.len() <= MAX_URL));
+        assert!(!mentions(&events, "outside this crawl's scope"));
+        // The call, the frame's document and the frame's address in the page.
+        assert!(mentions(
+            &events,
+            "3 link(s), form(s), call(s) or route(s) name"
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_form_on_a_long_address_the_crawl_started_from_is_kept() {
+        let (port, _) = listener("127.0.0.1", |_| html("<form><input name='own'></form>"));
+        let events = run(serde_json::json!({
+            "seed": format!("http://127.0.0.1:{port}/{}", "a".repeat(MAX_URL)),
+            "evasive": false,
+            "max_pages": 1,
+            "timeout_ms": 3000,
+        }))
+        .await;
+        let form = |e: &&CrawlEvent| e.params == ["own"] && e.status_code.is_none();
+        assert_eq!(events.iter().filter(form).count(), 1);
+        assert!(!mentions(&events, "name an address longer than"));
+    }
+
+    #[tokio::test]
+    async fn the_browser_reads_a_long_address_the_crawl_started_from() {
+        let (port, _) = listener("127.0.0.1", |_| {
+            html("<script>fetch('/' + 'from-script')</script>")
+        });
+        let seed = format!("http://127.0.0.1:{port}/{}", "a".repeat(MAX_URL));
+        let Some(events) = browser_crawl(&seed, &[]).await else {
+            eprintln!("no browser on PATH; skipped");
+            return;
+        };
+        assert!(urls(&events).iter().any(|u| u.ends_with("/from-script")));
+        assert!(!mentions(&events, "name an address longer than"));
+    }
+
+    #[tokio::test]
+    async fn long_addresses_in_a_route_table_or_a_spec_are_left_out_and_said() {
+        let long = "a".repeat(MAX_URL);
+        let table = format!(
+            "<p>Using the URLconf defined in <code>app.urls</code></p>\
+             <code>{long}/</code><code>short/</code>"
+        );
+        let spec = format!(r#"{{"openapi":"3","paths":{{"/{long}":{{}},"/listed":{{}}}}}}"#);
+        let (port, _) = listener("127.0.0.1", move |path| match path {
+            "/" => html("home"),
+            crate::routetable::PROBE_PATH => html(&table).replace("200 OK", "404 Not Found"),
+            "/openapi.json" => html(&spec).replace("text/html", "application/json"),
+            _ => missing(),
+        });
+        let events = run(serde_json::json!({
+            "seed": format!("http://127.0.0.1:{port}/"),
+            "evasive": false,
+            "timeout_ms": 3000,
+        }))
+        .await;
+        let urls = urls(&events);
+        assert!(urls.iter().any(|u| u.ends_with("/short/")));
+        assert!(urls.iter().any(|u| u.ends_with("/listed")));
+        assert!(urls.iter().all(|u| u.len() <= MAX_URL));
+        assert!(mentions(
+            &events,
+            "2 link(s), form(s), call(s) or route(s) name"
+        ));
+    }
+
+    #[tokio::test]
     async fn a_page_cannot_script_the_browser_onto_a_host_off_the_crawls_scope() {
         let (b, b_seen) = listener("127.0.0.2", |_| html(r#"<a href="/internal-only">x</a>"#));
         let page = format!(
@@ -3093,20 +3174,12 @@ mod redirect_tests {
             "http://localhost.:3000/",
             "http://api.localhost/",
         ] {
-            assert_eq!(
-                resolve_and_scope(raw, &base, &p, "app.example.test"),
-                None,
-                "{raw}"
-            );
+            assert_eq!(in_scope(raw, &base, &p, "app.example.test"), None, "{raw}");
         }
-        assert!(
-            resolve_and_scope("https://other.example/x", &base, &p, "app.example.test").is_some()
-        );
+        assert!(in_scope("https://other.example/x", &base, &p, "app.example.test").is_some());
         // Listed by the operator, so it is theirs to reach.
         let p = external(&["10.0.0.5"]);
-        assert!(
-            resolve_and_scope("http://10.0.0.5:8080/", &base, &p, "app.example.test").is_some()
-        );
+        assert!(in_scope("http://10.0.0.5:8080/", &base, &p, "app.example.test").is_some());
     }
 
     #[tokio::test]
