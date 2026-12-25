@@ -1195,8 +1195,8 @@ const QUERY_WORDLIST: &[&str] = &[
     "seed",
 ];
 
-/// Those of [`WORDLIST`] that say who an account is, how to reach it, how it signs in or
-/// what it may do.
+/// Those of [`WORDLIST`] that say who an account is, how to reach it, how it signs in,
+/// whether it is in use or what it may do.
 ///
 /// A POST that updates the caller's own account from whatever fields it is given stores a
 /// guessed one, and discovery sends each guess to learn whether it exists: `{"password":"1"}`
@@ -1211,8 +1211,14 @@ const ACCOUNT_FIELDS: &[&str] = &[
     "role",
     "phone",
     "address",
+    "country",
+    "city",
+    "zip",
     "first_name",
     "last_name",
+    "enabled",
+    "active",
+    "verified",
 ];
 
 const WORDLIST: &[&str] = &[

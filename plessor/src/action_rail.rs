@@ -429,8 +429,14 @@ async fn discovery_guesses_no_account_field_an_endpoint_did_not_declare() {
         "role",
         "phone",
         "address",
+        "country",
+        "city",
+        "zip",
         "first_name",
         "last_name",
+        "enabled",
+        "active",
+        "verified",
     ];
     let carries = |seen: &[String], f: &str| seen.iter().any(|r| r.contains(&format!("\"{f}\"")));
     let me = json!([{"method": "POST", "url": "BASE/api/me"}]);
