@@ -14,7 +14,8 @@ import subprocess
 import sys
 
 TREE = ["cargo", "tree", "--locked", "--workspace", "--all-features",
-        "--target", "all", "-e", "normal,build,dev", "--prefix", "none", "-f", "{p}"]
+        "--target", "all", "-e", "normal,build,dev", "--prefix", "none", "-f", "{p}",
+        "--color", "never"]
 OLD_RSA = re.compile(r"^rsa v0\.(?:[0-9]\.|10\.0-)")
 # cargo tree puts this after a package it has listed before.
 REPEATED = " (*)"

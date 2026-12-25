@@ -3,12 +3,22 @@
 import contextlib
 import io
 import os
+import subprocess
 import sys
+import tempfile
 import unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import check_old_rsa as cor  # noqa: E402
+
+
+def write_crate(root, name, version, *needs):
+    os.makedirs(os.path.join(root, name, "src"))
+    open(os.path.join(root, name, "src", "lib.rs"), "w").close()
+    with open(os.path.join(root, name, "Cargo.toml"), "w") as f:
+        f.write(f'[package]\nname = "{name}"\nversion = "{version}"\n[dependencies]\n')
+        f.writelines(f'{need} = {{ path = "../{need}" }}\n' for need in needs)
 
 
 def exit_code(listing):
@@ -36,6 +46,23 @@ class OldRsa(unittest.TestCase):
         self.assertEqual(cor.old_rsa("rsa v0.9.10 (*)\n"), ["rsa v0.9.10"])
         self.assertEqual(cor.old_rsa("rsa v0.9.10\nrsa v0.8.2\nrsa v0.9.10 (*)\n"),
                          ["rsa v0.8.2", "rsa v0.9.10"])
+
+    def test_a_repeat_is_named_once_when_cargo_is_told_to_colour(self):
+        with tempfile.TemporaryDirectory() as root:
+            write_crate(root, "digest", "1.0.0")
+            write_crate(root, "rsa", "0.9.10", "digest")
+            write_crate(root, "one", "1.0.0", "rsa")
+            write_crate(root, "two", "1.0.0", "rsa")
+            with open(os.path.join(root, "Cargo.toml"), "w") as f:
+                f.write('[workspace]\nresolver = "2"\nmembers = ["one", "two"]\n')
+            subprocess.run(["cargo", "generate-lockfile", "--offline"], cwd=root, check=True,
+                           stderr=subprocess.DEVNULL)
+            self.addCleanup(os.chdir, os.getcwd())
+            os.chdir(root)
+            with mock.patch.dict(os.environ, CARGO_TERM_COLOR="always"):
+                listing = cor.compiled_packages()
+            self.assertGreater(listing.count("rsa v0.9.10"), 1)
+            self.assertEqual(len(cor.old_rsa(listing)), 1, listing)
 
     def test_another_crate_with_rsa_in_its_name_passes(self):
         self.assertEqual(cor.old_rsa("rsa-export v0.3.3\njwt-rsa v0.9.0\n"), [])
