@@ -264,8 +264,8 @@ async fn form_target() -> (String, Arc<Mutex<Vec<String>>>) {
     (format!("http://{addr}"), seen)
 }
 
-/// Every form body the injection pass sent to a POST that removes one row by id.
-async fn bodies_sent(writes: bool) -> Vec<String> {
+/// Every form body the injection pass sent to a POST that removes the rows `name` gives.
+async fn bodies_sent(name: &str, value: &str, writes: bool) -> Vec<String> {
     let (base, seen) = form_target().await;
     let (tx, mut rx) = mpsc::unbounded_channel();
     let params = serde_json::from_value(json!({
@@ -274,7 +274,7 @@ async fn bodies_sent(writes: bool) -> Vec<String> {
         "endpoints": [{
             "method": "POST",
             "url": format!("{base}/cart/remove"),
-            "body": [{"name": "id", "value": "5"}],
+            "body": [{"name": name, "value": value}],
             "body_type": "form",
         }],
     }))
@@ -296,7 +296,7 @@ async fn a_post_is_not_sent_a_payload_that_reaches_other_rows_by_default() {
         let b = b.to_ascii_uppercase();
         b.contains(" OR ") || b.contains("-- ") || b.contains('#') || b.contains(';')
     };
-    let sent = bodies_sent(false).await;
+    let sent = bodies_sent("id", "5", false).await;
     let wide: Vec<&String> = sent.iter().filter(widens).collect();
     assert!(wide.is_empty(), "{wide:#?}");
     // The parameter is still tested: with conditions that narrow, delays and commands.
@@ -310,8 +310,27 @@ async fn a_post_is_not_sent_a_payload_that_reaches_other_rows_by_default() {
         assert!(sent.iter().any(|b| b == payload), "{payload}: {sent:#?}");
     }
 
-    let sent = bodies_sent(true).await;
+    let sent = bodies_sent("id", "5", true).await;
     for payload in ["id=5 OR 1=1-- -", "id=5 AND 1=1-- -", "id=5;sleep 5"] {
         assert!(sent.iter().any(|b| b == payload), "{payload}: {sent:#?}");
     }
+}
+
+/// `ids` sits in `DELETE FROM items WHERE id IN (5)`, where `5 AND 1=1` is row 1. With
+/// writes off a list is sent nothing that is a condition or a delay.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_list_of_ids_in_a_post_is_sent_no_condition_by_default() {
+    let selects = |b: &&String| b.to_ascii_uppercase().contains("AND");
+    for (name, value) in [("ids", "5"), ("id[]", "5"), ("remove", "5,6")] {
+        let sent = bodies_sent(name, value, false).await;
+        let wide: Vec<&String> = sent.iter().filter(selects).collect();
+        assert!(wide.is_empty(), "{wide:#?}");
+        // Still tested for the errors a quote gives, and for commands.
+        for payload in ["'", "|sleep 5"] {
+            let body = format!("{name}={value}{payload}");
+            assert!(sent.contains(&body), "{body}: {sent:#?}");
+        }
+    }
+    let sent = bodies_sent("ids", "5", true).await;
+    assert!(sent.iter().any(|b| b == "ids=5 AND 1=1"), "{sent:#?}");
 }

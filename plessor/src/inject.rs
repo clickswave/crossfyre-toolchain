@@ -76,7 +76,7 @@ pub struct InjectParams {
     /// overwrite and a delete are not. Narrowing it to nothing would trade most
     /// of this engine's value for safety it does not need. What a POST is not sent
     /// is a payload that can make a DELETE or UPDATE behind it reach more rows than
-    /// the request names: see `reaches_more_rows`.
+    /// the request names: see `reaches_more_rows` and `Site::holds_a_list`.
     #[serde(default)]
     pub test_writes: bool,
     /// Which classes to run (sqli/xss/cmdi/lfi); empty/null = all.
@@ -484,6 +484,34 @@ impl Site {
         Some((Value::Object(obj).to_string(), "application/json"))
     }
 
+    /// Does the parameter look like a list of ids, by its name (`ids`, `id[]`), its value
+    /// (`5,6`) or its declared type?
+    ///
+    /// Such a value goes into an `IN (<value>)`, where `5 AND 1=1` is the number 1 and
+    /// names row 1, and where MySQL takes the 0 of `'ab' AND '1'='2'` for every name that
+    /// does not begin with a digit.
+    fn holds_a_list(&self) -> bool {
+        let name = self.param.to_ascii_lowercase();
+        let indexed = name
+            .strip_suffix(']')
+            .and_then(|n| n.rsplit_once('['))
+            .is_some_and(|(_, index)| index.bytes().all(|b| b.is_ascii_digit()));
+        let is_id = |item: &str| {
+            let item = item.trim();
+            !item.is_empty()
+                && item
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        };
+        indexed
+            || name.ends_with("ids")
+            || (self.base_value.contains(',') && self.base_value.split(',').all(is_id))
+            || self
+                .body
+                .iter()
+                .any(|(k, _, ty)| *k == self.param && ty.as_deref() == Some("array"))
+    }
+
     /// Request headers this site overrides for its payload. Empty for URL/body sites; for a Header
     /// site it carries the payload in the named request header.
     fn header_override(&self, value: &str) -> Vec<(String, String)> {
@@ -842,11 +870,14 @@ pub async fn run(mut params: InjectParams, tx: mpsc::UnboundedSender<Value>) {
             "type": "log",
             "message": "POST endpoints are tested without the payloads that can make a DELETE or \
                         UPDATE reach more rows than the request names: an SQL OR, and anything \
-                        that ends the statement early with a comment or a `;`. Errors, narrowing \
-                        conditions and most delays are still tried. An injection only those \
-                        payloads show (a query that matches nothing for the value sent, a delay \
-                        on SQL Server) is untested there, not absent. Re-run with writes enabled \
-                        against a target you are willing to change."
+                        that ends the statement early with a comment or a `;`. Errors, AND \
+                        conditions and most delays are still tried, except on a parameter that \
+                        looks like a list of ids, since inside an SQL IN (...) an AND selects \
+                        another row. One that goes into such a list without looking like it is \
+                        sent them. An injection only the payloads left out show (a query that \
+                        matches nothing for the value sent, a delay on SQL Server) is untested \
+                        there, not absent. Re-run with writes enabled against a target you are \
+                        willing to change."
         }));
     }
     let mut tasks = params.tasks.clamp(1, 16);
@@ -2034,7 +2065,8 @@ fn may_reach_more_rows(method: &str, test_writes: bool) -> bool {
 /// An OR adds rows to a WHERE. A comment or a `;` cuts off what follows the value:
 /// in `UPDATE t SET age=<value> WHERE id=3` that is the whole WHERE, and in
 /// `DELETE ... WHERE id=<value> AND owner=3` it is the owner check. An AND that
-/// leaves the rest of the statement in place can only narrow it.
+/// leaves the rest of the statement in place narrows a comparison with the value. Inside
+/// an `IN (<value>)` it does not: see [`Site::holds_a_list`].
 fn reaches_more_rows(payload: &str) -> bool {
     payload.contains("--")
         || payload.contains(['#', ';'])
@@ -2700,9 +2732,9 @@ async fn probe_sqli(
         ("' OR ", "'1'='1", "'1'='2", ""),
         (" OR ", "1=1", "1=2", "-- -"),
     ];
-    if !more_rows {
-        pairs.retain(|(joined, _, _, end)| !reaches_more_rows(joined) && !reaches_more_rows(end));
-    }
+    let held_back =
+        |payload: &str| !more_rows && (site.holds_a_list() || reaches_more_rows(payload));
+    pairs.retain(|(joined, _, _, end)| !held_back(joined) && !held_back(end));
     // Noise floor: sample the base once more and require the true/false split to clear its jitter, so
     // a page that just wobbles run-to-run (CSRF token, timestamp, ad slot) is not misread as an oracle.
     let mut normal = Normal::of(baseline, 24);
@@ -2756,7 +2788,6 @@ async fn probe_sqli(
         format!("' AND DBMS_LOCK.SLEEP({SLEEP_SECS})-- -"),
     ];
     if !more_rows {
-        payloads.retain(|p| !reaches_more_rows(p));
         // The quoted forms again, closing the literal instead of commenting out what
         // follows it. WAITFOR has none: it is a statement of its own.
         payloads.extend([
@@ -2767,6 +2798,7 @@ async fn probe_sqli(
             ),
         ]);
     }
+    payloads.retain(|p| !held_back(p));
     // As in `probe_cmdi`: the bar comes from this host's own responses.
     let bar = match crate::probe::timing(&site.url, SLEEP_SECS, SLEEP_THRESHOLD_MS) {
         crate::probe::Timing::Above(ms) => ms,
@@ -6691,6 +6723,39 @@ mod hint_tests {
             "|",
         ] {
             assert!(!reaches_more_rows(p), "{p:?}");
+        }
+    }
+
+    #[test]
+    fn a_list_of_ids_is_told_from_one_value() {
+        let site = |param: &str, value: &str, ty: Option<&str>| Site {
+            method: "POST".into(),
+            url: "http://shop.test/remove".into(),
+            loc: Loc::BodyForm,
+            param: param.into(),
+            base_value: value.into(),
+            body: vec![(param.into(), value.into(), ty.map(String::from))],
+            query: Vec::new(),
+            path_idx: 0,
+        };
+        for (param, value, ty) in [
+            ("ids", "5", None),
+            ("itemIds", "5", None),
+            ("id[]", "5", None),
+            ("id[0]", "5", None),
+            ("remove", "5, 6", None),
+            ("remove", "", Some("array")),
+        ] {
+            assert!(site(param, value, ty).holds_a_list(), "{param}={value}");
+        }
+        for (param, value, ty) in [
+            ("id", "5", None),
+            ("user[name]", "5", None),
+            ("note", "one, and then another", None),
+            ("amount", ",", None),
+            ("id", "5", Some("integer")),
+        ] {
+            assert!(!site(param, value, ty).holds_a_list(), "{param}={value}");
         }
     }
 
