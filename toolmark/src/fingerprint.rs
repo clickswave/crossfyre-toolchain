@@ -2110,7 +2110,7 @@ mod cve_lead_tests {
     #[tokio::test]
     async fn apache_a_distribution_built_gives_leads_that_may_be_backported() {
         let cves = crate::knowledge::compiled_for_tests();
-        let cases: [(&'static str, Option<&str>); 9] = [
+        let cases: [(&'static str, Option<&str>); 14] = [
             ("Apache/2.4.49 (Debian)", Some("Debian")),
             ("Apache/2.4.49 (Ubuntu) OpenSSL/3.0.2", Some("Ubuntu")),
             ("Apache/2.4.49 (CentOS)", Some("CentOS")),
@@ -2119,6 +2119,11 @@ mod cve_lead_tests {
                 Some("Red Hat Enterprise Linux"),
             ),
             ("Apache/2.4.49 (Amazon Linux)", Some("Amazon Linux")),
+            ("Apache/2.4.49 (Raspbian)", Some("Raspbian")),
+            ("Apache/2.4.49 (Fedora Linux)", Some("Fedora Linux")),
+            ("Apache/2.4.49 (Rocky Linux)", Some("Rocky Linux")),
+            ("Apache/2.4.49 (AlmaLinux)", Some("AlmaLinux")),
+            ("Apache/2.4.49 (Linux/SUSE)", Some("Linux/SUSE")),
             ("Apache/2.4.49", None),
             ("Apache/2.4.49 (Unix)", None),
             ("Apache/2.4.49 (Win64) OpenSSL/1.1.1k", None),
