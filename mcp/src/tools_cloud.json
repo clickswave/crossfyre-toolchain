@@ -28,7 +28,7 @@
     {
       "name": "check_scope",
       "title": "Check targets against the scope",
-      "description": "Say whether each target is in the scope file and which entry admits it, and whether a Cloud launch against it would be admitted: cloud is the platform's answer from the entries the key's owner confirmed, and cloud_launch_allowed also needs the scope file to admit it when the file has entries. A target is a URL, a host, host:port, or an address range such as 10.0.0.0/24. kind reads every target one way: url, host, range, or zone for a recon domain, judged as passive recon (active recon needs a *. entry). Sends no traffic to a target.",
+      "description": "Say whether each target is in the scope file and which entry admits it, and whether a Cloud launch against it would be admitted: cloud is the platform's answer from the entries the key's owner confirmed, and cloud_launch_allowed also needs the scope file to admit it when the file has entries, and is false for every target, with launches_refused saying why, while the file sets something no Cloud launch starts under. A target is a URL, a host, host:port, or an address range such as 10.0.0.0/24. kind reads every target one way: url, host, range, or zone for a recon domain, judged as passive recon (active recon needs a *. entry). Sends no traffic to a target.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -54,7 +54,8 @@
             "cloud": {"type": ["object", "null"]},
             "cloud_launch_allowed": {"type": "boolean"}
           }, "required": ["input", "kind", "admitted", "cloud", "cloud_launch_allowed"]}},
-          "cloud_error": {"type": "string"}
+          "cloud_error": {"type": "string"},
+          "launches_refused": {"type": "object"}
         },
         "required": ["scope_state", "results"]
       },

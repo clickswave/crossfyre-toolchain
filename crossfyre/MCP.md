@@ -253,8 +253,8 @@ With a read key, the shared tools take Cloud ids as well as local ones, and four
 | Tool | With a Cloud key |
 | --- | --- |
 | `status` | Gains a `cloud` object: state, API host, key prefix, permission, workspace, expiry, approval policy and whether a phone is registered. |
-| `get_scope` | Gains the workspace's entries, the entries a launch may target, and whether the scope file narrows them. |
-| `check_scope` | Adds the platform's answer for each target and `cloud_launch_allowed`, which also needs the scope file to admit it when the file has entries. `kind: zone` checks a recon domain. |
+| `get_scope` | Gains the workspace's entries, the entries a launch may target, and whether the scope file narrows them. `launches_refused` says why when no launch starts under the file at all. |
+| `check_scope` | Adds the platform's answer for each target and `cloud_launch_allowed`, which also needs the scope file to admit it when the file has entries. While the file sets a request budget or `request_headers` for its entries, it is false for every target and `launches_refused` says why. `kind: zone` checks a recon domain. |
 | `list_scans` | Both backends merged newest first, or one with `backend`. Each row says its backend. |
 | `get_scan` | Also `cs_` (a Cloud scan, with progress) and `ap_` (a launch waiting for approval). |
 | `list_findings` | Also a Cloud scan's results (`cs_`), or the workspace's verdicts with `backend: cloud`. |

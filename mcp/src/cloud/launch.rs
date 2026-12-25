@@ -319,6 +319,46 @@ fn narrow_locally(mcp: &Mcp, a: &mut Ask) -> Result<Vec<String>, Refusal> {
     .with_refused(refused))
 }
 
+/// Why no Cloud launch starts while the scope file is as it is, whatever its target, or
+/// None: the file asks something of the traffic to its hosts that a Cloud scan cannot give.
+pub(super) fn never_started(mcp: &Mcp) -> Option<Refusal> {
+    if !mcp.scope.has_entries() {
+        return None;
+    }
+    // The platform does not say how many requests a scan sent, so what a launch sends to
+    // the file's hosts could never be counted against its budget.
+    if mcp.budget.is_set() {
+        return Some(Refusal::new(
+            Reason::BudgetUnavailable,
+            "The scope file sets a request budget (max_requests_total or \
+             max_requests_per_hour), and the requests a Cloud scan sends cannot be counted \
+             against it, so no Cloud launch starts. A scan by the local engines is counted. \
+             Only the person who wrote the scope file can take the budget out, and the server \
+             reads it only when it starts.",
+        ));
+    }
+    // Nor does it take headers, and a program that asks for one asks for it on every request.
+    if !mcp.scope.request_headers.is_empty() {
+        let names: Vec<&str> = mcp
+            .scope
+            .request_headers
+            .iter()
+            .map(|(k, _)| k.as_str())
+            .collect();
+        return Some(Refusal::new(
+            Reason::HeadersUnavailable,
+            format!(
+                "The scope file's request_headers ({}) go on every request to its hosts, and a \
+                 Cloud scan cannot be given them, so no Cloud launch starts. A scan by the \
+                 local engines carries them. Only the person who wrote the scope file can take \
+                 them out, and the server reads it only when it starts.",
+                untrusted::clean(&names.join(", "), 200)
+            ),
+        ));
+    }
+    None
+}
+
 pub(super) async fn run(
     mcp: &Mcp,
     cloud: &Cloud,
@@ -337,36 +377,8 @@ pub(super) async fn run(
     }
     let mut a = ask(tool, args)?;
     let past = narrow_locally(mcp, &mut a)?;
-    // The platform does not say how many requests a scan sent, so what a launch sends to
-    // the file's hosts could never be counted against its budget.
-    if mcp.budget.is_set() && mcp.scope.has_entries() {
-        return Err(Refusal::new(
-            Reason::BudgetUnavailable,
-            "The scope file sets a request budget (max_requests_total or \
-             max_requests_per_hour), and the requests a Cloud scan sends cannot be counted \
-             against it, so nothing was sent to the Cloud. A scan by the local engines is \
-             counted. Only the person who wrote the scope file can take the budget out, and \
-             the server reads it only when it starts.",
-        ));
-    }
-    // Nor does it take headers, and a program that asks for one asks for it on every request.
-    if !mcp.scope.request_headers.is_empty() && mcp.scope.has_entries() {
-        let names: Vec<&str> = mcp
-            .scope
-            .request_headers
-            .iter()
-            .map(|(k, _)| k.as_str())
-            .collect();
-        return Err(Refusal::new(
-            Reason::HeadersUnavailable,
-            format!(
-                "The scope file's request_headers ({}) go on every request to its hosts, and a \
-                 Cloud scan cannot be given them, so nothing was sent to the Cloud. A scan by \
-                 the local engines carries them. Only the person who wrote the scope file can \
-                 take them out, and the server reads it only when it starts.",
-                untrusted::clean(&names.join(", "), 200)
-            ),
-        ));
+    if let Some(r) = never_started(mcp) {
+        return Err(r);
     }
     if !mcp.audit.healthy() {
         return Err(Refusal::new(
