@@ -1030,6 +1030,24 @@ async fn an_h2c_request_answered_by_a_websocket_101_is_refused() {
 }
 
 #[tokio::test]
+async fn a_request_for_a_protocol_that_only_contains_websocket_is_refused() {
+    assert_switch_refused(&upgrade_request("not-websocket"), WEBSOCKET_101).await;
+}
+
+#[tokio::test]
+async fn an_upgrade_that_connection_does_not_name_is_refused() {
+    // `Upgrade` counts only when `Connection` has `upgrade` as a whole token. hyper hands
+    // over the client's connection for either of these, so the refusal has to be ours.
+    for connection in ["HTTP2-Settings", "not-upgrade, HTTP2-Settings"] {
+        let handshake = upgrade_request("websocket").replace(
+            "Connection: Upgrade, HTTP2-Settings",
+            &format!("Connection: {connection}"),
+        );
+        assert_switch_refused(&handshake, WEBSOCKET_101).await;
+    }
+}
+
+#[tokio::test]
 async fn a_websocket_request_answered_by_a_101_for_another_protocol_is_refused() {
     let reply = String::from_utf8_lossy(WEBSOCKET_101)
         .replace("Upgrade: websocket", "Upgrade: not-websocket");
