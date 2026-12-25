@@ -559,6 +559,9 @@ const MAX_ROUTE_VALUES: usize = 200;
 /// Values held per parameter while undecided. Bounded so a page linking
 /// thousands of variants cannot grow the queue without limit.
 const MAX_HELD_VALUES: usize = 400;
+/// How many parameters one crawl judges. The site picks their names, and one page can
+/// name millions. Every value of a parameter past these is a page of its own.
+const MAX_PARAMS: usize = 100_000;
 
 /// Ask for a path nothing could have registered, and see whether the error page
 /// is the application's own routing table.
@@ -643,33 +646,65 @@ enum ParamRole {
     Data,
 }
 
-#[derive(Default)]
-struct RouteSense {
-    role: HashMap<String, ParamRole>,
-    /// key -> (value -> structural fingerprint of what that value served)
-    prints: HashMap<String, HashMap<String, u64>>,
-    /// key -> distinct values already admitted to the frontier
-    admitted: HashMap<String, HashSet<String>>,
-    /// key -> URLs held back until the role is decided
-    held: HashMap<String, Vec<Queued>>,
+/// What the crawl knows of one parameter of one endpoint.
+struct Param {
+    role: ParamRole,
+    /// value -> structural fingerprint of what that value served
+    prints: HashMap<String, u64>,
+    /// distinct values already admitted to the frontier
+    admitted: HashSet<String>,
+    /// URLs held back until the role is decided
+    held: Vec<Queued>,
 }
 
-/// `scheme://host[:port]/path|param` - a parameter on one endpoint.
-fn param_key(url: &Url, param: &str) -> String {
-    let port = url.port().map(|p| format!(":{p}")).unwrap_or_default();
-    format!(
-        "{}://{}{}{}|{}",
-        url.scheme(),
-        url.host_str().unwrap_or(""),
-        port,
-        url.path().trim_end_matches('/'),
-        param
-    )
+impl Param {
+    fn new(role: ParamRole) -> Self {
+        Self {
+            role,
+            prints: HashMap::new(),
+            admitted: HashSet::new(),
+            held: Vec::new(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct RouteSense {
+    /// Under a hash of endpoint and name, as a link of hundreds of parameters would
+    /// otherwise keep its path once for each.
+    params: HashMap<u64, Param>,
+    hasher: std::hash::RandomState,
 }
 
 impl RouteSense {
-    fn role(&self, key: &str) -> ParamRole {
-        *self.role.get(key).unwrap_or(&ParamRole::Unknown)
+    fn role(&self, key: u64) -> ParamRole {
+        self.params.get(&key).map_or(ParamRole::Unknown, |p| p.role)
+    }
+
+    /// What is known of a parameter, or `None` for a new one past [`MAX_PARAMS`].
+    fn param(&mut self, key: u64) -> Option<&mut Param> {
+        if self.params.len() >= MAX_PARAMS && !self.params.contains_key(&key) {
+            return None;
+        }
+        let new = || Param::new(ParamRole::Unknown);
+        Some(self.params.entry(key).or_insert_with(new))
+    }
+
+    /// The query parameters of `url`, each as its key in `params`, its name and its value.
+    fn keyed(&self, url: &Url) -> Vec<(u64, String, String)> {
+        use std::hash::BuildHasher;
+        let endpoint = self.hasher.hash_one((
+            url.scheme(),
+            url.host_str(),
+            url.port(),
+            url.path().trim_end_matches('/'),
+        ));
+        url.query_pairs()
+            .map(|(k, v)| {
+                let key = self.hasher.hash_one((endpoint, &k));
+                (key, k.into_owned(), v.into_owned())
+            })
+            .collect()
     }
 
     /// The dedup key. A data parameter contributes its name only (the historical
@@ -680,11 +715,12 @@ impl RouteSense {
         let host = url.host_str().unwrap_or("");
         let port = url.port().map(|p| format!(":{p}")).unwrap_or_default();
         let path = url.path().trim_end_matches('/');
-        let mut parts: Vec<String> = url
-            .query_pairs()
-            .map(|(k, v)| {
-                if self.role(&param_key(url, &k)) == ParamRole::Data {
-                    k.into_owned()
+        let mut parts: Vec<String> = self
+            .keyed(url)
+            .into_iter()
+            .map(|(key, k, v)| {
+                if self.role(key) == ParamRole::Data {
+                    k
                 } else {
                     format!("{k}={v}")
                 }
@@ -706,35 +742,23 @@ impl RouteSense {
     /// routing must not have lost the 117 pages that were discovered before the
     /// third probe came back.
     fn admit(&mut self, url: &Url, depth: u32, parent: &Option<String>) -> bool {
-        let pairs: Vec<(String, String)> = url
-            .query_pairs()
-            .map(|(k, v)| (k.into_owned(), v.into_owned()))
-            .collect();
-        for (k, v) in &pairs {
-            let key = param_key(url, k);
-            match self.role(&key) {
+        for (key, _, v) in self.keyed(url) {
+            let Some(param) = self.param(key) else {
+                continue;
+            };
+            let most = match param.role {
                 ParamRole::Data => continue,
-                ParamRole::Routing => {
-                    let seen = self.admitted.entry(key.clone()).or_default();
-                    if seen.contains(v) || seen.len() < MAX_ROUTE_VALUES {
-                        seen.insert(v.clone());
-                        continue;
-                    }
-                    return false; // past the ceiling: stop expanding this parameter
-                }
-                ParamRole::Unknown => {
-                    let seen = self.admitted.entry(key.clone()).or_default();
-                    if seen.contains(v) || seen.len() < ROUTE_PROBE_VALUES {
-                        seen.insert(v.clone());
-                        continue;
-                    }
-                    let held = self.held.entry(key).or_default();
-                    if held.len() < MAX_HELD_VALUES {
-                        held.push((url.clone(), depth, parent.clone()));
-                    }
-                    return false;
-                }
+                ParamRole::Routing => MAX_ROUTE_VALUES,
+                ParamRole::Unknown => ROUTE_PROBE_VALUES,
+            };
+            if param.admitted.contains(&v) || param.admitted.len() < most {
+                param.admitted.insert(v);
+                continue;
             }
+            if param.role == ParamRole::Unknown && param.held.len() < MAX_HELD_VALUES {
+                param.held.push((url.clone(), depth, parent.clone()));
+            }
+            return false;
         }
         true
     }
@@ -745,49 +769,43 @@ impl RouteSense {
     fn observe(&mut self, url: &Url, structure: u64) -> (Vec<Queued>, Option<String>) {
         let mut release: Vec<Queued> = Vec::new();
         let mut note = None;
-        let pairs: Vec<(String, String)> = url
-            .query_pairs()
-            .map(|(k, v)| (k.into_owned(), v.into_owned()))
-            .collect();
-        for (k, v) in pairs {
-            let key = param_key(url, &k);
-            if self.role(&key) != ParamRole::Unknown {
+        for (key, k, v) in self.keyed(url) {
+            let Some(param) = self.param(key) else {
+                continue;
+            };
+            if param.role != ParamRole::Unknown {
                 continue;
             }
-            self.prints
-                .entry(key.clone())
-                .or_default()
-                .insert(v, structure);
-            let prints = &self.prints[&key];
-            if prints.len() < ROUTE_PROBE_VALUES {
+            param.prints.insert(v, structure);
+            if param.prints.len() < ROUTE_PROBE_VALUES {
                 continue;
             }
-            let distinct: HashSet<u64> = prints.values().copied().collect();
-            if distinct.len() > 1 {
-                self.role.insert(key.clone(), ParamRole::Routing);
-                if let Some(mut h) = self.held.remove(&key) {
-                    let seen = self.admitted.entry(key.clone()).or_default();
-                    h.retain(|(u, _, _)| {
-                        let val = u
-                            .query_pairs()
-                            .find(|(kk, _)| *kk == k)
-                            .map(|(_, vv)| vv.into_owned())
-                            .unwrap_or_default();
-                        seen.len() < MAX_ROUTE_VALUES && seen.insert(val)
-                    });
-                    note = Some(format!(
-                        "`{k}` on {} routes content: {} more value(s) queued",
-                        url.path(),
-                        h.len()
-                    ));
-                    release = h;
-                } else {
-                    note = Some(format!("`{k}` on {} routes content", url.path()));
-                }
-            } else {
-                self.role.insert(key.clone(), ParamRole::Data);
-                self.held.remove(&key);
+            let distinct: HashSet<u64> = param.prints.values().copied().collect();
+            if distinct.len() == 1 {
+                *param = Param::new(ParamRole::Data);
+                continue;
             }
+            param.role = ParamRole::Routing;
+            let mut h = std::mem::take(&mut param.held);
+            if h.is_empty() {
+                note = Some(format!("`{k}` on {} routes content", url.path()));
+                continue;
+            }
+            let seen = &mut param.admitted;
+            h.retain(|(u, _, _)| {
+                let val = u
+                    .query_pairs()
+                    .find(|(kk, _)| *kk == k)
+                    .map(|(_, vv)| vv.into_owned())
+                    .unwrap_or_default();
+                seen.len() < MAX_ROUTE_VALUES && seen.insert(val)
+            });
+            note = Some(format!(
+                "`{k}` on {} routes content: {} more value(s) queued",
+                url.path(),
+                h.len()
+            ));
+            release = h;
         }
         (release, note)
     }
@@ -1259,7 +1277,7 @@ pub async fn run_stream(params: CrawlParams, tx: mpsc::Sender<CrawlEvent>) {
     // Values still held when the crawl ended (their parameter never got its
     // third probe) are reported as candidates rather than dropped: undecided is
     // not the same as uninteresting.
-    let held = routes.held.into_values().flatten();
+    let held = routes.params.into_values().flat_map(|p| p.held);
     for (u, d, parent) in frontier.into_iter().chain(held) {
         if !read.contains_key(u.as_str()) {
             let _ = tx.send(CrawlEvent::url_candidate(&u, parent, d)).await;
@@ -2065,6 +2083,11 @@ mod route_sense_tests {
         }
     }
 
+    /// What was decided of the one parameter of `url`.
+    fn role_of(r: &RouteSense, url: &str) -> ParamRole {
+        r.role(r.keyed(&u(url))[0].0)
+    }
+
     #[test]
     fn a_parameter_serving_one_template_collapses() {
         // /item?id=1..3 render the same page with different text: one endpoint.
@@ -2078,10 +2101,7 @@ mod route_sense_tests {
             let p = page(url.as_str(), &["/item?id=9", "/home"], 200);
             r.observe(&url, structure_print(&p));
         }
-        assert_eq!(
-            r.role(&param_key(&u("http://h/item?id=4"), "id")),
-            ParamRole::Data
-        );
+        assert_eq!(role_of(&r, "http://h/item?id=4"), ParamRole::Data);
         // Now the value stops mattering, so a fourth id is the same endpoint.
         assert_eq!(
             r.norm_key(&u("http://h/item?id=4")),
@@ -2112,10 +2132,7 @@ mod route_sense_tests {
             let (rel, _note) = r.observe(&url, structure_print(&p));
             released += rel.len();
         }
-        assert_eq!(
-            r.role(&param_key(&u("http://h/index.php?page=z"), "page")),
-            ParamRole::Routing
-        );
+        assert_eq!(role_of(&r, "http://h/index.php?page=z"), ParamRole::Routing);
         assert!(
             released >= 37,
             "held values must be released, got {released}"
@@ -2133,6 +2150,27 @@ mod route_sense_tests {
             .filter(|i| r.admit(&u(&format!("http://h/x?q=v{i}")), 1, &None))
             .count();
         assert_eq!(admitted, ROUTE_PROBE_VALUES);
+    }
+
+    #[test]
+    fn only_so_many_parameters_are_judged() {
+        let mut r = RouteSense::default();
+        let values = |r: &mut RouteSense, path: &str| {
+            let link = |i| u(&format!("http://h/{path}?q=v{i}"));
+            (0..50).filter(|i| r.admit(&link(*i), 1, &None)).count()
+        };
+        assert_eq!(values(&mut r, "early"), ROUTE_PROBE_VALUES);
+        for page in 0..11 {
+            let names: Vec<String> = (0..MAX_PARAMS / 10).map(|n| n.to_string()).collect();
+            let url = u(&format!("http://h/{page}?{}", names.join("&")));
+            assert!(r.admit(&url, 1, &None));
+            r.observe(&url, 1);
+        }
+        assert_eq!(r.params.len(), MAX_PARAMS);
+        // One already known is still judged, and one past the last is not held to the
+        // probe budget, as nothing would ever release what it held.
+        assert_eq!(values(&mut r, "early"), ROUTE_PROBE_VALUES);
+        assert_eq!(values(&mut r, "late"), 50);
     }
 
     #[test]
@@ -2630,6 +2668,54 @@ mod redirect_tests {
         // call, the form and the page the redirect led to.
         assert!(mentions(&events, "6 link(s), form(s) or call(s) name"));
         assert!(!mentions(&events, "outside this crawl's scope"));
+    }
+
+    /// The most memory this process has held, in megabytes.
+    #[cfg(target_os = "linux")]
+    fn peak_memory() -> usize {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        let line = status.lines().find(|l| l.starts_with("VmHWM:")).unwrap();
+        let kilobytes = line.split_whitespace().nth(1).unwrap();
+        kilobytes.parse::<usize>().unwrap() / 1024
+    }
+
+    /// Runs again in a process of its own, where no other test adds to the peak.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn links_with_many_parameters_do_not_each_keep_their_path() {
+        const ALONE: &str = "AMBULO_TEST_ALONE";
+        if std::env::var_os(ALONE).is_none() {
+            let name = "links_with_many_parameters_do_not_each_keep_their_path";
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([name, "--nocapture"])
+                .env(ALONE, "1")
+                .output()
+                .unwrap();
+            let said = [out.stdout, out.stderr].concat();
+            let said = String::from_utf8_lossy(&said);
+            assert!(out.status.success(), "{said}");
+            assert!(said.contains("1 passed"), "{said}");
+            return;
+        }
+        // 150 links of about 1 KB, each under a path of its own of 6000 characters.
+        let query: Vec<String> = (0..330).map(|n| format!("{n:x}")).collect();
+        let query = query.join("&");
+        let links: String = (0..150)
+            .map(|n| format!("<a href='{n}?{query}'>a</a>"))
+            .collect();
+        let (port, _) = listener("127.0.0.1", move |_| html(&links));
+        let before = peak_memory();
+        let events = run(serde_json::json!({
+            "seed": format!("http://127.0.0.1:{port}/{}/", "d".repeat(6000)),
+            "evasive": false,
+            "parse_js": false,
+            "max_pages": 1,
+            "timeout_ms": 3000,
+        }))
+        .await;
+        assert_eq!(urls(&events).len(), 151);
+        let grew = peak_memory() - before;
+        assert!(grew < 100, "the crawl held {grew} MB");
     }
 
     #[tokio::test]
