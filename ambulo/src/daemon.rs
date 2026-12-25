@@ -1248,22 +1248,35 @@ async fn run_probe(params: ProbeParams, client: Arc<Client>, db: Arc<AmbuloDb>) 
     }
 }
 
-/// Answer a caller while the database is not ready: one error line saying `why`, and
-/// then the end of the connection. What the caller sent is read meanwhile, until it hangs
-/// up or a few seconds pass: a connection closed with any of it unread is reset, and
-/// Windows then gives the caller the reset in place of the line.
-pub(crate) async fn answer_not_ready(sock: TcpStream, why: String) {
+/// Answer a caller while the database is not ready: one error line, and then the end of
+/// the connection. A request `gate` lets through is told `why`, which can name the
+/// database's address, user and configuration file; any other line gets the gate's
+/// refusal, and a caller that sends none in a few seconds gets nothing. What else the
+/// caller sent is read meanwhile, until it hangs up or a few seconds pass: a connection
+/// closed with any of it unread is reset, and Windows then gives the caller the reset in
+/// place of the line.
+pub(crate) async fn answer_not_ready(sock: TcpStream, gate: dguard::Gate, why: String) {
     use tokio::io::AsyncReadExt;
+    const WAIT: std::time::Duration = std::time::Duration::from_secs(5);
     let (mut reader, mut writer) = sock.into_split();
-    let msg = serde_json::json!({
-        "type": "error",
-        "message": format!("ambulo is not ready, waiting for its database: {why}"),
-    });
-    let msg = cfx_db::scans::safe_stream(&msg);
-    let _ = writer.write_all(format!("{msg}\n").as_bytes()).await;
+    let mut lines = dguard::Lines::new(BufReader::new(&mut reader));
+    let Ok(Ok(Some(line))) = tokio::time::timeout(WAIT, lines.next_line()).await else {
+        return;
+    };
+    let reply = match gate.refusal(&line) {
+        Some(refusal) => refusal.to_string(),
+        None => {
+            let msg = serde_json::json!({
+                "type": "error",
+                "message": format!("ambulo is not ready, waiting for its database: {why}"),
+            });
+            format!("{}\n", cfx_db::scans::safe_stream(&msg))
+        }
+    };
+    let _ = writer.write_all(reply.as_bytes()).await;
     let _ = writer.shutdown().await;
     let mut sent = [0u8; 8192];
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    let _ = tokio::time::timeout(WAIT, async {
         while matches!(reader.read(&mut sent).await, Ok(n) if n > 0) {}
     })
     .await;
@@ -1597,18 +1610,48 @@ mod not_ready_tests {
     /// connection was reset, and on Windows the caller saw only that.
     #[tokio::test]
     async fn a_caller_while_the_database_is_not_ready_reads_why() {
+        let line =
+            first_line("{\"operation\":\"scan\",\"wordlist_follows\":true,\"token\":\"sekrit\"}\n")
+                .await;
+        assert!(
+            line.contains(
+                "ambulo is not ready, waiting for its database: PostgreSQL is not installed here"
+            ),
+            "{line}"
+        );
+    }
+
+    /// The reason can hold the database's address and user, which are not for another
+    /// account on the machine.
+    #[tokio::test]
+    async fn a_caller_without_the_token_is_not_told_why() {
+        for (request, answer) in [
+            ("{\"operation\":\"capabilities\"}\n", "unauthorized"),
+            (
+                "{\"operation\":\"capabilities\",\"token\":\"guess\"}\n",
+                "unauthorized",
+            ),
+            ("POST / HTTP/1.1\r\n", "not a JSON request"),
+        ] {
+            let line = first_line(request).await;
+            assert!(line.contains(answer), "{request}: {line}");
+            assert!(!line.contains("PostgreSQL"), "{request}: {line}");
+        }
+    }
+
+    /// The one line a daemon that holds a token answers `request` with, sent with many
+    /// lines of words after it.
+    async fn first_line(request: &str) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = tokio::spawn(async move {
             let (sock, _) = listener.accept().await.unwrap();
-            answer_not_ready(sock, "PostgreSQL is not installed here".to_string()).await;
+            let gate = dguard::Gate::with_token("sekrit".to_string());
+            answer_not_ready(sock, gate, "PostgreSQL is not installed here".to_string()).await;
         });
         let client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
         let (reader, mut writer) = client.into_split();
-        writer
-            .write_all(b"{\"operation\":\"scan\",\"wordlist_follows\":true}\n")
-            .await
-            .unwrap();
+        writer.write_all(request.as_bytes()).await.unwrap();
         let words = tokio::spawn(async move {
             let chunk = format!("{{\"words\":[{}]}}\n", vec!["\"word\""; 512].join(","));
             for _ in 0..64 {
@@ -1619,16 +1662,7 @@ mod not_ready_tests {
         });
         let mut reader = BufReader::new(reader);
         let mut line = String::new();
-        reader
-            .read_line(&mut line)
-            .await
-            .expect("the line saying why");
-        assert!(
-            line.contains(
-                "ambulo is not ready, waiting for its database: PostgreSQL is not installed here"
-            ),
-            "{line}"
-        );
+        reader.read_line(&mut line).await.expect("the answer");
         // And then the end of the connection, not a reset, which Windows reports in place
         // of the line it discards.
         let mut rest = String::new();
@@ -1638,6 +1672,7 @@ mod not_ready_tests {
         );
         words.await.unwrap();
         server.await.unwrap();
+        line
     }
 }
 

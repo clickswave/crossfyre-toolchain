@@ -105,7 +105,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     accepted = listener.accept() => {
                         if let Ok((sock, _)) = accepted {
                             let why = not_ready.lock().map(|w| w.clone()).unwrap_or_default();
-                            tokio::spawn(daemon::answer_not_ready(sock, why));
+                            tokio::spawn(daemon::answer_not_ready(sock, gate.clone(), why));
                         }
                     }
                 }

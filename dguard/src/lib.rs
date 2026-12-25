@@ -98,9 +98,14 @@ impl Gate {
                 )));
             }
         };
-        Ok(Self {
+        Ok(Self::with_token(token))
+    }
+
+    /// The gate that lets through what carries `token`.
+    pub fn with_token(token: String) -> Self {
+        Self {
             secret: Some(token),
-        })
+        }
     }
 
     /// Whether `token` satisfies the gate.
