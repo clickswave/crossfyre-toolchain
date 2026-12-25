@@ -8,7 +8,7 @@
 //! send take a `&Clearance`, so a tool that skipped the guard would not compile.
 
 use crate::audit::{Audit, now_rfc3339};
-use crate::budget::{Budget, Spent};
+use crate::budget::{Budget, Scanned, Spent};
 use crate::confirm::{Confirmations, WriteAsk};
 use crate::engine::{EngineConn, EngineWriter, Support};
 use crate::guard::{self, AddrRefusal, Dest, Resolver};
@@ -295,8 +295,6 @@ pub(crate) struct Pending {
     cleared: Vec<Cleared>,
     /// The requests counted against the budget once the person has confirmed.
     charge: Vec<(String, u16)>,
-    /// What in-scope scans sent, as their engines kept it, when the checks ran.
-    scanned: (u64, u64),
 }
 
 impl Pending {
@@ -349,6 +347,9 @@ pub(crate) struct TrafficRequest<'a> {
     pub point: Point,
     /// Hold to the per-destination pace.
     pub pace: bool,
+    /// How many requests to each destination count against the budget here. None of a
+    /// scan's do, which its engine keeps on the scan's row: it only needs some left.
+    pub requests: usize,
     /// Check the scan caps.
     pub scan_start: bool,
 }
@@ -993,16 +994,10 @@ impl Mcp {
                  does not set allow_writes = true. Nothing was sent.",
             ));
         }
-        // A paced request is one request to each destination, and counts against the
-        // budget. Anything else, a scan or a check an engine runs, needs some left.
-        let charge: Vec<(String, u16)> = if req.pace {
-            cleared
-                .iter()
-                .map(|c| (c.dest.host.clone(), c.dest.port))
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let charge: Vec<(String, u16)> = cleared
+            .iter()
+            .flat_map(|c| std::iter::repeat_n((c.dest.host.clone(), c.dest.port), req.requests))
+            .collect();
         let scanned = self
             .scan_requests()
             .await
@@ -1011,7 +1006,7 @@ impl Mcp {
             .check(
                 &self.scope.scope,
                 charge.len() as u64,
-                scanned,
+                &scanned,
                 jobs::now_ms(),
             )
             .map_err(|s| self.budget_refusal(s))?;
@@ -1028,14 +1023,7 @@ impl Mcp {
         if !self.audit.healthy() {
             return Err(audit_down());
         }
-        Ok((
-            Pending {
-                cleared,
-                charge,
-                scanned,
-            },
-            left_out,
-        ))
+        Ok((Pending { cleared, charge }, left_out))
     }
 
     /// The addresses each of `dests` may be dialled at, in their order, looked up
@@ -1098,17 +1086,14 @@ impl Mcp {
         };
         note.confirmation = kind;
         answer?;
-        // Counted only now, so a request nobody confirmed does not spend the budget.
-        if !pending.charge.is_empty() {
-            let charge: Vec<(&str, u16)> = pending
-                .charge
-                .iter()
-                .map(|(h, p)| (h.as_str(), *p))
-                .collect();
-            self.budget
-                .take(&self.scope.scope, &charge, pending.scanned, jobs::now_ms())
-                .map_err(|s| self.budget_refusal(s))?;
-        }
+        // Counted only now, so a request nobody confirmed does not spend the budget, and
+        // with what the scans sent while the question waited.
+        let charge: Vec<(&str, u16)> = pending
+            .charge
+            .iter()
+            .map(|(h, p)| (h.as_str(), *p))
+            .collect();
+        self.spend(&charge).await?;
         Ok(Clearance {
             cleared: pending.cleared,
             _seal: (),
@@ -1151,13 +1136,6 @@ impl Mcp {
         )
         .await
         .map_err(|e| self.address_refusal(&dest, e, "redirect_hop"))?;
-        let scanned = self
-            .scan_requests()
-            .await
-            .map_err(|s| self.budget_refusal(s).with_refused(refused()))?;
-        self.budget
-            .check(&self.scope.scope, 1, scanned, jobs::now_ms())
-            .map_err(|s| self.budget_refusal(s).with_refused(refused()))?;
         if let Err(retry) = self.pacer.wait(&dest.key()).await {
             return Err(rate_limited_host(&dest, retry));
         }
@@ -1170,63 +1148,71 @@ impl Mcp {
                 _ = ct.cancelled() => return Err(cancelled_before_sending()),
             }
         }
-        self.budget
-            .take(
-                &self.scope.scope,
-                &[(&dest.host, dest.port)],
-                scanned,
-                jobs::now_ms(),
-            )
-            .map_err(|s| self.budget_refusal(s).with_refused(refused()))?;
+        self.spend(&[(&dest.host, dest.port)])
+            .await
+            .map_err(|r| r.with_refused(refused()))?;
         Ok(Clearance {
             cleared: vec![Cleared { dest, addrs }],
             _seal: (),
         })
     }
 
-    /// The requests the engines kept on the rows of scans inside the scope, as the scan
-    /// caps count those scans: ever, and of the scans that changed in the last hour. Each
-    /// scan counts the most it was ever seen here to have sent, so one its engine no
-    /// longer lists still counts, and an installed engine that cannot say and was never
-    /// read here makes the count unavailable. Nothing is asked of the engines when the
+    /// Count a request to each of `dests` against the scope file's budget, or refuse them
+    /// all. With none, as for a scan, it asks only whether the budget has any left.
+    async fn spend(&self, dests: &[(&str, u16)]) -> Result<(), Refusal> {
+        let take = async {
+            let scanned = self.scan_requests().await?;
+            self.budget
+                .take(&self.scope.scope, dests, &scanned, jobs::now_ms())
+        };
+        take.await.map_err(|s| self.budget_refusal(s))
+    }
+
+    /// What the scans inside the scope sent, as their engines kept it. Each counts the
+    /// most it was ever seen here to have sent, so one deleted from its engine still
+    /// counts. An installed engine that does not say makes the count unavailable, as it
+    /// may have sent more since it last did. Nothing is asked of the engines when the
     /// scope file sets no budget.
-    pub(crate) async fn scan_requests(&self) -> Result<(u64, u64), Spent> {
+    pub(crate) async fn scan_requests(&self) -> Result<Scanned, Spent> {
         if !self.budget.is_set() {
-            return Ok((0, 0));
+            return Ok(Scanned::default());
         }
-        let now = jobs::now_ms();
-        let listed = crate::kept::sent(self).await;
-        let (kept, read) = self.budget.scans(&listed, now)?;
-        // An engine that did not list its scans may have sent on some never kept here.
-        // One whose scans were read here before counts what was kept of them.
-        if let Some((engine, _)) = listed
-            .iter()
-            .find(|(engine, rows)| rows.is_none() && !read.contains(*engine))
-        {
-            return Err(Spent::Unavailable(format!(
-                "{engine} is installed and did not list its scans, which were never read \
-                 here, so what they sent is not known; start {engine} and try again"
-            )));
+        let mut said = Vec::new();
+        let mut silent = None;
+        for (engine, sent) in crate::kept::sent(self).await {
+            match sent {
+                Some(sent) => said.extend(sent),
+                None => silent = silent.or(Some(engine)),
+            }
         }
-        let since = now - 3_600_000;
-        Ok(kept
-            .iter()
-            .filter(|s| crate::kept::sent_in_scope(self, s))
-            .fold((0, 0), |(ever, hour), s| {
-                let recent = if s.updated_ms > since { s.requests } else { 0 };
-                (ever + s.requests, hour + recent)
-            }))
+        // What the others said is kept first, whether or not one said nothing.
+        let scanned = self.budget.scans(
+            &said,
+            |s| crate::kept::sent_in_scope(self, s),
+            jobs::now_ms(),
+        )?;
+        match silent {
+            None => Ok(scanned),
+            Some(engine) => Err(Spent::Unavailable(format!(
+                "{engine} is installed and did not say what its scans sent; start it with \
+                 `crossfyre extension start {engine}` and call again"
+            ))),
+        }
     }
 
     /// Why the scope file's request budget lets nothing more go.
     pub(crate) fn budget_refusal(&self, spent: Spent) -> Refusal {
         match spent {
-            Spent::Total { max, counted } => Refusal::new(
+            Spent::Total {
+                max,
+                counted,
+                asked,
+            } => Refusal::new(
                 Reason::BudgetSpent,
                 format!(
                     "The request budget is spent: {counted} requests to the scope file's hosts \
-                     are counted, in {} and on the scans the engines kept, and the scope file \
-                     allows max_requests_total = {max}. \
+                     are counted, in {} and on the scans the engines kept, this needs {asked} \
+                     more, and the scope file allows max_requests_total = {max}. \
                      Nothing was sent. Only the person who wrote the scope file can raise it, \
                      and the server reads it only when it starts.",
                     self.budget.path().display()
@@ -1235,16 +1221,25 @@ impl Mcp {
             Spent::Hour {
                 max,
                 counted,
+                asked,
                 retry_after,
-            } => Refusal::new(
-                Reason::BudgetSpent,
-                format!(
-                    "{counted} requests to the scope file's hosts were counted in the last hour \
-                     and the scope file allows max_requests_per_hour = {max}. Nothing was \
-                     sent. Try again in {retry_after} s."
-                ),
-            )
-            .with_detail(json!({"retry_after_seconds": retry_after})),
+            } => {
+                let said = format!(
+                    "{counted} requests to the scope file's hosts were counted in the last hour, \
+                     this needs {asked} more, and the scope file allows max_requests_per_hour = \
+                     {max}. Nothing was sent."
+                );
+                match retry_after {
+                    Some(s) => {
+                        Refusal::new(Reason::BudgetSpent, format!("{said} Try again in {s} s."))
+                            .with_detail(json!({"retry_after_seconds": s}))
+                    }
+                    None => Refusal::new(
+                        Reason::BudgetSpent,
+                        format!("{said} It is more than an hour ever allows."),
+                    ),
+                }
+            }
             Spent::Unavailable(why) => Refusal::new(
                 Reason::BudgetUnavailable,
                 format!(

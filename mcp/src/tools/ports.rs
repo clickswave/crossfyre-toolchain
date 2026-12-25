@@ -114,6 +114,7 @@ pub(crate) async fn run(
             intent: Intent::Read,
             point: Point::Request,
             pace: false,
+            requests: 0,
             scan_start: true,
         })
         .await?;

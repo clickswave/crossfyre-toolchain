@@ -194,7 +194,7 @@ pub(crate) struct Stub {
 }
 
 /// An engine's kept scans and findings, answering the reads an engine daemon answers
-/// (`scans`, `scan_info`, `findings`, `finding`) in the shapes cfx_db gives them, and
+/// (`scans`, `sent`, `scan_info`, `findings`, `finding`) in the shapes cfx_db gives them, and
 /// toolmark's `inventory` and `lead_answers`.
 #[derive(Default)]
 pub(crate) struct FakeKept {
@@ -207,6 +207,8 @@ pub(crate) struct FakeKept {
     pub words: Vec<String>,
     /// The `lead_answers` requests toolmark was handed.
     pub lead_answers: Vec<Value>,
+    /// The most scans one `sent` answer holds, 0 for all of them.
+    pub sent_page: usize,
 }
 
 impl FakeKept {
@@ -274,6 +276,26 @@ impl FakeKept {
                 let mut rows: Vec<Value> = self.scans.iter().map(|s| self.row(s)).collect();
                 rows.reverse();
                 json!({"status": "completed", "scans": rows})
+            }
+            "sent" => {
+                let after = op["after"].as_str().unwrap_or_default();
+                let mut rows: Vec<Value> = self
+                    .scans
+                    .iter()
+                    .filter(|s| !s["progress"]["requests"].is_null())
+                    .filter(|s| s["id"].as_str().unwrap_or_default() > after)
+                    .map(|s| {
+                        json!({"id": s["id"], "target": s["target"],
+                               "updated_at": s["updated_at"],
+                               "requests": s["progress"]["requests"], "ports": null})
+                    })
+                    .collect();
+                rows.sort_by_key(|r| r["id"].as_str().unwrap_or_default().to_string());
+                let all = rows.len();
+                if self.sent_page > 0 {
+                    rows.truncate(self.sent_page);
+                }
+                json!({"status": "completed", "more": rows.len() < all, "sent": rows})
             }
             "scan_info" => match self.scans.iter().find(|s| s["id"] == op["id"]) {
                 Some(s) => {
@@ -434,6 +456,7 @@ pub(crate) async fn stub_engine(opts: StubOpts) -> Stub {
                 };
                 let local = [
                     "scans",
+                    "sent",
                     "scan_info",
                     "findings",
                     "finding",

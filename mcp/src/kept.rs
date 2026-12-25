@@ -228,9 +228,21 @@ fn meta_of(mcp: &Mcp, engine: &str, row: &Value) -> JobMeta {
 
 /// Every scan the engines keep whose target is in scope, newest first.
 pub(crate) async fn scans(mcp: &Mcp) -> Vec<JobMeta> {
+    // The engines are asked together, so one that is not running costs one refused
+    // connect and not one each. On Windows a refused connect is tried again before it
+    // fails, which took half a second an engine when they were asked in turn.
+    let listed = |engine: &'static str| async move {
+        let op = json!({"operation": "scans", "response": "instant"});
+        (engine, ask(mcp, engine, op).await)
+    };
+    let [a, b, c, d, e] = ENGINES;
+    let (a, b, c, d, e) = tokio::join!(listed(a), listed(b), listed(c), listed(d), listed(e));
     let mut all = Vec::new();
-    for (engine, rows) in listings(mcp).await {
-        for row in rows.iter().flatten() {
+    for (engine, answer) in [a, b, c, d, e] {
+        let Some(answer) = answer else {
+            continue;
+        };
+        for row in answer["scans"].as_array().into_iter().flatten() {
             if row_in_scope(mcp, engine, row) {
                 all.push(meta_of(mcp, engine, row));
             }
@@ -240,50 +252,12 @@ pub(crate) async fn scans(mcp: &Mcp) -> Vec<JobMeta> {
     all
 }
 
-/// What the scans of each installed engine sent, in scope or not, as its daemon lists
-/// them, or None for an engine that did not answer. A scan that sent nothing is left out.
+/// What the scans of each installed engine sent, in scope or not, or None for an engine
+/// that did not say.
 pub(crate) async fn sent(mcp: &Mcp) -> Vec<(&'static str, Option<Vec<ScanSent>>)> {
-    let sent = |engine: &str, row: &Value| {
-        Some(ScanSent {
-            engine: engine.to_string(),
-            id: row["id"].as_str()?.to_string(),
-            requests: row["progress"]["requests"].as_u64().filter(|n| *n > 0)?,
-            updated_ms: millis(row["updated_at"].as_str().unwrap_or_default()),
-            target: row["target"].clone(),
-            ports: row["settings"]["ports"].clone(),
-        })
-    };
-    listings(mcp)
-        .await
-        .into_iter()
-        .map(|(engine, rows)| {
-            let rows = rows.map(|rows| rows.iter().filter_map(|r| sent(engine, r)).collect());
-            (engine, rows)
-        })
-        .collect()
-}
-
-/// Whether a scan the request budget keeps is inside the loaded scope file, as its row is.
-pub(crate) fn sent_in_scope(mcp: &Mcp, s: &ScanSent) -> bool {
-    let row = json!({"target": s.target, "settings": {"ports": s.ports}});
-    row_in_scope(mcp, &s.engine, &row)
-}
-
-/// Each installed engine's scans as its daemon lists them, or None for an engine that
-/// did not answer.
-async fn listings(mcp: &Mcp) -> Vec<(&'static str, Option<Vec<Value>>)> {
-    // The engines are asked together, so one that is not running costs one refused
-    // connect and not one each. On Windows a refused connect is tried again before it
-    // fails, which took half a second an engine when they were asked in turn.
-    let listed = |engine: &'static str| async move {
-        let op = json!({"operation": "scans", "response": "instant"});
-        let rows = ask(mcp, engine, op)
-            .await
-            .map(|a| a["scans"].as_array().cloned().unwrap_or_default());
-        (engine, rows)
-    };
+    let said = |engine: &'static str| async move { (engine, sent_by(mcp, engine).await) };
     let [a, b, c, d, e] = ENGINES;
-    let (a, b, c, d, e) = tokio::join!(listed(a), listed(b), listed(c), listed(d), listed(e));
+    let (a, b, c, d, e) = tokio::join!(said(a), said(b), said(c), said(d), said(e));
     [a, b, c, d, e]
         .into_iter()
         .filter(|(engine, _)| {
@@ -293,6 +267,51 @@ async fn listings(mcp: &Mcp) -> Vec<(&'static str, Option<Vec<Value>>)> {
                 .any(|e| e.name == *engine && e.installed)
         })
         .collect()
+}
+
+/// What each scan `engine` keeps a count for sent, or None when it did not say all of it.
+/// A count that is no whole number is as large as one gets, and a time that does not read
+/// is now, so neither counts for less than it was.
+async fn sent_by(mcp: &Mcp, engine: &str) -> Option<Vec<ScanSent>> {
+    let mut all: Vec<ScanSent> = Vec::new();
+    loop {
+        let after = all.last().map(|s| s.id.clone());
+        let op = json!({"operation": "sent", "response": "instant", "after": after});
+        let answer = ask(mcp, engine, op).await?;
+        for row in answer["sent"].as_array()? {
+            all.push(ScanSent {
+                engine: engine.to_string(),
+                id: row["id"].as_str()?.to_string(),
+                requests: row["requests"].as_u64().unwrap_or(u64::MAX),
+                updated_ms: row["updated_at"]
+                    .as_str()
+                    .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+                    .map_or_else(jobs::now_ms, |at| at.timestamp_millis()),
+                target: row["target"].clone(),
+                ports: row["ports"].clone(),
+            });
+        }
+        if !answer["more"].as_bool()? {
+            return Some(all);
+        }
+        if all.last().map(|s| &s.id) == after.as_ref() {
+            return None;
+        }
+    }
+}
+
+/// Whether a scan the request budget keeps is inside the loaded scope file, as its row is.
+pub(crate) fn sent_in_scope(mcp: &Mcp, s: &ScanSent) -> bool {
+    let ports: Vec<u64> = s
+        .ports
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|r| Some(r[0].as_u64()?..=r[1].as_u64()?.min(u64::from(u16::MAX))))
+        .flatten()
+        .collect();
+    let row = json!({"target": s.target, "settings": {"ports": ports}});
+    row_in_scope(mcp, &s.engine, &row)
 }
 
 /// Scan `id` as its engine keeps it, with what it said, or None when there is none in

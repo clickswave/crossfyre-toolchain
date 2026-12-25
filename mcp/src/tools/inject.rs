@@ -230,6 +230,7 @@ pub(crate) async fn run(
             },
             point: Point::Request,
             pace: false,
+            requests: 0,
             scan_start: true,
         })
         .await?;

@@ -94,6 +94,7 @@ async fn one(
             intent: Intent::Read,
             point: Point::Request,
             pace: true,
+            requests: 1,
             scan_start: false,
         })
         .await?;
@@ -471,6 +472,7 @@ async fn list(
             intent: Intent::Read,
             point: Point::Request,
             pace: false,
+            requests: 0,
             scan_start: true,
         })
         .await?;

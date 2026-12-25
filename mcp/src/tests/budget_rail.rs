@@ -8,8 +8,8 @@ use serde_json::{Value, json};
 
 const FAST: &str = "requests_per_second_per_host = 20\n";
 
-/// `b` with a toolmark and a plessor that answer and list no scans, as the budget reads
-/// every installed engine's; a test that gives its own engine overrides one.
+/// `b` with a toolmark and a plessor that answer and keep no scans, as the budget asks
+/// every installed engine; a test that gives its own engine overrides one.
 async fn quiet(b: Build) -> Build {
     let toolmark = stub_engine(StubOpts::default()).await;
     let plessor = stub_engine(StubOpts::default()).await;
@@ -200,16 +200,19 @@ async fn what_a_scan_in_scope_sent_counts_and_one_out_of_scope_does_not() {
     assert_eq!(ok(&s)["requests_counted"]["total"], 6, "{}", s.text);
 }
 
+/// A scan of `port`'s target that sent `requests`, kept by `engine`.
+fn sent(engine: &Stub, port: u16, requests: Value) {
+    let mut kept = engine.kept.lock().unwrap();
+    let url = format!("http://127.0.0.1:{port}/");
+    kept.scan(&url, "completed", json!({}), &now_utc());
+    kept.scans.last_mut().unwrap()["progress"] = json!({"requests": requests});
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_scan_its_engine_no_longer_lists_still_counts() {
+async fn a_scan_deleted_from_its_engine_still_counts() {
     let target = listener(Reply::ok("x")).await;
     let toolmark = stub_engine(StubOpts::default()).await;
-    {
-        let mut kept = toolmark.kept.lock().unwrap();
-        let url = format!("http://127.0.0.1:{}/", target.port);
-        kept.scan(&url, "completed", json!({}), &now_utc());
-        kept.scans.last_mut().unwrap()["progress"] = json!({"requests": 5});
-    }
+    sent(&toolmark, target.port, json!(5));
     let entries = [format!("127.0.0.1:{}", target.port)];
     let settings = format!("{FAST}max_requests_total = 6\n");
     let t = quiet(scope(&entries, &settings))
@@ -218,7 +221,6 @@ async fn a_scan_its_engine_no_longer_lists_still_counts() {
         .build();
     let peer = FakePeer::new(Elicit::None);
     ok(&get(&t, &peer, target.port).await);
-    // Newer scans push it off the engine's listing, which shows only the newest.
     toolmark.kept.lock().unwrap().scans.clear();
     let r = get(&t, &peer, target.port).await;
     assert_eq!(reason(&r), "budget_spent", "{}", r.text);
@@ -239,30 +241,76 @@ async fn a_scan_its_engine_no_longer_lists_still_counts() {
     assert_eq!(target.conns(), 1);
 }
 
+/// Every scan an engine keeps a count for is read, over as many answers as it takes, and
+/// not the latest it lists.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_engine_that_cannot_list_its_scans_refuses_unless_they_were_kept() {
+async fn a_scan_past_the_first_answer_of_its_engine_counts() {
     let target = listener(Reply::ok("x")).await;
     let toolmark = stub_engine(StubOpts::default()).await;
-    {
-        let mut kept = toolmark.kept.lock().unwrap();
-        let url = format!("http://127.0.0.1:{}/", target.port);
-        kept.scan(&url, "completed", json!({}), &now_utc());
-        kept.scans.last_mut().unwrap()["progress"] = json!({"requests": 5});
+    toolmark.kept.lock().unwrap().sent_page = 2;
+    for _ in 0..5 {
+        sent(&toolmark, target.port, json!(3));
     }
     let entries = [format!("127.0.0.1:{}", target.port)];
-    let settings = format!("{FAST}max_requests_total = 6\n");
-    // plessor is installed and not running, and its scans were never read here.
+    let t = quiet(scope(&entries, &format!("{FAST}max_requests_total = 15\n")))
+        .await
+        .toolmark(toolmark.port)
+        .build();
+    let peer = FakePeer::new(Elicit::None);
+    let r = get(&t, &peer, target.port).await;
+    assert_eq!(reason(&r), "budget_spent", "{}", r.text);
+    assert_eq!(target.conns(), 0);
+    let s = t.call(&peer, "get_scope", json!({})).await;
+    assert_eq!(ok(&s)["requests_counted"]["by_scans"], 15, "{}", s.text);
+}
+
+/// A count past what a number holds, or that is none, is as large as one gets, and adding
+/// to it leaves it there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_scan_with_a_count_too_large_to_add_leaves_nothing_to_send() {
+    for huge in [json!(u64::MAX), json!(1e30), json!(-1), json!("many")] {
+        let target = listener(Reply::ok("x")).await;
+        let toolmark = stub_engine(StubOpts::default()).await;
+        sent(&toolmark, target.port, huge.clone());
+        sent(&toolmark, target.port, json!(2));
+        let entries = [format!("127.0.0.1:{}", target.port)];
+        for key in ["max_requests_total", "max_requests_per_hour"] {
+            let t = quiet(scope(&entries, &format!("{FAST}{key} = 1000\n")))
+                .await
+                .toolmark(toolmark.port)
+                .build();
+            let peer = FakePeer::new(Elicit::None);
+            let r = get(&t, &peer, target.port).await;
+            assert_eq!(reason(&r), "budget_spent", "{huge} {key}: {}", r.text);
+            let s = t.call(&peer, "get_scope", json!({})).await;
+            assert_eq!(ok(&s)["requests_counted"]["total"], u64::MAX, "{}", s.text);
+        }
+        assert_eq!(target.conns(), 0, "{huge}");
+    }
+}
+
+/// An installed engine that does not answer may have sent anything since it last did, so
+/// nothing goes, whatever was kept of its scans.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_engine_that_does_not_say_what_it_sent_refuses_every_request() {
+    let target = listener(Reply::ok("x")).await;
+    let toolmark = stub_engine(StubOpts::default()).await;
+    sent(&toolmark, target.port, json!(5));
+    let entries = [format!("127.0.0.1:{}", target.port)];
+    let settings = format!("{FAST}max_requests_total = 100\n");
+    // plessor is installed and not running.
     let down = scope(&entries, &settings).toolmark(toolmark.port).build();
     let peer = FakePeer::new(Elicit::None);
     let r = get(&down, &peer, target.port).await;
     assert_eq!(reason(&r), "budget_unavailable", "{}", r.text);
-    assert_eq!(
-        target.conns(),
-        0,
-        "a request went while plessor could not say"
+    assert!(
+        r.text.contains("crossfyre extension start plessor"),
+        "{}",
+        r.text
     );
+    assert_eq!(target.conns(), 0);
 
-    // Once both were read, toolmark going away leaves what was kept of its scan counted.
+    // Both answered once, and then toolmark went away.
     let t = quiet(scope(&entries, &settings))
         .await
         .toolmark(toolmark.port)
@@ -277,8 +325,39 @@ async fn an_engine_that_cannot_list_its_scans_refuses_unless_they_were_kept() {
         std::fs::copy(t.dir.path().join(file), again.dir.path().join(file)).unwrap();
     }
     let r = get(&again, &peer, target.port).await;
-    assert_eq!(reason(&r), "budget_spent", "{}", r.text);
+    assert_eq!(reason(&r), "budget_unavailable", "{}", r.text);
     assert_eq!(target.conns(), 1);
+}
+
+/// What a scan sent while the person was asked counts against the request they were asked
+/// about.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_a_scan_sent_while_the_question_waited_counts() {
+    let target = listener(Reply::ok("x")).await;
+    let toolmark = stub_engine(StubOpts::default()).await;
+    let entries = [format!("127.0.0.1:{}", target.port)];
+    let t = quiet(scope(
+        &entries,
+        &format!("{FAST}allow_writes = true\nmax_requests_total = 5\n"),
+    ))
+    .await
+    .toolmark(toolmark.port)
+    .build();
+    let mut peer = FakePeer::new(Elicit::Accept);
+    peer.answer_after = std::time::Duration::from_secs(1);
+    let (r, ()) = tokio::join!(
+        t.call(
+            &peer,
+            "send_http_request",
+            json!({"method": "DELETE", "url": format!("http://127.0.0.1:{}/", target.port)}),
+        ),
+        async {
+            eventually("a question", 10, || peer.asked() > 0).await;
+            sent(&toolmark, target.port, json!(5));
+        }
+    );
+    assert_eq!(reason(&r), "budget_spent", "{}", r.text);
+    assert_eq!(target.conns(), 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

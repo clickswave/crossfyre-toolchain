@@ -185,6 +185,7 @@ pub(crate) async fn run(
             intent,
             point: Point::Repeater,
             pace: true,
+            requests: 1,
             scan_start: false,
         })
         .await

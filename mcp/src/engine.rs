@@ -168,8 +168,9 @@ impl EngineConn {
     /// of the CVE leads it was given. Any other operation is refused here, as it needs a
     /// [`Clearance`] and goes through [`EngineConn::start`].
     pub(crate) async fn local(mut self, op: &Value) -> std::io::Result<Value> {
-        const LOCAL: [&str; 6] = [
+        const LOCAL: [&str; 7] = [
             "scans",
+            "sent",
             "scan_info",
             "findings",
             "finding",
