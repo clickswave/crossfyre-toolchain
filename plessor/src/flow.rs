@@ -49,7 +49,7 @@
 
 use regex::Regex;
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 /// One captured exchange, as the control plane recorded it.
@@ -125,16 +125,143 @@ fn carries_a_credential(name: &str) -> bool {
 
 /// Did this replay hand out the credential in a header's recorded `value`?
 ///
-/// The scheme word is left out, since an answer that says `"token_type": "Bearer"` has
-/// handed out no token, and so is a value that is only a small part of it, such as the
-/// user id in front of a key.
+/// See [`is_the_secret_of`] for which part of it that is.
 fn handed_out(value: &str, links: &[Link], fresh: &HashMap<(usize, String), String>) -> bool {
+    links
+        .iter()
+        .any(|l| is_the_secret_of(value, &l.original) && l.resolve(fresh).is_some())
+}
+
+/// Is `original` the secret in a credential header's `value`?
+///
+/// The scheme word is not, since an answer that says `"token_type": "Bearer"` has handed
+/// out no token, and neither is a value that is only a small part of it, such as the user id
+/// in front of a key.
+fn is_the_secret_of(value: &str, original: &str) -> bool {
     let secret = value.split_once(' ').map_or(value, |(_, s)| s);
-    links.iter().any(|l| {
-        secret.contains(&l.original)
-            && l.original.len() * 2 >= secret.len()
-            && l.resolve(fresh).is_some()
-    })
+    secret.contains(original) && original.len() * 2 >= secret.len()
+}
+
+/// Does a value called `name` say who is calling, whichever part of a request carries it? A
+/// `checkout_session_id` does not, and a bare `token` may be a cart's: see [`Sessions::holds`].
+fn names_a_session(name: &str) -> bool {
+    let words = crate::inject::path_words(name);
+    let whole = words.concat();
+    let end = words[words.len().saturating_sub(2)..].concat();
+    [
+        "session",
+        "sessionid",
+        "sessid",
+        "sid",
+        "phpsessid",
+        "jsessionid",
+        "jwt",
+        "refresh",
+    ]
+    .contains(&whole.as_str())
+        || [Some(&end), words.last()].into_iter().flatten().any(|w| {
+            [
+                "accesstoken",
+                "refreshtoken",
+                "authtoken",
+                "idtoken",
+                "sessiontoken",
+                "sessionkey",
+                "bearertoken",
+                "apitoken",
+                "apikey",
+            ]
+            .contains(&w.as_str())
+        })
+}
+
+/// Which values of a recorded flow are the caller's session, or what one is traded for,
+/// rather than an object of theirs. Whoever sends one is that caller, so carrying it over to
+/// another user signs that user in as the first and says nothing about objects.
+struct Sessions {
+    /// What each step is signed with: the values its credential headers carry.
+    signed: Vec<Vec<Link>>,
+    /// Whether each step sends a password. What it answers with as no more than a `token` is
+    /// the session.
+    signs_in: Vec<bool>,
+    /// The values, by step and name, that a later step sends as a session.
+    sent: HashSet<(usize, String)>,
+}
+
+impl Sessions {
+    fn of(steps: &[Step]) -> Self {
+        let links: Vec<Vec<Link>> = (0..steps.len()).map(|j| links_for(steps, j)).collect();
+        let secret_of = |s: &Step, l: &Link| {
+            s.headers.iter().any(|(k, v)| {
+                replayable_header(k) && carries_a_credential(k) && is_the_secret_of(v, &l.original)
+            })
+        };
+        let signed: Vec<Vec<Link>> = steps
+            .iter()
+            .zip(&links)
+            .map(|(s, links)| links.iter().filter(|l| secret_of(s, l)).cloned().collect())
+            .collect();
+        let named: Vec<Vec<(String, String)>> = steps.iter().map(values_named).collect();
+        let signs_in: Vec<bool> = named
+            .iter()
+            .map(|sent| {
+                sent.iter()
+                    .any(|(n, _)| crate::inject::is_credential_field(n))
+            })
+            .collect();
+        let mut sent = HashSet::new();
+        for (j, links) in links.iter().enumerate() {
+            // A caller not signed in yet sends it to a step that hands out what a later one
+            // is signed with, as a ticket is. Where that step takes a password, the password
+            // says who signs in, and a guest's cart may come along.
+            let traded = signed[j].is_empty()
+                && !signs_in[j]
+                && signed[j..]
+                    .iter()
+                    .flatten()
+                    .any(|l| l.sources.last().is_some_and(|(from, _)| *from == j));
+            for l in links {
+                let named_so = named[j]
+                    .iter()
+                    .any(|(n, v)| names_a_session(n) && v.contains(&l.original));
+                if traded || named_so || signed[j].contains(l) {
+                    sent.extend(l.sources.iter().cloned());
+                }
+            }
+        }
+        Self {
+            signed,
+            signs_in,
+            sent,
+        }
+    }
+
+    /// Is the value step `step` answered with under `key` one?
+    fn holds(&self, step: usize, key: &str) -> bool {
+        names_a_session(key)
+            || (key.eq_ignore_ascii_case("token") && self.signs_in[step])
+            || self.sent.contains(&(step, key.to_string()))
+    }
+}
+
+/// The named values a step sends in its query and in its body, a form or JSON.
+fn values_named(s: &Step) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&s.body) {
+        collect_json(&v, &mut |k, v| out.push((k.to_string(), v.to_string())));
+    } else {
+        out.extend(form_pairs(&s.body));
+    }
+    let query = s.url.split_once('?').map_or("", |(_, q)| q);
+    out.extend(form_pairs(query));
+    out
+}
+
+fn form_pairs(text: &str) -> Vec<(String, String)> {
+    text.split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .map(|(k, v)| (probe::pct_decode(k), v.to_string()))
+        .collect()
 }
 
 /// A value a later request carries that an earlier response produced.
@@ -595,7 +722,7 @@ pub fn only_in_a(
     a: &HashMap<(usize, String), String>,
     b: &HashMap<(usize, String), String>,
 ) -> Vec<String> {
-    let b_values: std::collections::HashSet<&String> = b.values().collect();
+    let b_values: HashSet<&String> = b.values().collect();
     let mut out: Vec<String> = a
         .values()
         .filter(|v| v.len() >= MIN_VALUE && !b_values.contains(*v))
@@ -1586,20 +1713,34 @@ async fn cross_identity(p: &FlowParams, label: &str, tx: &mpsc::UnboundedSender<
         b_bodies.extend(bodies);
     }
 
+    let sessions = Sessions::of(&p.other_steps);
+    let credentials: Vec<&String> = a_vals
+        .iter()
+        .filter(|((step, key), _)| sessions.holds(*step, key))
+        .map(|(_, v)| v)
+        .collect();
+    let shows_a_session = |v: &String| credentials.iter().any(|c| v.contains(*c));
     // Only values a later step actually reads. Swapping anything else is a
-    // no-op that would report as an untested "accepted".
+    // no-op that would report as an untested "accepted". And not the session, which makes
+    // the second user the first.
     let candidates: Vec<_> = per_identity_values(&a_vals, &b_vals)
         .into_iter()
-        .filter(|(step, key, _, _)| is_consumed(&p.other_steps, *step, key))
+        .filter(|(step, key, a_val, _)| {
+            is_consumed(&p.other_steps, *step, key) && !shows_a_session(a_val)
+        })
         .collect();
     let mut a_only = only_in_a(&a_vals, &b_vals);
+    let first_users = a_only.clone();
+    // A finding prints what came back, and a session it shows can be used by whoever reads it.
+    a_only.retain(|v| !shows_a_session(v));
     a_only.retain(|v| !b_bodies.iter().any(|b| b.contains(v)));
     if candidates.is_empty() {
         let _ = tx.send(json!({
             "type": "log",
             "message": format!(
-                "{label}: the two users' runs produced no differing values, so this flow exposes \
-                 no per-identity object reference to swap. Nothing to test."
+                "{label}: the two users' runs produced no differing value that a later step \
+                 reads, other than what signs them in, so this flow exposes no per-identity \
+                 object reference to swap. Nothing to test."
             )
         }));
         return 0;
@@ -1611,7 +1752,7 @@ async fn cross_identity(p: &FlowParams, label: &str, tx: &mpsc::UnboundedSender<
     let mut untested = 0usize;
     for (step, key, a_val, b_val) in candidates.into_iter().take(MAX_IDENTITY_TESTS) {
         // Replay as the SECOND user, carrying the FIRST user's object.
-        let (sw_status, _, sw_bodies) =
+        let (sw_status, sw_vals, sw_bodies) =
             match replay_values(p, &p.other_steps, Some((step, &key, &a_val))).await {
                 Ok(ran) => ran,
                 Err(stopped) => {
@@ -1625,6 +1766,25 @@ async fn cross_identity(p: &FlowParams, label: &str, tx: &mpsc::UnboundedSender<
                     continue;
                 }
             };
+        // A later step signed with something of the first user's was sent as the first user.
+        let signed_as_the_first = sessions.signed[step + 1..]
+            .iter()
+            .flatten()
+            .filter_map(|l| l.resolve(&sw_vals))
+            .any(|v| first_users.contains(v));
+        if signed_as_the_first {
+            let _ = tx.send(json!({
+                "type": "log",
+                "message": format!(
+                    "{label}: carrying the first user's `{key}` got the second user a credential \
+                     of the first user's, which the later steps were sent with, so what they \
+                     answered says nothing about object authorization. Not reported as a \
+                     finding, and worth a look by hand."
+                )
+            }));
+            untested += 1;
+            continue;
+        }
         // It has to be accepted exactly where the second user's own run was.
         if reproduced(&p.other_steps, &sw_status).is_err() {
             continue;
@@ -1759,6 +1919,13 @@ mod replay_tests {
     /// A loopback listener that answers a request with what `handle` makes of its head,
     /// lowercased, and keeps the heads it read.
     fn app(handle: impl Fn(&str) -> String + Send + 'static) -> (u16, Arc<Mutex<Vec<String>>>) {
+        app_that_reads(move |head, _| handle(head))
+    }
+
+    /// [`app`], where `handle` is given the body as well.
+    fn app_that_reads(
+        handle: impl Fn(&str, &str) -> String + Send + 'static,
+    ) -> (u16, Arc<Mutex<Vec<String>>>) {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = l.local_addr().unwrap().port();
         let seen = Arc::new(Mutex::new(Vec::new()));
@@ -1784,7 +1951,7 @@ mod replay_tests {
                     .and_then(|v| v.parse::<usize>().ok())
                     .unwrap_or(0);
                 while got.len() < end + body && more(&mut got) {}
-                let reply = handle(&head);
+                let reply = handle(&head, &String::from_utf8_lossy(&got[end..]));
                 log.lock().unwrap().push(head);
                 let _ = s.write_all(reply.as_bytes());
             }
@@ -2224,9 +2391,13 @@ mod replay_tests {
                 {"method": "GET", "url": format!("{at}/pay?cart=cart-{who}-1+1/q=="), "status": 200},
             ])
         };
+        compared(&at, steps("alice"), steps("bob")).await
+    }
+
+    /// What the pass found and said of the flow recorded as `steps` and as `other_steps`.
+    async fn compared(at: &str, steps: Value, other_steps: Value) -> (Vec<Value>, String) {
         let mut p: FlowParams = serde_json::from_value(json!({
-            "target": at, "timeout_ms": 5000,
-            "steps": steps("alice"), "other_steps": steps("bob"),
+            "target": at, "timeout_ms": 5000, "steps": steps, "other_steps": other_steps,
         }))
         .unwrap();
         p.egress = transport::Egress::Direct;
@@ -2240,6 +2411,200 @@ mod replay_tests {
             }
         }
         (found, said)
+    }
+
+    /// An API where each user signs in for a token. `/me` shows whoever the token names, and
+    /// so does everything else but `/cart/<id>`, which shows the cart's owner to any user.
+    /// The token is taken from the Authorization header, the query or the body.
+    fn api_with_tokens() -> String {
+        let signed_in = std::sync::atomic::AtomicUsize::new(10);
+        let (port, _) = app_that_reads(move |head, body| {
+            let ok = |answer: Value| reply("200 OK", "", &answer.to_string());
+            // `<kind>-<user>-<number>`, wherever the request has it. The recorded ones are
+            // number 0 and have run out.
+            let user_of = |text: &str, kind: &str| {
+                let (user, number) = text.split_once(&format!("{kind}-"))?.1.split_once('-')?;
+                (!number.starts_with('0')).then(|| user.to_string())
+            };
+            let path = head.split(' ').nth(1).unwrap_or_default();
+            let n = signed_in.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if let Some(user) = path.strip_prefix("/login/") {
+                return ok(json!({
+                    "token": format!("a-tok-{user}-{n}"), "refresh_token": format!("ref-{user}-{n}"),
+                    "grant": format!("gra-{user}-{n}"), "key": format!("a-tok-{user}-1{n}"),
+                    "profile": format!("pro-{user}-77"),
+                }));
+            }
+            if let Some(guest) = path.strip_prefix("/guest/") {
+                return ok(json!({"cart_id": format!("cart-{guest}-{n}")}));
+            }
+            if path == "/renew" {
+                return match user_of(body, "ref").or_else(|| user_of(body, "gra")) {
+                    Some(user) => ok(json!({"key": format!("a-tok-{user}-{n}")})),
+                    None => reply("401 Unauthorized", "", ""),
+                };
+            }
+            let query = path.split_once('?').map_or("", |(_, q)| q);
+            let authorization = header(head, "authorization").unwrap_or_default();
+            let Some(user) = [authorization, query, body]
+                .iter()
+                .find_map(|part| user_of(part, "a-tok"))
+            else {
+                return reply("401 Unauthorized", "", "");
+            };
+            if path == "/switch" {
+                let owner = user_of(body, "pro").unwrap_or_default();
+                return ok(json!({"key": format!("a-tok-{owner}-77")}));
+            }
+            if path == "/cart" {
+                return ok(json!({"cart_id": format!("cart-{user}-{n}")}));
+            }
+            let shown = user_of(path, "cart").unwrap_or(user);
+            ok(json!({
+                "email": format!("{shown}@shop.test"),
+                "access_token": format!("a-tok-{shown}-77"),
+            }))
+        });
+        format!("http://127.0.0.1:{port}")
+    }
+
+    /// The second user carrying the first user's session is the first user, so what comes
+    /// back is no evidence, whatever the session is called and wherever it is sent.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn another_users_session_is_not_another_users_object() {
+        let at = api_with_tokens();
+        let bearer = |token: &str| json!([["Authorization", format!("Bearer {token}")]]);
+        let login = |user: &str, answer: Value| {
+            json!({"method": "POST", "url": format!("{at}/login/{user}"), "status": 200,
+                   "body": "password=x", "response": answer.to_string()})
+        };
+        let me = |query: String, headers: Value| {
+            json!({"method": "GET", "url": format!("{at}/me{query}"), "status": 200,
+                   "headers": headers})
+        };
+        let post = |path: &str, headers: Value, body: String, answer: Value| {
+            json!({"method": "POST", "url": format!("{at}{path}"), "status": 200,
+                   "headers": headers, "body": body, "response": answer.to_string()})
+        };
+        type Flow<'a> = &'a dyn Fn(&str) -> Value;
+        let in_a_header: Flow = &|user| {
+            let token = format!("a-tok-{user}-0");
+            json!([
+                login(user, json!({"key": token})),
+                me(String::new(), bearer(&token))
+            ])
+        };
+        let in_the_query: Flow = &|user| {
+            let token = format!("a-tok-{user}-0");
+            json!([
+                login(user, json!({"token": token})),
+                me(format!("?t={token}"), json!([]))
+            ])
+        };
+        // Neither the sign-in nor what it calls the value says so, and what takes it does.
+        let by_the_name_it_is_sent_as: Flow = &|user| {
+            let token = format!("a-tok-{user}-0");
+            let mut first = login(user, json!({"token": token}));
+            first["body"] = json!("");
+            json!([first, me(format!("?session_id={token}"), json!([]))])
+        };
+        // By a caller who is signed in, so that only the name says what is renewed.
+        let renewed: Flow = &|user| {
+            let (token, old) = (format!("a-tok-{user}-0"), format!("ref-{user}-0"));
+            let new = format!("a-tok-{user}-01");
+            let taken = json!({"value": old}).to_string();
+            json!([
+                login(user, json!({"token": token, "refresh_token": old})),
+                post("/renew", bearer(&token), taken, json!({"key": new})),
+                me(String::new(), bearer(&new)),
+            ])
+        };
+        let traded: Flow = &|user| {
+            let (grant, new) = (format!("gra-{user}-0"), format!("a-tok-{user}-1"));
+            json!([
+                login(user, json!({"grant": grant})),
+                post(
+                    "/renew",
+                    json!([]),
+                    format!("g={grant}"),
+                    json!({"key": new})
+                ),
+                me(String::new(), bearer(&new)),
+            ])
+        };
+        for flow in [
+            in_a_header,
+            in_the_query,
+            by_the_name_it_is_sent_as,
+            renewed,
+            traded,
+        ] {
+            let (found, said) = compared(&at, flow("alice"), flow("bob")).await;
+            assert_eq!(found, [] as [Value; 0], "{}: {said}", flow("alice"));
+            assert!(said.contains("replayed cleanly"), "{said}");
+            assert!(said.contains("other than what signs them in"), "{said}");
+            assert!(!said.contains("-alice-"), "{said}");
+        }
+
+        // Here the first user's profile gets the second user the first user's session.
+        let switched: Flow = &|user| {
+            let (token, new) = (format!("a-tok-{user}-0"), format!("a-tok-{user}-77"));
+            let profile = format!("pro-{user}-77");
+            json!([
+                login(user, json!({"token": token, "profile": profile})),
+                post(
+                    "/switch",
+                    bearer(&token),
+                    format!("p={profile}"),
+                    json!({"key": new})
+                ),
+                me(String::new(), bearer(&new)),
+            ])
+        };
+        let (found, said) = compared(&at, switched("alice"), switched("bob")).await;
+        assert_eq!(found, [] as [Value; 0], "{said}");
+        assert!(said.contains("got the second user a credential"), "{said}");
+    }
+
+    /// The cart of a flow with bearer tokens is still an object, and the finding holds no
+    /// token, though the answer to the swap does.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn another_users_cart_is_reported_without_a_token() {
+        let at = api_with_tokens();
+        let flow = |user: &str, as_a_guest: bool| {
+            let (token, cart) = (format!("a-tok-{user}-0"), format!("cart-{user}-1"));
+            let bearer = json!([["Authorization", format!("Bearer {token}")]]);
+            let login = |body: String| {
+                json!({"method": "POST", "url": format!("{at}/login/{user}"), "status": 200,
+                       "body": body, "response": json!({"token": token}).to_string()})
+            };
+            let create = |path: String, headers: &Value| {
+                json!({"method": "POST", "url": format!("{at}{path}"), "status": 200,
+                       "body": "new=1", "headers": headers,
+                       "response": json!({"cart_id": cart}).to_string()})
+            };
+            let open = json!({"method": "GET", "url": format!("{at}/cart/{cart}"), "status": 200,
+                              "headers": bearer});
+            if as_a_guest {
+                let guest = create(format!("/guest/{user}"), &json!([]));
+                json!([guest, login(format!("password=x&cart={cart}")), open])
+            } else {
+                json!([
+                    login("password=x".into()),
+                    create("/cart".into(), &bearer),
+                    open
+                ])
+            }
+        };
+        for as_a_guest in [false, true] {
+            let flow = |user: &str| flow(user, as_a_guest);
+            let (found, said) = compared(&at, flow("alice"), flow("bob")).await;
+            let found: Vec<&Value> = found.iter().filter(|f| f["vuln_class"] == "bola").collect();
+            assert_eq!(found.len(), 1, "{as_a_guest}: {found:?} {said}");
+            assert_eq!(found[0]["param"], "cart_id");
+            assert_eq!(found[0]["evidence"], "alice@shop.test");
+            assert!(!found[0].to_string().contains("a-tok-"), "{found:?}");
+        }
     }
 
     const NOTHING_CAME_BACK: &str = "nothing belonging to the first user came back";
