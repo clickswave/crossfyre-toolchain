@@ -834,8 +834,9 @@ pub fn pct_decode(s: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                out.push(v);
+            let digit = |at: usize| (bytes[at] as char).to_digit(16);
+            if let (Some(high), Some(low)) = (digit(i + 1), digit(i + 2)) {
+                out.push((high * 16 + low) as u8);
                 i += 3;
                 continue;
             }
@@ -866,6 +867,14 @@ mod tests {
         assert!(is_server_error(200, "java.lang.NullPointerException"));
         assert!(!is_server_error(200, "ok"));
         assert!(!is_server_error(400, "bad request"));
+    }
+
+    #[test]
+    fn a_percent_sign_before_other_text_is_kept() {
+        assert_eq!(pct_decode("a%2Fb+c%c3%a9"), "a/b c\u{e9}");
+        for text in ["50%\u{4f18}", "100% \u{e9}", "5%+5", "9%", "9%4"] {
+            assert_eq!(pct_decode(text), text.replace('+', " "));
+        }
     }
 
     #[test]
