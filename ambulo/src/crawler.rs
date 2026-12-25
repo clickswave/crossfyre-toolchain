@@ -760,10 +760,10 @@ impl RouteSense {
 
     /// Record what a fetched page's parameter values served, and decide a role
     /// once the probe budget is spent. Returns the URLs to release, and a note
-    /// worth telling the operator about.
-    fn observe(&mut self, url: &Url, structure: u64) -> (Vec<Queued>, Option<String>) {
+    /// for each parameter worth telling the operator about.
+    fn observe(&mut self, url: &Url, structure: u64) -> (Vec<Queued>, Vec<String>) {
         let mut release: Vec<Queued> = Vec::new();
-        let mut note = None;
+        let mut notes = Vec::new();
         for (key, k, v) in self.keyed(url) {
             let Some(param) = self.param(key) else {
                 continue;
@@ -783,7 +783,7 @@ impl RouteSense {
             param.role = ParamRole::Routing;
             let mut h = std::mem::take(&mut param.held);
             if h.is_empty() {
-                note = Some(format!("`{k}` on {} routes content", url.path()));
+                notes.push(format!("`{k}` on {} routes content", url.path()));
                 continue;
             }
             let seen = &mut param.admitted;
@@ -795,14 +795,14 @@ impl RouteSense {
                     .unwrap_or_default();
                 seen.len() < MAX_ROUTE_VALUES && seen.insert(val)
             });
-            note = Some(format!(
+            notes.push(format!(
                 "`{k}` on {} routes content: {} more value(s) queued",
                 url.path(),
                 h.len()
             ));
-            release = h;
+            release.extend(h);
         }
-        (release, note)
+        (release, notes)
     }
 }
 
@@ -815,8 +815,8 @@ async fn judge_params(
     frontier: &mut VecDeque<Queued>,
     tx: &mpsc::Sender<CrawlEvent>,
 ) {
-    let (release, note) = routes.observe(url, structure);
-    if let Some(n) = note {
+    let (release, notes) = routes.observe(url, structure);
+    for n in notes {
         let _ = tx.send(CrawlEvent::note(n)).await;
     }
     // Already registered in `visited` when the link was first seen - holding it back was a
@@ -2119,7 +2119,7 @@ mod route_sense_tests {
         for (val, links) in probes {
             let url = u(&format!("http://h/index.php?page={val}"));
             let p = page(url.as_str(), &links, 200);
-            let (rel, _note) = r.observe(&url, structure_print(&p));
+            let (rel, _notes) = r.observe(&url, structure_print(&p));
             released += rel.len();
         }
         assert_eq!(role_of(&r, "http://h/index.php?page=z"), ParamRole::Routing);
@@ -2140,6 +2140,31 @@ mod route_sense_tests {
             .filter(|i| r.admit(&u(&format!("http://h/x?q=v{i}")), 1, &None))
             .count();
         assert_eq!(admitted, ROUTE_PROBE_VALUES);
+    }
+
+    /// One page can settle two parameters, and what was held for either is released.
+    #[test]
+    fn a_page_that_settles_two_parameters_releases_the_links_of_both() {
+        let mut r = RouteSense::default();
+        let link = |cat: u32, id: u32| u(&format!("http://h/view?cat={cat}&id={id}"));
+        for n in 1..=3 {
+            assert!(r.admit(&link(n, n), 1, &None));
+        }
+        let held = [link(4, 1), link(5, 2), link(1, 9)];
+        for url in &held {
+            assert!(!r.admit(url, 1, &None), "{url}");
+        }
+        let (mut released, mut notes) = (Vec::new(), Vec::new());
+        for n in 1..=3 {
+            let (urls, said) = r.observe(&link(n, n), n.into());
+            released.extend(urls.into_iter().map(|(url, _, _)| url));
+            notes.extend(said);
+        }
+        released.sort();
+        let mut held = held.to_vec();
+        held.sort();
+        assert_eq!(released, held);
+        assert_eq!(notes.len(), 2, "{notes:?}");
     }
 
     #[test]
