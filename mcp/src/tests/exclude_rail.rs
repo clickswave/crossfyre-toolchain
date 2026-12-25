@@ -121,3 +121,49 @@ async fn work_under_a_zone_that_is_wholly_excluded_is_refused() {
     assert_eq!(reason(&r), "out_of_scope", "{}", r.text);
     assert!(voyage.ops().is_empty());
 }
+
+/// A name with letters outside ASCII is sent to, and excluded, in its `xn--` form, so
+/// check_scope answers for that form whether it is asked about a URL or a bare name.
+#[tokio::test]
+async fn check_scope_reads_a_bare_host_as_the_tools_do() {
+    let t = scope(
+        &["*.example.test".into(), "8.0.0.0/24".into()],
+        r#"exclude = ["xn--bcher-kva.example.test"]"#,
+    )
+    .build();
+    let r = t
+        .call(
+            &FakePeer::new(Elicit::None),
+            "check_scope",
+            json!({"targets": [
+                "http://b\u{fc}cher.example.test/", "b\u{fc}cher.example.test",
+                "b\u{fc}cher.example.test:80", "http://010.0.0.5/", "010.0.0.5"
+            ]}),
+        )
+        .await;
+    let v = ok(&r);
+    let got: Vec<_> = v["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| {
+            (
+                x["host"].clone(),
+                x["admitted"].clone(),
+                x["excluded_by"].clone(),
+            )
+        })
+        .collect();
+    let out = (
+        json!("xn--bcher-kva.example.test"),
+        json!(false),
+        json!("!xn--bcher-kva.example.test"),
+    );
+    let octal = (json!("8.0.0.5"), json!(true), json!(null));
+    assert_eq!(
+        got,
+        [out.clone(), out.clone(), out, octal.clone(), octal],
+        "{}",
+        r.text
+    );
+}

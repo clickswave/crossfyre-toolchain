@@ -521,7 +521,8 @@ pub(crate) fn load(path: &Path) -> Result<LoadedScope, String> {
         return Err(format!(
             "the scope file {shown} has entries that are not destinations: {}. An entry is a \
              host, host:port, *.domain with no port or an address range such as 10.0.0.0/24, \
-             and a name with letters outside ASCII is written in its xn-- form; nothing was \
+             an IPv4 address is written as four decimal numbers without leading zeros, and a \
+             name with letters outside ASCII in its xn-- form; nothing was \
              started, so fix or remove these and start again",
             named.join(", ")
         ));
@@ -645,6 +646,14 @@ mod unit {
             (
                 "entries = [\"*.a.test\"]\nexclude = [\"*.a.test:8443\"]\n",
                 "*.a.test:8443",
+            ),
+            (
+                "entries = [\"10.0.0.0/24\"]\nexclude = [\"010.0.0.5\"]\n",
+                "010.0.0.5",
+            ),
+            (
+                "entries = [\"10.0.0.0/24\"]\nexclude = [\"10.0.0.5-20\"]\n",
+                "10.0.0.5-20",
             ),
             ("entries = [\"*.a.test\", \"!b.a.test\"]\n", "!b.a.test"),
             (

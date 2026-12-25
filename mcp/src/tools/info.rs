@@ -309,7 +309,9 @@ fn entry_port(entry: &str) -> Option<u16> {
     e.rsplit_once(':')?.1.parse().ok()
 }
 
-/// `host`, `host:port` or `[v6]:port`, the way a scope entry is written.
+/// `host`, `host:port` or `[v6]:port`, the way a scope entry is written. The host is read
+/// as the tools that send to it read it, so a name with letters outside ASCII comes back
+/// in its `xn--` form, the one it is sent to and an entry is written in.
 fn parse_host_port(t: &str) -> Option<(String, Option<u16>)> {
     if t.contains('/') || t.contains('@') || t.contains(char::is_whitespace) {
         return None;
@@ -326,10 +328,11 @@ fn parse_host_port(t: &str) -> Option<(String, Option<u16>)> {
     if let Ok(ip) = t.parse::<IpAddr>() {
         return Some((ip.to_string(), None));
     }
-    match t.rsplit_once(':') {
-        Some((h, p)) => Some((h.to_ascii_lowercase(), Some(p.parse().ok()?))),
-        None => Some((t.to_ascii_lowercase(), None)),
-    }
+    let port = match t.rsplit_once(':') {
+        Some((_, p)) => Some(p.parse().ok()?),
+        None => None,
+    };
+    Some((guard::parse_target(t).ok()?.host, port))
 }
 
 pub(crate) fn check_scope(mcp: &Mcp, args: &Value) -> Result<Done, Refusal> {

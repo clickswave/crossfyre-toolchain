@@ -155,7 +155,7 @@ fn parse_one(raw: &str) -> Option<Rule> {
         // host ending in a number is an address to a URL parser, so that base could
         // only ever match addresses, whichever network they are on.
         let base = name_in(rest)?;
-        if !base.contains('.') || ends_in_number(base) {
+        if !base.contains('.') || misspells_an_address(base) {
             return None;
         }
         return Some(Rule::Suffix(base.to_string()));
@@ -183,7 +183,7 @@ fn parse_one(raw: &str) -> Option<Rule> {
     }
     if let Some((host, port)) = e.rsplit_once(':') {
         let port: u16 = port.parse().ok()?;
-        return Some(Rule::HostPort(name_in(host)?.to_string(), port));
+        return Some(Rule::HostPort(host_in(host)?.to_string(), port));
     }
     // A single label is a destination. `jira`, `intranet`, `wiki`, `gitlab`: on an
     // internal engagement these are the most common scope entries there are, and
@@ -198,7 +198,25 @@ fn parse_one(raw: &str) -> Option<Rule> {
     // operator on an internal network with no way to write their scope down at all.
     //
     // The loudness moves to where it belongs, which is a list the operator reads back.
-    Some(Rule::Host(name_in(&e)?.to_string()))
+    Some(Rule::Host(host_in(&e)?.to_string()))
+}
+
+/// The name or IPv4 address an entry holds, or `None` when it is an address in a form no
+/// host is asked about by, which would match nothing.
+fn host_in(text: &str) -> Option<&str> {
+    let host = name_in(text)?;
+    (host.parse::<IpAddr>().is_ok() || !misspells_an_address(host)).then_some(host)
+}
+
+/// Is this name, which is not an address as one is written, meant as one? `010.0.0.5` is
+/// 8.0.0.5 to a URL parser and `10.5` is 10.0.0.5, so neither is ever a host asked about,
+/// and `10.0.0.5-20` is a run of addresses, which is written as a range.
+fn misspells_an_address(name: &str) -> bool {
+    ends_in_number(name)
+        || name.contains('.')
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_digit() || b".-".contains(&b))
 }
 
 /// The name an entry holds, without the one dot that can end it, or `None` when it is not
@@ -836,11 +854,28 @@ mod tests {
             "!admin.example.com..",
             "!*.com.",
             "!.",
+            "!010.0.0.5",
+            "!010.0.0.5:22",
+            "!10.0.5",
+            "!0x0a.0.0.5",
+            "!167772165",
+            "!10.0.0.256",
+            "!10.0.0.5-20",
+            "!10.0.0.5-10.0.0.20",
+            "!10.0.0.5-20:22",
+            "!*.10.0.0-5",
         ] {
             let (s, refused) = parse(&["*.example.com".to_string(), bad.to_string()]);
             assert_eq!(refused, [bad]);
             assert_eq!(s.entries(), ["*.example.com"]);
         }
+    }
+
+    /// Digits and hyphens are not always an address.
+    #[test]
+    fn a_name_with_numbers_in_it_is_still_a_name() {
+        let names = ["10-0-0-5", "web-1.example.com", "1.example.com", "5-20.a1"];
+        assert_eq!(scope(&names).entries(), names);
     }
 
     /// `admin.example.com.` is the same name as `admin.example.com`.
