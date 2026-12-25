@@ -22,10 +22,18 @@ pub fn url_to(
     let parsed = transport::Url::parse(&url).ok()?;
     let to = parsed.host_str()?;
     let at = parsed.port_or_known_default()?;
-    if !to.eq_ignore_ascii_case(host)
-        || port.is_some_and(|p| p != at)
-        || scope.is_some_and(|s| !s.admits(to, Some(at)))
-    {
+    // The parser writes a name with letters outside ASCII in its ASCII form, as a DNS
+    // lookup of it does. That is `host` itself when nothing in `host` could end the name
+    // early and what was read is a name: digits outside ASCII can spell an address.
+    let itself = if host.is_ascii() {
+        to.eq_ignore_ascii_case(host)
+    } else {
+        parsed.domain().is_some()
+            && host
+                .chars()
+                .all(|c| !c.is_ascii() || c.is_ascii_alphanumeric() || "-_.".contains(c))
+    };
+    if !itself || port.is_some_and(|p| p != at) || scope.is_some_and(|s| !s.admits(to, Some(at))) {
         return None;
     }
     Some(url)
@@ -79,5 +87,45 @@ mod tests {
             url_to("https", "www.example.com", None, Some(&one_port)),
             None
         );
+    }
+
+    /// A name with letters outside ASCII goes to its own ASCII form, which the scope is
+    /// asked about. One that holds a character that ends a host, or that reads as an
+    /// address, gets no URL.
+    #[test]
+    fn a_name_outside_ascii_goes_to_its_ascii_form() {
+        let s = scope(&["*.example.com"]);
+        for name in ["b\u{fc}cher.example.com", "B\u{dc}CHER.example.com"] {
+            let url = url_to("http", name, Some(8080), Some(&s)).expect(name);
+            assert_eq!(
+                transport::Url::parse(&url).unwrap().host_str(),
+                Some("xn--bcher-kva.example.com"),
+                "{name}"
+            );
+            assert!(url_to("https", name, None, None).is_some(), "{name}");
+        }
+        let out = scope(&["*.example.com", "!xn--bcher-kva.example.com"]);
+        assert_eq!(
+            url_to("https", "b\u{fc}cher.example.com", None, Some(&out)),
+            None
+        );
+        assert_eq!(
+            url_to("https", "b\u{fc}cher.other.test", None, Some(&s)),
+            None
+        );
+        for name in [
+            "b\u{fc}cher.test\\.x.example.com",
+            "b\u{fc}cher.test/.x.example.com",
+            "b\u{fc}cher.test#.x.example.com",
+            "b\u{fc}cher.test?.x.example.com",
+            "b\u{fc}cher.test:80\\.x.example.com",
+            "b\u{fc}cher@www.example.com",
+            // 169.254.169.254 in full-width digits.
+            "\u{ff11}\u{ff16}\u{ff19}.254.169.254",
+        ] {
+            for sc in [None, Some(&s)] {
+                assert_eq!(url_to("http", name, None, sc), None, "{name}");
+            }
+        }
     }
 }
