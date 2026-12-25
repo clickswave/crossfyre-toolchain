@@ -66,6 +66,28 @@ impl AuthContext {
         })
     }
 
+    /// The context as a request can carry it, without the space around each name and value.
+    /// The engines leave out a header no request can hold, so one is an error here, which
+    /// names it and not what it holds.
+    fn sendable(self) -> Result<Self, String> {
+        use reqwest::header::{HeaderName, HeaderValue};
+        let held = |name: &str, value: &str| match HeaderValue::from_str(value.trim()) {
+            Ok(_) => Ok(value.trim().to_string()),
+            Err(_) => Err(format!(
+                "its {name} header holds a character no request header can, such as a line break"
+            )),
+        };
+        let mut headers = Vec::new();
+        for (name, value) in &self.headers {
+            let name = name.trim();
+            HeaderName::from_bytes(name.as_bytes())
+                .map_err(|_| format!("{name:?} is not a header name"))?;
+            headers.push((name.to_string(), held(name, value)?));
+        }
+        let cookies = self.cookies.map(|c| held("Cookie", &c)).transpose()?;
+        Ok(Self { headers, cookies })
+    }
+
     pub fn is_empty(&self) -> bool {
         self.headers.is_empty() && self.cookies.as_deref().unwrap_or("").is_empty()
     }
@@ -255,7 +277,7 @@ pub async fn build_context(
 ) -> Result<AuthContext, String> {
     match cred.auth_type.as_str() {
         "bearer" => {
-            let token = cred.secret["token"].as_str().unwrap_or("");
+            let token = cred.secret["token"].as_str().unwrap_or("").trim();
             if token.is_empty() {
                 return Err("bearer credential has no token".into());
             }
@@ -276,7 +298,7 @@ pub async fn build_context(
             })
         }
         "cookie" => {
-            let cookie = cred.secret["cookie"].as_str().unwrap_or("");
+            let cookie = cred.secret["cookie"].as_str().unwrap_or("").trim();
             if cookie.is_empty() {
                 return Err("cookie credential has no cookie".into());
             }
@@ -756,7 +778,8 @@ pub async fn resolve_auth_pool(
     }
     let mut out = vec![first];
     for _ in 1..want {
-        match build_context(http, &cred, egress).await {
+        let ctx = build_context(http, &cred, egress).await;
+        match ctx.and_then(AuthContext::sendable) {
             Ok(ctx) => out.push(ctx.to_json()),
             // A login that fails the second time is not fatal: the pass runs on
             // the sessions it has. Silence would be, so it is reported.
@@ -798,13 +821,15 @@ pub async fn resolve_auth_scoped(
     let cred = resolve(http, api_url, node_api_key, credential_id, host).await?;
     // Browser-brokered types (sso / oauth2 authcode) come back pre-resolved.
     let ctx = if let Some(ra) = &cred.resolved_auth {
-        auth_context_from_json(ra)
+        auth_context_from_json(ra).sendable()?
     } else {
         let built_from = material(&cred);
         match cache_get(credential_id, built_from) {
             Some(ctx) => ctx,
             None => {
-                let ctx = build_context(http, &cred, egress).await?;
+                let ctx = build_context(http, &cred, egress)
+                    .await
+                    .and_then(AuthContext::sendable)?;
                 cache_put(credential_id, built_from, &ctx);
                 ctx
             }
@@ -1233,6 +1258,85 @@ mod cache_tests {
             let why = refused(id, data).await;
             assert!(why.contains("request failed"), "{why}");
             assert!(!why.contains("s3cret"), "{why}");
+        }
+    }
+
+    /// A credential is sent without the space around it. One that a request's header could
+    /// not hold is an error that names the header and not the value, wherever it came from:
+    /// the engines leave such a header out, and would run signed out without a word.
+    #[tokio::test]
+    async fn a_credential_no_header_can_hold_is_an_error_not_left_out() {
+        let saved = |auth_type: &str, secret: Value| {
+            json!({
+                "name": "app", "auth_type": auth_type, "scope_hosts": [],
+                "config": {"header_name": "X-Key"}, "secret": secret,
+            })
+        };
+        let mut brokered = saved("sso", json!({}));
+        brokered["resolved_auth"] = json!({"headers": {"X-Session": "s3cret\nb"}});
+        for (id, data, says) in [
+            (
+                "bearer",
+                saved("bearer", json!({"token": "s3cret\nb"})),
+                "Authorization",
+            ),
+            (
+                "header",
+                saved("header", json!({"header_value": "s3cret\u{7f}"})),
+                "X-Key",
+            ),
+            (
+                "cookie",
+                saved("cookie", json!({"cookie": "sid=s3cret\r\nb"})),
+                "Cookie",
+            ),
+            (
+                "blank",
+                saved("bearer", json!({"token": " \n"})),
+                "no token",
+            ),
+            ("brokered", brokered, "X-Session"),
+        ] {
+            let why = refused(&format!("cred-unsendable-{id}"), data).await;
+            assert!(why.contains(says), "{id}: {why}");
+            assert!(!why.contains("s3cret"), "{id}: {why}");
+        }
+
+        for (id, data, header, cookies) in [
+            (
+                "bearer",
+                saved("bearer", json!({"token": " tok\n"})),
+                Some(("Authorization", "Bearer tok")),
+                "",
+            ),
+            (
+                "header",
+                saved("header", json!({"header_value": "key\r\n"})),
+                Some(("X-Key", "key")),
+                "",
+            ),
+            (
+                "cookie",
+                saved("cookie", json!({"cookie": "sid=1\n"})),
+                None,
+                "sid=1",
+            ),
+        ] {
+            let (api, _) = control_plane("app.victim.example", Arc::new(Mutex::new(data)));
+            let id = format!("cred-trimmed-{id}");
+            let http = reqwest::Client::new();
+            let auth = resolve_auth(&http, &api, "key", &id, "app.victim.example", None)
+                .await
+                .unwrap();
+            let headers: serde_json::Map<String, Value> = header
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), json!(v)))
+                .collect();
+            assert_eq!(
+                auth,
+                json!({"headers": headers, "cookies": cookies}),
+                "{id}"
+            );
         }
     }
 

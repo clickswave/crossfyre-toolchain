@@ -6637,22 +6637,36 @@ mod credential_scope_tests {
                 json!({"target": TARGET, "mode": "inject", "endpoints": endpoints()}),
             ),
         ] {
-            data["credential_id"] = json!("cs-revoked");
-            let id = format!(
-                "op-cs-revoked-{op_type}-{}",
-                data["mode"].as_str().unwrap_or("")
-            );
-            let refused = (
-                403,
-                json!({"status": 403, "message": "credential was revoked"}),
-            );
-            let (req, notes) = engine_request_given(op_type, ext, &id, data, refused).await;
-            assert!(req["auth"].is_null(), "{op_type}: {req}");
-            if !notes
-                .iter()
-                .any(|n| n.contains("runs signed out") && n.contains("credential was revoked"))
-            {
-                untold.push(format!("{id}: {notes:?}"));
+            // One the platform refuses, and one it gives whose token no header can hold.
+            for (cid, answer, why) in [
+                (
+                    "cs-revoked",
+                    (
+                        403,
+                        json!({"status": 403, "message": "credential was revoked"}),
+                    ),
+                    "credential was revoked",
+                ),
+                (
+                    "cs-unsendable",
+                    ok(json!({
+                        "name": "app", "auth_type": "bearer", "config": {},
+                        "secret": {"token": "saved\ntoken"}, "scope_hosts": [],
+                    })),
+                    "its Authorization header holds a character",
+                ),
+            ] {
+                data["credential_id"] = json!(cid);
+                let id = format!("op-{cid}-{op_type}-{}", data["mode"].as_str().unwrap_or(""));
+                let (req, notes) =
+                    engine_request_given(op_type, ext, &id, data.clone(), answer).await;
+                assert!(req["auth"].is_null(), "{id}: {req}");
+                if !notes
+                    .iter()
+                    .any(|n| n.contains("runs signed out") && n.contains(why))
+                {
+                    untold.push(format!("{id}: {notes:?}"));
+                }
             }
         }
         assert!(untold.is_empty(), "{}", untold.join("\n"));
