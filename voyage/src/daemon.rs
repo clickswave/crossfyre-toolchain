@@ -492,7 +492,8 @@ async fn handle_stream_enum(
     // enumeration sends, for its row, and ends with it.
     let counted = scanner.rate_cap().cloned().map(transport::limit::hold);
     let mut keeper = cfx_db::found::Keeper::new(db.pool(), Some(running.id.as_str()))
-        .counting(counted.as_ref().map(transport::limit::Held::sends));
+        .counting(counted.as_ref().map(transport::limit::Held::sends))
+        .learning(RECORDS);
 
     dguard::spawn_busy(async move {
         let _counted = counted;
@@ -518,6 +519,14 @@ async fn handle_stream_enum(
 
     Ok(())
 }
+
+/// What the resolvers said of a name found, and its grade by that. An enumeration taken up
+/// again sends its passive names again, and can hear otherwise of them, or ask for their
+/// records for the first time.
+const RECORDS: cfx_db::found::Learned = cfx_db::found::Learned {
+    fields: &["dns", "severity"],
+    tells: |name| name["dns"]["answer"] != "unanswered",
+};
 
 /// Whether `event` is kept with its enumeration: a name found, and everything but a result.
 fn kept(event: &StreamEvent) -> bool {
@@ -2039,6 +2048,97 @@ mod kept_tests {
             "words not tried, as the scope excludes their names: 1",
             "{scan}"
         );
+        scratch.done().await;
+    }
+
+    /// A stopped enumeration carried on with its names' records asked for keeps each
+    /// passive name once, with its records.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs PostgreSQL's programs"]
+    async fn a_name_sent_again_with_its_records_is_kept_once() {
+        use crate::delegation::lab::{Lab, Rec};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let lab = Lab::with_zone(&[
+            ("www.corp.test", Rec::A("93.184.216.34".parse().unwrap())),
+            ("shop.corp.test", Rec::Cname("gone.cdn.test")),
+        ])
+        .await;
+        let scratch = cfx_db::testing::Scratch::new(&crate::libs::voyage_db::ENGINE).await;
+        let db = Arc::new(VoyageDb::new(scratch.pool.clone()));
+        let ask = |resolve_names: bool| {
+            serde_json::json!({
+                "operation": "enum", "response": "stream",
+                "domain": "corp.test", "disable_passive": true, "disable_active": true,
+                "dns_server": lab.dns_server(), "resolve_names": resolve_names,
+            })
+        };
+        // As the passive sources would have left it.
+        let params: EnumParams = serde_json::from_value(ask(false)).unwrap();
+        let (_, _, running) = prepare_enum(&params, &db, None, None).await.unwrap();
+        let id = running.id.clone();
+        let names = ["www.corp.test", "shop.corp.test"].map(|name| {
+            (
+                name.to_string(),
+                "passive".to_string(),
+                "crtsh".to_string(),
+                "found".to_string(),
+            )
+        });
+        db.insert_entries_batch(&id, &names).await.unwrap();
+        cfx_db::scans::finish(running, cfx_db::scans::Status::Stopped)
+            .await
+            .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let serving = Arc::clone(&db);
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(handle_connection(
+                    stream,
+                    dguard::Gate::default(),
+                    Arc::clone(&serving),
+                ));
+            }
+        });
+        for resolve_names in [false, true] {
+            let stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .unwrap();
+            let (r, mut w) = stream.into_split();
+            w.write_all(format!("{}\n", ask(resolve_names)).as_bytes())
+                .await
+                .unwrap();
+            let mut lines = BufReader::new(r).lines();
+            let ack: serde_json::Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(ack["scan"], id.as_str(), "taken up again: {ack}");
+            while let Ok(Some(_)) = lines.next_line().await {}
+            // It has ended once its lock is let go of. It tried every name, so it ended
+            // completed; stopped is what it is when it is left before its end.
+            let mut tx = scratch.pool.begin().await.unwrap();
+            for sql in [
+                "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+                "UPDATE scans SET status = 'stopped' WHERE id = $1",
+            ] {
+                sqlx::query(sql).bind(&id).execute(&mut *tx).await.unwrap();
+            }
+            tx.commit().await.unwrap();
+        }
+        let found = answer(
+            port,
+            serde_json::json!({"operation": "findings", "scan": id}),
+        )
+        .await;
+        let rows = found["findings"].as_array().expect("rows");
+        assert_eq!(rows.len(), 2, "{found}");
+        assert_eq!(rows[0]["data"]["dns"]["answer"], "resolves", "{found}");
+        assert_eq!(rows[1]["data"]["dns"]["answer"], "dangling", "{found}");
+        let scan = answer(
+            port,
+            serde_json::json!({"operation": "scan_info", "id": id}),
+        )
+        .await;
+        assert_eq!(scan["scan"]["by_severity"]["low"], 1, "{scan}");
         scratch.done().await;
     }
 

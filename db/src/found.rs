@@ -21,6 +21,17 @@ const PROGRESS_EVERY: Duration = Duration::from_secs(1);
 /// The most findings one `findings` request is answered with.
 pub const FINDINGS_AT_MOST: i64 = 500;
 
+/// The fields of a finding that say what was learned of it, which another run of its scan
+/// can learn otherwise, such as a name's records. They are no part of what makes it the
+/// finding it is, so it is kept once however they change, with the last of them.
+#[derive(Clone, Copy)]
+pub struct Learned {
+    pub fields: &'static [&'static str],
+    /// Whether what a finding says in them tells anything. One that does not is kept only
+    /// where nothing was learned before.
+    pub tells: fn(&Value) -> bool,
+}
+
 /// Keeps what one scan's events say, as its daemon relays them.
 pub struct Keeper {
     pool: PgPool,
@@ -33,6 +44,7 @@ pub struct Keeper {
     /// The requests the scan's row already held when this run first wrote, from an
     /// earlier run of a scan taken up again, which this run's count adds to.
     before: Option<u64>,
+    learned: Learned,
 }
 
 impl Keeper {
@@ -45,7 +57,18 @@ impl Keeper {
             pending: None,
             sends: None,
             before: None,
+            learned: Learned {
+                fields: &[],
+                tells: |_| false,
+            },
         }
+    }
+
+    /// Keep a finding once whatever it says in the fields of `learned`, with what was
+    /// last learned in them.
+    pub fn learning(mut self, learned: Learned) -> Self {
+        self.learned = learned;
+        self
     }
 
     /// Keep `sends`, the count of a capped scan's requests (see `transport::limit`), as
@@ -170,7 +193,8 @@ impl Keeper {
 
     /// Keep `data`, a finding of scan `scan`, with no credential in it, once: made safe as
     /// a line an engine sends is (see [`safe_stream`]), so a header said in its text keeps
-    /// its name and not its value.
+    /// its name and not its value. One kept already takes what this one learned (see
+    /// [`Learned`]).
     async fn found(&self, scan: &str, data: &Value) -> Result<(), sqlx::Error> {
         let kept = safe_stream(data);
         let kind = kept["type"].as_str().unwrap_or_default().to_string();
@@ -180,13 +204,16 @@ impl Keeper {
             .map(str::to_string);
         sqlx::query(
             "INSERT INTO findings (scan_id, kind, check_id, data, digest) \
-             VALUES ($1, $2, $3, $4::jsonb, md5(($4::jsonb - 'proof')::text)) \
-             ON CONFLICT (scan_id, digest) DO NOTHING",
+             VALUES ($1, $2, $3, $4::jsonb, md5(($4::jsonb - 'proof' - $5::text[])::text)) \
+             ON CONFLICT (scan_id, digest) DO UPDATE SET data = excluded.data \
+             WHERE excluded.data ?| $5 AND ($6 OR NOT findings.data ?| $5)",
         )
         .bind(scan)
         .bind(kind)
         .bind(check)
         .bind(kept.to_string())
+        .bind(self.learned.fields)
+        .bind((self.learned.tells)(&kept))
         .execute(&self.pool)
         .await
         .map(|_| ())
@@ -429,6 +456,60 @@ mod tests {
             answer_scan(&pool, "nothing").await["message"],
             "no scan nothing is kept here"
         );
+        scratch.done().await;
+    }
+
+    /// A finding is kept once whatever was learned of it, with the last that tells
+    /// anything: one that comes without it, or with nothing told, takes nothing away.
+    #[tokio::test]
+    #[ignore = "needs PostgreSQL's programs"]
+    async fn a_finding_is_kept_once_with_what_was_last_learned_of_it() {
+        let scratch = crate::testing::Scratch::new(&ENGINE).await;
+        let pool = scratch.pool.clone();
+        let running = started(&pool).await;
+        let mut keeper = Keeper::new(&pool, Some(&running.id)).learning(Learned {
+            fields: &["dns", "severity"],
+            tells: |found| found["dns"]["answer"] != "unanswered",
+        });
+        let plain = json!({"type": "result", "subdomain": "a.app.test", "source": "crtsh"});
+        let with = |dns: Value, severity: Option<&str>| {
+            let mut found = plain.clone();
+            found["dns"] = dns;
+            if let Some(severity) = severity {
+                found["severity"] = json!(severity);
+            }
+            found
+        };
+        let unanswered = with(json!({"answer": "unanswered"}), None);
+        let dangling = with(
+            json!({"answer": "dangling", "cname": ["gone.test"]}),
+            Some("low"),
+        );
+        let one = with(json!({"answer": "resolves", "a": ["::1", "::2"]}), None);
+        let other = with(json!({"answer": "resolves", "a": ["::2", "::1"]}), None);
+        for (said, kept) in [
+            (&plain, &plain),
+            (&unanswered, &unanswered),
+            (&dangling, &dangling),
+            (&unanswered, &dangling),
+            (&plain, &dangling),
+            (&one, &one),
+            (&other, &other),
+        ] {
+            keeper.event(said).await;
+            let all = answer_findings(&pool, None, None, 100).await;
+            let rows = all["findings"].as_array().expect("rows");
+            assert_eq!(rows.len(), 1, "{all}");
+            assert_eq!(&rows[0]["data"], kept, "after {said}");
+        }
+        // Another name is another finding.
+        let mut b = other.clone();
+        b["subdomain"] = json!("b.app.test");
+        keeper.event(&b).await;
+        assert_eq!(answer_scan(&pool, &running.id).await["scan"]["findings"], 2);
+        crate::scans::finish(running, Status::Completed)
+            .await
+            .unwrap();
         scratch.done().await;
     }
 
