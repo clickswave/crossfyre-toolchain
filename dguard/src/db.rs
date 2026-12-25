@@ -154,10 +154,10 @@ mod tests {
         let (daemon, asked) =
             answering(r#"{"status": "completed", "scans": [{"id": "s-1"}]}"#).await;
         assert_eq!(list_scans(&daemon).await.unwrap(), [json!({"id": "s-1"})]);
-        assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&asked.await.unwrap()).unwrap(),
-            json!({"operation": "scans", "response": "instant"})
-        );
+        let mut asked: serde_json::Value = serde_json::from_str(&asked.await.unwrap()).unwrap();
+        // The token of the engines on the machine it runs on, if it has any.
+        asked.as_object_mut().unwrap().remove("token");
+        assert_eq!(asked, json!({"operation": "scans", "response": "instant"}));
         let (daemon, _) = answering(r#"{"status": "error", "message": "no database"}"#).await;
         assert_eq!(
             list_scans(&daemon).await.unwrap_err().to_string(),

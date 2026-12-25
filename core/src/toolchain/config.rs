@@ -306,6 +306,23 @@ pub fn engine_port(ext: &str) -> u16 {
     port
 }
 
+/// The token the engine daemons on this machine take: the one [`dguard::TOKEN_ENV`] sets,
+/// or the one they keep in their toolchain directory. That is this one, except that
+/// systemd runs them with no `--data-dir`, on the default one. Read as config.toml is, as
+/// the node service does it as root in the operator's home.
+pub fn engine_token() -> Option<String> {
+    #[cfg(test)]
+    let dirs = TEST_TOOLCHAIN_DIR.with(|d| d.borrow().clone());
+    #[cfg(not(test))]
+    let dirs = std::iter::once(get_toolchain_dir()).chain(default_toolchain_dir());
+    dguard::secret::from_env().or_else(|| {
+        dirs.into_iter().find_map(|dir| {
+            let text = super::sudo_user::read_to_string(&dir.join(dguard::secret::FILE)).ok()?;
+            dguard::secret::parse(&text)
+        })
+    })
+}
+
 /// `127.0.0.1:<port>` for an extension daemon, ready to hand to `TcpStream::connect`.
 pub fn engine_addr(ext: &str) -> String {
     format!("127.0.0.1:{}", engine_port(ext))
@@ -588,6 +605,25 @@ mod test_guard_tests {
         assert_eq!(engine_port("toolmark"), 24444);
         drop(dir);
         assert!(std::panic::catch_unwind(get_toolchain_dir).is_err());
+    }
+
+    /// An engine takes no request without the token kept in the toolchain directory, so
+    /// what the node sends one carries it.
+    #[test]
+    fn what_an_engine_is_sent_carries_the_toolchains_token() {
+        let dir = TestToolchainDir::new();
+        let sent = || {
+            let req = serde_json::json!({"operation": "scan"});
+            let line = crate::egress::state::encode_for_engine(&req, None);
+            serde_json::from_str::<serde_json::Value>(&line).unwrap()["token"].clone()
+        };
+        assert!(sent().is_null());
+        let kept = dir.path().join("daemon.token");
+        std::fs::write(&kept, "7c".repeat(32)).unwrap();
+        assert_eq!(sent(), "7c".repeat(32));
+        // Whatever else the file holds is not sent anywhere.
+        std::fs::write(&kept, "root:x:0:0").unwrap();
+        assert!(sent().is_null());
     }
 
     /// A test build refuses the bins origin: a test serves its own.

@@ -92,7 +92,7 @@ VS Code (`.vscode/mcp.json`):
 { "servers": { "crossfyre": { "type": "stdio", "command": "crossfyre", "args": ["mcp"] } } }
 ```
 
-If the daemons require `CFX_DAEMON_TOKEN`, put it in the server's `env` in your user-level client config (for example `claude mcp add -e CFX_DAEMON_TOKEN=... crossfyre -- crossfyre mcp`, or `~/.cursor/mcp.json`), not in a project file you commit.
+If you set `CFX_DAEMON_TOKEN` for the daemons, put it in the server's `env` in your user-level client config (for example `claude mcp add -e CFX_DAEMON_TOKEN=... crossfyre -- crossfyre mcp`, or `~/.cursor/mcp.json`), not in a project file you commit.
 
 ## Tools
 

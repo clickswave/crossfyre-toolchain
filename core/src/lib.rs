@@ -21,7 +21,7 @@ pub mod policy;
 /// is sent to it.
 pub mod engine_link {
     pub use crate::ops::listener::{
-        connect_blocking as connect, connect_blocking_trusting as connect_trusting, trusted,
+        connect_blocking as connect, connect_blocking_trusting as connect_trusting, encode, trusted,
     };
 }
 pub mod os;

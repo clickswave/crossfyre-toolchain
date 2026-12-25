@@ -38,12 +38,10 @@ pub async fn run(
     db: ToolmarkDb,
     knowledge: std::sync::Arc<Knowledge>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    // Loopback unless an operator opts out: this channel has no per-request
-    // credential of its own, so the bind address is the boundary.
     let addr = dguard::bind_addr(port);
-    let gate = dguard::Gate::from_env();
+    let gate = dguard::Gate::of_the_toolchain()?;
     let listener = TcpListener::bind(addr).await?;
-    gate.announce("Toolmark", addr);
+    dguard::announce("Toolmark", addr);
     dguard::exit_when_idle("toolmark");
     eprintln!("[toolmark] {}", cfx_pacing::load().say());
 

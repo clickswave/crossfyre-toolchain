@@ -620,8 +620,8 @@ impl Mcp {
                 Reason::EngineUnavailable,
                 format!(
                     "{name} on 127.0.0.1:{port} did not answer as an engine daemon ({}), so \
-                     nothing was sent. If the daemons require CFX_DAEMON_TOKEN, the MCP server \
-                     needs it too; otherwise restart it with `crossfyre extension restart \
+                     nothing was sent. If CFX_DAEMON_TOKEN is set for the daemons, the MCP \
+                     server needs it too; otherwise restart it with `crossfyre extension restart \
                      {name}`.",
                     untrusted::clean(&why, 200)
                 ),

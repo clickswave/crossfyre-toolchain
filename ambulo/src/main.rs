@@ -50,6 +50,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         // accept, and tell each caller precisely what is wrong until the
         // database answers.
         let addr = dguard::bind_addr(cli.port);
+        let gate = dguard::Gate::of_the_toolchain()?;
         let listener = tokio::net::TcpListener::bind(addr).await?;
         eprintln!("Ambulo daemon listening on {addr} (waiting for database)");
 
@@ -111,7 +112,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             },
         };
 
-        return daemon::run_on(listener, ambulo_db).await;
+        return daemon::run_on(listener, gate, ambulo_db).await;
     }
 
     // The daemon every command below talks to, started when it is not running.

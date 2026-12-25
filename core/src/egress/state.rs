@@ -854,9 +854,10 @@ async fn fetch_candidate(
 /// The request line an engine gets: the op as before on a direct node, wrapped with the
 /// lease's egress on a proxied one.
 pub fn encode_for_engine(req: &Value, lease: Option<&Lease>) -> String {
+    use crate::ops::listener::encode;
     match lease {
-        None => dguard::encode(req),
-        Some(l) => dguard::encode(&dguard::wrap_egress(req, &l.wire())),
+        None => encode(req),
+        Some(l) => encode(&dguard::wrap_egress(req, &l.wire())),
     }
 }
 
@@ -900,7 +901,7 @@ pub async fn engine_capabilities(addr: &str) -> Option<Value> {
             &json!({"operation": "capabilities"}),
             &json!({"v": SETTINGS_VERSION, "proxy": null}),
         );
-        let mut line = dguard::encode(&req);
+        let mut line = crate::ops::listener::encode(&req);
         line.push('\n');
         w.write_all(line.as_bytes()).await.ok()?;
         BufReader::new(r).lines().next_line().await.ok().flatten()

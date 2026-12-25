@@ -43,6 +43,12 @@ pub(crate) async fn connect(addr: &str) -> io::Result<tokio::net::TcpStream> {
     Ok(stream)
 }
 
+/// `req` as the line an engine takes, with the engines' token. It is for a connection made
+/// here, whose listener was checked.
+pub fn encode(req: &serde_json::Value) -> String {
+    dguard::encode_with(req, crate::toolchain::config::engine_token().as_deref())
+}
+
 /// Refused when `stream` is a connection to itself: nothing listens on its port.
 fn not_itself(stream: &tokio::net::TcpStream) -> io::Result<()> {
     if stream.local_addr()? == stream.peer_addr()? {

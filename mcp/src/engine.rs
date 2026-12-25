@@ -2,8 +2,8 @@
 //! speak it: one JSON request line to `127.0.0.1:<port>`, then a stream of JSON event
 //! lines back. Before the request, the daemon is asked which options it honours, so
 //! an operation is never sent to one that would ignore the options that fence it.
-//! The token, when the daemons require one, is stamped by `dguard::encode` from the
-//! same variable the daemons read.
+//! The daemons' token is stamped by `dguard::encode`, and sent only to a listener it may
+//! be sent to.
 
 use crate::core::Clearance;
 use serde_json::{Value, json};
@@ -27,6 +27,8 @@ pub(crate) struct EngineConn {
     writer: OwnedWriteHalf,
     /// This end and the daemon's, for finding who owns the daemon's.
     ends: Option<(SocketAddr, SocketAddr)>,
+    /// Whether the listener was found to be one the token may be sent to.
+    checked: bool,
 }
 
 /// Connect without sending, so a stopped daemon is found before a person is asked
@@ -45,6 +47,7 @@ pub(crate) async fn connect(port: u16) -> std::io::Result<EngineConn> {
         },
         writer,
         ends,
+        checked: false,
     })
 }
 
@@ -65,6 +68,12 @@ pub(crate) fn not_the_hosts(port: u16) -> u16 {
 pub(crate) static OWNERS: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<u16, u32>>,
 > = std::sync::LazyLock::new(Default::default);
+
+/// Whose listener on `port` a test says it is, if it does.
+#[cfg(all(test, unix))]
+fn said_owner(port: u16) -> Option<u32> {
+    OWNERS.lock().ok()?.get(&port).copied()
+}
 
 /// Whether a daemon honours the options an operation is about to be sent with.
 pub(crate) enum Support {
@@ -91,11 +100,7 @@ impl EngineConn {
             return Err("the connection's addresses could not be read".into());
         };
         #[cfg(all(test, unix))]
-        if let Some(uid) = OWNERS
-            .lock()
-            .ok()
-            .and_then(|o| o.get(&peer.port()).copied())
-        {
+        if let Some(uid) = said_owner(peer.port()) {
             return owned_by_me(&[uid]);
         }
         // It reads the kernel's tables and may wait a moment.
@@ -109,13 +114,30 @@ impl EngineConn {
         }
     }
 
+    /// Write `op` with the daemons' token, once the listener is one that may have it.
+    async fn send(&mut self, op: &Value) -> std::io::Result<()> {
+        if !self.checked {
+            let ends = self.ends.ok_or_else(|| {
+                std::io::Error::other("the connection's addresses could not be read")
+            })?;
+            #[cfg(all(test, unix))]
+            if let Some(uid) = said_owner(ends.1.port()) {
+                owned_by_me(&[uid])
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
+            }
+            dguard::listener::before_token(ends).await?;
+            self.checked = true;
+        }
+        let mut line = dguard::encode(op);
+        line.push('\n');
+        self.writer.write_all(line.as_bytes()).await
+    }
+
     /// Ask whether the daemon honours every one of `options` for `operation`. Nothing
     /// is run by asking, on a daemon of any age, and the connection stays usable for
     /// the operation.
     pub(crate) async fn supports(&mut self, operation: &str, options: &[&str]) -> Support {
-        let mut line = dguard::encode(&json!({"operation": "capabilities"}));
-        line.push('\n');
-        if let Err(e) = self.writer.write_all(line.as_bytes()).await {
+        if let Err(e) = self.send(&json!({"operation": "capabilities"})).await {
             return Support::Failed(e.to_string());
         }
         let answer = tokio::time::timeout(CAPABILITIES_WAIT, async {
@@ -172,9 +194,7 @@ impl EngineConn {
                 "not an operation that sends nothing anywhere",
             ));
         }
-        let mut line = dguard::encode(op);
-        line.push('\n');
-        self.writer.write_all(line.as_bytes()).await?;
+        self.send(op).await?;
         match tokio::time::timeout(LOCAL_WAIT, self.reader.next()).await {
             Ok(Ok(Some(Line::Event(v)))) => Ok(v),
             Ok(Ok(Some(Line::TooLong))) => Err(std::io::Error::other(format!(
@@ -194,9 +214,7 @@ impl EngineConn {
         _cleared: &Clearance,
         op: &Value,
     ) -> std::io::Result<(LineReader, EngineWriter)> {
-        let mut line = dguard::encode(op);
-        line.push('\n');
-        self.writer.write_all(line.as_bytes()).await?;
+        self.send(op).await?;
         Ok((self.reader, EngineWriter { inner: self.writer }))
     }
 }
@@ -321,6 +339,29 @@ mod unit {
         }
         assert_eq!(not_the_hosts(4439), 4439);
         assert_eq!(not_the_hosts(4447), 4447);
+    }
+
+    /// The daemons' token goes with the first line, so none is sent before the listener is
+    /// known to be one that may have it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn another_users_listener_is_sent_nothing() {
+        use tokio::io::AsyncReadExt;
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let other = unsafe { libc::geteuid() }.wrapping_add(1);
+        OWNERS.lock().unwrap().insert(port, other);
+        let mut conn = connect(port).await.unwrap();
+        let asked = conn.supports("scan", &[]).await;
+        assert!(matches!(asked, Support::Failed(why) if why.contains("belongs to uid")));
+        let scans = json!({"operation": "scans"});
+        assert!(conn.local(&scans).await.is_err());
+        OWNERS.lock().unwrap().remove(&port);
+        let (mut s, _) = l.accept().await.unwrap();
+        let mut got = Vec::new();
+        s.read_to_end(&mut got).await.unwrap();
+        assert!(got.is_empty(), "sent {}", String::from_utf8_lossy(&got));
     }
 
     #[cfg(unix)]

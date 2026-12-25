@@ -167,7 +167,7 @@ The binaries on the [Releases](../../releases) page are the ones the installer a
 <details>
 <summary>Running an engine as a daemon on another address</summary>
 
-Every engine can run as a daemon (`<engine> daemon`) that its client talks to over loopback. The protocol is unauthenticated, so the bind address is the security boundary. `CFX_DAEMON_BIND` moves the listener to another IP, and `CFX_DAEMON_TOKEN` makes it require a token, which the clients and the node read from the same variable. If you move the listener, set the token: `ambulo` takes a wordlist path, so an open daemon can be made to read files.
+Every engine can run as a daemon (`<engine> daemon`) that its client talks to over loopback. Each request carries a token, `"token"` in its JSON, and a daemon answers nothing without it. The first daemon to start writes the token to `daemon.token` in the toolchain directory (`~/.config/crossfyre` on Linux), where only your account can read it, and the clients and the node find it there. `CFX_DAEMON_BIND` moves the listener to another IP. For clients that cannot read that file, on another host or under another account, set `CFX_DAEMON_TOKEN` to a token of your own for the daemons and the clients.
 
 </details>
 

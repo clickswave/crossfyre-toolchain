@@ -193,12 +193,10 @@ pub(crate) struct ProbeParams {
 // ---------------------------------------------------------------------------
 
 pub async fn run(port: u16, db: VoyageDb) -> Result<(), Box<dyn std::error::Error>> {
-    // Loopback unless an operator opts out: this channel has no per-request
-    // credential of its own, so the bind address is the boundary.
     let addr = dguard::bind_addr(port);
-    let gate = dguard::Gate::from_env();
+    let gate = dguard::Gate::of_the_toolchain()?;
     let listener = TcpListener::bind(addr).await?;
-    gate.announce("Voyage", addr);
+    dguard::announce("Voyage", addr);
     dguard::exit_when_idle("voyage");
     eprintln!("[voyage] {}", cfx_pacing::load().say());
 

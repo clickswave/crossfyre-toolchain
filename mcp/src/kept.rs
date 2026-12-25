@@ -22,7 +22,8 @@ pub(crate) async fn ask(mcp: &Mcp, engine: &str, op: Value) -> Option<Value> {
 }
 
 /// What `engine`'s daemon answers `op` with, None when it is not installed or not running,
-/// or why there is no answer to read from one that is running.
+/// or why there is no answer to read from one that is running. It is not running when
+/// another account listens on its port.
 async fn answered(mcp: &Mcp, engine: &str, op: Value) -> Result<Option<Value>, String> {
     let installed = |e: &&crate::EngineInfo| e.name == engine && e.installed;
     let Some(port) = mcp.settings.engines.iter().find(installed).map(|e| e.port) else {
@@ -31,7 +32,11 @@ async fn answered(mcp: &Mcp, engine: &str, op: Value) -> Result<Option<Value>, S
     let Ok(conn) = crate::engine::connect(port).await else {
         return Ok(None);
     };
-    let answer = conn.local(&op).await.map_err(|e| e.to_string())?;
+    let answer = match conn.local(&op).await {
+        Ok(answer) => answer,
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return Ok(None),
+        Err(e) => return Err(e.to_string()),
+    };
     if answer["status"] == "completed" {
         return Ok(Some(answer));
     }

@@ -1,25 +1,14 @@
 //! Inbound listener policy for the engine daemons.
 //!
-//! The daemons speak newline-delimited JSON over raw TCP. There is no session,
-//! no handshake and no per-connection state, so **the bind address is the
-//! security boundary**. They used to bind `0.0.0.0`, which put an unauthenticated
-//! command channel on every interface: anyone who could reach the port could
-//! drive a scan, and `ambulo`'s wordlist parameter is a filesystem path, so they
-//! could also read files off the host one line at a time.
+//! The daemons speak newline-delimited JSON over raw TCP, with no session and no
+//! handshake, so two things say who may use one: the address it listens on, which is
+//! loopback, and the token every request carries, which keeps out the other accounts on
+//! the machine (see [`secret`]).
 //!
-//! Loopback is now the default. That costs nothing in the normal deployment,
-//! because the node dials `127.0.0.1` (`toolchain::config::engine_addr`) whether
-//! or not the daemon is listening more widely.
-//!
-//! Two escape hatches exist for operators who genuinely split the node and the
-//! engines across hosts, and they are deliberately awkward:
+//! Two variables are for operators who split the node and the engines across hosts:
 //!
 //! * [`BIND_ENV`] moves the listener off loopback.
-//! * [`TOKEN_ENV`] sets a shared secret that clients must present.
-//!
-//! Binding off loopback without a token is permitted (an operator may have put
-//! the port behind a firewall or a private network) but it is announced on every
-//! start, because it is the configuration that used to be the silent default.
+//! * [`TOKEN_ENV`] sets the token, where the clients cannot read the file it is kept in.
 //!
 //! It is also where an engine's client starts the engine's daemon when none runs
 //! ([`Daemon`]), and where a daemon started that way exits once nothing uses it
@@ -32,6 +21,7 @@ mod idle;
 mod lines;
 pub mod listener;
 pub mod ports;
+pub mod secret;
 mod start;
 mod words;
 
@@ -44,7 +34,8 @@ pub use words::{CHUNK_WORDS, WORDS_FOLLOW, WordChunks, list_name, send_words};
 /// Moves a daemon listener off loopback. Value is an IP, not a host name.
 pub const BIND_ENV: &str = "CFX_DAEMON_BIND";
 
-/// Shared secret required in each request envelope when set.
+/// The token each request has to carry, in place of the one kept in the toolchain
+/// directory (see [`secret`]).
 pub const TOKEN_ENV: &str = "CFX_DAEMON_TOKEN";
 
 /// Bind address for a daemon on `port`.
@@ -79,27 +70,37 @@ pub fn bind_addr_from(raw: Option<&str>, port: u16) -> SocketAddr {
     }
 }
 
-/// The shared-secret check applied to each request envelope.
+/// The token check applied to each request envelope. A default one holds no token and
+/// lets every request through, for the daemons' own tests.
 #[derive(Clone, Debug, Default)]
 pub struct Gate {
     secret: Option<String>,
 }
 
 impl Gate {
-    /// Reads [`TOKEN_ENV`]. An unset, blank or whitespace-only value disables the
-    /// check, matching the treatment of empty secrets elsewhere in the platform:
-    /// a blank secret must never be a secret that everything matches.
-    pub fn from_env() -> Self {
-        let secret = std::env::var(TOKEN_ENV)
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        Self { secret }
+    /// The gate a daemon starts with, which holds the token [`TOKEN_ENV`] sets or the one
+    /// kept in the toolchain directory, written now when there is none. Taken before the
+    /// daemon listens, so whoever reaches it finds the token there. A daemon that can
+    /// have no token does not start.
+    pub fn of_the_toolchain() -> std::io::Result<Self> {
+        Self::holding(secret::from_env(), toolchain_dir().as_deref())
     }
 
-    /// Whether a token is required at all.
-    pub fn enabled(&self) -> bool {
-        self.secret.is_some()
+    /// [`Gate::of_the_toolchain`] given what the environment says.
+    fn holding(set: Option<String>, dir: Option<&std::path::Path>) -> std::io::Result<Self> {
+        let token = match (set, dir) {
+            (Some(token), _) => token,
+            (None, Some(dir)) => secret::keep_in(dir)?,
+            (None, None) => {
+                return Err(std::io::Error::other(format!(
+                    "there is no home directory to keep the daemon's token in. Set \
+                     {TOOLCHAIN_DIR_ENV} to the toolchain directory"
+                )));
+            }
+        };
+        Ok(Self {
+            secret: Some(token),
+        })
     }
 
     /// Whether `token` satisfies the gate.
@@ -136,29 +137,11 @@ impl Gate {
             Some(UNAUTHORIZED)
         }
     }
+}
 
-    /// Prints the listener's posture once at start.
-    ///
-    /// Worth the line on stdout: "unauthenticated on every interface" was the old
-    /// default and left no trace, so the configuration that reproduces it should
-    /// be the one that is hardest to run without noticing.
-    pub fn announce(&self, service: &str, addr: SocketAddr) {
-        let public = !addr.ip().is_loopback();
-        match (public, self.enabled()) {
-            (true, false) => eprintln!(
-                "warning: {service} daemon is listening on {addr}, which is not \
-                 loopback, and {TOKEN_ENV} is unset. Any host that can reach this \
-                 port can drive this engine. Set {TOKEN_ENV} or bind loopback."
-            ),
-            (true, true) => {
-                println!("{service} daemon listening on {addr} (token required)")
-            }
-            (false, true) => {
-                println!("{service} daemon listening on {addr} (token required)")
-            }
-            (false, false) => println!("{service} daemon listening on {addr}"),
-        }
-    }
+/// Says once, at start, where a daemon listens.
+pub fn announce(service: &str, addr: SocketAddr) {
+    println!("{service} daemon listening on {addr}");
 }
 
 /// Sent before closing on a line that is not a JSON object. It carries both
@@ -166,7 +149,7 @@ impl Gate {
 const NOT_A_REQUEST: &str =
     "{\"type\":\"error\",\"status\":\"error\",\"message\":\"not a JSON request\"}\n";
 
-/// Sent before closing on a request without the configured token, in the same
+/// Sent before closing on a request without the daemon's token, in the same
 /// `type`/`message` envelope as every other reply: a client that breaks on
 /// `type == "error"` has to recognise it, or it waits for a line that never comes.
 const UNAUTHORIZED: &str = "{\"type\":\"error\",\"message\":\"unauthorized\"}\n";
@@ -207,12 +190,29 @@ mod tests {
         assert_eq!(a.port(), 4441);
     }
 
+    /// With no token set, a daemon holds its callers to the one in the toolchain
+    /// directory, which its clients read.
     #[test]
-    fn an_unset_token_allows_everything() {
-        let g = Gate { secret: None };
-        assert!(g.allows(None));
-        assert!(g.allows(Some("anything")));
-        assert!(!g.enabled());
+    fn a_daemon_takes_only_requests_with_its_toolchains_token() {
+        let dir = std::env::temp_dir().join(format!("dguard-gate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let gate = Gate::holding(None, Some(&dir)).unwrap();
+        let req = serde_json::json!({"operation": "db_reset"});
+        assert_eq!(gate.refusal(&req.to_string()), Some(UNAUTHORIZED));
+        let guess = encode_with(&req, Some(&"0".repeat(64)));
+        assert_eq!(gate.refusal(&guess), Some(UNAUTHORIZED));
+        let line = encode_from(&req, None, Some(&dir));
+        assert_eq!(gate.refusal(&line), None);
+
+        // One that is set stands in its place, for the daemon and the client alike.
+        let set = || Some("sekrit".to_string());
+        let gate = Gate::holding(set(), Some(&dir)).unwrap();
+        assert_eq!(gate.refusal(&line), Some(UNAUTHORIZED));
+        let line = encode_from(&req, set(), Some(&dir));
+        assert_eq!(gate.refusal(&line), None);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(Gate::holding(None, None).is_err());
     }
 
     #[test]
@@ -225,7 +225,6 @@ mod tests {
         assert!(!g.allows(Some("")));
         assert!(!g.allows(Some("sekri")));
         assert!(!g.allows(Some("sekrit ")));
-        assert!(g.enabled());
     }
 
     #[test]
@@ -271,15 +270,23 @@ mod tests {
     }
 }
 
-/// Serialises a daemon request envelope, stamping in the configured token.
+/// Serialises a daemon request envelope, stamping in the daemons' token: the one
+/// [`TOKEN_ENV`] sets, or the one kept in the toolchain directory. A client that can read
+/// neither sends none, and is refused.
 ///
-/// Callers build their request as a `json!` object and hand it here instead of
-/// calling `serde_json::to_string` directly, so that a deployment which sets
-/// [`TOKEN_ENV`] authenticates every call site at once. With no token set this
-/// is exactly `to_string`, which is why turning the gate on is a deployment
-/// decision rather than a code change.
+/// The line is for a listener [`listener::before_token`] let through.
 pub fn encode(req: &serde_json::Value) -> String {
-    encode_with(req, std::env::var(TOKEN_ENV).ok().as_deref())
+    encode_from(req, secret::from_env(), toolchain_dir().as_deref())
+}
+
+/// [`encode`] given what the environment says.
+fn encode_from(
+    req: &serde_json::Value,
+    set: Option<String>,
+    dir: Option<&std::path::Path>,
+) -> String {
+    let token = set.or_else(|| secret::kept_in(dir?));
+    encode_with(req, token.as_deref())
 }
 
 /// The stamping decision, without touching the environment. See [`bind_addr_from`].

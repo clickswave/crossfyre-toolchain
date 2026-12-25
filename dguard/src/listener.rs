@@ -19,18 +19,22 @@ pub enum NotOurs {
 use NotOurs::{Other, Unlisted};
 
 impl NotOurs {
-    /// The error a connection to `peer` is refused with.
+    /// The error a connection to `peer` is refused with: `PermissionDenied` when the
+    /// listener is another account's, `NotConnected` when none is listed.
     pub fn into_io(self, peer: SocketAddr) -> io::Error {
-        let why = match self {
-            Unlisted => format!("no owner could be found for the listener on {peer}"),
-            Other(uid) => format!(
-                "the listener on {peer} belongs to uid {uid}, which the engines do not run as"
+        let (kind, why) = match self {
+            Unlisted => (
+                io::ErrorKind::NotConnected,
+                format!("no owner could be found for the listener on {peer}"),
+            ),
+            Other(uid) => (
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "the listener on {peer} belongs to uid {uid}, which the engines do not run as"
+                ),
             ),
         };
-        io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!("{why}; nothing was sent to it"),
-        )
+        io::Error::new(kind, format!("{why}; nothing was sent to it"))
     }
 }
 
@@ -43,6 +47,44 @@ pub type Owners = Option<Vec<u32>>;
 /// caller runs it off the runtime's workers.
 pub fn check(ends: (SocketAddr, SocketAddr), trusted: &[u32]) -> Result<(), NotOurs> {
     owned_by(owners(ends), trusted)
+}
+
+/// Refused when the connection `ends` is to a listener that must not see the token kept in
+/// the toolchain directory: one that is neither this account's nor root's. A token set in
+/// [`crate::TOKEN_ENV`] is for daemons wherever and as whoever the operator runs them, and
+/// goes to any listener.
+pub async fn before_token(ends: (SocketAddr, SocketAddr)) -> io::Result<()> {
+    if crate::secret::from_env().is_some() {
+        return Ok(());
+    }
+    let trusted = this_account();
+    tokio::task::spawn_blocking(move || check(ends, &trusted))
+        .await
+        .map_err(io::Error::other)?
+        .map_err(|e| e.into_io(ends.1))
+}
+
+/// This account and root, which can read this account's token anyway.
+fn this_account() -> Vec<u32> {
+    #[cfg(test)]
+    if let Ok(uids) = THIS_ACCOUNT.try_with(Clone::clone) {
+        return uids;
+    }
+    #[cfg(unix)]
+    {
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        vec![0, unsafe { libc::geteuid() }]
+    }
+    #[cfg(not(unix))]
+    {
+        Vec::new()
+    }
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    /// A test's word for which account it is, as it cannot make a listener of another's.
+    pub(crate) static THIS_ACCOUNT: Vec<u32>;
 }
 
 /// Every owner listed has to be trusted, and at least one has to be listed.

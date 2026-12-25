@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
 import socket
 import subprocess
 import sys
@@ -57,10 +58,11 @@ class Engine:
 
     def __init__(self, binary: Path, env: dict | None = None):
         self.port = free_port()
+        self.token = secrets.token_hex(32)
         self.proc = subprocess.Popen(
             [str(binary), "daemon", "--port", str(self.port)],
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            env={**os.environ, **(env or {})},
+            env={**os.environ, **(env or {}), "CFX_DAEMON_TOKEN": self.token},
         )
         wait_listening(self.port, self.proc, binary.name)
 
@@ -68,7 +70,7 @@ class Engine:
         """Send one operation. Returns (findings, log messages)."""
         s = socket.create_connection(("127.0.0.1", self.port), timeout=OP_TIMEOUT)
         s.settimeout(OP_TIMEOUT)
-        s.sendall((json.dumps(request) + "\n").encode())
+        s.sendall((json.dumps({**request, "token": self.token}) + "\n").encode())
         findings, logs, buf, done = [], [], b"", False
         while not done:
             try:

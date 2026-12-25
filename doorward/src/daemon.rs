@@ -64,12 +64,10 @@ fn parse_request(line: &str) -> Result<DaemonRequest, String> {
 }
 
 pub async fn run(port: u16, db: DoorwardDb) -> Result<(), Box<dyn std::error::Error>> {
-    // Loopback unless an operator opts out: this channel has no per-request
-    // credential of its own, so the bind address is the boundary.
     let addr = dguard::bind_addr(port);
-    let gate = dguard::Gate::from_env();
+    let gate = dguard::Gate::of_the_toolchain()?;
     let listener = TcpListener::bind(addr).await?;
-    gate.announce("Doorward", addr);
+    dguard::announce("Doorward", addr);
     dguard::exit_when_idle("doorward");
     eprintln!("[doorward] {}", cfx_pacing::load().say());
 
