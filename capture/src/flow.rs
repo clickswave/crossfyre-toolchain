@@ -837,10 +837,10 @@ async fn forward(
     //
     // Both halves or neither, and only for a WebSocket. The client's exists only when its
     // request asked for `websocket`, the origin's whenever it answered 101, and the 101
-    // has to say `websocket` too. Any other switch, h2c included, would join the two
-    // sockets with nothing after the handshake held or recorded, so a request sent behind
-    // it would reach the target unseen. An origin that switches on a request that did not
-    // ask leaves nothing to join it to, and a record saying 101 reads as a working
+    // has to say `websocket` and nothing else. Any other switch, h2c included, would join
+    // the two sockets with nothing after the handshake held or recorded, so a request sent
+    // behind it would reach the target unseen. An origin that switches on a request that
+    // did not ask leaves nothing to join it to, and a record saying 101 reads as a working
     // handshake. Every such case is refused with a 501 of our own, recorded as one, and the
     // origin's connection is dropped, which closes it. A WebSocket that fails at once sends
     // somebody to read the message; one that hangs sends them to debug the target.
@@ -848,12 +848,17 @@ async fn forward(
     // The handshake is recorded when it happens, with the origin's headers. The frames
     // after it are carried and not recorded; that is future work.
     if status == 101 {
-        let protocol = resp_headers
+        let named: Vec<&str> = resp_headers
             .iter()
-            .find(|[k, _]| k.eq_ignore_ascii_case("upgrade"))
-            .map(|[_, v]| v.clone())
-            .unwrap_or_else(|| "unnamed protocol".into());
-        let relay = names_websocket(&protocol)
+            .filter(|[k, _]| k.eq_ignore_ascii_case("upgrade"))
+            .map(|[_, v]| v.as_str())
+            .collect();
+        let protocol = if named.is_empty() {
+            "unnamed protocol".to_string()
+        } else {
+            named.join(", ")
+        };
+        let relay = switches_to_websocket(&protocol)
             .then(|| client_upgrade.zip(origin_upgrade))
             .flatten();
         let refusal = relay.is_none().then(|| {
@@ -861,10 +866,10 @@ async fn forward(
                 "crossfyre did not carry this upgrade.\n\nThe target switched protocols \
                  ({protocol}), and this proxy carries a switch only when it is a WebSocket \
                  on both sides: an HTTP/1.1 request with `Upgrade: websocket` and \
-                 `Connection: upgrade`, answered by a 101 that also says `Upgrade: \
-                 websocket`. Anything else would either carry what follows past the hold \
-                 and the record, or open a socket that never carries anything, which fails \
-                 later and somewhere else.\n\nThe request and the target's response \
+                 `Connection: upgrade`, answered by a 101 that says `Upgrade: \
+                 websocket` and nothing else. Any other switch would either carry what \
+                 follows past the hold and the record, or open a socket that never \
+                 carries anything, which fails later and somewhere else.\n\nThe request and the target's response \
                  headers are recorded.\n"
             )
         });
@@ -1039,7 +1044,7 @@ fn asks_for_websocket(headers: &hyper::HeaderMap) -> bool {
         .get_all(hyper::header::UPGRADE)
         .iter()
         .filter_map(|v| v.to_str().ok())
-        .any(names_websocket)
+        .any(offers_websocket)
         && headers
             .get_all(hyper::header::CONNECTION)
             .iter()
@@ -1048,12 +1053,21 @@ fn asks_for_websocket(headers: &hyper::HeaderMap) -> bool {
             .any(|t| t.trim().eq_ignore_ascii_case("upgrade"))
 }
 
-/// Whether an `Upgrade` value names `websocket` as one of its tokens. A whole token, so
-/// `not-websocket` does not pass for one.
-fn names_websocket(value: &str) -> bool {
+/// Whether a request's `Upgrade` value offers `websocket` as one of its tokens. A whole
+/// token, so `not-websocket` does not pass for one.
+fn offers_websocket(value: &str) -> bool {
     value
         .split(',')
         .any(|t| t.trim().eq_ignore_ascii_case("websocket"))
+}
+
+/// Whether the protocol a 101 switched to is a WebSocket and nothing else. A request may
+/// offer several protocols, but a 101 lists the ones now in use, so `h2c, websocket` is not
+/// a plain WebSocket connection.
+fn switches_to_websocket(protocol: &str) -> bool {
+    protocol
+        .split(',')
+        .all(|t| t.trim().eq_ignore_ascii_case("websocket"))
 }
 
 /// Join an upgraded client connection to the upgraded origin one, until either end closes.

@@ -1037,6 +1037,19 @@ async fn a_websocket_request_answered_by_a_101_for_another_protocol_is_refused()
 }
 
 #[tokio::test]
+async fn a_101_that_names_another_protocol_beside_websocket_is_refused() {
+    // A 101 lists what the connection now speaks, so neither of these is a plain
+    // WebSocket. The client offers both, which it may.
+    for named in [
+        "Upgrade: h2c, websocket",
+        "Upgrade: websocket\r\nUpgrade: h2c",
+    ] {
+        let reply = String::from_utf8_lossy(WEBSOCKET_101).replace("Upgrade: websocket", named);
+        assert_switch_refused(&upgrade_request("h2c, websocket"), reply.as_bytes()).await;
+    }
+}
+
+#[tokio::test]
 async fn a_chunked_response_is_reassembled_for_the_client_and_the_event() {
     let reply = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n\
                  5\r\nhello\r\n1\r\n-\r\n5\r\nworld\r\n0\r\n\r\n";
