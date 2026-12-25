@@ -126,6 +126,15 @@ async fn handle_connection(
             // The scans this daemon keeps, the latest first, one as it was kept, and what
             // they found, oldest first.
             "scans" => write_line(&mut writer, &db.scans().await).await?,
+            // What every scan that kept a count of its requests sent, for a request budget.
+            "sent" => {
+                let after = req.params["after"].as_str();
+                write_line(
+                    &mut writer,
+                    &cfx_db::scans::answer_sent(db.pool(), after).await,
+                )
+                .await?
+            }
             "scan_info" => {
                 let id = req.params["id"].as_str().unwrap_or_default();
                 write_line(

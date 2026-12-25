@@ -674,6 +674,82 @@ pub async fn answer_scans(
     }
 }
 
+/// The most scans a `sent` answer holds, and about how long it gets at most.
+const SENT: i64 = 200;
+const SENT_BYTES: usize = 1024 * 1024;
+
+/// What a daemon answers a `sent` request with: every scan whose row has a count of
+/// requests, however old, in the order of their ids from the one following `after`, each
+/// with its count, its target, the ranges of ports it tried and when it last changed.
+/// `more` says whether there are scans past these. crossfyre mcp counts them against the
+/// scope file's request budget, which a scan missing from here would get back.
+pub async fn answer_sent(pool: &PgPool, after: Option<&str>) -> serde_json::Value {
+    type Row = (
+        String,
+        String,
+        String,
+        serde_json::Value,
+        Option<serde_json::Value>,
+    );
+    let rows: Result<Vec<Row>, sqlx::Error> = sqlx::query_as(
+        "SELECT id, target, \
+         to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), \
+         progress->'requests', params->'ports' FROM scans \
+         WHERE progress->'requests' IS NOT NULL AND ($1::text IS NULL OR id > $1) \
+         ORDER BY id LIMIT $2",
+    )
+    .bind(after)
+    .bind(SENT + 1)
+    .fetch_all(pool)
+    .await;
+    let rows = match rows {
+        Ok(rows) => rows,
+        Err(e) => {
+            return serde_json::json!({
+                "status": "error",
+                "message": format!("could not read what the scans sent: {e}"),
+            });
+        }
+    };
+    let found = rows.len();
+    let mut sent = Vec::new();
+    let mut bytes = 0;
+    for (id, target, updated_at, requests, ports) in rows.into_iter().take(SENT as usize) {
+        let row = serde_json::json!({
+            "id": id,
+            "target": target,
+            "updated_at": updated_at,
+            "requests": requests,
+            "ports": ports.as_ref().and_then(port_ranges),
+        });
+        bytes += row.to_string().len();
+        if bytes > SENT_BYTES && !sent.is_empty() {
+            break;
+        }
+        sent.push(row);
+    }
+    serde_json::json!({"status": "completed", "more": sent.len() < found, "sent": sent})
+}
+
+/// A list of ports as the ranges it covers, `[[first, last], ...]`, or None when `ports`
+/// is not a list of them.
+fn port_ranges(ports: &serde_json::Value) -> Option<Vec<(u16, u16)>> {
+    let mut all = ports
+        .as_array()?
+        .iter()
+        .map(|p| p.as_u64().and_then(|p| u16::try_from(p).ok()))
+        .collect::<Option<Vec<u16>>>()?;
+    all.sort_unstable();
+    let mut ranges: Vec<(u16, u16)> = Vec::new();
+    for p in all {
+        match ranges.last_mut() {
+            Some((_, last)) if p <= last.saturating_add(1) => *last = p,
+            _ => ranges.push((p, p)),
+        }
+    }
+    Some(ranges)
+}
+
 /// The latest `limit` scans, and every one started in the last hour or still running or
 /// queued, the latest first.
 pub(crate) async fn list(pool: &PgPool, limit: i64) -> Result<Vec<Listed>, sqlx::Error> {
@@ -1502,6 +1578,69 @@ mod tests {
             .collect();
         assert_eq!(ids.len(), 202, "{ids:?}");
         assert_eq!(ids[200..], ["this-hour", "running"]);
+        db.done().await;
+    }
+
+    #[test]
+    fn a_list_of_ports_is_said_as_its_ranges() {
+        let ranges = |v| port_ranges(&v);
+        assert_eq!(
+            ranges(serde_json::json!([443, 80, 81, 80, 82, 65535, 65534])),
+            Some(vec![(80, 82), (443, 443), (65534, 65535)])
+        );
+        assert_eq!(ranges(serde_json::json!([])), Some(vec![]));
+        assert_eq!(ranges(serde_json::json!([80, 70000])), None);
+        assert_eq!(ranges(serde_json::json!("80")), None);
+    }
+
+    /// Every scan that has a count is in the `sent` answers, however many came after it
+    /// and however long ago it ended, and one with none is in none of them.
+    #[tokio::test]
+    #[ignore = "needs PostgreSQL's programs"]
+    async fn every_scan_that_sent_something_is_said_whatever_its_age() {
+        let db = database().await;
+        let pool = db.pool.clone();
+        sqlx::query(
+            "INSERT INTO scans (id, target, params, status, progress, created_at, updated_at) \
+             VALUES ('old', 'old.example', '{\"ports\": [80, 81, 443]}', 'completed', \
+                     '{\"requests\": 7}', now() - interval '9 days', '2026-01-02 03:04:05Z'), \
+                    ('uncounted', 'x.example', '{}', 'completed', '{\"processed\": 3}', \
+                     now(), now())",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO scans (id, target, params, status, progress) \
+             SELECT 'n-' || n, 'n.example', '{}', 'completed', '{\"requests\": 1}' \
+             FROM generate_series(1, 450) n",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let mut all = Vec::new();
+        let mut pages = 0;
+        loop {
+            let after = all
+                .last()
+                .map(|r: &serde_json::Value| r["id"].as_str().unwrap().to_string());
+            let answer = answer_sent(&pool, after.as_deref()).await;
+            assert_eq!(answer["status"], "completed", "{answer}");
+            all.extend(answer["sent"].as_array().unwrap().iter().cloned());
+            pages += 1;
+            if answer["more"] == false {
+                break;
+            }
+        }
+        assert_eq!((pages, all.len()), (3, 451));
+        assert!(all.iter().all(|r| r["id"] != "uncounted"));
+        let old = all.iter().find(|r| r["id"] == "old").expect("the old scan");
+        assert_eq!(
+            *old,
+            serde_json::json!({"id": "old", "target": "old.example", "requests": 7,
+                               "updated_at": "2026-01-02T03:04:05Z",
+                               "ports": [[80, 81], [443, 443]]})
+        );
         db.done().await;
     }
 

@@ -152,6 +152,16 @@ async fn handle_connection(
             write_json(&mut writer, &answer.await).await?;
             continue;
         }
+        // What every scan that kept a count of its requests sent, for a request budget.
+        if req.operation == "sent" {
+            let after = req.params["after"].as_str();
+            write_json(
+                &mut writer,
+                &cfx_db::scans::answer_sent(&db.pool, after).await,
+            )
+            .await?;
+            continue;
+        }
         if req.operation == "scan_info" {
             let id = req.params["id"].as_str().unwrap_or_default();
             write_json(&mut writer, &cfx_db::found::answer_scan(&db.pool, id).await).await?;

@@ -282,6 +282,12 @@ async fn handle_connection(
                 write_line(&mut writer, &reply).await?;
                 continue;
             }
+            // What every scan that kept a count of its requests sent, for a request budget.
+            "sent" => {
+                let reply = cfx_db::scans::answer_sent(db.pool(), params["after"].as_str()).await;
+                write_line(&mut writer, &reply).await?;
+                continue;
+            }
             // One scan as it was kept, and what the scans found, oldest first.
             "scan_info" => {
                 let reply = cfx_db::found::answer_scan(
