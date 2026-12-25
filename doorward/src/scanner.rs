@@ -1,8 +1,11 @@
+use crate::governor::{Governor, Limits};
 use serde::{Deserialize, Serialize};
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
-use tokio::sync::mpsc;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 
@@ -178,7 +181,7 @@ impl StreamEvent {
 /// Scan parameters parsed from a daemon request.
 #[derive(Debug, Clone, Deserialize)]
 pub struct ScanParams {
-    pub targets: Vec<String>,
+    pub targets: Vec<Target>,
     /// Ports can be an array of numbers [80, 443] or a string spec "top-1000", "22,80,443"
     #[serde(deserialize_with = "deserialize_ports")]
     pub ports: Vec<u16>,
@@ -230,7 +233,7 @@ pub struct ScanParams {
     /// Where a capped scan counts the connections it starts, retries included, for its
     /// row. Set by the daemon, never read from a request.
     #[serde(skip)]
-    pub sends: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+    pub sends: Option<Arc<AtomicU64>>,
 }
 
 /// A scan's `rate_cap`, checked as it is read.
@@ -274,11 +277,11 @@ pub(crate) struct Spacer {
     next: tokio::sync::Mutex<tokio::time::Instant>,
     gap: Duration,
     /// Each connection spaced adds one.
-    count: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+    count: Option<Arc<AtomicU64>>,
 }
 
 impl Spacer {
-    fn new(per_second: u32, count: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>) -> Self {
+    fn new(per_second: u32, count: Option<Arc<AtomicU64>>) -> Self {
         Spacer {
             next: tokio::sync::Mutex::new(tokio::time::Instant::now()),
             gap: Duration::from_nanos(1_000_000_000 / u64::from(per_second.max(1))),
@@ -340,65 +343,98 @@ where
     deserializer.deserialize_any(PortsVisitor)
 }
 
-/// Resolves target strings (hostnames, IPs, CIDRs) into a list of IPs.
-/// For now, supports single IPs and hostnames. CIDR expansion can be added later.
-pub fn resolve_targets(targets: &[String]) -> Vec<String> {
-    let mut hosts = Vec::new();
-    for target in targets {
-        let t = target.trim();
-        if t.contains('/') {
-            // Basic CIDR: e.g. 192.168.1.0/24
-            if let Some(expanded) = expand_cidr(t) {
-                hosts.extend(expanded);
-            } else {
-                hosts.push(t.to_string());
-            }
-        } else {
-            hosts.push(t.to_string());
-        }
-    }
-    hosts
+/// The most addresses one range may hold: a /8 in IPv4, a /104 in IPv6.
+const RANGE_AT_MOST: u32 = 1 << 24;
+
+/// A target of a scan, checked as it is read: a host name, an address, or a range such as
+/// `10.0.0.0/24`, whose addresses are written out one at a time as they are reached.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(try_from = "String")]
+pub struct Target {
+    text: String,
+    /// The first address of a range and how many it has.
+    range: Option<(IpAddr, u32)>,
 }
 
-fn expand_cidr(cidr: &str) -> Option<Vec<String>> {
-    let (ip_str, prefix_str) = cidr.split_once('/')?;
-    let prefix: u32 = prefix_str.parse().ok()?;
-    if prefix > 32 {
-        return None;
+impl TryFrom<String> for Target {
+    type Error = String;
+    fn try_from(text: String) -> Result<Self, String> {
+        let text = text.trim().to_string();
+        let Some((address, prefix)) = text.split_once('/') else {
+            return Ok(Target { text, range: None });
+        };
+        let (Ok(address), Ok(prefix)) = (address.parse::<IpAddr>(), prefix.parse::<u32>()) else {
+            return Err(format!(
+                "{text} is no target: give a host name, an address, or a range such as \
+                 10.0.0.0/24 or 2001:db8::/120"
+            ));
+        };
+        let bits: u32 = if address.is_ipv4() { 32 } else { 128 };
+        let Some(free) = bits.checked_sub(prefix) else {
+            return Err(format!(
+                "{text} is no range: its prefix is longer than {bits}"
+            ));
+        };
+        let Some(size) = 1u32.checked_shl(free).filter(|n| *n <= RANGE_AT_MOST) else {
+            return Err(format!(
+                "{text} is too large a range: one scan target holds at most {RANGE_AT_MOST} \
+                 addresses, a /8 in IPv4 and a /104 in IPv6"
+            ));
+        };
+        let range = match address {
+            IpAddr::V4(ip) => {
+                let network = u32::from(ip) & !(size - 1);
+                // The network and broadcast addresses are no hosts, where there are both.
+                if size > 2 {
+                    (Ipv4Addr::from(network + 1).into(), size - 2)
+                } else {
+                    (Ipv4Addr::from(network).into(), size)
+                }
+            }
+            IpAddr::V6(ip) => {
+                let network = u128::from(ip) & !(u128::from(size) - 1);
+                (Ipv6Addr::from(network).into(), size)
+            }
+        };
+        Ok(Target {
+            text,
+            range: Some(range),
+        })
+    }
+}
+
+impl std::fmt::Display for Target {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+impl Target {
+    /// How many hosts it names.
+    fn count(&self) -> usize {
+        self.range.map_or(1, |(_, n)| n as usize)
     }
 
-    let octets: Vec<u32> = ip_str.split('.').filter_map(|o| o.parse().ok()).collect();
-    if octets.len() != 4 {
-        return None;
+    /// Its hosts, each written out when it is asked for.
+    fn hosts(&self) -> impl Iterator<Item = String> + '_ {
+        (0..self.count() as u32).map(|i| match self.range {
+            None => self.text.clone(),
+            Some((IpAddr::V4(first), _)) => Ipv4Addr::from(u32::from(first) + i).to_string(),
+            Some((IpAddr::V6(first), _)) => {
+                Ipv6Addr::from(u128::from(first) + u128::from(i)).to_string()
+            }
+        })
     }
+}
 
-    let ip_num = (octets[0] << 24) | (octets[1] << 16) | (octets[2] << 8) | octets[3];
-    let mask = if prefix == 0 {
-        0
-    } else {
-        !((1u32 << (32 - prefix)) - 1)
-    };
-    let network = ip_num & mask;
-    let broadcast = network | !mask;
-
-    // Skip network and broadcast addresses for /24 and larger
-    let (start, end) = if prefix <= 30 {
-        (network + 1, broadcast - 1)
-    } else {
-        (network, broadcast)
-    };
-
-    let mut ips = Vec::new();
-    for i in start..=end {
-        ips.push(format!(
-            "{}.{}.{}.{}",
-            (i >> 24) & 0xFF,
-            (i >> 16) & 0xFF,
-            (i >> 8) & 0xFF,
-            i & 0xFF
-        ));
+impl ScanParams {
+    /// How many ports the scan tries, over all its hosts.
+    pub fn probes(&self) -> usize {
+        self.targets
+            .iter()
+            .fold(0usize, |n, t| n.saturating_add(t.count()))
+            .saturating_mul(self.ports.len())
     }
-    Some(ips)
 }
 
 /// The addresses a scan dials `host` at: those a pin gives it, its own when it is an
@@ -440,25 +476,6 @@ async fn addresses(params: &ScanParams, host: &str) -> Result<Vec<IpAddr>, Strin
     Ok(public)
 }
 
-/// The scan's hosts, each with the addresses it is dialled at. A host the scan may dial
-/// none of is left out, and said so on `tx`.
-async fn dialled(
-    params: &ScanParams,
-    hosts: Vec<String>,
-    tx: &mpsc::UnboundedSender<StreamEvent>,
-) -> Vec<(String, Vec<IpAddr>)> {
-    let mut out = Vec::with_capacity(hosts.len());
-    for host in hosts {
-        match addresses(params, &host).await {
-            Ok(addrs) => out.push((host, addrs)),
-            Err(why) => {
-                let _ = tx.send(StreamEvent::log("error", &why));
-            }
-        }
-    }
-    out
-}
-
 /// Below this many probes the adaptive control loop has no room to converge, so
 /// we run the simple fixed-rate path (also the DS-per-port and single-probe case).
 const ADAPTIVE_MIN: usize = 16;
@@ -468,15 +485,159 @@ const ADAPTIVE_MIN: usize = 16;
 /// fixed-rate pass. Gives back whether it tried every port: it stops, with no further
 /// connection started, once nobody reads `tx`.
 pub async fn run_connect_scan(params: &ScanParams, tx: mpsc::UnboundedSender<StreamEvent>) -> bool {
-    let hosts = dialled(params, resolve_targets(&params.targets), &tx).await;
-    let total = hosts.len().saturating_mul(params.ports.len());
     // A capped scan runs the fixed pass: the governor's job is to find how fast a path
     // will go, and a cap already says how fast it may.
-    if params.adaptive && total >= ADAPTIVE_MIN && params.rate_cap.is_none() {
-        run_adaptive_scan(params, hosts, tx).await
+    let capped = params.rate_cap.is_some();
+    let tally = if params.adaptive && !capped && params.probes() >= ADAPTIVE_MIN {
+        run_adaptive_scan(params, &tx).await
     } else {
-        run_fixed_scan(params, hosts, tx).await
+        run_fixed_scan(params, &tx).await
+    };
+    let _ = tx.send(StreamEvent::progress(tally.received, tally.total));
+    let _ = tx.send(StreamEvent::done(tally.open, tally.closed, tally.filtered));
+    tally.received == tally.total
+}
+
+/// How many probes of a scan ended, and how.
+struct Tally {
+    open: usize,
+    closed: usize,
+    filtered: usize,
+    received: usize,
+    total: usize,
+    last_progress: Instant,
+}
+
+impl Tally {
+    /// Count a probe that ended and send what it found, with the progress about twice a
+    /// second, so a fast batch doesn't flood the consumer (the node forwards this ~as-is).
+    fn take(
+        &mut self,
+        ended: Result<StreamEvent, tokio::task::JoinError>,
+        tx: &mpsc::UnboundedSender<StreamEvent>,
+    ) {
+        let Ok(ev) = ended else { return };
+        match ev.status.as_deref() {
+            Some("open") => self.open += 1,
+            Some("filtered") => self.filtered += 1,
+            _ => self.closed += 1,
+        }
+        self.received += 1;
+        if ev.status.as_deref() != Some("closed") {
+            let _ = tx.send(ev);
+        }
+        if self.last_progress.elapsed() >= Duration::from_millis(500) {
+            self.last_progress = Instant::now();
+            let _ = tx.send(StreamEvent::progress(self.received, self.total));
+        }
     }
+}
+
+/// How a scan spaces its probes.
+enum Pace {
+    /// Constant concurrency and timeout, 3 attempts a port.
+    Fixed {
+        slots: Arc<Semaphore>,
+        timeout: Duration,
+        delay: Duration,
+        spacer: Option<Spacer>,
+    },
+    /// Concurrency, timeout and attempts as the governor has them when a probe starts.
+    Governed(Arc<Governor>),
+}
+
+impl Pace {
+    /// A slot, which a probe holds for as long as it runs.
+    async fn slot(&self) -> OwnedSemaphorePermit {
+        match self {
+            // unwrap: the semaphore is never closed.
+            Pace::Fixed { slots, .. } => Arc::clone(slots).acquire_owned().await.unwrap(),
+            Pace::Governed(gov) => gov.slot().await,
+        }
+    }
+
+    async fn probe(&self, host: &str, ips: &[IpAddr], port: u16, detect: bool) -> StreamEvent {
+        match self {
+            Pace::Fixed {
+                timeout,
+                delay,
+                spacer,
+                ..
+            } => {
+                if !delay.is_zero() {
+                    tokio::time::sleep(*delay).await;
+                }
+                probe_port(host, ips, port, *timeout, 3, detect, spacer.as_ref())
+                    .await
+                    .event
+            }
+            Pace::Governed(gov) => {
+                let (timeout, attempts) = gov.probe_params();
+                let rep = probe_port(host, ips, port, timeout, attempts, detect, None).await;
+                gov.record(&rep.sample);
+                rep.event
+            }
+        }
+    }
+}
+
+/// Try every port of every host at `pace`, one host after another. A host is written out
+/// and looked up when it is reached, and a probe is made once there is a slot for it, so a
+/// scan holds no more than its slots however large its ranges are. A host the scan may
+/// dial at none of its addresses is left out, and said so on `tx`.
+async fn try_ports(
+    params: &ScanParams,
+    pace: Pace,
+    tx: &mpsc::UnboundedSender<StreamEvent>,
+) -> Tally {
+    let pace = Arc::new(pace);
+    let mut tally = Tally {
+        open: 0,
+        closed: 0,
+        filtered: 0,
+        received: 0,
+        total: params.probes(),
+        last_progress: Instant::now(),
+    };
+    let mut probes = JoinSet::new();
+    'hosts: for host in params.targets.iter().flat_map(Target::hosts) {
+        // A host left out, or with no port to try, waits for nothing below.
+        tokio::task::consume_budget().await;
+        let found = tokio::select! {
+            found = addresses(params, &host) => found,
+            () = tx.closed() => break,
+        };
+        let ips: Arc<[IpAddr]> = match found {
+            Ok(ips) => ips.into(),
+            Err(why) => {
+                tally.total = tally.total.saturating_sub(params.ports.len());
+                let _ = tx.send(StreamEvent::log("error", &why));
+                continue;
+            }
+        };
+        let host: Arc<str> = host.into();
+        for &port in &params.ports {
+            // What has ended is taken in first, so it does not pile up behind new probes.
+            let slot = loop {
+                tokio::select! {
+                    biased;
+                    () = tx.closed() => break 'hosts,
+                    Some(ended) = probes.join_next() => tally.take(ended, tx),
+                    slot = pace.slot() => break slot,
+                }
+            };
+            let (pace, host, ips) = (Arc::clone(&pace), Arc::clone(&host), Arc::clone(&ips));
+            let detect = params.service_detection;
+            probes.spawn(async move {
+                let _slot = slot;
+                pace.probe(&host, &ips, port, detect).await
+            });
+        }
+    }
+    while let Some(ended) = next_probe(&mut probes, tx).await {
+        tally.take(ended, tx);
+    }
+    tally
 }
 
 /// The next of `probes` to end, or None when all have. When nobody reads `tx` any more the
@@ -500,88 +661,28 @@ struct ProbeReport {
     sample: crate::governor::Sample,
 }
 
-/// Fixed-rate scan: constant concurrency/timeout, 3-attempt retry. Kept for
-/// small batches, single-port probes, and `adaptive = false`.
-async fn run_fixed_scan(
-    params: &ScanParams,
-    hosts: Vec<(String, Vec<IpAddr>)>,
-    tx: mpsc::UnboundedSender<StreamEvent>,
-) -> bool {
-    let timeout_dur = Duration::from_millis(params.timeout);
-    let slots = match params.rate_cap {
-        Some(cap) => params.tasks.clamp(1, cap.parallel),
-        None => params.tasks.max(1),
+/// Fixed-rate scan: constant concurrency/timeout, 3-attempt retry. For small batches,
+/// single-port probes, scans with a cap, and `adaptive = false`.
+async fn run_fixed_scan(params: &ScanParams, tx: &mpsc::UnboundedSender<StreamEvent>) -> Tally {
+    let mut slots = params.tasks as usize;
+    if let Some(cap) = params.rate_cap {
+        slots = slots.min(cap.parallel as usize);
+    }
+    let pace = Pace::Fixed {
+        slots: Arc::new(Semaphore::new(slots.max(1))),
+        timeout: Duration::from_millis(params.timeout),
+        delay: Duration::from_millis(params.delay),
+        spacer: params
+            .rate_cap
+            .map(|cap| Spacer::new(cap.per_second, params.sends.clone())),
     };
-    let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(slots as usize));
-    let spacer = params
-        .rate_cap
-        .map(|cap| std::sync::Arc::new(Spacer::new(cap.per_second, params.sends.clone())));
-
-    let mut probes = JoinSet::new();
-    let delay = params.delay;
-    let mut total_spawned = 0usize;
-    for (host, addrs) in &hosts {
-        for &port in &params.ports {
-            let sem = semaphore.clone();
-            let (host, addrs) = (host.clone(), addrs.clone());
-            let detect_service = params.service_detection;
-            let spacer = spacer.clone();
-            probes.spawn(async move {
-                let _permit = sem.acquire().await.unwrap();
-                if delay > 0 {
-                    tokio::time::sleep(Duration::from_millis(delay)).await;
-                }
-                let rep = probe_port(
-                    &host,
-                    &addrs,
-                    port,
-                    timeout_dur,
-                    3,
-                    detect_service,
-                    spacer.as_deref(),
-                )
-                .await;
-                rep.event
-            });
-            total_spawned += 1;
-        }
-    }
-
-    let (mut open, mut closed, mut filtered, mut received) = (0usize, 0usize, 0usize, 0usize);
-    let mut last_progress = Instant::now();
-    while let Some(ended) = next_probe(&mut probes, &tx).await {
-        let Ok(ev) = ended else { continue };
-        match ev.status.as_deref() {
-            Some("open") => open += 1,
-            Some("filtered") => filtered += 1,
-            _ => closed += 1,
-        }
-        received += 1;
-        if ev.status.as_deref() != Some("closed") {
-            let _ = tx.send(ev);
-        }
-        // Structured probe-level progress, time-throttled so a fast batch
-        // doesn't flood the consumer (the node forwards this ~as-is).
-        if last_progress.elapsed() >= Duration::from_millis(500) {
-            last_progress = Instant::now();
-            let _ = tx.send(StreamEvent::progress(received, total_spawned));
-        }
-    }
-    let _ = tx.send(StreamEvent::progress(received, total_spawned));
-    let _ = tx.send(StreamEvent::done(open, closed, filtered));
-    received == total_spawned
+    try_ports(params, pace, tx).await
 }
 
 /// Adaptive scan: an `AdaptiveGovernor` drives concurrency, timeout and retries
 /// from live loss/RTT so the scan rides the egress knee (fast) without
 /// overrunning a thin tunnel into false negatives (reliable).
-async fn run_adaptive_scan(
-    params: &ScanParams,
-    hosts: Vec<(String, Vec<IpAddr>)>,
-    tx: mpsc::UnboundedSender<StreamEvent>,
-) -> bool {
-    use crate::governor::{Governor, Limits};
-
+async fn run_adaptive_scan(params: &ScanParams, tx: &mpsc::UnboundedSender<StreamEvent>) -> Tally {
     let mut limits = Limits::default();
     // Posture caps how hard the governor may push: Stealth stays quiet, Balanced
     // is the middle, Throughput lets it fully open up on a healthy path. It sets
@@ -628,56 +729,10 @@ async fn run_adaptive_scan(
         })
     };
 
-    let mut probes = JoinSet::new();
-    for (host, addrs) in &hosts {
-        for &port in &params.ports {
-            let gov = gov.clone();
-            let (host, addrs) = (host.clone(), addrs.clone());
-            let detect_service = params.service_detection;
-            probes.spawn(async move {
-                let _permit = gov.slot().await;
-                let (timeout_dur, retries) = gov.probe_params();
-                let rep = probe_port(
-                    &host,
-                    &addrs,
-                    port,
-                    timeout_dur,
-                    retries,
-                    detect_service,
-                    None,
-                )
-                .await;
-                gov.record(&rep.sample);
-                rep.event
-            });
-        }
-    }
-
-    let (mut open, mut closed, mut filtered, mut received) = (0usize, 0usize, 0usize, 0usize);
-    let total = hosts.len().saturating_mul(params.ports.len());
-    let mut last_progress = Instant::now();
-    while let Some(ended) = next_probe(&mut probes, &tx).await {
-        let Ok(ev) = ended else { continue };
-        match ev.status.as_deref() {
-            Some("open") => open += 1,
-            Some("filtered") => filtered += 1,
-            _ => closed += 1,
-        }
-        received += 1;
-        if ev.status.as_deref() != Some("closed") {
-            let _ = tx.send(ev);
-        }
-        if last_progress.elapsed() >= Duration::from_millis(500) {
-            last_progress = Instant::now();
-            let _ = tx.send(StreamEvent::progress(received, total));
-        }
-    }
-
+    let tally = try_ports(params, Pace::Governed(Arc::clone(&gov)), tx).await;
     gov.finish();
     let _ = gov_task.await;
-    let _ = tx.send(StreamEvent::progress(received, total));
-    let _ = tx.send(StreamEvent::done(open, closed, filtered));
-    received == total
+    tally
 }
 
 /// Probe a single host:port via TCP connect, at each of `ips`, the host's addresses (see
@@ -1010,6 +1065,75 @@ mod tests {
         }
     }
 
+    fn target(text: &str) -> Result<Target, String> {
+        Target::try_from(text.to_string())
+    }
+
+    #[test]
+    fn a_range_gives_its_hosts_in_either_family() {
+        let hosts = |text: &str| target(text).unwrap().hosts().collect::<Vec<_>>();
+        assert_eq!(hosts(" example.com "), ["example.com"]);
+        assert_eq!(hosts("2001:db8::1"), ["2001:db8::1"]);
+        assert_eq!(hosts("192.0.2.9/30"), ["192.0.2.9", "192.0.2.10"]);
+        assert_eq!(hosts("192.0.2.9/31"), ["192.0.2.8", "192.0.2.9"]);
+        assert_eq!(hosts("255.255.255.255/32"), ["255.255.255.255"]);
+        let v6 = hosts("2001:db8::7/120");
+        assert_eq!(v6.len(), 256);
+        assert_eq!((&*v6[0], &*v6[255]), ("2001:db8::", "2001:db8::ff"));
+        for largest in ["10.0.0.0/8", "2001:db8::/104"] {
+            let n = target(largest).unwrap().count();
+            assert!(n >= (1 << 24) - 2, "{largest}: {n}");
+        }
+    }
+
+    /// A range too large or misread is refused as the scan is read, by name, rather than
+    /// scanned as a host that answers nothing.
+    #[test]
+    fn a_range_that_cannot_be_scanned_is_refused() {
+        for bad in [
+            "10.0.0.0/7",
+            "0.0.0.0/0",
+            "2001:db8::/64",
+            "::/0",
+            "10.0.0.0/33",
+            "2001:db8::/129",
+            "10.0.0/8",
+            "example.com/24",
+            "https://example.com/",
+        ] {
+            let asked = serde_json::json!({"targets": ["127.0.0.1", bad], "ports": [80]});
+            let why = serde_json::from_value::<ScanParams>(asked).unwrap_err();
+            assert!(why.to_string().contains(bad), "{bad}: {why}");
+        }
+    }
+
+    /// A scan makes a probe only once there is a slot for it, however many hosts and ports
+    /// it has, and stops soon after nobody reads it, with the governor or without.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_large_range_is_not_held_all_at_once() {
+        let alive = || {
+            tokio::runtime::Handle::current()
+                .metrics()
+                .num_alive_tasks()
+        };
+        for (range, adaptive) in [("127.20.0.0/21", true), ("127.21.0.0/21", false)] {
+            let mut params = scan_of(range, (40001..=40100).collect(), None);
+            (params.adaptive, params.tasks) = (adaptive, 8);
+            params.max_concurrency = Some(8);
+            assert_eq!(params.probes(), 204_600);
+            let before = alive();
+            let (tx, mut rx) = mpsc::unbounded_channel::<StreamEvent>();
+            let scan = tokio::spawn(async move { run_connect_scan(&params, tx).await });
+            while rx.recv().await.expect("some progress").kind != "progress" {}
+            let most = (0..50).map(|_| alive()).max().unwrap();
+            // The scan and its governor beside the probes.
+            assert!(most <= before + 8 + 4, "{range}: {most} tasks");
+            drop(rx);
+            let ended = tokio::time::timeout(Duration::from_secs(5), scan).await;
+            assert!(!ended.expect("the scan ended").unwrap(), "{range}");
+        }
+    }
+
     #[test]
     fn a_rate_cap_that_cannot_be_kept_is_refused_as_it_is_read() {
         for cap in [
@@ -1037,7 +1161,7 @@ mod tests {
     async fn adaptive_scan_completes_and_emits_telemetry() {
         let ports: Vec<u16> = (52000..52080).collect(); // 80 ports => adaptive path
         let params = ScanParams {
-            targets: vec!["127.0.0.1".to_string()],
+            targets: vec![Target::try_from("127.0.0.1".to_string()).unwrap()],
             ports,
             tasks: 32,
             timeout: 300,

@@ -244,12 +244,8 @@ async fn handle_stream_scan(
         .await;
     }
 
-    // Resolve hosts and compute total probes
-    let hosts = scanner::resolve_targets(&scan_params.targets);
-    let total = hosts.len() * scan_params.ports.len();
-
-    // Send ack, with the scan it is kept as
-    let mut ack = serde_json::to_value(StreamEvent::ack(&operation_id, total))?;
+    // Send ack, with how many ports it tries and the scan it is kept as
+    let mut ack = serde_json::to_value(StreamEvent::ack(&operation_id, scan_params.probes()))?;
     if let Some(running) = &scan {
         ack["scan"] = serde_json::json!(running.id);
     }
@@ -390,8 +386,11 @@ async fn dispatch(req: DaemonRequest, db: Arc<DoorwardDb>) -> serde_json::Value 
                     let oid = operation_id.clone();
                     let db_c = Arc::clone(&db);
                     dguard::spawn_busy(async move {
-                        let (tx, mut _rx) = mpsc::unbounded_channel::<StreamEvent>();
-                        scanner::run_connect_scan(&scan_params, tx).await;
+                        // Nobody reads what a queued scan says, so it is not held.
+                        let (tx, mut rx) = mpsc::unbounded_channel::<StreamEvent>();
+                        tokio::join!(scanner::run_connect_scan(&scan_params, tx), async {
+                            while rx.recv().await.is_some() {}
+                        });
                         db_c.finish_scan(scan, cfx_db::scans::Status::Completed)
                             .await;
                         let _ = cfx_db::scans::finish_operation(
@@ -413,7 +412,7 @@ async fn dispatch(req: DaemonRequest, db: Arc<DoorwardDb>) -> serde_json::Value 
 
         "probe" => {
             // Single port probe
-            let host = req.params["host"].as_str().unwrap_or("").to_string();
+            let host = req.params["host"].as_str().unwrap_or("").trim();
             let port = req.params["port"].as_u64().unwrap_or(0) as u16;
             let timeout_ms = req.params["timeout"].as_u64().unwrap_or(2000);
 
@@ -425,8 +424,18 @@ async fn dispatch(req: DaemonRequest, db: Arc<DoorwardDb>) -> serde_json::Value 
                 });
             }
 
+            let target = match scanner::Target::try_from(host.to_string()) {
+                Ok(target) => target,
+                Err(why) => {
+                    return serde_json::json!({
+                        "operation_id": operation_id,
+                        "status": "error",
+                        "message": why,
+                    });
+                }
+            };
             let params = ScanParams {
-                targets: vec![host],
+                targets: vec![target],
                 ports: vec![port],
                 tasks: 1,
                 timeout: timeout_ms,
@@ -767,6 +776,24 @@ mod kept_tests {
         assert!((3..80).contains(&sent), "{sent} connections, {scan}");
         assert_eq!(scan["progress"]["requests"], sent, "{scan}");
         scratch.done().await;
+    }
+
+    /// A range that cannot be scanned ends the request with an error that names it, however
+    /// the scan is asked for.
+    #[tokio::test]
+    async fn a_range_that_cannot_be_scanned_is_an_error() {
+        let bad = "10.0.0.0/33";
+        for ask in [
+            serde_json::json!({"operation": "scan", "response": "instant",
+                "targets": [bad], "ports": [80]}),
+            serde_json::json!({"operation": "probe", "host": bad, "port": 80}),
+        ] {
+            let req = parse_request(&ask.to_string()).unwrap();
+            let said = dispatch(req, Arc::new(DoorwardDb::unconnected())).await;
+            assert_eq!(said["status"], "error", "{said}");
+            let why = said["message"].as_str().unwrap_or_default();
+            assert!(why.contains(bad), "{said}");
+        }
     }
 
     /// Only an open port is a finding of a scan.
@@ -1119,7 +1146,7 @@ mod flag_tests {
         let ports = crate::libs::cli_args::resolve_ports(&args.ports);
         let params: ScanParams =
             serde_json::from_value(crate::scan_request(&args, &ports)).unwrap();
-        assert_eq!(params.targets, ["10.0.0.1"]);
+        assert_eq!(params.targets[0].to_string(), "10.0.0.1");
         assert_eq!(params.ports, [80]);
         assert_eq!(params.tasks, 7);
         assert_eq!(params.timeout, 900);

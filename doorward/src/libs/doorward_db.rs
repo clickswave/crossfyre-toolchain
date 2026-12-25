@@ -1,3 +1,4 @@
+use crate::scanner::Target;
 use sqlx::{Pool, Postgres};
 
 /// doorward's part of the database. It keeps nothing of its own: its scans and the
@@ -41,13 +42,17 @@ impl DoorwardDb {
     /// the key. A scan runs whether or not it could be kept, so a failure is only said.
     pub async fn start_scan(
         &self,
-        targets: &[String],
+        targets: &[Target],
         params: &serde_json::Value,
         fresh: bool,
     ) -> Option<cfx_db::scans::Running> {
         let params = cfx_db::scans::without_secrets(&params.to_string());
         let key = cfx_db::scans::Key::Settings(&params);
-        let target = targets.join(", ");
+        let target = targets
+            .iter()
+            .map(Target::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
         let asked = cfx_db::scans::Asked::new(&target, &params);
         match cfx_db::scans::start(&self.pool, asked, key, fresh).await {
             Ok(scan) => Some(scan),
