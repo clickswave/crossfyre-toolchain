@@ -525,7 +525,7 @@ async fn handle_stream_enum(
     }
     // Once nothing more is sent, and before the enumeration can be taken up again, which
     // adds to the count its row has.
-    let _ = keeper.flush().await;
+    keeper.flush().await;
     let _ = match ran {
         // Every word tried, and the names the passive sources gave not all looked up.
         Ok(false) => cfx_db::scans::finish(running, cfx_db::scans::Status::Stopped).await,
@@ -1768,7 +1768,7 @@ async fn handle_stream_takeover(
     };
     // However it ended, what it sent is on its row once nothing more goes.
     checks.shutdown().await;
-    let _ = keeper.flush().await;
+    keeper.flush().await;
     if let Some(r) = running {
         let status = if matches!(ran, Some(Ok(()))) {
             cfx_db::scans::Status::Completed

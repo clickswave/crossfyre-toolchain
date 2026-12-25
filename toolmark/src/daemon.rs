@@ -406,7 +406,7 @@ async fn forward(
             Err(_) if asked.load(std::sync::atomic::Ordering::SeqCst) => Status::Stopped,
             Err(_) => Status::Failed,
         };
-        let _ = keeper.flush().await;
+        keeper.flush().await;
         keeping.finish(scan, ended).await;
     });
     let Client {

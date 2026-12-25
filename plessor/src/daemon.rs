@@ -563,7 +563,7 @@ where
                     acked(&mut ev, id.as_deref());
                     if let Err(e) = write_line(writer, &ev).await {
                         op.abort();
-                        let _ = keeper.flush().await;
+                        keeper.flush().await;
                         db.finish(scan, Status::Stopped).await;
                         return Err(e);
                     }
@@ -573,7 +573,7 @@ where
                         Ok(()) => Status::Completed,
                         Err(_) => Status::Failed,
                     };
-                    let _ = keeper.flush().await;
+                    keeper.flush().await;
                     db.finish(scan, ended).await;
                     return Ok(());
                 }
@@ -583,7 +583,7 @@ where
                     if is_cancel(&l, gate) {
                         op.abort();
                         let _ = op.await;
-                        let _ = keeper.flush().await;
+                        keeper.flush().await;
                         db.finish(scan, Status::Stopped).await;
                         write_line(
                             writer,
