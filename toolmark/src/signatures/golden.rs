@@ -344,7 +344,8 @@ async fn the_saved_responses_exercise_every_leaf() {
             }
         }
         for (n, leaf) in signature.distro.iter().enumerate() {
-            if !found_in.iter().any(|h| h.version_of(leaf).is_some()) {
+            let read = |h: &&Host| h.tag(signature, leaf, h.version(signature).as_deref());
+            if !found_in.iter().any(|h| read(h).is_some()) {
                 missing.push(format!(
                     "{}: distro leaf {} reads a tag on no saved host its product is",
                     signature.id,

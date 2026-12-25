@@ -1225,6 +1225,26 @@ fn php_named_only_in_server_is_found() {
     assert_eq!(named("PHP", &suphp), Some((None, None)), "{suphp:?}");
 }
 
+/// A page of many tags, each beside a version that is not the one reported, is read in one
+/// pass and not once for each tag.
+#[test]
+fn a_page_of_other_versions_tags_is_read_once() {
+    let body = "<address>Apache/1 (Debian) Server at ".repeat(4000);
+    let headers = [("server".to_string(), "Apache/9".to_string())];
+    let signatures = crate::knowledge::compiled_signatures_for_tests();
+    let mut page = Host::new(signatures, "http://host.test/", &headers, &[], "", STANDARD);
+    page.not_found_page = Some(Answered::new(404, false, body.as_bytes()));
+    let asked = std::time::Instant::now();
+    let found = page.detections();
+    let took = asked.elapsed();
+    let apache = found.iter().find(|d| d.name == "Apache HTTP Server");
+    assert_eq!(
+        apache.map(|d| (d.version.as_deref(), d.distro.as_deref())),
+        Some((Some("9"), None))
+    );
+    assert!(took.as_secs() < 10, "{took:?}");
+}
+
 /// Evidence is cut to a part of its text that shows what matched: the start, or when the
 /// match or the version it runs into ends past that, the part that ends there. A cut
 /// falls between characters.

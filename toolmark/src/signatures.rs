@@ -340,18 +340,26 @@ impl Signature {
             .collect()
     }
 
-    /// Whether a version pattern reads `version` in `text` from a match that shares some of
-    /// the text at `at`.
-    fn reads(&self, version: &str, text: &str, at: &std::ops::Range<usize>) -> bool {
-        self.version
+    /// Where a version pattern reads `version` in `text`, in order, with those that
+    /// share some of the text as one.
+    fn reads(&self, version: &str, text: &str) -> Vec<std::ops::Range<usize>> {
+        let mut at: Vec<std::ops::Range<usize>> = self
+            .version
             .iter()
             .filter_map(|leaf| leaf.regex.as_ref())
             .flat_map(|regex| regex.captures_iter(text))
-            .any(|c| {
-                c.get(0)
-                    .is_some_and(|m| m.start() < at.end && at.start < m.end())
-                    && first_group(&c).is_some_and(|(_, read)| read == version)
-            })
+            .filter(|c| first_group(c).is_some_and(|(_, read)| read == version))
+            .filter_map(|c| Some(c.get(0)?.range()))
+            .collect();
+        at.sort_unstable_by_key(|r| r.start);
+        at.dedup_by(|next, last| {
+            let shared = next.start < last.end;
+            if shared {
+                last.end = last.end.max(next.end);
+            }
+            shared
+        });
+        at
     }
 }
 
@@ -1083,20 +1091,29 @@ impl<'a> Host<'a> {
     }
 
     /// The distribution that built the `signature` found here at `version`: the first tag
-    /// its distro leaves read beside that version. A tag beside another version is another
-    /// copy's, as when Server names one PHP and X-Powered-By a second. With no version
-    /// read, it is the first tag.
+    /// its distro leaves read.
     fn distro(&self, signature: &Signature, version: Option<&str>) -> Option<String> {
-        signature.distro.iter().find_map(|leaf| {
-            let regex = leaf.regex.as_ref()?;
-            self.texts(leaf).into_iter().find_map(|text| {
-                regex.captures_iter(text).find_map(|tag| {
-                    let at = tag.get(0)?.range();
-                    if version.is_some_and(|v| !signature.reads(v, text, &at)) {
-                        return None;
-                    }
-                    first_group(&tag).map(|(_, tag)| tag.to_string())
-                })
+        let mut leaves = signature.distro.iter();
+        leaves.find_map(|leaf| self.tag(signature, leaf, version))
+    }
+
+    /// The first tag `leaf`, a distro leaf of `signature`, reads beside `version`. A tag
+    /// beside another version is another copy's, as when Server names one PHP and
+    /// X-Powered-By a second. With no version read, it is the first tag.
+    fn tag(&self, signature: &Signature, leaf: &Leaf, version: Option<&str>) -> Option<String> {
+        let regex = leaf.regex.as_ref()?;
+        self.texts(leaf).into_iter().find_map(|text| {
+            let read_at = version.map(|v| signature.reads(v, text));
+            if read_at.as_ref().is_some_and(Vec::is_empty) {
+                return None;
+            }
+            regex.captures_iter(text).find_map(|tag| {
+                let at = tag.get(0)?.range();
+                if let Some(read_at) = &read_at {
+                    let next = read_at.partition_point(|r| r.end <= at.start);
+                    read_at.get(next).filter(|r| r.start < at.end)?;
+                }
+                first_group(&tag).map(|(_, tag)| tag.to_string())
             })
         })
     }
