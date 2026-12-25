@@ -6,7 +6,8 @@
 //! A daemon keeps a scan's events through a [`Keeper`] as it relays them: a finding (an
 //! engine's `finding`, or its `result` or `takeover`) as a row of `findings`, a log line
 //! as one of `logs`, the error that ended it as one too, and progress on the scan's row, at
-//! most about once a second.
+//! most about once a second. A daemon that takes its events through [`Keeper::next`] has
+//! the count of a capped scan's requests written that often too, whatever the scan says.
 
 use crate::scans::{safe_stream, safe_text};
 use serde_json::{Value, json};
@@ -14,6 +15,7 @@ use sqlx::PgPool;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+use tokio::sync::mpsc::UnboundedReceiver;
 
 /// How often a scan's progress is written at most.
 const PROGRESS_EVERY: Duration = Duration::from_secs(1);
@@ -136,8 +138,30 @@ impl Keeper {
         }
     }
 
+    /// The next of the scan's `events`, or None when there are no more. While it waits,
+    /// and between events that come faster, the count of a capped scan's requests is
+    /// written about once a second, so a scan that says no progress has one on its row
+    /// while it runs.
+    pub async fn next<T>(&mut self, events: &mut UnboundedReceiver<T>) -> Option<T> {
+        loop {
+            let left = self.written.map_or(Duration::ZERO, |at| {
+                PROGRESS_EVERY.saturating_sub(at.elapsed())
+            });
+            if left.is_zero() {
+                if let Err(e) = self.flush().await {
+                    eprintln!("[db] could not keep how far a scan got: {e}");
+                }
+                continue;
+            }
+            if let Ok(next) = tokio::time::timeout(left, events.recv()).await {
+                return next;
+            }
+        }
+    }
+
     /// Write the progress said and not yet written, as a scan's end does.
     pub async fn flush(&mut self) -> Result<(), sqlx::Error> {
+        self.written = Some(Instant::now());
         let Some(scan) = self.scan.as_deref() else {
             return Ok(());
         };
@@ -182,7 +206,6 @@ impl Keeper {
         if let (Some(n), Some(o)) = (requests, progress.as_object_mut()) {
             o.insert("requests".into(), json!(n));
         }
-        self.written = Some(Instant::now());
         sqlx::query("UPDATE scans SET progress = $2::jsonb, updated_at = now() WHERE id = $1")
             .bind(scan)
             .bind(progress.to_string())
@@ -585,6 +608,47 @@ mod tests {
         let mut keeper = Keeper::new(&pool, Some(&running.id)).counting(Some(again));
         keeper.flush().await.unwrap();
         assert_eq!(read().await, json!({"requests": i64::MAX}));
+        crate::scans::finish(running, Status::Completed)
+            .await
+            .unwrap();
+        scratch.done().await;
+    }
+
+    /// A capped scan's requests are on its row while it runs, whether it says nothing or
+    /// says a lot and no progress.
+    #[tokio::test]
+    #[ignore = "needs PostgreSQL's programs"]
+    async fn a_running_scan_has_its_requests_on_its_row() {
+        let scratch = crate::testing::Scratch::new(&ENGINE).await;
+        let pool = scratch.pool.clone();
+        let running = started(&pool).await;
+        let read = || async {
+            sqlx::query_scalar::<_, Value>("SELECT progress FROM scans")
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        };
+        let sends = Arc::new(AtomicU64::new(0));
+        let mut keeper = Keeper::new(&pool, Some(&running.id)).counting(Some(Arc::clone(&sends)));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let over = PROGRESS_EVERY * 5 / 2;
+
+        // Nothing said for as long as this waits.
+        sends.store(3, Ordering::Relaxed);
+        let quiet = tokio::time::timeout(over, keeper.next(&mut rx)).await;
+        assert!(quiet.is_err());
+        assert_eq!(read().await, json!({"requests": 3}));
+
+        // An event always there to be taken.
+        sends.store(8, Ordering::Relaxed);
+        let from = Instant::now();
+        while from.elapsed() < over {
+            tx.send(()).unwrap();
+            assert_eq!(keeper.next(&mut rx).await, Some(()));
+        }
+        assert_eq!(read().await, json!({"requests": 8}));
+        drop(tx);
+        assert_eq!(keeper.next(&mut rx).await, None);
         crate::scans::finish(running, Status::Completed)
             .await
             .unwrap();
