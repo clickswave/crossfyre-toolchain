@@ -653,6 +653,19 @@ async fn handle_stream_scan(
         }
     }
     let ran = scan.await.unwrap_or_else(|e| Err(e.to_string()));
+    // A scan that broke off sent no `done`: whoever reads it is told why, as an answer
+    // that only ended would look like a scan cut short on its way.
+    if let (Err(why), Ok(())) = (&ran, &served) {
+        served = write_json(
+            &mut writer,
+            &serde_json::json!({
+                "type": "error",
+                "operation_id": operation_id,
+                "message": why,
+            }),
+        )
+        .await;
+    }
     // Once nothing more is sent, and before the scan can be taken up again, which adds
     // to the count its row has.
     let _ = keeper.flush().await;
@@ -1287,6 +1300,67 @@ mod kept_tests {
         }
     }
 
+    /// A daemon on `pool`, and its port.
+    async fn serving(pool: &sqlx::PgPool) -> u16 {
+        let db = Arc::new(AmbuloDb::new(pool.clone()));
+        let follow = Arc::new(build_probe_client(true, &transport::Egress::Inherit).unwrap());
+        let stay = Arc::new(build_probe_client(false, &transport::Egress::Inherit).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(handle_connection(
+                    stream,
+                    dguard::Gate::default(),
+                    Arc::clone(&db),
+                    Arc::clone(&follow),
+                    Arc::clone(&stay),
+                ));
+            }
+        });
+        port
+    }
+
+    /// A content discovery that cannot begin sends no `done`. It says why in place of one,
+    /// without the credential's header value, which is what was wrong with it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs PostgreSQL's programs"]
+    async fn a_scan_that_breaks_off_says_why() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let scratch = cfx_db::testing::Scratch::new(&crate::libs::ambulo_db::ENGINE).await;
+        let port = serving(&scratch.pool).await;
+        let stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let (r, mut w) = stream.into_split();
+        let ask = serde_json::json!({
+            "operation": "scan", "response": "stream",
+            "endpoint": "http://127.0.0.1:9/::FUZZ::", "wordlist_follows": "words",
+            "auth": {"headers": {"X-Api-Key": "saved\nsecret"}},
+        });
+        for line in [
+            ask,
+            serde_json::json!({"words": ["admin"]}),
+            serde_json::json!({"words": []}),
+        ] {
+            w.write_all(format!("{line}\n").as_bytes()).await.unwrap();
+        }
+        let mut lines = BufReader::new(r).lines();
+        let mut events: Vec<Value> = Vec::new();
+        while let Ok(Ok(Some(l))) =
+            tokio::time::timeout(std::time::Duration::from_secs(60), lines.next_line()).await
+        {
+            events.push(serde_json::from_str(&l).unwrap());
+        }
+        assert_eq!(events[0]["type"], "ack", "{events:?}");
+        let last = events.last().unwrap();
+        assert_eq!(last["type"], "error", "{events:?}");
+        let why = last["message"].as_str().unwrap();
+        assert!(why.contains("X-Api-Key"), "{why}");
+        assert!(!why.contains("secret"), "{why}");
+        scratch.done().await;
+    }
+
     /// A path found is kept with its scan; one not found, and a log line, which the scan
     /// keeps itself, are not.
     #[test]
@@ -1304,22 +1378,7 @@ mod kept_tests {
     async fn a_capped_scan_keeps_its_request_count_on_its_row() {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         let scratch = cfx_db::testing::Scratch::new(&crate::libs::ambulo_db::ENGINE).await;
-        let db = Arc::new(AmbuloDb::new(scratch.pool.clone()));
-        let follow = Arc::new(build_probe_client(true, &transport::Egress::Inherit).unwrap());
-        let stay = Arc::new(build_probe_client(false, &transport::Egress::Inherit).unwrap());
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
-                tokio::spawn(handle_connection(
-                    stream,
-                    dguard::Gate::default(),
-                    Arc::clone(&db),
-                    Arc::clone(&follow),
-                    Arc::clone(&stay),
-                ));
-            }
-        });
+        let port = serving(&scratch.pool).await;
         let fx = cfx_tunnel::recorder::Fixture::http("text/html", "<html>x</html>".into()).await;
         let stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
             .await
@@ -1392,22 +1451,7 @@ mod kept_tests {
         fx: &cfx_tunnel::recorder::Fixture,
     ) -> (u16, String, tokio::net::TcpStream) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let db = Arc::new(AmbuloDb::new(pool.clone()));
-        let follow = Arc::new(build_probe_client(true, &transport::Egress::Inherit).unwrap());
-        let stay = Arc::new(build_probe_client(false, &transport::Egress::Inherit).unwrap());
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
-                tokio::spawn(handle_connection(
-                    stream,
-                    dguard::Gate::default(),
-                    Arc::clone(&db),
-                    Arc::clone(&follow),
-                    Arc::clone(&stay),
-                ));
-            }
-        });
+        let port = serving(pool).await;
         let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
             .await
             .unwrap();
@@ -1528,22 +1572,7 @@ mod kept_tests {
         cfx_db::scans::finish(running, cfx_db::scans::Status::Completed)
             .await
             .unwrap();
-        let db = Arc::new(AmbuloDb::new(scratch.pool.clone()));
-        let follow = Arc::new(build_probe_client(true, &transport::Egress::Inherit).unwrap());
-        let stay = Arc::new(build_probe_client(false, &transport::Egress::Inherit).unwrap());
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
-                tokio::spawn(handle_connection(
-                    stream,
-                    dguard::Gate::default(),
-                    Arc::clone(&db),
-                    Arc::clone(&follow),
-                    Arc::clone(&stay),
-                ));
-            }
-        });
+        let port = serving(&scratch.pool).await;
         let found = answer(port, serde_json::json!({"operation": "findings"})).await;
         let rows = found["findings"].as_array().expect("rows");
         assert_eq!(rows.len(), 1, "{found}");

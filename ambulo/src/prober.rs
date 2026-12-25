@@ -84,7 +84,9 @@ impl Prober {
                 let header_name = HeaderName::from_bytes(key.trim().as_bytes())
                     .map_err(|e| format!("Invalid header name '{key}': {e}"))?;
                 let header_value = HeaderValue::from_str(value.trim())
-                    .map_err(|e| format!("Invalid header value '{value}': {e}"))?;
+                    // Without the value, which can be a credential's: this reaches whoever
+                    // reads the scan.
+                    .map_err(|e| format!("Invalid value for header '{key}': {e}"))?;
                 headers_map.insert(header_name, header_value);
             } else {
                 return Err(format!(

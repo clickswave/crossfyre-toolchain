@@ -510,6 +510,19 @@ async fn handle_stream_enum(
         }
     }
     let ran = scan.await.unwrap_or_else(|e| Err(e.to_string()));
+    // An enumeration that broke off sent no `done`: whoever reads it is told why, as an answer
+    // that only ended would look like one cut short on its way.
+    if let (Err(why), Ok(())) = (&ran, &served) {
+        served = write_json(
+            &mut writer,
+            &serde_json::json!({
+                "type": "error",
+                "operation_id": operation_id,
+                "message": why,
+            }),
+        )
+        .await;
+    }
     // Once nothing more is sent, and before the enumeration can be taken up again, which
     // adds to the count its row has.
     let _ = keeper.flush().await;
@@ -3255,6 +3268,45 @@ mod egress_tests {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         scan
+    }
+
+    /// An enumeration that breaks off, here as its database gives a name it cannot read,
+    /// sends no `done` and says why in place of one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs PostgreSQL's programs"]
+    async fn an_enumeration_that_breaks_off_says_why() {
+        let scratch = cfx_db::testing::Scratch::new(&crate::libs::voyage_db::ENGINE).await;
+        for sql in [
+            "ALTER TABLE scan_entries ALTER COLUMN source DROP NOT NULL",
+            "CREATE FUNCTION spoil() RETURNS trigger LANGUAGE plpgsql AS \
+             $$ BEGIN NEW.method := 'passive'; NEW.source := NULL; RETURN NEW; END $$",
+            "CREATE TRIGGER spoil BEFORE INSERT ON scan_entries \
+             FOR EACH ROW EXECUTE FUNCTION spoil()",
+        ] {
+            sqlx::query(sql).execute(&scratch.pool).await.unwrap();
+        }
+        let dport = daemon_on(&scratch.pool).await;
+        let ask = [
+            serde_json::json!({
+                "operation": "enum", "response": "stream", "domain": "broken.test",
+                "dns_server": local_dns().await, "disable_passive": true,
+                "wordlist_follows": "words",
+            }),
+            serde_json::json!({"words": ["www"]}),
+            serde_json::json!({"words": []}),
+        ];
+        let (_, client) = begun(dport, &ask).await;
+        let mut lines = BufReader::new(client).lines();
+        let mut last = Value::Null;
+        while let Ok(Ok(Some(l))) =
+            tokio::time::timeout(Duration::from_secs(60), lines.next_line()).await
+        {
+            last = serde_json::from_str(&l).unwrap();
+        }
+        assert_eq!(last["type"], "error", "{last}");
+        let why = last["message"].as_str().unwrap_or_default();
+        assert!(why.contains("unexpected null"), "{last}");
+        scratch.done().await;
     }
 
     /// A capped enumeration has what it sent so far on its row while it runs, though it
