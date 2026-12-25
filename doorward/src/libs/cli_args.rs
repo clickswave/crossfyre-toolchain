@@ -92,7 +92,8 @@ pub struct ScanArgs {
     pub timeout: u64,
 
     /// Delay each concurrent slot waits before its next probe, in milliseconds.
-    /// Effective rate: tasks / (delay + probe_time). 0 = no throttling.
+    /// Effective rate: tasks / (delay + probe_time), which is then kept to rather than
+    /// adapted to the network. 0 = no throttling.
     #[arg(long, default_value_t = 0)]
     pub delay: u64,
 

@@ -191,7 +191,8 @@ pub struct ScanParams {
     pub timeout: u64,
     /// Per-slot delay in milliseconds. Each concurrent slot waits this long
     /// after acquiring the semaphore before issuing its probe, so the
-    /// effective rate is roughly `tasks / (delay + probe_time)`.
+    /// effective rate is roughly `tasks / (delay + probe_time)`. A scan with a delay
+    /// keeps to it and to `tasks`: the governor does not run.
     #[serde(default)]
     pub delay: u64,
     #[serde(default)]
@@ -205,7 +206,8 @@ pub struct ScanParams {
     /// Set false to pin the old fixed-rate behaviour.
     #[serde(default = "default_adaptive")]
     pub adaptive: bool,
-    /// Hard ceiling on adaptive concurrency (defaults to the governor envelope).
+    /// Hard ceiling on the concurrency of an adaptive scan (defaults to the governor
+    /// envelope), held to when a delay or a cap keeps the governor from running too.
     #[serde(default)]
     pub max_concurrency: Option<usize>,
     /// Adaptive posture: gentle | balanced | throughput (stealth is the same as
@@ -485,10 +487,10 @@ const ADAPTIVE_MIN: usize = 16;
 /// fixed-rate pass. Gives back whether it tried every port: it stops, with no further
 /// connection started, once nobody reads `tx`.
 pub async fn run_connect_scan(params: &ScanParams, tx: mpsc::UnboundedSender<StreamEvent>) -> bool {
-    // A capped scan runs the fixed pass: the governor's job is to find how fast a path
-    // will go, and a cap already says how fast it may.
-    let capped = params.rate_cap.is_some();
-    let tally = if params.adaptive && !capped && params.probes() >= ADAPTIVE_MIN {
+    // A capped scan or one with a delay runs the fixed pass: the governor's job is to
+    // find how fast a path will go, and either already says how fast it may.
+    let paced = params.rate_cap.is_some() || params.delay > 0;
+    let tally = if params.adaptive && !paced && params.probes() >= ADAPTIVE_MIN {
         run_adaptive_scan(params, &tx).await
     } else {
         run_fixed_scan(params, &tx).await
@@ -662,9 +664,12 @@ struct ProbeReport {
 }
 
 /// Fixed-rate scan: constant concurrency/timeout, 3-attempt retry. For small batches,
-/// single-port probes, scans with a cap, and `adaptive = false`.
+/// single-port probes, scans with a cap or a delay, and `adaptive = false`.
 async fn run_fixed_scan(params: &ScanParams, tx: &mpsc::UnboundedSender<StreamEvent>) -> Tally {
     let mut slots = params.tasks as usize;
+    if let Some(most) = params.max_concurrency.filter(|_| params.adaptive) {
+        slots = slots.min(most);
+    }
     if let Some(cap) = params.rate_cap {
         slots = slots.min(cap.parallel as usize);
     }
@@ -1062,6 +1067,23 @@ mod tests {
             assert!(!ended.expect("the scan ended").unwrap(), "{ip}");
             let tried = seen.load(Ordering::SeqCst);
             assert!(tried < PORTS, "{ip}: {tried} ports tried");
+        }
+    }
+
+    /// A scan with a delay waits it out before every probe, at no more than its tasks at
+    /// once, though twenty ports is past where the governor starts.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_scan_with_a_delay_keeps_to_it() {
+        // One of these holds the scan to one probe at a time.
+        for (ip, tasks, most) in [("127.0.0.17", 1, None), ("127.0.0.18", 100, Some(1))] {
+            let (ports, seen) = listening(ip).await;
+            let mut params = scan_of(ip, ports, None);
+            (params.tasks, params.max_concurrency, params.delay) = (tasks, most, 50);
+            assert!(params.adaptive);
+            run(params).await;
+            let mut at = all_twenty(&seen).await;
+            at.sort();
+            spaced(&at, Duration::from_millis(50));
         }
     }
 
