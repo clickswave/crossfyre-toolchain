@@ -55,10 +55,22 @@ fn ca_paths() -> (std::path::PathBuf, std::path::PathBuf) {
 
 /// Load the persisted CA if present, otherwise mint one and persist it. The key is the half that
 /// matters for trust: as long as it is stable, every leaf the proxy mints verifies against the CA
-/// the user already installed, so they install it exactly once.
+/// the user already installed, so they install it once for the 30 days it is valid.
 fn load_or_generate_ca() -> Result<SessionCa, BoxErr> {
     let (cert_path, key_path) = ca_paths();
     load_or_generate_ca_at(&cert_path, &key_path)
+}
+
+/// A saved CA with less than this left is replaced: every HTTPS page fails once the CA a browser
+/// trusts has expired, and that should not happen in the middle of a trace.
+const CA_RENEW_BEFORE: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
+/// Whether the saved CA certificate is about to expire, or already has.
+fn ca_expiring(cert_pem: &str) -> Result<bool, BoxErr> {
+    use x509_cert::der::DecodePem;
+    let cert = x509_cert::Certificate::from_pem(cert_pem)?;
+    let not_after = cert.tbs_certificate.validity.not_after.to_system_time();
+    Ok(not_after <= std::time::SystemTime::now() + CA_RENEW_BEFORE)
 }
 
 /// Under sudo the directory is the operator's, so the reads and writes here go through
@@ -73,8 +85,13 @@ fn load_or_generate_ca_at(
             sudo_user::read_to_string(cert_path),
             sudo_user::read_to_string(key_path),
         ) {
-            (Ok(cert_pem), Ok(key_pem)) => match capture::load_ca(&cert_pem, &key_pem) {
-                Ok(ca) => return Ok(ca),
+            (Ok(cert_pem), Ok(key_pem)) => match ca_expiring(&cert_pem)
+                .and_then(|expiring| Ok((expiring, capture::load_ca(&cert_pem, &key_pem)?)))
+            {
+                Ok((false, ca)) => return Ok(ca),
+                Ok((true, _)) => println!(
+                    "Web Tracer: the saved CA is at the end of its 30 days, so a new one replaces it. Install the new one in any browser that trusted the old one, and remove the old one there."
+                ),
                 // A corrupt or partial file must not wedge tracing: regenerate and let the user
                 // re-install the new CA once.
                 Err(e) => eprintln!("web tracer: saved CA unreadable ({e}); regenerating"),
@@ -883,7 +900,7 @@ const PORTAL_HTML: &str = r#"<!doctype html>
 <div class="wrap">
   <div class="brand"><span class="dot"></span> Crossfyre <span class="sub">/ Web Tracer</span></div>
   <h1>Install the trace CA</h1>
-  <p class="lede">You're browsing through the Crossfyre trace proxy. To read <b>HTTPS</b> traffic, your browser needs to trust this session's certificate authority. It's ephemeral - minted for this capture only.</p>
+  <p class="lede">You're browsing through the Crossfyre trace proxy. To read <b>HTTPS</b> traffic, your browser needs to trust this session's certificate authority. Crossfyre keeps this CA on your computer and uses it again for up to 30 days, so you install it once in that time.</p>
 
   <div class="card dl">
     <div class="txt">
@@ -960,7 +977,7 @@ sudo update-ca-trust</pre>
     </div>
   </details>
 
-  <p class="note">Plain <b>HTTP</b> targets capture without any of this - the CA is only for decrypting HTTPS. When the capture ends, the CA is gone; remove it from your trust store afterwards if you like.</p>
+  <p class="note">Plain <b>HTTP</b> targets capture without any of this - the CA is only for decrypting HTTPS. The CA and its key stay in the <code>web-tracer</code> folder of Crossfyre's config directory (<code>~/.config/crossfyre</code> unless you moved it) after the capture ends. Remove the CA from your trust store when you are done tracing.</p>
 </div>
 </body>
 </html>"#;
@@ -990,5 +1007,66 @@ mod root_link_tests {
             "kept\n"
         );
         assert!(!elsewhere.join("ca-cert.pem").exists());
+    }
+}
+
+#[cfg(test)]
+mod saved_ca_tests {
+    use super::*;
+    use std::time::{Duration, SystemTime};
+
+    const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+
+    /// Save a CA valid until `not_after` in `dir` and load it the way a trace does. Returns the
+    /// certificate and key saved, then the certificate the trace uses and what the two files hold.
+    fn load_saved(dir: &std::path::Path, not_after: SystemTime) -> ([String; 2], [String; 3]) {
+        let (cert_path, key_path) = (dir.join("ca-cert.pem"), dir.join("ca-key.pem"));
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut params = capture::ca_params().unwrap();
+        params.not_before = (not_after - 30 * DAY).into();
+        params.not_after = not_after.into();
+        let saved = [params.self_signed(&key).unwrap().pem(), key.serialize_pem()];
+        std::fs::write(&cert_path, &saved[0]).unwrap();
+        std::fs::write(&key_path, &saved[1]).unwrap();
+
+        let used = load_or_generate_ca_at(&cert_path, &key_path).unwrap().pem;
+        let now = [
+            used,
+            std::fs::read_to_string(&cert_path).unwrap(),
+            std::fs::read_to_string(&key_path).unwrap(),
+        ];
+        (saved, now)
+    }
+
+    #[test]
+    fn a_saved_ca_is_replaced_with_its_key_when_its_days_are_over() {
+        let now = SystemTime::now();
+        for not_after in [now - 10 * DAY, now + DAY / 2] {
+            let t = tempfile::tempdir().unwrap();
+            let ([old_cert, old_key], [used, cert, key]) = load_saved(t.path(), not_after);
+            assert_ne!(used, old_cert);
+            assert_eq!(cert, used);
+            assert_ne!(key, old_key);
+            assert!(!ca_expiring(&used).unwrap());
+            // The next trace keeps the new one.
+            let again =
+                load_or_generate_ca_at(&t.path().join("ca-cert.pem"), &t.path().join("ca-key.pem"));
+            assert_eq!(again.unwrap().pem, used);
+        }
+    }
+
+    #[test]
+    fn a_saved_ca_with_days_left_is_used_again() {
+        let t = tempfile::tempdir().unwrap();
+        let ([old_cert, old_key], [used, cert, key]) =
+            load_saved(t.path(), SystemTime::now() + 5 * DAY);
+        assert_eq!((&used, &cert, &key), (&old_cert, &old_cert, &old_key));
+    }
+
+    #[test]
+    fn the_certificate_page_says_the_ca_is_kept() {
+        assert!(!PORTAL_HTML.contains("minted for this capture only"));
+        assert!(!PORTAL_HTML.contains("the CA is gone"));
+        assert!(PORTAL_HTML.contains("up to 30 days"));
     }
 }
