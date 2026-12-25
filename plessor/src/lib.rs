@@ -89,6 +89,9 @@ mod template;
 mod action_rail;
 #[cfg(test)]
 #[cfg(feature = "daemon")]
+mod evidence_rail;
+#[cfg(test)]
+#[cfg(feature = "daemon")]
 mod scope_rail;
 // One test for the rail five engines each had to learn separately. Not a module
 // with anything in it: the test IS the artefact.

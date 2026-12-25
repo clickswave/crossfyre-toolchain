@@ -3347,61 +3347,113 @@ async fn probe_ratelimit(client: &Client, ep: &InjEndpoint, seen: &SeenSet) -> O
 /// A version token in a path: `/v1/`, `/v2/`, `/api/v3/...`. Captures the numeric version.
 static VERSION_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)/v(\d+)(?:/|$)").unwrap());
 
+/// A version no API publishes: what a target answers for it is what it answers for any
+/// path it does not route.
+const NO_SUCH_VERSION: u32 = 98765;
+
+/// Where the version's digits sit in the URL's path, and the version they name. The host
+/// and the query are not looked at: `v2.example.com` and `?next=/v2/` version nothing.
+fn path_version(url: &str) -> Option<(std::ops::Range<usize>, u32)> {
+    let host = url.find("://").map_or(0, |i| i + 3);
+    let start = host + url[host..].find(['/', '?', '#'])?;
+    let path = url[start..].split(['?', '#']).next().unwrap_or("");
+    let digits = VERSION_RE.captures(path)?.get(1)?;
+    let version = digits.as_str().parse().ok()?;
+    Some((start + digits.start()..start + digits.end(), version))
+}
+
+/// An answer reduced to what says whether two of them are the same answer: the status, and
+/// the redirect target and body without what changes between two identical requests (numbers,
+/// dates, long tokens) or names the version that was asked for.
+fn answer_shape(r: &Resp) -> (u16, String) {
+    static VERSION: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)(?:/|%2f)v\d+").unwrap());
+    static VARYING: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"[A-Za-z0-9+/=_-]{16,}|\d+").unwrap());
+    let said = format!("{}\n{}", r.location.as_deref().unwrap_or(""), r.body);
+    let said = VERSION.replace_all(&said, "/v#");
+    let shape = VARYING.replace_all(&said, |m: &regex::Captures| {
+        // A long run without a digit is a word such as TOO_MANY_ATTEMPTS_TRY_LATER, which
+        // is the answer itself and not a token.
+        if m[0].bytes().any(|b| b.is_ascii_digit()) {
+            "#".to_string()
+        } else {
+            m[0].to_string()
+        }
+    });
+    (r.status, shape.into_owned())
+}
+
 /// Shadow / retired API versions (OWASP API9). Given a versioned operation `/api/v2/users`, probe
-/// the sibling versions (`v1`, `v3`, ...); any that still answer as a real route (not 404 / not a
-/// transport error) is an undocumented or un-retired version - a common source of "the old endpoint
-/// skipped the new auth check". Deduped per (method, version-family) so it fires once, not per param.
+/// the sibling versions (`v1`, `v3`, ...); one that answers as a route is an undocumented or
+/// un-retired version - a common source of "the old endpoint skipped the new auth check".
+///
+/// What "answers as a route" means is the target's to say: a gateway that answers 401 or 403
+/// before it routes, or an application that serves one page for every path, answers for versions
+/// that do not exist. So the same path is asked first at a version that cannot exist, and a
+/// sibling counts only when its answer is a different one. Probed once per method and path, and
+/// each live version of an API is reported once, not once per endpoint under it.
 async fn probe_inventory(client: &Client, ep: &InjEndpoint, seen: &SeenSet) -> Vec<Value> {
     let mut out = Vec::new();
-    let url = ep.url.clone();
-    let Some(m) = VERSION_RE.captures(&url) else {
+    let Some((digits, cur)) = path_version(&ep.url) else {
         return out;
     };
-    let cur: u32 = m.get(1).and_then(|g| g.as_str().parse().ok()).unwrap_or(0);
-    let whole = m.get(0).unwrap().as_str().to_string(); // e.g. "/v2/" or "/v2"
+    let (before, after) = (&ep.url[..digits.start], &ep.url[digits.end..]);
+    let method = ep.method.to_uppercase();
     // family key = method + path with the version blanked, so /v1/x and /v2/x share one probe.
-    let family = format!(
-        "{} {}",
-        ep.method.to_uppercase(),
-        url.replacen(&whole, "/v#/", 1)
-    );
-    if !seen_once(seen, family) {
+    let route = after.split(['?', '#']).next().unwrap_or("");
+    if !seen_once(seen, format!("{method} {before}#{route}")) {
         return out;
     }
-    let method = ep.method.to_uppercase();
+    let at = |v: u32| format!("{before}{v}{after}");
+    let missing = at(NO_SUCH_VERSION);
+    let Some(control) = probe::send(client, &method, &missing, None).await else {
+        return out;
+    };
+    let control = answer_shape(&control);
     // Probe versions 1..=cur+2 (skip the current one). Cap the span so a huge version number
     // does not explode the request count.
-    let lo = 1u32;
-    let hi = cur.saturating_add(2).min(lo + 8);
-    for v in lo..=hi {
-        if v == cur {
-            continue;
-        }
-        let sib_seg = whole.replace(&format!("v{cur}"), &format!("v{v}"));
-        let sib_url = url.replacen(&whole, &sib_seg, 1);
-        let Some(resp) = probe::send(client, &method, &sib_url, None).await else {
+    let mut live = Vec::new();
+    for v in (1..=cur.saturating_add(2).min(9)).filter(|v| *v != cur) {
+        let Some(resp) = probe::send(client, &method, &at(v), None).await else {
             continue;
         };
-        // 404 / 410 = the version genuinely does not exist. Anything else (200/2xx, 401/403 auth,
-        // 405 method, 5xx app error) means the route is wired up -> a live sibling version.
-        if resp.status != 404 && resp.status != 410 && resp.status != 0 {
-            out.push(
-                Finding::new(
-                    "plessor-inject",
-                    "improper_inventory",
-                    "Undocumented / shadow API version",
-                    "medium",
-                    &sib_url,
-                )
-                .method(&method)
-                .location("path")
-                .describe(format!(
-                    "The operation is versioned `v{cur}`, but sibling version `v{v}` at this path still answers (HTTP {}) instead of 404. Undocumented or un-retired versions frequently miss the auth, validation, or rate-limit fixes applied to the current version (OWASP API9: Improper Inventory Management).",
-                    resp.status
-                ))
-                .build(),
-            );
+        // Gone, throttled or unavailable: none of these says the version is there.
+        if matches!(resp.status, 404 | 410 | 429 | 502 | 503 | 504) {
+            continue;
         }
+        if answer_shape(&resp) != control {
+            live.push((v, resp.status));
+        }
+    }
+    if live.is_empty() {
+        return out;
+    }
+    // A target that no longer gives the control its first answer has changed how it answers
+    // everything (a block, a page that varies), so the differences say nothing about versions.
+    match probe::send(client, &method, &missing, None).await {
+        Some(again) if answer_shape(&again) == control => {}
+        _ => return out,
+    }
+    for (v, status) in live {
+        if !seen_once(seen, format!("live {before}{v}")) {
+            continue;
+        }
+        out.push(
+            Finding::new(
+                "plessor-inject",
+                "improper_inventory",
+                "Undocumented / shadow API version",
+                "medium",
+                at(v),
+            )
+            .method(&method)
+            .location("path")
+            .describe(format!(
+                "The operation is versioned `v{cur}`, but sibling version `v{v}` at this path answers too (HTTP {status}), and not the way this target answers for a version that does not exist (HTTP {}). Undocumented or un-retired versions frequently miss the auth, validation, or rate-limit fixes applied to the current version (OWASP API9: Improper Inventory Management).",
+                control.0
+            ))
+            .build(),
+        );
     }
     out
 }

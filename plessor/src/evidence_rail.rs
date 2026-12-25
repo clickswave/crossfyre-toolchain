@@ -1,0 +1,247 @@
+//! What an answer has to show before a check reports it, driven against a socket.
+//!
+//! Each check here once reported a target for the way it answers everything, or for
+//! an answer that refused the request. Every case comes in two halves: a target whose
+//! ordinary behaviour resembles the bug stays quiet, and one that has it is still
+//! reported, so no case can pass on a check that has stopped reporting.
+
+use serde_json::{Value, json};
+use std::sync::{Arc, Mutex};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio::sync::mpsc;
+
+/// One request as the target read it.
+#[derive(Clone, Debug)]
+struct Asked {
+    /// The path and query, as sent.
+    path: String,
+}
+
+/// What the target answers: a status, extra header lines (each ending in CRLF), a body.
+type Said = (u16, String, String);
+
+fn said(status: u16, body: &str) -> Said {
+    (status, String::new(), body.to_string())
+}
+
+/// A target at `ip` that answers as `answer` says and keeps what it was asked. `answer`
+/// is handed the request and how many came before it.
+async fn target_at(
+    ip: &str,
+    answer: impl Fn(&Asked, usize) -> Said + Send + Sync + 'static,
+) -> (String, Arc<Mutex<Vec<Asked>>>) {
+    let listener = TcpListener::bind((ip, 0)).await.expect("bind");
+    let base = format!("http://{}", listener.local_addr().expect("addr"));
+    let seen: Arc<Mutex<Vec<Asked>>> = Arc::default();
+    let (kept, answer) = (Arc::clone(&seen), Arc::new(answer));
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let (kept, answer) = (Arc::clone(&kept), Arc::clone(&answer));
+            tokio::spawn(async move {
+                let mut read = Vec::new();
+                let mut buf = [0u8; 16384];
+                loop {
+                    let Some((asked, len)) = whole_request(&read) else {
+                        match sock.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => read.extend_from_slice(&buf[..n]),
+                        }
+                        continue;
+                    };
+                    read.drain(..len);
+                    let (status, headers, body) = {
+                        let mut kept = kept.lock().expect("lock");
+                        kept.push(asked.clone());
+                        answer(&asked, kept.len() - 1)
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status} X\r\n{headers}Content-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    );
+                    if sock.write_all(resp.as_bytes()).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    (base, seen)
+}
+
+/// The first whole request in `read` and its length.
+fn whole_request(read: &[u8]) -> Option<(Asked, usize)> {
+    let text = String::from_utf8_lossy(read);
+    let (head, rest) = text.split_once("\r\n\r\n")?;
+    let len: usize = head
+        .to_lowercase()
+        .lines()
+        .find_map(|l| l.strip_prefix("content-length:"))
+        .map_or(0, |v| v.trim().parse().expect("length"));
+    rest.get(..len)?;
+    let asked = Asked {
+        path: head.split_whitespace().nth(1)?.to_string(),
+    };
+    Some((asked, head.len() + 4 + len))
+}
+
+async fn target(
+    answer: impl Fn(&Asked, usize) -> Said + Send + Sync + 'static,
+) -> (String, Arc<Mutex<Vec<Asked>>>) {
+    target_at("127.0.0.1", answer).await
+}
+
+/// Every event one injection pass emits for `class` over `endpoints`, in whose URLs BASE
+/// stands for the target.
+async fn inject(base: &str, class: &str, endpoints: Value) -> Vec<Value> {
+    let endpoints: Value =
+        serde_json::from_str(&endpoints.to_string().replace("BASE", base)).expect("endpoints");
+    let params = serde_json::from_value(json!({
+        "target": base, "evasive": false, "timeout_ms": 2000, "tasks": 1,
+        "classes": [class], "endpoints": endpoints,
+    }))
+    .expect("params");
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    crate::inject::run(params, tx).await;
+    let mut events = Vec::new();
+    while let Ok(e) = rx.try_recv() {
+        events.push(e);
+    }
+    assert_eq!(events.last().expect("events")["type"], "done", "{events:?}");
+    events
+}
+
+/// The findings of class `vuln` among `events`.
+fn found(events: &[Value], vuln: &str) -> Vec<Value> {
+    events
+        .iter()
+        .filter(|e| e["type"] == "finding" && e["data"]["vuln_class"] == vuln)
+        .map(|e| e["data"].clone())
+        .collect()
+}
+
+/// The paths reported as live versions, and every path the target was asked for.
+async fn versions(
+    endpoints: Value,
+    answer: impl Fn(&Asked, usize) -> Said + Send + Sync + 'static,
+) -> (Vec<String>, Vec<String>) {
+    let (base, seen) = target(answer).await;
+    let live = found(
+        &inject(&base, "inventory", endpoints).await,
+        "improper_inventory",
+    );
+    let seen = seen.lock().expect("lock");
+    let seen = seen.iter().map(|a| a.path.clone()).collect();
+    let at = |f: &Value| f["url"].as_str().expect("url").replace(&base, "");
+    (live.iter().map(at).collect(), seen)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_target_that_answers_every_path_alike_has_no_shadow_versions() {
+    let users = json!([
+        {"method": "GET", "url": "BASE/api/v1/users"},
+        {"method": "GET", "url": "BASE/api/v1/orders/recent/list?view=all"},
+    ]);
+    // Authentication before routing, naming the path and the time it was asked.
+    let gate = |a: &Asked, n: usize| {
+        let body = format!(
+            r#"{{"timestamp":"2026-12-25T10:00:{:02}Z","error":"Unauthorized","path":"{}"}}"#,
+            n % 60,
+            a.path
+        );
+        said(401, &body)
+    };
+    assert_eq!(versions(users.clone(), gate).await.0, [""; 0]);
+    // One page for every path, with a fresh token in it and a version in its assets.
+    let page = |_: &Asked, n: usize| {
+        let body = format!(
+            r#"<script src="/static/v3/app.js"></script><i data-t="q8Zk{n}xVbTnmLrWq2sPd"></i>"#
+        );
+        said(200, &body)
+    };
+    assert_eq!(versions(users.clone(), page).await.0, [""; 0]);
+    // A sign-in redirect that carries the path along.
+    let sign_in = |a: &Asked, _: usize| {
+        if a.path.starts_with("/login") {
+            return said(200, "sign in");
+        }
+        (
+            302,
+            format!("Location: /login?next={}\r\n", a.path),
+            String::new(),
+        )
+    };
+    assert_eq!(versions(users, sign_in).await.0, [""; 0]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_target_that_starts_refusing_midway_has_no_shadow_versions() {
+    let (live, _) = versions(
+        json!([{"method": "GET", "url": "BASE/api/v1/users"}]),
+        |_, n| match n {
+            0 => said(404, "no such page"),
+            _ => said(403, "blocked"),
+        },
+    )
+    .await;
+    assert_eq!(live, [""; 0]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_version_is_read_from_the_path_whatever_its_spelling() {
+    let odata = |a: &Asked, _: usize| match a.path.as_str() {
+        "/odata/V4/Orders" | "/api/v01/users" => said(200, "[]"),
+        _ => said(404, "no such page"),
+    };
+    // The probe goes first in a pass, so its requests are the first ones the target reads.
+    let v4 = json!([{"method": "GET", "url": "BASE/odata/V4/Orders"}]);
+    let (live, seen) = versions(v4, odata).await;
+    assert_eq!(live, [""; 0]);
+    let siblings = ["V98765", "V1", "V2", "V3", "V5", "V6"].map(|v| format!("/odata/{v}/Orders"));
+    assert_eq!(seen[..6], siblings);
+    let padded = json!([{"method": "GET", "url": "BASE/api/v01/users"}]);
+    let (live, seen) = versions(padded, odata).await;
+    assert_eq!(live, [""; 0]);
+    let siblings = ["v98765", "v2", "v3"].map(|v| format!("/api/{v}/users"));
+    assert_eq!(seen[..3], siblings);
+    // A number too long to be a version is not one, nor is a version outside the path.
+    for url in [
+        "BASE/api/v99999999999/users",
+        "BASE/go?next=/v2/",
+        "BASE?next=/v2/",
+    ] {
+        let one = json!([{"method": "GET", "url": url}]);
+        let (live, seen) = versions(one, |_, _| said(200, "[]")).await;
+        assert_eq!(live, [""; 0]);
+        let probed = |p: &String| p.contains("/v98765") || p.contains("/v1/");
+        assert!(!seen.iter().any(probed), "{url}: {seen:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_live_older_version_is_reported_once_for_the_api() {
+    let both = |unrouted: u16| {
+        move |a: &Asked, _: usize| match a.path.as_str() {
+            "/api/v1/users" | "/api/v2/users" | "/api/v1/orders" | "/api/v2/orders" => {
+                said(200, "[1]")
+            }
+            _ => said(unrouted, "nothing here"),
+        }
+    };
+    let endpoints = json!([
+        {"method": "GET", "url": "BASE/api/v2/users"},
+        {"method": "GET", "url": "BASE/api/v2/orders"},
+    ]);
+    // Told apart from a target's answer for no route, whatever that answer is.
+    for unrouted in [404, 401, 200] {
+        let (live, _) = versions(endpoints.clone(), both(unrouted)).await;
+        assert_eq!(live, ["/api/v1/users"], "unrouted paths answer {unrouted}");
+    }
+    // A version that asks for a session the current one does not is still there.
+    let (live, _) = versions(endpoints, |a, _| match a.path.as_str() {
+        "/api/v1/orders" => said(401, "sign in"),
+        _ => said(404, "nothing here"),
+    })
+    .await;
+    assert_eq!(live, ["/api/v1/orders"]);
+}
