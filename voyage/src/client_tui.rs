@@ -13,12 +13,13 @@ use tokio::sync::mpsc;
 const FOUND: char = 'f';
 const VIEWS: &[View] = &[View::new(FOUND, "Found")];
 const COLUMNS: &[Column] = &[Column::new("Source", 14), Column::rest("Subdomain")];
-/// Once a name comes with its records, what the resolvers said goes beside it.
+/// Once a name comes with its records, what the resolvers said goes beside it. The name
+/// has the larger share of the room, as it is what a row is read for.
 const WITH_RECORDS: &[Column] = &[
     Column::new("Source", 14),
-    Column::rest("Subdomain"),
-    Column::new("Answer", 11),
-    Column::rest("Records"),
+    Column::share("Subdomain", 2),
+    Column::new("Answer", 10),
+    Column::share("Records", 1),
 ];
 
 struct Subdomain {
@@ -40,13 +41,10 @@ fn answer(dns: &Records) -> Cell {
     Cell::toned(word, tone)
 }
 
-/// A name's records on one line: its CNAME chain in order, its addresses, and how many
-/// addresses were withheld.
+/// A name's records on one line: its addresses, how many were withheld, and its CNAME
+/// chain in order, last as it is the longest and a row is cut at its column's end.
 fn records_line(dns: &Records) -> String {
     let mut parts = Vec::new();
-    if !dns.cname.is_empty() {
-        parts.push(format!("cname {}", dns.cname.join(" > ")));
-    }
     for (kind, addresses) in [("a", &dns.a), ("aaaa", &dns.aaaa)] {
         if !addresses.is_empty() {
             parts.push(format!("{kind} {}", addresses.join(", ")));
@@ -54,6 +52,9 @@ fn records_line(dns: &Records) -> String {
     }
     if dns.withheld > 0 {
         parts.push(format!("{} withheld", dns.withheld));
+    }
+    if !dns.cname.is_empty() {
+        parts.push(format!("cname {}", dns.cname.join(" > ")));
     }
     parts.join("; ")
 }
@@ -303,7 +304,7 @@ mod tests {
             "www.lab.test",
             Some(records(
                 Answer::Resolves,
-                &[],
+                &["www.cdn.test"],
                 &["192.0.2.1", "192.0.2.2"],
                 &["2001:db8::1"],
                 1,
@@ -326,8 +327,47 @@ mod tests {
                 "crtsh",
                 "www.lab.test",
                 "resolves",
-                "a 192.0.2.1, 192.0.2.2; aaaa 2001:db8::1; 1 withheld"
+                "a 192.0.2.1, 192.0.2.2; aaaa 2001:db8::1; 1 withheld; cname www.cdn.test"
             ]
         );
+    }
+
+    /// In a terminal of 80 columns, a name of 33 characters is shown whole beside its
+    /// answer and an IPv4 address of any length.
+    #[test]
+    fn a_name_is_shown_whole_beside_its_records_at_80_columns() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let name = "autodiscover.internal.example.com";
+        let mut app = Voyage::new("example.com".to_string(), 1);
+        app.apply(found(
+            name,
+            Some(records(
+                Answer::Unanswered,
+                &["autodiscover.mail.cdn.test"],
+                &["198.51.100.200"],
+                &[],
+                0,
+            )),
+        ));
+        // What the panel's border leaves of 80 columns.
+        let mut terminal = Terminal::new(TestBackend::new(78, 2)).unwrap();
+        terminal
+            .draw(|f| {
+                cfx_tui::sheet::draw(
+                    f,
+                    f.area(),
+                    app.columns(FOUND),
+                    app.len(FOUND),
+                    &|i| app.row(FOUND, i),
+                    &mut cfx_tui::sheet::Scroll::new(true),
+                    "",
+                )
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let row: String = (0..78).map(|x| buffer[(x, 1)].symbol()).collect();
+        for shown in [name, "unanswered", "a 198.51.100.200"] {
+            assert!(row.contains(shown), "{shown:?} is not in {row:?}");
+        }
     }
 }

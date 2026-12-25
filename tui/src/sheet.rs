@@ -17,19 +17,31 @@ use ratatui::{
 /// A column: its heading, and how wide it is.
 pub struct Column {
     pub title: &'static str,
-    /// In terminal cells. Zero takes whatever the other columns leave.
-    pub width: u16,
+    pub width: Constraint,
 }
 
 impl Column {
+    /// A column `width` terminal cells wide.
     pub const fn new(title: &'static str, width: u16) -> Self {
-        Self { title, width }
+        Self {
+            title,
+            width: Constraint::Length(width),
+        }
     }
 
     /// The column that takes the room the others leave. Conventionally the
     /// last one, and the one whose text can run long.
     pub const fn rest(title: &'static str) -> Self {
-        Self { title, width: 0 }
+        Self::share(title, 1)
+    }
+
+    /// One of several columns that take the room the others leave, `parts` parts of it
+    /// each.
+    pub const fn share(title: &'static str, parts: u16) -> Self {
+        Self {
+            title,
+            width: Constraint::Fill(parts),
+        }
     }
 }
 
@@ -285,10 +297,7 @@ pub fn draw(
     let height = area.height.saturating_sub(1) as usize;
     scroll.settle(shown, height);
 
-    let widths = columns.iter().map(|column| match column.width {
-        0 => Constraint::Fill(1),
-        width => Constraint::Length(width),
-    });
+    let widths = columns.iter().map(|column| column.width);
     let headings =
         Row::new(columns.iter().map(|column| column.title.to_uppercase())).style(theme::label());
     let rows = (scroll.top..shown.min(scroll.top + height))

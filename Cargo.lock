@@ -6252,6 +6252,7 @@ dependencies = [
  "hickory-proto",
  "hickory-resolver",
  "ipnet",
+ "ratatui",
  "serde",
  "serde_json",
  "sha2 0.10.9",
