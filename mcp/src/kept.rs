@@ -77,6 +77,23 @@ pub(crate) fn in_scope(mcp: &Mcp, target: &str) -> bool {
         })
 }
 
+/// The ports `settings` say a scan tried, as `[first, last]` ranges, or None when they name
+/// none. A list of scans says ranges, and a scan read alone its ports one by one.
+fn ports_tried(settings: &Value) -> Option<Vec<(u64, u64)>> {
+    let ports = settings["ports"].as_array().filter(|p| !p.is_empty())?;
+    // One that does not read is a port no file admits.
+    let port = |v: &Value| v.as_u64().unwrap_or(u64::MAX);
+    Some(
+        ports
+            .iter()
+            .map(|p| match p.as_array() {
+                Some(r) => (port(&r[0]), r.get(1).map_or(u64::MAX, port)),
+                None => (port(p), port(p)),
+            })
+            .collect(),
+    )
+}
+
 /// Whether `row`, a scan as `engine` kept it, is inside the loaded scope file. voyage's
 /// target is a domain, which is inside when the file lists it or a `*.` entry covers it.
 /// doorward's is a host, inside when every port the scan tried there is admitted, as
@@ -84,7 +101,7 @@ pub(crate) fn in_scope(mcp: &Mcp, target: &str) -> bool {
 /// [`in_scope`] says so.
 fn row_in_scope(mcp: &Mcp, engine: &str, row: &Value) -> bool {
     let target = row["target"].as_str().unwrap_or_default();
-    match (engine, row["settings"]["ports"].as_array()) {
+    match (engine, ports_tried(&row["settings"])) {
         // An enumeration's domain, or the names a takeover check was given.
         ("voyage", _) => {
             let names: Vec<&str> = target
@@ -100,7 +117,7 @@ fn row_in_scope(mcp: &Mcp, engine: &str, row: &Value) -> bool {
                         .any(|(_, s)| s.admits_zone(name, false))
                 })
         }
-        ("doorward", Some(ports)) if !ports.is_empty() => {
+        ("doorward", Some(ports)) => {
             let hosts: Vec<&str> = target
                 .split([',', ' '])
                 .map(str::trim)
@@ -108,13 +125,14 @@ fn row_in_scope(mcp: &Mcp, engine: &str, row: &Value) -> bool {
                 .collect();
             !hosts.is_empty()
                 && hosts.iter().all(|host| {
-                    ports.iter().all(|p| {
-                        let port = p.as_u64().and_then(|p| u16::try_from(p).ok());
-                        port.is_some_and(|port| {
-                            mcp.scope
-                                .per_entry
-                                .iter()
-                                .any(|(_, s)| s.admits(host, Some(port)))
+                    ports.iter().all(|(first, last)| {
+                        (*first..=*last).all(|p| {
+                            u16::try_from(p).is_ok_and(|port| {
+                                mcp.scope
+                                    .per_entry
+                                    .iter()
+                                    .any(|(_, s)| s.admits(host, Some(port)))
+                            })
                         })
                     })
                 })
@@ -348,15 +366,7 @@ async fn sent_by(mcp: &Mcp, engine: &str) -> Option<Vec<ScanSent>> {
 
 /// Whether a scan the request budget keeps is inside the loaded scope file, as its row is.
 pub(crate) fn sent_in_scope(mcp: &Mcp, s: &ScanSent) -> bool {
-    let ports: Vec<u64> = s
-        .ports
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|r| Some(r[0].as_u64()?..=r[1].as_u64()?.min(u64::from(u16::MAX))))
-        .flatten()
-        .collect();
-    let row = json!({"target": s.target, "settings": {"ports": ports}});
+    let row = json!({"target": s.target, "settings": {"ports": s.ports}});
     row_in_scope(mcp, &s.engine, &row)
 }
 

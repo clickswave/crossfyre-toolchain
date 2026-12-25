@@ -649,12 +649,18 @@ impl Listed {
     }
 
     /// As a daemon lists it, `why_not` being why it cannot be taken up, if not. Of its
-    /// settings only [`LISTED_SETTINGS`] are said: the rest, such as a scope file's whole
-    /// list of hosts, would make a long list too long to read, and `scan_info` gives them.
+    /// settings only [`LISTED_SETTINGS`] are said, its ports as the ranges they cover: the
+    /// rest, such as a scope file's whole list of hosts, would make a long list too long to
+    /// read, and `scan_info` gives them.
     pub fn to_json(&self, why_not: Option<String>) -> serde_json::Value {
         let settings: serde_json::Map<String, serde_json::Value> = LISTED_SETTINGS
             .iter()
-            .filter_map(|k| Some((k.to_string(), self.settings.get(k)?.clone())))
+            .filter_map(|k| {
+                let said = self.settings.get(k)?;
+                let ranges = (*k == "ports").then(|| port_ranges(said)).flatten();
+                let said = ranges.map_or_else(|| said.clone(), |r| serde_json::json!(r));
+                Some((k.to_string(), said))
+            })
             .collect();
         serde_json::json!({
             "id": self.id,
@@ -1250,7 +1256,8 @@ mod tests {
             scan(
                 "stopped",
                 serde_json::json!({
-                    "operation": "scan", "mcp": {"tool": "scan_ports"}, "ports": [80],
+                    "operation": "scan", "mcp": {"tool": "scan_ports"},
+                    "ports": (1..=u16::MAX).collect::<Vec<_>>(),
                     "tasks": 4, "scope": ["app.example"], "rate_cap": {"hosts": ["app.example"]},
                 })
             )
@@ -1262,7 +1269,8 @@ mod tests {
                 "created_at": "2026-11-19T10:00:00Z",
                 "updated_at": "2026-11-19T11:00:00Z",
                 "settings": {
-                    "operation": "scan", "mcp": {"tool": "scan_ports"}, "ports": [80],
+                    "operation": "scan", "mcp": {"tool": "scan_ports"},
+                    "ports": [[1, 65535]],
                 },
                 "progress": {},
                 "findings": 0,

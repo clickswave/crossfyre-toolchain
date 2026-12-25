@@ -1276,9 +1276,9 @@ impl Mcp {
                 format!(
                     "{engine}'s list of scans could not be read ({why}), so its scans cannot be \
                      counted against max_concurrent_scans and max_scan_starts_per_hour, and no \
-                     scan was started. A list that is too long gets shorter as its scans pass \
-                     an hour old, or when the person running this server deletes old ones with \
-                     `crossfyre db purge --older-than DAYS`."
+                     scan was started. A list that is too long gets shorter once its longest \
+                     scans are an hour old and behind 200 later ones, or when the person running \
+                     this server deletes them with `crossfyre db purge --scan ID`."
                 ),
             ));
         }

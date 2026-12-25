@@ -248,19 +248,21 @@ async fn a_graded_name_counts_at_its_grade() {
 }
 
 /// A port scan of a host the file admits on some ports only is listed only when it tried
-/// no other port.
+/// no other port. The list says its ports in ranges and the scan alone one by one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_port_scan_is_listed_only_when_every_port_it_tried_is_in_scope() {
     let doorward = stub_engine(StubOpts::default()).await;
     {
         let mut kept = doorward.kept.lock().unwrap();
-        kept.scan("app.test", "completed", json!({"ports": [22]}), &now_utc());
-        kept.scan(
-            "app.test",
-            "completed",
-            json!({"ports": [22, 3306]}),
-            &now_utc(),
-        );
+        for ports in [
+            json!([[22, 22]]),
+            json!([[22, 23]]),
+            json!([[22, 22], [3306, 3306]]),
+            json!([22]),
+            json!([22, 3306]),
+        ] {
+            kept.scan("app.test", "completed", json!({"ports": ports}), &now_utc());
+        }
     }
     let t = scope(&["app.test:22".into()], "")
         .engine("doorward", doorward.port)
@@ -268,7 +270,7 @@ async fn a_port_scan_is_listed_only_when_every_port_it_tried_is_in_scope() {
     let r = t
         .call(&FakePeer::new(Elicit::None), "list_scans", json!({}))
         .await;
-    assert_eq!(listed(&r).len(), 1, "{}", r.text);
+    assert_eq!(listed(&r).len(), 2, "{}", r.text);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
