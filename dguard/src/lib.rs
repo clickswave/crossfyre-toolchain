@@ -328,7 +328,7 @@ pub const EGRESS_OP: &str = "egress";
 /// The fields a wrapper may have. Anything else is an instruction this engine does
 /// not understand, and an op whose traffic it might change is refused rather than
 /// run without it.
-const WRAPPER_FIELDS: [&str; 4] = ["operation", "egress", "inner", "token"];
+const WRAPPER_FIELDS: [&str; 3] = ["operation", "egress", "inner"];
 
 /// `inner` wrapped with the egress a node chose for it.
 pub fn wrap_egress(inner: &serde_json::Value, egress: &serde_json::Value) -> serde_json::Value {
@@ -336,6 +336,10 @@ pub fn wrap_egress(inner: &serde_json::Value, egress: &serde_json::Value) -> ser
 }
 
 /// The request a line asks for, and the egress it was wrapped with.
+///
+/// The token [`encode`] put on the line was for the [`Gate`], which has checked it, so the
+/// request comes back without it: what is left is kept as a scan's settings, and a token
+/// among them reads as a credential of the scan's.
 ///
 /// A request with no wrapper comes back as it is, with `None`. A wrapped one comes
 /// back as its `inner` request and the `egress` object, unread: what the object
@@ -350,11 +354,12 @@ pub fn wrap_egress(inner: &serde_json::Value, egress: &serde_json::Value) -> ser
 ///   name, so it would otherwise be dropped without a word and the op sent by
 ///   whatever route it would have taken.
 pub fn split_egress(
-    v: serde_json::Value,
+    mut v: serde_json::Value,
 ) -> Result<(serde_json::Value, Option<serde_json::Value>), String> {
-    let Some(obj) = v.as_object() else {
+    let Some(obj) = v.as_object_mut() else {
         return Ok((v, None));
     };
+    obj.remove("token");
     if obj.get("operation").and_then(|o| o.as_str()) != Some(EGRESS_OP) {
         if obj.contains_key(EGRESS_OP) {
             return Err(stray_egress());
@@ -409,9 +414,14 @@ mod egress_tests {
         assert_eq!(split_egress(wrapped), Ok((inner, Some(egress))));
     }
 
+    /// A request comes back without the token its client put on the line, wrapped or not.
     #[test]
-    fn the_token_rides_on_the_wrapper() {
+    fn the_token_stays_on_the_line() {
         let inner = json!({"operation": "scan"});
+        let line = encode_with(&inner, Some("t"));
+        let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(v["token"], "t");
+        assert_eq!(split_egress(v), Ok((inner.clone(), None)));
         let line = encode_with(&wrap_egress(&inner, &json!({"v": 1})), Some("t"));
         let v: serde_json::Value = serde_json::from_str(&line).unwrap();
         assert_eq!(v["token"], "t");

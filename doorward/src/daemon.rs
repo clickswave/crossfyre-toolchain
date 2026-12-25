@@ -746,6 +746,19 @@ mod egress_tests {
         v.to_string()
     }
 
+    /// The daemon's own token is on every request line and is no setting of the scan it
+    /// asks for, so the scan is not kept as one whose credentials were left out, which
+    /// could not be taken up again by its id.
+    #[test]
+    fn the_daemons_token_is_not_a_setting_of_the_scan() {
+        let scan = json!({"operation": "scan", "response": "stream",
+                          "targets": ["127.0.0.1"], "ports": [22]});
+        let req = parse_request(&dguard::encode_with(&scan, Some("t"))).unwrap();
+        let kept = cfx_db::scans::without_secrets(&req.params.to_string());
+        let kept: serde_json::Value = serde_json::from_str(&kept).unwrap();
+        assert_eq!(kept, json!({"targets": ["127.0.0.1"], "ports": [22]}));
+    }
+
     #[test]
     fn a_scan_wrapped_with_a_proxy_is_refused_with_the_reason() {
         let scan = json!({"operation": "scan", "response": "stream",

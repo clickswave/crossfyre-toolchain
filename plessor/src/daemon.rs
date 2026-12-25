@@ -1640,6 +1640,39 @@ mod tests {
         );
     }
 
+    /// The daemon's own token is on every request line and is no setting of the scan it
+    /// asks for, so the scan is not kept as one with a credential.
+    #[test]
+    fn the_daemons_token_is_not_a_setting_of_the_scan() {
+        let asked = serde_json::json!({"operation": "scan", "target": "http://app.test/"});
+        let line = dguard::encode_with(&asked, Some("t"));
+        let params = parse_request(&line).unwrap().params;
+        assert_eq!(params, serde_json::json!({"target": "http://app.test/"}));
+        assert!(!cfx_db::scans::carries_credentials(&params.to_string()));
+    }
+
+    /// A stopped scan that was given no credential is taken up again by the same request,
+    /// and by its id alone, though each request carried the daemon's token.
+    #[tokio::test]
+    #[ignore = "needs PostgreSQL's programs"]
+    async fn a_stopped_scan_asked_for_with_a_token_is_taken_up_again() {
+        let scratch = cfx_db::testing::Scratch::new(&crate::plessor_db::ENGINE).await;
+        let db = PlessorDb::new(scratch.pool.clone());
+        let asked = serde_json::json!({"operation": "scan", "target": "http://app.test/"});
+        let line = dguard::encode_with(&asked, Some("t"));
+        let ask = || parse_request(&line).unwrap().params;
+        let first = db.start("scan", &ask()).await.expect("kept");
+        let id = first.id.clone();
+        db.finish(Some(first), Status::Stopped).await;
+        let again = db.start("scan", &ask()).await.expect("kept");
+        assert_eq!(again.id, id, "the same request is another scan");
+        db.finish(Some(again), Status::Stopped).await;
+        let (settings, taken) = db.taken_up(&id).await.expect("taken up by its id");
+        assert_eq!(settings["target"], "http://app.test/");
+        db.finish(Some(taken), Status::Stopped).await;
+        scratch.done().await;
+    }
+
     /// A capped scan keeps on its row how many requests its cap let through, which is what
     /// the target was sent.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

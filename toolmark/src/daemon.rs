@@ -1044,7 +1044,8 @@ mod tests {
     }
 
     /// What a fingerprint found is kept as every engine keeps it, beside the inventory, and
-    /// the `findings` and `scan_info` answers give it back.
+    /// the `findings` and `scan_info` answers give it back. The pages it read are kept with
+    /// their bodies, as the daemon's token on the request is no credential of the scan's.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore = "needs PostgreSQL's programs"]
     async fn a_fingerprint_is_kept_and_read_back() {
@@ -1067,7 +1068,8 @@ mod tests {
         let (_, events) = ask_then_run(
             dport,
             serde_json::json!({"operation": "fingerprint",
-                "target": format!("http://127.0.0.1:{tport}/"), "evasive": false}),
+                "target": format!("http://127.0.0.1:{tport}/"), "evasive": false,
+                "token": "the daemon's own"}),
         )
         .await;
         let answer = |op: Value| async move {
@@ -1105,6 +1107,13 @@ mod tests {
         }
         assert_eq!(scan["scan"]["status"], "completed", "{scan}");
         assert_eq!(scan["scan"]["findings"], rows.len(), "{scan}");
+        let bodies: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM observations WHERE body_length > 0 AND body IS NOT NULL",
+        )
+        .fetch_one(&scratch.pool)
+        .await
+        .unwrap();
+        assert!(bodies > 0, "no page's body was kept to be matched again");
         scratch.done().await;
     }
 
