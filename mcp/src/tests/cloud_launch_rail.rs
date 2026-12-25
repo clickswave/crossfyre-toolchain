@@ -875,6 +875,11 @@ async fn a_launch_declined_sooner_than_a_person_says_the_client_gave_it() {
     assert!(starts(&cloud).is_empty());
 }
 
+/// The scope file's exclusions, with no answer for its list.
+fn unanswered_with(exclude: &[&str]) -> String {
+    format!("exclude = {exclude:?}")
+}
+
 /// The scope file's exclusions and its answer for its list with them.
 fn answered_with(entries: &[&str], exclude: &[&str]) -> String {
     let s = |l: &[&str]| l.iter().map(|e| e.to_string()).collect::<Vec<_>>();
@@ -886,11 +891,11 @@ fn answered_with(entries: &[&str], exclude: &[&str]) -> String {
     )
 }
 
-/// The platform's start cannot be told the scope file's exclusions, so the file's
-/// answer does not stand for a launch that reaches past them or past its entries: the
-/// launch question is asked, and a client that cannot ask is refused.
+/// The platform's start cannot be told the scope file's exclusions, so neither the file's
+/// answer nor the key's stands for a launch that reaches past them or past its entries: a
+/// question that names what it reaches is asked, and a client that cannot ask is refused.
 #[tokio::test]
-async fn the_files_answer_does_not_stand_for_a_launch_that_reaches_past_it() {
+async fn only_a_yes_that_names_it_stands_for_a_launch_that_reaches_past_the_file() {
     let authz = json!({"url": "https://app.example.com/", "identities": ["admin"]});
     let active = json!({"domain": "example.org", "mode": "active"});
     let port_scan = |ports| json!({"targets": ["app.example.com"], "ports": ports});
@@ -978,35 +983,106 @@ async fn the_files_answer_does_not_stand_for_a_launch_that_reaches_past_it() {
         ),
     ];
     for (entries, exclude, tool, args) in cases {
-        let file = answered_with(entries, exclude);
-        let (t, cloud, _) = fake_cloud::server_with(entries, &file, World::new("launch")).await;
-        let r = t
-            .call(&FakePeer::new(Elicit::None), tool, args.clone())
-            .await;
-        assert_eq!(reason(&r), "not_confirmed", "{tool} {args}: {}", r.text);
-        assert!(
-            r.text.contains("does not answer for this launch"),
-            "{}",
-            r.text
-        );
-        assert!(
-            r.text
-                .contains("a list of ports with none the file excludes"),
-            "{}",
-            r.text
-        );
-        assert!(starts(&cloud).is_empty(), "{tool} {args}");
+        for file in [unanswered_with(exclude), answered_with(entries, exclude)] {
+            let (t, cloud, _) = fake_cloud::server_with(entries, &file, World::new("launch")).await;
+            let r = t
+                .call(&FakePeer::new(Elicit::None), tool, args.clone())
+                .await;
+            assert_eq!(reason(&r), "not_confirmed", "{tool} {args}: {}", r.text);
+            assert!(
+                r.text.contains("does not answer for this launch"),
+                "{}",
+                r.text
+            );
+            assert!(
+                r.text
+                    .contains("a list of ports with none the file excludes"),
+                "{}",
+                r.text
+            );
+            assert!(starts(&cloud).is_empty(), "{tool} {args}");
 
-        let (t, cloud, _) = fake_cloud::server_with(entries, &file, World::new("launch")).await;
-        let peer = FakePeer::new(Elicit::Accept);
-        ok(&t.call(&peer, tool, args.clone()).await);
-        assert_eq!(peer.asked(), 1, "{tool} {args}");
-        assert_eq!(starts(&cloud).len(), 1);
-        assert_eq!(t.audit_lines().pop().unwrap()["confirmation"], "form");
+            let (t, cloud, _) = fake_cloud::server_with(entries, &file, World::new("launch")).await;
+            let peer = FakePeer::new(Elicit::Accept);
+            let v = ok(&t.call(&peer, tool, args.clone()).await).clone();
+            assert_eq!(peer.asked(), 1, "{tool} {args}");
+            assert_eq!(starts(&cloud).len(), 1);
+            let line = t.audit_lines().pop().unwrap();
+            assert_eq!(line["confirmation"], "form");
+            // The question, the result and the audit line each name what is reached.
+            let kept_out = match exclude {
+                [x] => *x,
+                _ => "the scope file",
+            };
+            let past = line["result"]["past_scope_file"][0].as_str().unwrap();
+            assert!(past.contains(kept_out), "{tool} {args}: {past}");
+            let q = peer.questions.lock().unwrap()[0].clone();
+            assert!(q.contains(past), "{tool} {args}: {q}");
+            let note = v["scope_note"].as_str().unwrap();
+            assert!(note.contains(past), "{tool} {args}: {note}");
+        }
     }
 }
 
-/// A launch that cannot reach what the file keeps out starts on its answer: content
+/// A yes covers the ways past the scope file its question named, so a launch that reaches
+/// past it in another way is asked about too. A no to that is kept for such launches, and
+/// those the file holds whole still start on the yes.
+#[tokio::test]
+async fn a_yes_does_not_cover_a_way_past_the_file_it_did_not_name() {
+    let entries = ["app.example.com", "*.example.org"];
+    let file = unanswered_with(&["app.example.com:22", "admin.example.org"]);
+    let (t, cloud, _) = fake_cloud::server_with(&entries, &file, World::new("launch")).await;
+    let whole = json!({"targets": ["app.example.com"], "ports": "80,443"});
+    let ports = json!({"targets": ["app.example.com"]});
+    let active = json!({"domain": "example.org", "mode": "active"});
+    let yes = FakePeer::new(Elicit::Accept);
+    let v = ok(&t.call(&yes, "start_port_scan", whole.clone()).await).clone();
+    assert!(v.get("scope_note").is_none(), "{v}");
+    assert_eq!(yes.asked(), 1);
+    ok(&t.call(&yes, "start_port_scan", ports.clone()).await);
+    assert_eq!(yes.asked(), 2);
+    let q = yes.questions.lock().unwrap()[1].clone();
+    assert!(q.contains("!app.example.com:22"), "{q}");
+    ok(&t.call(&yes, "start_port_scan", ports.clone()).await);
+    assert_eq!(yes.asked(), 2, "a way named once is not asked about again");
+
+    let no = FakePeer::new(Elicit::Decline);
+    let r = t.call(&no, "start_recon", active.clone()).await;
+    assert_eq!(reason(&r), "declined", "{}", r.text);
+    assert!(r.text.contains("!admin.example.org"), "{}", r.text);
+    client_must_show_it(&r.text);
+    assert_eq!(starts(&cloud).len(), 3);
+    for (tool, args) in [("start_recon", active), ("start_port_scan", ports)] {
+        let r = t.call(&no, tool, args).await;
+        assert_eq!(reason(&r), "declined", "{}", r.text);
+    }
+    assert_eq!(no.asked(), 1, "the no is kept");
+    ok(&t.call(&no, "start_port_scan", whole).await);
+    assert_eq!(t.audit_lines().pop().unwrap()["confirmation"], "form");
+    assert_eq!(starts(&cloud).len(), 4);
+}
+
+/// A workspace that holds every launch for a person asks no launch question, so the form
+/// that approves one names what it reaches past the scope file.
+#[tokio::test]
+async fn the_approval_form_names_what_a_launch_reaches_past_the_file() {
+    let mut world = World::new("launch");
+    world.policy = "always";
+    let file = unanswered_with(&["app.example.com:22"]);
+    let (t, _, _) = fake_cloud::server_with(&["app.example.com"], &file, world).await;
+    let peer = FakePeer::new(Elicit::Accept);
+    let args = json!({"targets": ["app.example.com"]});
+    let v = ok(&t.call(&peer, "start_port_scan", args).await).clone();
+    assert_eq!(peer.asked(), 1);
+    let q = peer.questions.lock().unwrap()[0].clone();
+    assert!(q.contains("!app.example.com:22"), "{q}");
+    assert!(q.ends_with("Approve it?"), "{q}");
+    let note = v["scope_note"].as_str().unwrap();
+    assert!(note.contains("!app.example.com:22"), "{note}");
+}
+
+/// A launch that cannot reach what the file keeps out starts on its answer, or on the
+/// key's where the file has none and the client cannot ask: content
 /// discovery and a vulnerability scan keep to their URL's port, a port scan to the ports
 /// it lists, passive recon contacts nothing, and an authz scan is held whole by an entry
 /// with no port kept out.
@@ -1043,16 +1119,21 @@ async fn the_files_answer_stands_for_a_launch_that_keeps_to_its_target() {
         ),
     ];
     for (exclude, tool, args) in cases {
-        let file = answered_with(&entries, exclude);
-        let (t, cloud, _) = fake_cloud::server_with(&entries, &file, World::new("launch")).await;
-        let peer = FakePeer::new(Elicit::None);
-        ok(&t.call(&peer, tool, args.clone()).await);
-        assert_eq!(starts(&cloud).len(), 1, "{tool} {args}");
-        assert_eq!(
-            t.audit_lines().pop().unwrap()["confirmation"],
-            "authorised_by",
-            "{tool} {args}"
-        );
+        for (file, by) in [
+            (answered_with(&entries, exclude), "authorised_by"),
+            (unanswered_with(exclude), "key_attestation"),
+        ] {
+            let (t, cloud, _) =
+                fake_cloud::server_with(&entries, &file, World::new("launch")).await;
+            let peer = FakePeer::new(Elicit::None);
+            ok(&t.call(&peer, tool, args.clone()).await);
+            assert_eq!(starts(&cloud).len(), 1, "{tool} {args}");
+            assert_eq!(
+                t.audit_lines().pop().unwrap()["confirmation"],
+                by,
+                "{tool} {args}"
+            );
+        }
     }
 }
 

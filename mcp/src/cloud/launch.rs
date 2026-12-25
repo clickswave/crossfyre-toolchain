@@ -241,9 +241,9 @@ fn ask(tool: &str, args: &Value) -> Result<Ask, Refusal> {
 
 /// Every target read as its type reads it, and, when the scope file has entries,
 /// admitted by it. Nothing is sent when any is not: the refusal names each one. When all
-/// are, what the launch can reach past the file's exclusions, if anything, since the
-/// platform is not told them.
-fn narrow_locally(mcp: &Mcp, a: &Ask) -> Result<Option<String>, Refusal> {
+/// are, each way the launch can reach past the file, once, since the platform is not told
+/// what the file keeps out.
+fn narrow_locally(mcp: &Mcp, a: &Ask) -> Result<Vec<String>, Refusal> {
     let active = a.options.mode == Some(ReconMode::Active);
     let mut refused = Vec::new();
     let mut past = Vec::new();
@@ -279,7 +279,7 @@ fn narrow_locally(mcp: &Mcp, a: &Ask) -> Result<Option<String>, Refusal> {
         }
     }
     if refused.is_empty() {
-        return Ok((!past.is_empty()).then(|| past.join("; ")));
+        return Ok(past);
     }
     let list: Vec<String> = refused
         .iter()
@@ -378,11 +378,7 @@ pub(super) async fn run(
         .whoami()
         .is_some_and(|w| w.approval.policy == wire::ApprovalMode::Always);
     if !always {
-        note.confirmation = Some(
-            cloud
-                .confirm_launch(mcp, peer, ct, note, past.as_deref())
-                .await?,
-        );
+        note.confirmation = Some(cloud.confirm_launch(mcp, peer, ct, note, &past).await?);
     }
     if ct.is_cancelled() {
         return Err(Refusal::new(
@@ -411,37 +407,42 @@ pub(super) async fn run(
         .await?;
     if status == 202 {
         let w: wire::AwaitingApproval = serde_json::from_value(data).map_err(|_| shape_error())?;
-        let d = super::approval::wait(mcp, cloud, tool, &w.approval, peer, ct, note).await?;
-        record(note, &d);
-        return Ok(finished(mcp, d));
+        let d = super::approval::wait(mcp, cloud, tool, &w.approval, &past, peer, ct, note).await?;
+        record(note, &d, &past);
+        return Ok(finished(mcp, d, &past));
     }
     let started: wire::Started = serde_json::from_value(data).map_err(|_| shape_error())?;
     let mut d = started_now(cloud, &started.scan, mcp.settings.redact);
-    let id = d.value["scan_id"].as_str().unwrap_or("").to_string();
-    note.set_scan(id.clone());
-    note.result = Some(json!({"status": d.value["status"], "scan_id": id}));
+    note.set_scan(d.value["scan_id"].as_str().unwrap_or("").to_string());
+    record(note, &d, &past);
     if a.wait > 0 {
         let uuid = started.scan.id.clone().unwrap_or_default();
         d = follow(mcp, cloud, peer, tool, &uuid, a.wait, ct, note, d).await?;
         if d.value.get("cloud_error").is_some() {
-            record(note, &d);
+            record(note, &d, &past);
         }
     }
-    Ok(finished(mcp, d))
+    Ok(finished(mcp, d, &past))
 }
 
-/// What the audit line says the launch came to.
-fn record(note: &mut CallNote, d: &Done) {
+/// What the audit line says the launch came to, and how it reaches past the scope file.
+fn record(note: &mut CallNote, d: &Done, past: &[String]) {
     let mut r = json!({"status": d.value["status"], "scan_id": d.value["scan_id"]});
     if let Some(e) = d.value.get("cloud_error") {
         r["cloud_error"] = e.clone();
+    }
+    if !past.is_empty() {
+        r["past_scope_file"] = json!(past);
     }
     note.result = Some(r);
 }
 
 /// A launch always says when to look again, 0 once there is nothing left to wait for, and
-/// which of the scope file's limits it runs without.
-fn finished(mcp: &Mcp, mut d: Done) -> Done {
+/// which of the scope file's limits and exclusions it runs without.
+fn finished(mcp: &Mcp, mut d: Done, past: &[String]) -> Done {
+    if !past.is_empty() {
+        d.value["scope_note"] = json!(past_note(past));
+    }
     if let Some(n) = mcp.scope.cloud_rate_note() {
         d.value["rate_note"] = json!(n);
     }
@@ -449,6 +450,15 @@ fn finished(mcp: &Mcp, mut d: Done) -> Done {
         d.value["poll_after_seconds"] = json!(0);
     }
     d
+}
+
+/// What a launch that reaches past the scope file says of it.
+pub(super) fn past_note(past: &[String]) -> String {
+    format!(
+        "This launch reaches past the scope file, since the platform is not told what the file \
+         keeps out: {}.",
+        past.join("; ")
+    )
 }
 
 fn shape_error() -> Refusal {

@@ -57,7 +57,7 @@ fn confirmation(a: &wire::Approval) -> Option<&'static str> {
 /// What the form shows: what the platform stored, options and every target included, so
 /// the person approves what would actually launch. None when that does not fit in a form,
 /// which leaves the launch to the approval page.
-fn summary(mcp: &Mcp, cloud: &Cloud, a: &wire::Approval) -> Option<Question> {
+fn summary(mcp: &Mcp, cloud: &Cloud, a: &wire::Approval, past: &[String]) -> Option<Question> {
     let act = a.action.as_ref()?;
     let targets: Vec<String> = act
         .targets
@@ -81,10 +81,15 @@ fn summary(mcp: &Mcp, cloud: &Cloud, a: &wire::Approval) -> Option<Question> {
         .cloud_rate_note()
         .map(|n| format!("{n} "))
         .unwrap_or_default();
+    let past = if past.is_empty() {
+        String::new()
+    } else {
+        format!("{} ", super::launch::past_note(past))
+    };
     Question::new(&format!(
         "An agent asks to start a {} scan on {} node(s) of {workspace}, with {options}, against \
          {} target(s): {}. The platform runs the request as it stored it, so nothing the agent \
-         sends later changes it. {rate}Approve it?",
+         sends later changes it. {rate}{past}Approve it?",
         act.kind.as_str(),
         act.nodes,
         targets.len(),
@@ -144,11 +149,13 @@ async fn decide(
 }
 
 /// After `scans/start` answered 202.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn wait(
     mcp: &Mcp,
     cloud: &Cloud,
     tool: &str,
     first: &wire::Approval,
+    past: &[String],
     peer: &dyn ClientPeer,
     ct: &CancellationToken,
     note: &mut CallNote,
@@ -217,7 +224,7 @@ pub(super) async fn wait(
         }
         "Waiting for the decision in the browser".to_string()
     } else if a.fallback && peer.can_elicit_form() {
-        let Some(question) = summary(mcp, cloud, &a) else {
+        let Some(question) = summary(mcp, cloud, &a, past) else {
             return approval_result(mcp, cloud, peer, tool, &a, note).await;
         };
         let asked = tokio::select! {
