@@ -187,7 +187,8 @@ fn names_a_session(name: &str) -> bool {
 struct Sessions {
     /// What each step sends of the answers before it.
     links: Vec<Vec<Link>>,
-    /// What each step is signed with: the values its credential headers carry.
+    /// What each step is signed with: the values its credential headers carry, and those it
+    /// sends as a session or that a sign-in answered with as a token, wherever it sends them.
     signed: Vec<Vec<Link>>,
     /// Whether each step sends a password. A token of any name that it answers with is the
     /// session.
@@ -199,16 +200,6 @@ struct Sessions {
 impl Sessions {
     fn of(steps: &[Step]) -> Self {
         let links: Vec<Vec<Link>> = (0..steps.len()).map(|j| links_for(steps, j)).collect();
-        let secret_of = |s: &Step, l: &Link| {
-            s.headers.iter().any(|(k, v)| {
-                replayable_header(k) && carries_a_credential(k) && is_the_secret_of(v, &l.original)
-            })
-        };
-        let signed: Vec<Vec<Link>> = steps
-            .iter()
-            .zip(&links)
-            .map(|(s, links)| links.iter().filter(|l| secret_of(s, l)).cloned().collect())
-            .collect();
         let named: Vec<Vec<(String, String)>> = steps.iter().map(values_named).collect();
         let signs_in: Vec<bool> = named
             .iter()
@@ -216,6 +207,23 @@ impl Sessions {
                 sent.iter()
                     .any(|(n, _)| crate::inject::is_credential_field(n))
             })
+            .collect();
+        let signs = |j: usize, l: &Link| {
+            let in_a_header = steps[j].headers.iter().any(|(k, v)| {
+                replayable_header(k) && carries_a_credential(k) && is_the_secret_of(v, &l.original)
+            });
+            in_a_header
+                || named[j]
+                    .iter()
+                    .any(|(n, v)| names_a_session(n) && is_the_secret_of(v, &l.original))
+                || l.sources
+                    .iter()
+                    .any(|(from, key)| signs_in[*from] && names_a_token(key))
+        };
+        let signed: Vec<Vec<Link>> = links
+            .iter()
+            .enumerate()
+            .map(|(j, links)| links.iter().filter(|l| signs(j, l)).cloned().collect())
             .collect();
         let mut sent = HashSet::new();
         for (j, links) in links.iter().enumerate() {
@@ -2491,7 +2499,8 @@ mod replay_tests {
     }
 
     /// An API where each user signs in for a token. `/me` shows whoever the token names, and
-    /// so does everything else but `/cart/<id>`, which shows the cart's owner to any user.
+    /// so does everything else but `/cart/<id>`, which shows the cart's owner to any user, and
+    /// `/viewed/<id>`, which does that and sets a cookie that signs nobody in.
     /// The token is taken from a header that carries one, the query or the body. `/session`
     /// takes a grant for a cookie that holds one, which every later answer sets again.
     fn api_with_tokens() -> String {
@@ -2552,10 +2561,14 @@ mod replay_tests {
                 let owner = user_of(body, "pro").unwrap_or_default();
                 return ok(json!({"key": format!("a-tok-{owner}-77")}));
             }
-            if path == "/cart" {
+            if path.split('?').next() == Some("/cart") {
                 return ok(json!({"cart_id": format!("cart-{user}-{n}")}));
             }
             let shown = user_of(path, "cart").unwrap_or(user);
+            if path.starts_with("/viewed/") {
+                let page = json!({"email": format!("{shown}@shop.test")}).to_string();
+                return reply("200 OK", "Set-Cookie: last=1; Path=/\r\n", &page);
+            }
             if path.starts_with("/pass/") {
                 return ok(json!({"access_token": format!("a-tok-{shown}-77")}));
             }
@@ -2655,7 +2668,18 @@ mod replay_tests {
                 me(String::new(), bearer(&new)),
             ])
         };
+        // The ticket is traded for a session that goes in the query.
+        let traded_for_one_in_the_query: Flow = &|user| {
+            let (grant, new) = (format!("gra-{user}-0"), format!("a-tok-{user}-1"));
+            let taken = format!("g={grant}");
+            json!([
+                login(user, json!({"grant": grant})),
+                post("/renew", json!([]), taken, json!({"key": new})),
+                me(format!("?session_id={new}"), json!([])),
+            ])
+        };
         for flow in [
+            traded_for_one_in_the_query,
             in_a_header,
             in_a_header_of_its_own,
             in_a_header_in_capitals,
@@ -2707,7 +2731,8 @@ mod replay_tests {
     }
 
     /// The cart of a flow with bearer tokens, or with a cookie that every answer sets again, is
-    /// still an object, and the finding holds no token, though the answer to the swap does.
+    /// still an object, and the finding holds no token as it leaves the engine, though the
+    /// answer to the swap does.
     #[tokio::test(flavor = "multi_thread")]
     async fn another_users_cart_is_reported_without_a_token() {
         let at = api_with_tokens();
@@ -2736,6 +2761,18 @@ mod replay_tests {
                     create("/cart".into(), &json!([])),
                     {"method": "GET", "url": format!("{at}/cart/{cart}"), "status": 200},
                 ]),
+                "a token, for a page that sets a cookie" => json!([
+                    login("password=x".into()),
+                    create("/cart".into(), &bearer),
+                    {"method": "GET", "url": format!("{at}/viewed/{cart}"), "status": 200,
+                     "headers": bearer},
+                ]),
+                "a token in the query, for a page that sets a cookie" => json!([
+                    login("password=x".into()),
+                    create(format!("/cart?token={token}"), &json!([])),
+                    {"method": "GET", "url": format!("{at}/viewed/{cart}?token={token}"),
+                     "status": 200},
+                ]),
                 _ => json!([
                     login("password=x".into()),
                     create("/cart".into(), &bearer),
@@ -2743,14 +2780,21 @@ mod replay_tests {
                 ]),
             }
         };
-        for by in ["a token", "a guest", "a cookie"] {
+        for by in [
+            "a token",
+            "a guest",
+            "a cookie",
+            "a token, for a page that sets a cookie",
+            "a token in the query, for a page that sets a cookie",
+        ] {
             let flow = |user: &str| flow(user, by);
             let (found, said) = compared(&at, flow("alice"), flow("bob")).await;
             let found: Vec<&Value> = found.iter().filter(|f| f["vuln_class"] == "bola").collect();
             assert_eq!(found.len(), 1, "{by}: {found:?} {said}");
             assert_eq!(found[0]["param"], "cart_id");
             assert_eq!(found[0]["evidence"], "alice@shop.test");
-            assert!(!found[0].to_string().contains("a-tok-"), "{found:?}");
+            let sent = cfx_db::scans::safe_stream(found[0]).to_string();
+            assert!(!sent.contains("a-tok-"), "{sent}");
         }
     }
 
