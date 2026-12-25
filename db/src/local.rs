@@ -329,6 +329,12 @@ impl Cluster {
         self.data.join("postmaster.pid").is_file()
     }
 
+    /// Whether its server has the socket for `port` that everything here connects to. One
+    /// started by a crossfyre that had it listen on TCP alone, or on another port, has not.
+    pub(crate) fn has_socket(&self, port: u16) -> bool {
+        cfg!(windows) || self.data.join(format!(".s.PGSQL.{port}")).exists()
+    }
+
     /// Whether its server says it runs: its pid file is there, and its port answers.
     pub(crate) fn seems_running(&self, port: u16) -> bool {
         self.has_pid_file() && answers(port)
@@ -416,12 +422,12 @@ impl Cluster {
             return Err(port_taken(port));
         }
         let log = self.data.join(LOG_FILE);
-        // Its own socket is turned off where it would go in a folder of root's, as
-        // Debian's servers have it, and everything else reaches it over TCP. Windows
-        // makes none to begin with.
+        // Its socket goes in its own directory, the server's working directory, where the
+        // engines look for it: only its user can enter that, and a folder of root's, as
+        // Debian's servers have it, is not theirs to write. Windows makes none.
         let mut options = format!("-h {LOOPBACK} -p {port}");
         if cfg!(unix) {
-            options.push_str(" -k ''");
+            options.push_str(" -k .");
         }
         let mut cmd = match scope_runner(account) {
             Some(systemd_run) => {

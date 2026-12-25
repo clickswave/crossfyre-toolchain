@@ -64,7 +64,8 @@ async fn purge(args: &dguard::PurgeArgs) -> Result<(), Box<dyn std::error::Error
         (None, Some(days)) => cfx_db::scans::Purge::OlderThanDays(days),
         (None, None) => return Err("name one scan with --scan, or days with --older-than".into()),
     };
-    let done = cfx_db::purge_all(&load_config()?.postgres, which).await?;
+    let config = super::config::get_config_path();
+    let done = cfx_db::purge_all(&load_config()?.postgres, &config, which).await?;
     if done.is_empty() {
         warn("No engine keeps anything in the database yet.");
         return Ok(());

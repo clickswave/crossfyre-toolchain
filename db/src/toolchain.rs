@@ -111,8 +111,9 @@ impl<'a> Toolchain<'a> {
     }
 
     /// Make the database usable: config.toml first when there is none, and then with the
-    /// local backend the cluster when it is missing, started when it is not running. What
-    /// is there is never replaced or emptied.
+    /// local backend the cluster when it is missing, started when it is not running, and
+    /// again when it runs without the socket it is reached on. What is there is never
+    /// replaced or emptied.
     pub fn up(&self) -> Result<(Settings, Up), NotReady> {
         let settings = self.settings()?;
         if let Backend::External { .. } = settings.backend {
@@ -140,7 +141,10 @@ impl<'a> Toolchain<'a> {
         if made {
             cluster.make(&pg, &settings, self.account)?;
         } else if cluster.running(&pg, self.account)? {
-            return Ok((settings, Up::Running));
+            if cluster.has_socket(settings.port) {
+                return Ok((settings, Up::Running));
+            }
+            cluster.stop(&pg, self.account)?;
         }
         cluster.start(&pg, settings.port, self.account)?;
         Ok((settings, if made { Up::Made } else { Up::Started }))

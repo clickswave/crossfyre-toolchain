@@ -285,7 +285,7 @@ pub async fn db() -> Result<(), Box<dyn std::error::Error>> {
 /// its tables take.
 async fn held(settings: &cfx_db::Settings) {
     use super::ui::*;
-    match cfx_db::held(settings).await {
+    match cfx_db::held(settings, &super::config::get_config_path()).await {
         Err(e) => println!("{}", row(&cross(), "engines", "", &e.to_string())),
         Ok(engines) if engines.is_empty() => {
             println!("{}", row(&dot(), "engines", "", &dim("nothing kept yet")))

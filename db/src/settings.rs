@@ -1,8 +1,9 @@
 //! The `[postgres]` section of the toolchain's config.toml.
 
 use crate::NotReady;
+use crate::local::Cluster;
 use serde::{Deserialize, Serialize};
-use sqlx::postgres::PgConnectOptions;
+use sqlx::postgres::{PgConnectOptions, PgSslMode};
 use std::path::Path;
 
 /// The file in the toolchain directory the settings are in.
@@ -173,17 +174,56 @@ impl Settings {
         toml::to_string(&File { postgres: self }).expect("settings serialise")
     }
 
-    /// How to connect to `database` on the server.
-    pub(crate) fn options(&self, database: &str) -> PgConnectOptions {
+    /// How to connect to `database` on the server. `config` is the config.toml the settings
+    /// were read from, or None for settings in no file yet, which are those of a server the
+    /// user runs.
+    ///
+    /// The password goes to whoever answers, so it is only sent where that can be known.
+    /// Any user of the machine can take the local database's port while it is stopped, so
+    /// it is reached on the socket in its own directory, which only its user can enter.
+    /// Windows has no such socket here, and uses the port. A server on another machine has
+    /// to offer TLS, unless PGSSLMODE says otherwise.
+    pub(crate) fn options(&self, config: Option<&Path>, database: &str) -> PgConnectOptions {
         let options = PgConnectOptions::new()
             .host(self.host())
             .port(self.port)
             .username(&self.user)
             .database(database);
+        let options = match &self.backend {
+            Backend::Local if cfg!(unix) => {
+                let toolchain = config.and_then(Path::parent).unwrap_or(Path::new("/"));
+                options
+                    .socket(Cluster::in_toolchain(toolchain).dir())
+                    .ssl_mode(PgSslMode::Disable)
+            }
+            Backend::Local => options,
+            Backend::External { host } => {
+                let mode = tls_to(host, options.get_ssl_mode());
+                options.ssl_mode(mode)
+            }
+        };
         match self.password.as_deref() {
             Some(password) => options.password(password),
             None => options,
         }
+    }
+}
+
+/// Whether the connection to `host` is one no other machine sees.
+fn on_this_machine(host: &str) -> bool {
+    host.starts_with('/')
+        || host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// The TLS mode to connect to `host` with, where the environment gives `set`: to another
+/// machine, one that goes on without TLS when the server has none is made to need it.
+fn tls_to(host: &str, set: PgSslMode) -> PgSslMode {
+    match set {
+        PgSslMode::Allow | PgSslMode::Prefer if !on_this_machine(host) => PgSslMode::Require,
+        set => set,
     }
 }
 
@@ -385,6 +425,22 @@ mod tests {
         };
         assert!(!settings.ensure_password().unwrap());
         assert_eq!(settings.password.as_deref(), Some("mine"));
+    }
+
+    /// The password is sent to another machine over TLS or not at all, unless whoever runs
+    /// it turned TLS off.
+    #[test]
+    fn a_database_on_another_machine_is_reached_over_tls() {
+        let to = |host, set| format!("{:?}", tls_to(host, set));
+        for host in ["db.internal", "10.0.0.5", "fd00::5", "localhost.example"] {
+            assert_eq!(to(host, PgSslMode::Prefer), "Require", "{host}");
+            assert_eq!(to(host, PgSslMode::Allow), "Require", "{host}");
+            assert_eq!(to(host, PgSslMode::Disable), "Disable", "{host}");
+            assert_eq!(to(host, PgSslMode::VerifyFull), "VerifyFull", "{host}");
+        }
+        for host in ["127.0.0.1", "::1", "localhost", "/run/postgresql"] {
+            assert_eq!(to(host, PgSslMode::Prefer), "Prefer", "{host}");
+        }
     }
 
     #[test]
