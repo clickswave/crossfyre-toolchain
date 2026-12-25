@@ -1233,18 +1233,14 @@ mod cache_tests {
         }
     }
 
-    /// Nor is the secret shown when a sign-in's server sends it on, in a redirect's
-    /// address, to a server that does not answer.
+    /// Nor is the secret shown when a sign-in's server puts it in the address of a
+    /// redirect, and the sign-in fails there, here as the redirects do not end.
     #[tokio::test]
-    async fn a_sign_in_sent_on_to_a_server_that_is_gone_says_nothing_of_where() {
-        let gone = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let to = gone.local_addr().unwrap();
-        drop(gone);
+    async fn a_sign_in_that_is_sent_on_for_ever_says_nothing_of_where() {
         let (port, _) = listener_with("127.0.0.1", move |_| {
-            format!(
-                "HTTP/1.1 303 See Other\r\nLocation: http://{to}/?was=s3cret%2fapp\r\n\
-                 Content-Length: 0\r\nConnection: close\r\n\r\n"
-            )
+            "HTTP/1.1 303 See Other\r\nLocation: /?was=s3cret%2fapp\r\n\
+             Content-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_string()
         });
         let url = format!("http://127.0.0.1:{port}/sign-in");
         let form = json!({
