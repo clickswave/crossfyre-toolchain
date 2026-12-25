@@ -19,14 +19,15 @@ pub(crate) const MASK: &str = "[redacted]";
 /// Credential formats known by sight, by the label a masked one is shown with:
 /// `[redacted:aws-access-key]`. A value hidden for its name that has one of these formats
 /// as a whole is shown with its label too, so a plain `[redacted]` is a value that has
-/// none of them.
+/// none of them. Each matches a credential and not a name for one, as `sk_live_key` and
+/// `xoxb-token` are: a name holds the word its value is masked for.
 const FORMATS: [(&str, &str); 6] = [
     ("jwt", r"eyJ[\w-]+\.eyJ[\w-]+\.[\w-]*"),
     ("aws-access-key", r"AKIA[0-9A-Z]{16}"),
     ("github-token", r"gh[pousr]_[A-Za-z0-9]{36,}"),
-    ("slack-token", r"xox[baprs]-[\w-]+"),
+    ("slack-token", r"xox[baprs]-[0-9][\w-]{9,}"),
     ("google-api-key", r"AIza[\w-]{35}"),
-    ("stripe-secret-key", r"sk_live_\w+"),
+    ("stripe-secret-key", r"sk_live_[0-9A-Za-z]{16,}"),
 ];
 
 /// Each format, anchored to match a whole value.
@@ -1404,6 +1405,27 @@ mod unit {
         // A name that is a secret one without the credential in it still is.
         let r = redact_text(&format!(r#"{{"password {ghp}":"hunter2"}}"#));
         assert_eq!(r, r#"{"password [redacted:github-token]":"[redacted]"}"#);
+        // And so is one that only starts as a credential does.
+        for (text, shown) in [
+            (
+                r#"{"stripe_sk_live_key":"hunter2"}"#,
+                r#"{"stripe_sk_live_key":"[redacted]"}"#,
+            ),
+            (
+                r#"{"sk_live_key":"hunter2"}"#,
+                r#"{"sk_live_key":"[redacted]"}"#,
+            ),
+            (
+                r#"{"slack_xoxb-token":"hunter2"}"#,
+                r#"{"slack_xoxb-token":"[redacted]"}"#,
+            ),
+            (
+                r#"{"stripe_sk_live_keys":{"eu":"hunter2"}}"#,
+                r#"{"stripe_sk_live_keys":"[redacted]"}"#,
+            ),
+        ] {
+            assert_eq!(redact_text(text), shown);
+        }
     }
 
     #[test]
