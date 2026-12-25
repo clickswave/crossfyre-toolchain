@@ -1656,18 +1656,11 @@ async fn handle_stream_takeover(
                             let Ok(resp) = fetch.send().await else {
                                 continue;
                             };
-                            let Ok(body) = resp.text().await else {
+                            let (body, Ok(())) = transport::read_capped(resp, MAX_BODY_BYTES).await
+                            else {
                                 continue;
                             };
-                            let mut body = body;
-                            body.truncate(
-                                body.char_indices()
-                                    .map(|(i, _)| i)
-                                    .take_while(|i| *i < MAX_BODY_BYTES)
-                                    .last()
-                                    .map_or(0, |i| i + 1),
-                            );
-                            return Some(body);
+                            return Some(String::from_utf8_lossy(&body).into_owned());
                         }
                         None
                     })
@@ -2911,6 +2904,65 @@ mod egress_tests {
             "{}",
             heads[0]
         );
+    }
+
+    /// The confirmation fetch reads a page as decoded to its cap and no further, so one
+    /// that never ends is judged by its start. Reading all of it would hold as much as the
+    /// other side cares to send, and end here at the timeout with no page at all.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_takeover_fetch_reads_a_page_no_further_than_its_cap() {
+        use crate::delegation::lab::Lab;
+        use tokio::io::AsyncReadExt;
+        // A gzip stream of stored blocks with no last one: the page's text, then more
+        // filler than the cap.
+        let mut gzip = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff];
+        for part in [
+            b"No such app".to_vec(),
+            vec![b' '; 60_000],
+            vec![b' '; 60_000],
+        ] {
+            let len = part.len() as u16;
+            gzip.push(0);
+            gzip.extend_from_slice(&len.to_le_bytes());
+            gzip.extend_from_slice(&(!len).to_le_bytes());
+            gzip.extend_from_slice(&part);
+        }
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                let gzip = gzip.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    if !buf[..n].starts_with(b"GET ") {
+                        return;
+                    }
+                    let head = format!(
+                        "HTTP/1.1 404 Not Found\r\nContent-Encoding: gzip\r\n\
+                         Transfer-Encoding: chunked\r\n\r\n{:x}\r\n",
+                        gzip.len()
+                    );
+                    let _ = s.write_all(head.as_bytes()).await;
+                    let _ = s.write_all(&gzip).await;
+                    let _ = s.write_all(b"\r\n").await;
+                    std::future::pending::<()>().await;
+                });
+            }
+        });
+        let lab = Lab::with_cname("shop.corp.test", "gone.herokuapp.com").await;
+        let proxy = Recorder::start(move |_| Some(([127, 0, 0, 1], port).into())).await;
+        let op = serde_json::json!({
+            "operation": "takeover",
+            "response": "stream",
+            "hosts": ["shop.corp.test"],
+            "dns_server": lab.dns_server(),
+            "timeout_ms": 5000,
+        });
+        let events = exchange(daemon().await, &wrapped(op, &proxy)).await;
+        let found: Vec<&Value> = events.iter().filter(|e| e["type"] == "finding").collect();
+        assert_eq!(found.len(), 1, "{events:?}");
+        assert_eq!(found[0]["data"]["verdict"], "unclaimed_service");
     }
 
     /// What a check of `address`, given as the name to check, makes of it: its events,

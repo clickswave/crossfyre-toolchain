@@ -165,13 +165,18 @@ const STATIC_CDN_CIDRS: &[&str] = &[
     "2c0f:f248::/32",
 ];
 
-/// Fetch `https://{domain}/` through `c` and return a (status, body-hash, len)
+/// The most of a page that is read to compare it: one longer is compared by its start.
+const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
+
+/// Fetch `url` through `c` and return a (status, body-hash, len)
 /// marker for comparison.
-async fn fetch_marker(c: &transport::Client, domain: &str) -> Option<(u16, u64, usize)> {
-    let resp = c.get(format!("https://{domain}/")).send().await.ok()?;
+async fn fetch_marker(c: &transport::Client, url: &str) -> Option<(u16, u64, usize)> {
+    let resp = c.get(url).send().await.ok()?;
     let status = resp.status().as_u16();
-    let bytes = resp.bytes().await.ok()?;
-    Some((status, hash_body(bytes.as_ref()), bytes.len()))
+    let (body, Ok(())) = transport::read_capped(resp, MAX_BODY_BYTES).await else {
+        return None;
+    };
+    Some((status, hash_body(&body), body.len()))
 }
 
 /// Run origin discovery for `domain`. `log` receives progress lines; the return
@@ -277,7 +282,8 @@ pub async fn discover(
     log(format!("non-CDN candidate IPs: {}", candidates.len()));
 
     // 4. Baseline: the CDN-fronted response for the apex.
-    let baseline = fetch_marker(&base, &domain).await;
+    let url = format!("https://{domain}/");
+    let baseline = fetch_marker(&base, &url).await;
 
     // 5. Validate each candidate directly, keeping real SNI + Host.
     let mut findings: Vec<OriginFinding> = Vec::new();
@@ -291,7 +297,7 @@ pub async fn discover(
             Some(c) => c,
             None => continue,
         };
-        let Some((status, hash, len)) = fetch_marker(&c, &domain).await else {
+        let Some((status, hash, len)) = fetch_marker(&c, &url).await else {
             continue;
         };
         let (confidence, note) = match &baseline {
@@ -353,6 +359,32 @@ mod tests {
         assert_eq!(
             addresses(&lab.resolver(), std::slice::from_ref(&host)).await,
             [(IpAddr::V4(at), host)]
+        );
+    }
+
+    /// A page compared with another is read to its cap and no further: one that never
+    /// ends has its marker as soon as that much came, where reading all of it would wait
+    /// for the client's timeout and give none.
+    #[tokio::test]
+    async fn a_page_that_never_ends_is_compared_by_its_start() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                tokio::spawn(async move {
+                    let _ = s.read(&mut [0u8; 4096]).await;
+                    let head = "HTTP/1.1 200 OK\r\nContent-Length: 1000000000\r\n\r\n";
+                    let _ = s.write_all(head.as_bytes()).await;
+                    let _ = s.write_all(&vec![b'a'; MAX_BODY_BYTES + 1024]).await;
+                    std::future::pending::<()>().await;
+                });
+            }
+        });
+        let c = client(false, 8000, vec![], &transport::Egress::Direct).unwrap();
+        assert_eq!(
+            fetch_marker(&c, &format!("http://127.0.0.1:{port}/")).await,
+            Some((200, hash_body(&vec![b'a'; MAX_BODY_BYTES]), MAX_BODY_BYTES))
         );
     }
 

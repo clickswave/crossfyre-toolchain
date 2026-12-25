@@ -559,8 +559,8 @@ async fn one<O: crate::observe::Observer>(
             }
             hdrs.push((name, val));
         }
-        let body =
-            String::from_utf8_lossy(&read_bytes_capped(r, MAX_BODY_BYTES).await).into_owned();
+        let body = String::from_utf8_lossy(&transport::read_capped(r, MAX_BODY_BYTES).await.0)
+            .into_owned();
         // The landing request is over: its place under a rate cap goes to the next one.
         drop(place);
         break (status, hdrs, body, cookies, tls);
@@ -641,7 +641,7 @@ async fn one<O: crate::observe::Observer>(
                     )
                 })
                 .collect();
-            let body = read_bytes_capped(r, MAX_PATH_BYTES).await;
+            let body = transport::read_capped(r, MAX_PATH_BYTES).await.0;
             observer
                 .observed(crate::observe::Observation {
                     asked,
@@ -907,24 +907,6 @@ const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 /// The same cap for a path a signature asks for, which is held until the scan ends.
 const MAX_PATH_BYTES: usize = 1024 * 1024;
 
-pub(crate) async fn read_bytes_capped(mut resp: transport::Response, cap: usize) -> Vec<u8> {
-    let mut buf: Vec<u8> = Vec::new();
-    while buf.len() < cap {
-        match resp.chunk().await {
-            Ok(Some(chunk)) => {
-                let room = cap - buf.len();
-                let take = chunk.len().min(room);
-                buf.extend_from_slice(&chunk[..take]);
-                if take < chunk.len() {
-                    break;
-                }
-            }
-            _ => break,
-        }
-    }
-    buf
-}
-
 /// `text` cut to at most `cap` bytes, where a character ends.
 fn capped(mut text: String, cap: usize) -> String {
     let mut end = text.len().min(cap);
@@ -948,7 +930,7 @@ async fn fetch_favicon(client: &Client, scheme: &str, host: &str, port: u16) -> 
     let cap = transport::limit::admit_url(&url).await;
     match transport::limit::carry(client.get(&url), &cap).send().await {
         Ok(r) if r.status().is_success() => {
-            let b = read_bytes_capped(r, MAX_BODY_BYTES).await;
+            let b = transport::read_capped(r, MAX_BODY_BYTES).await.0;
             if !b.is_empty() {
                 json!({ "mmh3": favicon_mmh3(&b), "md5": format!("{:x}", md5::compute(&b)) })
             } else {

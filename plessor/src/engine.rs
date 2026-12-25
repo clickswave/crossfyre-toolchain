@@ -1012,22 +1012,9 @@ pub(crate) fn header_checks(
 pub const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 
 /// Read a response body but stop after `MAX_BODY_BYTES` of decoded output.
-pub async fn read_body_capped(mut resp: transport::Response) -> String {
-    let mut buf: Vec<u8> = Vec::new();
-    while buf.len() < MAX_BODY_BYTES {
-        match resp.chunk().await {
-            Ok(Some(chunk)) => {
-                let room = MAX_BODY_BYTES - buf.len();
-                let take = chunk.len().min(room);
-                buf.extend_from_slice(&chunk[..take]);
-                if take < chunk.len() {
-                    break;
-                }
-            }
-            _ => break,
-        }
-    }
-    String::from_utf8_lossy(&buf).into_owned()
+pub async fn read_body_capped(resp: transport::Response) -> String {
+    let (body, _) = transport::read_capped(resp, MAX_BODY_BYTES).await;
+    String::from_utf8_lossy(&body).into_owned()
 }
 
 pub(crate) async fn fetch_base(client: &Client, base: &str) -> Option<BaseResp> {

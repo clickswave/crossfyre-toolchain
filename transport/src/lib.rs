@@ -53,6 +53,25 @@ pub use egress::{
     BuildError, EGRESS_PROXY_VAR, Egress, EgressWire, Io, Tunnel, TunnelError, WIRE_VERSION, dial,
 };
 
+/// `resp`'s body as decoded, read no further than `cap` bytes, and whether what was read
+/// ended there or where the body did. On an error it is what came before it. The clients
+/// decode what they are sent, so a few bytes on the wire can be gigabytes here, and
+/// whoever answers a scan picks them: a body read whole is as large as they like.
+pub async fn read_capped(mut resp: Response, cap: usize) -> (Vec<u8>, Result<(), Error>) {
+    let mut body = Vec::new();
+    while body.len() < cap {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                let take = chunk.len().min(cap - body.len());
+                body.extend_from_slice(&chunk[..take]);
+            }
+            Ok(None) => break,
+            Err(e) => return (body, Err(e)),
+        }
+    }
+    (body, Ok(()))
+}
+
 /// Build a [`HeaderMap`] from `(name, value)` string pairs, skipping any that
 /// fail to parse. Convenience for turning an identity's header list (from
 /// `adaptive::identity`) into `ClientConfig::browser_headers`.
@@ -558,6 +577,55 @@ mod tests {
             &Egress::Direct,
         );
         assert!(c.is_ok(), "build failed: {:?}", c.err());
+    }
+
+    /// A body is read as decoded to the cap it is given and no further, whatever it would
+    /// come to: 64 MiB here, from a few dozen bytes. One the other side cuts short is what
+    /// came of it, with the error.
+    #[tokio::test]
+    async fn a_body_is_read_no_further_than_its_cap() {
+        use std::io::{Read, Write};
+        let mut bomb = Vec::new();
+        brotli::BrotliCompress(
+            &mut std::io::repeat(b'a').take(64 * 1024 * 1024),
+            &mut bomb,
+            &brotli::enc::BrotliEncoderParams::default(),
+        )
+        .unwrap();
+        assert!(bomb.len() < 4096, "{}", bomb.len());
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                let Ok(mut s) = s else { return };
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let (extra, len, body) = if buf[..n].starts_with(b"GET /cut") {
+                    ("", 10, &b"abc"[..])
+                } else {
+                    ("Content-Encoding: br\r\n", bomb.len(), &bomb[..])
+                };
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\n{extra}Content-Length: {len}\r\nConnection: close\r\n\r\n"
+                );
+                let _ = s.write_all(head.as_bytes());
+                let _ = s.write_all(body);
+            }
+        });
+        let c = build_client(ClientConfig::default(), &Egress::Direct).unwrap();
+        let get = async |path: &str| {
+            c.get(format!("http://127.0.0.1:{port}/{path}"))
+                .send()
+                .await
+                .unwrap()
+        };
+        let (body, ended) = read_capped(get("bomb").await, 100_000).await;
+        assert!(ended.is_ok(), "{ended:?}");
+        assert_eq!(body.len(), 100_000);
+        assert!(body.iter().all(|b| *b == b'a'));
+        let (body, ended) = read_capped(get("cut").await, 100_000).await;
+        assert!(ended.is_err());
+        assert_eq!(body, b"abc");
     }
 
     /// A listener on loopback that answers every request with `reply` and counts them.
