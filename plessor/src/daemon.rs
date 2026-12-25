@@ -2055,6 +2055,56 @@ mod tests {
         }
     }
 
+    /// A template's request goes out with the method it names, and one marked `unsafe` with
+    /// the path it writes, waiting on a callback or not.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_template_request_goes_out_as_it_is_written() {
+        let (tport, seen) = recording_target().await;
+        let dport = daemon().await;
+        let dir = std::env::temp_dir().join(format!("plessor-as-written-{tport}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (id, request) in [
+            (
+                "allowed",
+                "method: OPTIONS\n    path: [\"{{BaseURL}}/allowed\"]",
+            ),
+            (
+                "called",
+                "method: GET\n    unsafe: true\n    \
+                 path: [\"{{BaseURL}}/a/.%2e/b?u={{interactsh-url}}\"]",
+            ),
+        ] {
+            let text = format!(
+                "id: {id}\ninfo:\n  name: {id}\n  severity: info\nhttp:\n  - {request}\n    \
+                 matchers: [{{type: word, words: [ok]}}]\n"
+            );
+            std::fs::write(dir.join(format!("{id}.yaml")), text).unwrap();
+        }
+        let api = crate::oast::fake::Api::default();
+        let events = run_to_done(
+            dport,
+            &serde_json::json!({
+                "operation": "scan", "response": "stream",
+                "target": format!("http://127.0.0.1:{tport}"),
+                "templates_dir": dir.to_string_lossy(), "only": ["allowed", "called"],
+                "oast": {"domains": ["oast.example"], "api_url": api.serve()},
+                "evasive": false, "timeout_ms": 5000,
+            }),
+        )
+        .await;
+        let _ = std::fs::remove_dir_all(&dir);
+        let seen = seen.lock().unwrap().join("");
+        assert!(seen.contains("OPTIONS /allowed HTTP/1.1"), "{seen}");
+        assert!(!seen.contains("GET /allowed"), "{seen}");
+        assert!(seen.contains("GET /a/.%2e/b?u="), "{seen}");
+        let sent = events
+            .iter()
+            .find(|e| e["data"]["template"] == "allowed")
+            .map(|e| e["data"]["proof"]["requests"][0]["method"].clone());
+        assert_eq!(sent, Some("OPTIONS".into()), "{events:?}");
+    }
+
     /// A template scan and a verify given a name pinned to an address dial that address,
     /// for the HTTP client's requests and a raw template's alike. The name is under
     /// `.invalid`, which never resolves, so whatever arrives came through the pin.

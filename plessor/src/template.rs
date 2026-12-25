@@ -531,9 +531,9 @@ pub async fn eval_template(
                     if !fence.admits(&v.url) {
                         continue;
                     }
-                    let answer = fetch(client, fence, &method, &v).await;
-                    ran.unanswered |= answer.is_none_or(|r| refused(&r));
-                    sent.push(sent_as(&method, &kept, false));
+                    let answer = send_variant(client, raw, fence, &method, req.unsafe_raw, &v);
+                    ran.unanswered |= answer.await.is_none_or(|r| refused(&r));
+                    sent.push(sent_as(&method, &kept, req.unsafe_raw));
                 }
             }
             if sent.is_empty() {
@@ -963,16 +963,10 @@ async fn fetch(client: &Client, fence: &Fence, method: &str, v: &ReqVariant) -> 
     // template requests with 429/503. Without a retry, the later templates in a
     // scan silently miss (false negatives). Retry with backoff (honoring a small
     // Retry-After) so detection is not a function of how fast we happened to scan.
+    let method = transport::Method::from_bytes(method.as_bytes()).ok()?;
     let mut attempt: u32 = 0;
     loop {
-        let mut rb = match method {
-            "POST" => client.post(&v.url),
-            "HEAD" => client.head(&v.url),
-            "PUT" => client.put(&v.url),
-            "PATCH" => client.patch(&v.url),
-            "DELETE" => client.delete(&v.url),
-            _ => client.get(&v.url),
-        };
+        let mut rb = client.request(method.clone(), &v.url);
         for (k, val) in &v.headers {
             rb = rb.header(k.as_str(), val.as_str());
         }
