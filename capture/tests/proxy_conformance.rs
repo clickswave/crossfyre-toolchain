@@ -964,80 +964,76 @@ async fn a_101_to_a_request_that_asked_for_no_upgrade_is_still_refused() {
     );
 }
 
-/// A 101 for something other than a WebSocket, which this proxy must not relay.
-const H2C_101: &[u8] =
-    b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\n";
-
 /// What a refused switch is checked for: our 501 on the client's connection, a record
-/// that says 501, and nothing written after the handshake carried to the origin.
-async fn assert_switch_refused(
-    s: &mut TcpStream,
-    status: u16,
-    f: &mut Front,
-    kept: &KeptExchanges,
-) {
-    assert_eq!(status, 501, "the switch is refused with our own answer");
-    // A request written after the refused handshake, the shape a review used to reach the
-    // origin past the hold. The echoing origin would send it straight back if the two
-    // sockets had been joined.
-    let behind = b"POST /admin/delete-all HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n";
-    let _ = s.write_all(behind).await;
-    let _ = s.flush().await;
-    let back = read_until_quiet(s, CLIENT_IDLE).await;
-    assert!(
-        !String::from_utf8_lossy(&back).contains("POST /admin/delete-all"),
-        "a request behind the refused switch was relayed to the origin and echoed"
-    );
+/// that says 501, and a request written behind the handshake held like any other rather
+/// than carried straight to the origin.
+async fn assert_switch_refused(handshake: &str, reply: &[u8]) {
+    let (origin_port, _log) = upgrading_origin(reply.to_vec());
+    let kept = Arc::new(KeptExchanges::default());
+    let (cfg, held) = gated(InterceptDecision::Forward);
+    let cfg = CaptureCfg {
+        sink: Some(kept.clone()),
+        ..cfg
+    };
+    let mut f = front(origin_port, cfg, 1).await;
+
+    let mut s = TcpStream::connect(("127.0.0.1", f.port)).await.unwrap();
+    s.write_all(handshake.as_bytes()).await.unwrap();
+    let (status, _) = read_head(&mut s).await;
+    let answer = String::from_utf8_lossy(reply);
+    assert_eq!(status, 501, "refused with our own answer, not:\n{answer}");
     let ev = within("the event", f.events.recv())
         .await
         .expect("an event");
     assert_eq!(ev.status, Some(501), "the history shows the refusal");
-    let stored = kept.0.lock().unwrap();
     assert_eq!(
-        stored[0].status, 501,
+        kept.0.lock().unwrap()[0].status,
+        501,
         "the store shows the refusal, not a 101"
+    );
+
+    // Joined sockets would carry this to the origin with nobody asked, and the echoing
+    // origin would send it straight back.
+    let behind = b"POST /behind HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n";
+    s.write_all(behind).await.unwrap();
+    s.flush().await.unwrap();
+    let back = read_until_quiet(&mut s, CLIENT_IDLE).await;
+    assert!(
+        !String::from_utf8_lossy(&back).contains("POST /behind"),
+        "a request behind the refused switch was relayed to the origin and echoed"
+    );
+    assert_eq!(
+        held.lock().unwrap().last().map(String::as_str),
+        Some("POST http://x/behind"),
+        "a request behind the refused switch is held like any other"
     );
 }
 
-#[tokio::test]
-async fn an_h2c_upgrade_is_refused_and_nothing_behind_it_reaches_the_origin() {
-    let (origin_port, _log) = upgrading_origin(H2C_101.to_vec());
-    let kept = Arc::new(KeptExchanges::default());
-    let cfg = CaptureCfg {
-        full: true,
-        sink: Some(kept.clone()),
-        ..CaptureCfg::default()
-    };
-    let mut f = front(origin_port, cfg, 1).await;
+/// A handshake offering `upgrade`, with the headers a WebSocket or an h2c client sends.
+fn upgrade_request(upgrade: &str) -> String {
+    format!(
+        "GET /socket HTTP/1.1\r\nHost: x\r\nUpgrade: {upgrade}\r\n\
+         Connection: Upgrade, HTTP2-Settings\r\nHTTP2-Settings: AAMAAABkAARAAAAAAAIAAAAA\r\n\
+         Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+    )
+}
 
-    let mut tcp = TcpStream::connect(("127.0.0.1", f.port)).await.unwrap();
-    let req = format!(
-        "GET / HTTP/1.1\r\nHost: 127.0.0.1:{origin_port}\r\n\
-         Connection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\n\
-         HTTP2-Settings: AAMAAABkAARAAAAAAAIAAAAA\r\n\r\n"
-    );
-    tcp.write_all(req.as_bytes()).await.unwrap();
-    let (status, _) = read_head(&mut tcp).await;
-    assert_switch_refused(&mut tcp, status, &mut f, &kept).await;
+#[tokio::test]
+async fn an_h2c_upgrade_is_refused_and_a_request_behind_it_is_held() {
+    let reply = b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\n";
+    assert_switch_refused(&upgrade_request("h2c"), reply).await;
+}
+
+#[tokio::test]
+async fn an_h2c_request_answered_by_a_websocket_101_is_refused() {
+    assert_switch_refused(&upgrade_request("h2c"), WEBSOCKET_101).await;
 }
 
 #[tokio::test]
 async fn a_websocket_request_answered_by_a_101_for_another_protocol_is_refused() {
     let reply = String::from_utf8_lossy(WEBSOCKET_101)
-        .replace("Upgrade: websocket", "Upgrade: not-websocket")
-        .into_bytes();
-    let (origin_port, _log) = upgrading_origin(reply);
-    let kept = Arc::new(KeptExchanges::default());
-    let cfg = CaptureCfg {
-        full: true,
-        sink: Some(kept.clone()),
-        ..CaptureCfg::default()
-    };
-    let mut f = front(origin_port, cfg, 1).await;
-
-    let mut tcp = TcpStream::connect(("127.0.0.1", f.port)).await.unwrap();
-    let (status, _) = websocket_handshake(&mut tcp, &format!("127.0.0.1:{origin_port}")).await;
-    assert_switch_refused(&mut tcp, status, &mut f, &kept).await;
+        .replace("Upgrade: websocket", "Upgrade: not-websocket");
+    assert_switch_refused(&upgrade_request("websocket"), reply.as_bytes()).await;
 }
 
 #[tokio::test]
