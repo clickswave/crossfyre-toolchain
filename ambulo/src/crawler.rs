@@ -964,10 +964,12 @@ pub async fn run_stream(params: CrawlParams, tx: mpsc::Sender<CrawlEvent>) {
     // Links, forms, calls and routes whose address is too long to take.
     let mut long_urls: u32 = 0;
     // Where an address the site names leads, when the crawl takes it. The seed is the
-    // operator's to choose, however long it is.
+    // operator's to choose, however long it is, and is named here without its fragment.
+    let mut start = seed.clone();
+    start.set_fragment(None);
     let mut place = |raw: &str, base: &Url| {
         let url = in_scope(raw, base, &params, &seed_host)?;
-        if url.as_str().len() > MAX_URL && url != seed {
+        if url.as_str().len() > MAX_URL && url != start {
             long_urls += 1;
             return None;
         }
@@ -3053,16 +3055,18 @@ mod redirect_tests {
     #[tokio::test]
     async fn a_form_on_a_long_address_the_crawl_started_from_is_kept() {
         let (port, _) = listener("127.0.0.1", |_| html("<form><input name='own'></form>"));
-        let events = run(serde_json::json!({
-            "seed": format!("http://127.0.0.1:{port}/{}", "a".repeat(MAX_URL)),
-            "evasive": false,
-            "max_pages": 1,
-            "timeout_ms": 3000,
-        }))
-        .await;
-        let form = |e: &&CrawlEvent| e.params == ["own"] && e.status_code.is_none();
-        assert_eq!(events.iter().filter(form).count(), 1);
-        assert!(!mentions(&events, "name an address longer than"));
+        for end in ["", "#x"] {
+            let events = run(serde_json::json!({
+                "seed": format!("http://127.0.0.1:{port}/{}{end}", "a".repeat(MAX_URL)),
+                "evasive": false,
+                "max_pages": 1,
+                "timeout_ms": 3000,
+            }))
+            .await;
+            let form = |e: &&CrawlEvent| e.params == ["own"] && e.status_code.is_none();
+            assert_eq!(events.iter().filter(form).count(), 1, "{end}");
+            assert!(!mentions(&events, "name an address longer than"), "{end}");
+        }
     }
 
     #[tokio::test]
