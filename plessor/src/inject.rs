@@ -833,15 +833,16 @@ pub async fn run(mut params: InjectParams, tx: mpsc::UnboundedSender<Value>) {
             )
         }));
     }
+    let narrowed = |ep: &InjEndpoint| {
+        reads_only(&ep.method) && !may_reach_more_rows(&body_method(ep), params.test_writes)
+    };
     // Said once a pass, since it is true of every POST in the list.
     if (classes.is_empty() || classes.iter().any(|c| c == "sqli" || c == "cmdi"))
-        && params.endpoints.iter().any(|ep| {
-            reads_only(&ep.method) && !may_reach_more_rows(&ep.method, params.test_writes)
-        })
+        && params.endpoints.iter().any(narrowed)
     {
         let _ = tx.send(json!({
             "type": "log",
-            "message": "POST endpoints are tested without the payloads that can make a DELETE or \
+            "message": "POST requests are sent without the payloads that can make a DELETE or \
                         UPDATE reach more rows than the request names: an SQL OR, and anything \
                         that ends the statement early with a comment or a `;`. Errors, narrowing \
                         conditions and most delays are still tried. An injection only those \
@@ -853,10 +854,7 @@ pub async fn run(mut params: InjectParams, tx: mpsc::UnboundedSender<Value>) {
     // On its own, and only where the check would have run: it needs a JSON body.
     if (classes.is_empty() || classes.iter().any(|c| c == "nosql"))
         && params.endpoints.iter().any(|ep| {
-            reads_only(&ep.method)
-                && !may_reach_more_rows(&ep.method, params.test_writes)
-                && ep.body_type.eq_ignore_ascii_case("json")
-                && !ep.body.is_empty()
+            narrowed(ep) && ep.body_type.eq_ignore_ascii_case("json") && !ep.body.is_empty()
         })
     {
         let _ = tx.send(json!({
@@ -1546,7 +1544,6 @@ async fn run_endpoint(mut ep: InjEndpoint, ctx: EndpointCtx) -> EndpointOutcome 
         tx,
     } = ctx;
     let want = |c: &str| classes.is_empty() || classes.iter().any(|x| x == c);
-    let more_rows = may_reach_more_rows(&ep.method, test_writes);
     let oast = oast.as_deref();
     let mut found = 0i64;
     // Before anything is sent. The first version of this check sat further down,
@@ -1674,6 +1671,7 @@ async fn run_endpoint(mut ep: InjEndpoint, ctx: EndpointCtx) -> EndpointOutcome 
         }
     }
     for site in sites_for(&ep, &varying) {
+        let more_rows = may_reach_more_rows(&site.method, test_writes);
         // Every oracle on this site compares against the baseline, so losing it
         // loses the site - silently, which is the problem. One timed-out
         // request was enough to drop a whole endpoint, and on a target being
@@ -2275,6 +2273,17 @@ fn changes_a_credential(names: &[String]) -> Option<String> {
     secret.into_iter().find(|n| n.contains("new"))
 }
 
+/// The method the body of `ep` is sent with: an endpoint recorded as a GET sends its body
+/// as a POST.
+fn body_method(ep: &InjEndpoint) -> String {
+    let method = ep.method.to_uppercase();
+    if method == "GET" && !ep.body.is_empty() {
+        "POST".to_string()
+    } else {
+        method
+    }
+}
+
 fn sites_for(ep: &InjEndpoint, varying: &VaryingPaths) -> Vec<Site> {
     let method = ep.method.to_uppercase();
     let mut out = Vec::new();
@@ -2369,11 +2378,7 @@ fn sites_for(ep: &InjEndpoint, varying: &VaryingPaths) -> Vec<Site> {
                 (f.name.clone(), base, f.ty.clone())
             })
             .collect();
-        let bmethod = if method == "GET" {
-            "POST".to_string()
-        } else {
-            method.clone()
-        };
+        let bmethod = body_method(ep);
         for f in &ep.body {
             let base = body
                 .iter()

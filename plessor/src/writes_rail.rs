@@ -264,15 +264,15 @@ async fn form_target() -> (String, Arc<Mutex<Vec<String>>>) {
     (format!("http://{addr}"), seen)
 }
 
-/// Every form body the injection pass sent to a POST that removes one row by id.
-async fn bodies_sent(writes: bool) -> Vec<String> {
+/// Every form body the injection pass sent to an endpoint that removes one row by id.
+async fn bodies_sent(method: &str, writes: bool) -> Vec<String> {
     let (base, seen) = form_target().await;
     let (tx, mut rx) = mpsc::unbounded_channel();
     let params = serde_json::from_value(json!({
         "target": base, "evasive": false, "timeout_ms": 2000, "tasks": 1,
         "test_writes": writes, "classes": ["sqli", "cmdi"],
         "endpoints": [{
-            "method": "POST",
+            "method": method,
             "url": format!("{base}/cart/remove"),
             "body": [{"name": "id", "value": "5"}],
             "body_type": "form",
@@ -289,40 +289,46 @@ async fn bodies_sent(writes: bool) -> Vec<String> {
 }
 
 /// `id` may sit in `DELETE FROM items WHERE id=5 AND owner=3`. With writes off, nothing
-/// sent there adds rows to the condition or cuts the rest of the statement off.
+/// sent there adds rows to the condition or cuts the rest of the statement off. An
+/// endpoint recorded as a GET sends its body as a POST, so the same holds for it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_post_is_not_sent_a_payload_that_reaches_other_rows_by_default() {
     let widens = |b: &&String| {
         let b = b.to_ascii_uppercase();
         b.contains(" OR ") || b.contains("-- ") || b.contains('#') || b.contains(';')
     };
-    let sent = bodies_sent(false).await;
-    let wide: Vec<&String> = sent.iter().filter(widens).collect();
-    assert!(wide.is_empty(), "{wide:#?}");
-    // The parameter is still tested: with conditions that narrow, delays and commands.
-    for payload in [
-        "id=5 AND 1=2",
-        "id=5' AND '1'='2",
-        "id=5 AND SLEEP(5)",
-        "id=5' AND SLEEP(5) AND '1'='1",
-        "id=5|sleep 5",
-    ] {
-        assert!(sent.iter().any(|b| b == payload), "{payload}: {sent:#?}");
+    for method in ["POST", "GET"] {
+        let sent = bodies_sent(method, false).await;
+        let wide: Vec<&String> = sent.iter().filter(widens).collect();
+        assert!(wide.is_empty(), "{method}: {wide:#?}");
+        // The parameter is still tested: with conditions that narrow, delays and commands.
+        for payload in [
+            "id=5 AND 1=2",
+            "id=5' AND '1'='2",
+            "id=5 AND SLEEP(5)",
+            "id=5' AND SLEEP(5) AND '1'='1",
+            "id=5|sleep 5",
+        ] {
+            assert!(
+                sent.iter().any(|b| b == payload),
+                "{method}: {payload}: {sent:#?}"
+            );
+        }
     }
 
-    let sent = bodies_sent(true).await;
+    let sent = bodies_sent("POST", true).await;
     for payload in ["id=5 OR 1=1-- -", "id=5 AND 1=1-- -", "id=5;sleep 5"] {
         assert!(sent.iter().any(|b| b == payload), "{payload}: {sent:#?}");
     }
 }
 
 /// Whether the injection pass sent a NoSQL operator in this JSON body, and what it said.
-async fn operator_sent(method: &str, writes: bool) -> (bool, String) {
+async fn operator_sent(method: &str, writes: bool, classes: &[&str]) -> (bool, String) {
     let (base, seen) = form_target().await;
     let (tx, mut rx) = mpsc::unbounded_channel();
     let params = serde_json::from_value(json!({
         "target": base, "evasive": false, "timeout_ms": 2000, "tasks": 1,
-        "test_writes": writes, "classes": ["nosql"],
+        "test_writes": writes, "classes": classes,
         "endpoints": [{
             "method": method,
             "url": format!("{base}/orders"),
@@ -345,15 +351,24 @@ async fn operator_sent(method: &str, writes: bool) -> (bool, String) {
 }
 
 /// `status` may sit in `orders.deleteMany({status})`, where `{"$gt": ""}` is every order.
+/// An endpoint recorded as a GET sends its body as a POST, and no class named is every one.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_post_is_not_sent_an_operator_that_matches_every_record_by_default() {
-    let (sent, said) = operator_sent("POST", false).await;
-    assert!(!sent, "an operator went out with writes off");
-    assert!(said.contains("NoSQL injection is not tested"), "{said}");
+    for (method, classes) in [("POST", &["nosql"][..]), ("GET", &["nosql"]), ("GET", &[])] {
+        let (sent, said) = operator_sent(method, false, classes).await;
+        assert!(
+            !sent,
+            "{method} {classes:?}: an operator went out with writes off"
+        );
+        assert!(
+            said.contains("NoSQL injection is not tested"),
+            "{method} {classes:?}: {said}"
+        );
+    }
 
     // Asked for, or on a method that only reads, the check runs and nothing is missing.
-    for (method, writes) in [("POST", true), ("QUERY", false)] {
-        let (sent, said) = operator_sent(method, writes).await;
+    for (method, writes) in [("POST", true), ("GET", true), ("QUERY", false)] {
+        let (sent, said) = operator_sent(method, writes, &["nosql"]).await;
         assert!(sent, "{method} with writes {writes} was not tested");
         assert!(!said.contains("NoSQL"), "{method}: {said}");
     }
