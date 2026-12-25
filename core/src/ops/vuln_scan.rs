@@ -300,83 +300,70 @@ pub async fn handle(env: OpEnv) {
         "plessor"
     };
     match super::open_engine(engine, &plessor_req, lease).await {
-        Ok((mut lines, writer)) => {
-            while let Ok(Some(line)) = lines.next_line().await {
-                if !workflow_id.is_empty() && is_workflow_cancelled(&workflow_id) {
-                    drop(lines);
-                    drop(writer);
+        Ok((mut lines, _writer)) => loop {
+            let event = match lines.hear(engine, &workflow_id).await {
+                super::Heard::Event(e) => e,
+                super::Heard::Cancelled => return,
+                super::Heard::Failed(why) => {
+                    relay.fail(&why).await;
                     return;
                 }
-                if line.trim().is_empty() {
-                    continue;
-                }
-                let event = match serde_json::from_str::<serde_json::Value>(&line) {
-                    Ok(e) => e,
-                    Err(_) => continue,
-                };
-                match event["type"].as_str() {
-                    Some("ack") => scan_id = event["scan"].as_str().map(str::to_string),
-                    Some("lead_answers") => answered = Some(event.clone()),
-                    _ => {}
-                }
-                match event["type"].as_str().unwrap_or("") {
-                    "finding" => {
-                        found_count += 1;
-                        let mut fdata = event["data"].clone();
-                        if let Some(obj) = fdata.as_object_mut() {
-                            obj.insert("operation_id".to_string(), serde_json::json!(op_id));
-                        }
-                        let result_msg = serde_json::json!({
-                            "type": "result",
-                            "job_id": format!("{}-{}", workflow_id, op_id),
-                            "workflow_id": workflow_id,
-                            "data": fdata,
-                        });
-                        let _ = pub_clone
-                            .publish(result_subj.clone(), result_msg.to_string().into())
-                            .await;
+            };
+            match event["type"].as_str() {
+                Some("ack") => scan_id = event["scan"].as_str().map(str::to_string),
+                Some("lead_answers") => answered = Some(event.clone()),
+                _ => {}
+            }
+            match event["type"].as_str().unwrap_or("") {
+                "finding" => {
+                    found_count += 1;
+                    let mut fdata = event["data"].clone();
+                    if let Some(obj) = fdata.as_object_mut() {
+                        obj.insert("operation_id".to_string(), serde_json::json!(op_id));
                     }
-                    "progress" => {
-                        if let Some(p) = event["processed"].as_i64() {
-                            processed = p;
-                        }
-                        if let Some(t) = event["total"].as_i64()
-                            && t > total
-                        {
-                            total = t;
-                        }
-                    }
-                    "done" => break,
-                    "error" => {
-                        eprintln!(
-                            "[op] FAIL {engine} error: {}",
-                            event["message"].as_str().unwrap_or("unknown")
-                        );
-                        break;
-                    }
-                    _ => {
-                        if let Some(m) = coverage_note(&event) {
-                            relay.publish_note(m).await;
-                        }
-                    }
-                }
-
-                if last_prog.elapsed() >= std::time::Duration::from_millis(800) {
-                    let prog = serde_json::json!({
-                        "type": "operation_progress",
-                        "operation_id": op_id,
+                    let result_msg = serde_json::json!({
+                        "type": "result",
+                        "job_id": format!("{}-{}", workflow_id, op_id),
                         "workflow_id": workflow_id,
-                        "processed": processed,
-                        "total": total.max(processed),
-                        "node_id": node_id,
+                        "data": fdata,
                     });
                     let _ = pub_clone
-                        .publish(status_subj.clone(), prog.to_string().into())
+                        .publish(result_subj.clone(), result_msg.to_string().into())
                         .await;
-                    last_prog = std::time::Instant::now();
+                }
+                "progress" => {
+                    if let Some(p) = event["processed"].as_i64() {
+                        processed = p;
+                    }
+                    if let Some(t) = event["total"].as_i64()
+                        && t > total
+                    {
+                        total = t;
+                    }
+                }
+                "done" => break,
+                _ => {
+                    if let Some(m) = coverage_note(&event) {
+                        relay.publish_note(m).await;
+                    }
                 }
             }
-        }
+
+            if last_prog.elapsed() >= std::time::Duration::from_millis(800) {
+                let prog = serde_json::json!({
+                    "type": "operation_progress",
+                    "operation_id": op_id,
+                    "workflow_id": workflow_id,
+                    "processed": processed,
+                    "total": total.max(processed),
+                    "node_id": node_id,
+                });
+                let _ = pub_clone
+                    .publish(status_subj.clone(), prog.to_string().into())
+                    .await;
+                last_prog = std::time::Instant::now();
+            }
+        },
         Err(super::EngineOpen::Refused(why)) => {
             relay.refuse(&why).await;
             return;

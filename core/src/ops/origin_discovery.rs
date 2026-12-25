@@ -56,59 +56,50 @@ pub async fn handle(env: OpEnv) {
     }
 
     let mut found_count = 0;
-    match super::listener::connect(&super::engine_addr("voyage")).await {
-        Ok(stream) => {
-            use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-            let (reader, mut writer) = stream.into_split();
-            let mut req_str = crate::egress::state::encode_for_engine(&voyage_req, None);
-            req_str.push('\n');
-            let _ = writer.write_all(req_str.as_bytes()).await;
-
-            let mut lines = BufReader::new(reader).lines();
-            if let Ok(Some(line)) = lines.next_line().await
-                && let Ok(resp) = serde_json::from_str::<serde_json::Value>(&line)
-            {
-                match resp["status"].as_str() {
-                    Some("completed") => {
-                        if let Some(arr) = resp["results"].as_array() {
-                            for f in arr {
-                                found_count += 1;
-                                let result_msg = serde_json::json!({
-                                    "type": "result",
-                                    "job_id": format!("{}-{}", workflow_id, op_id),
-                                    "workflow_id": workflow_id,
-                                    "data": {
-                                        "target": f["ip"].as_str().unwrap_or(""),
-                                        "type": "origin",
-                                        "confidence": f["confidence"].as_str().unwrap_or(""),
-                                        "via_host": f["host"].as_str().unwrap_or(""),
-                                        "note": f["note"].as_str().unwrap_or(""),
-                                        "domain": domain.clone(),
-                                        "operation_id": op_id,
-                                    }
-                                });
-                                let _ = pub_clone
-                                    .publish(result_subj.clone(), result_msg.to_string().into())
-                                    .await;
-                            }
-                        }
-                        println!("[op] OK origin discovery: {found_count} candidate(s)");
-                    }
-                    Some("error") => {
-                        eprintln!(
-                            "[op] FAIL voyage origin error: {}",
-                            resp["message"].as_str().unwrap_or("unknown")
-                        );
-                    }
-                    _ => {}
-                }
-            }
+    let (mut lines, _writer) = match super::open_engine("voyage", &voyage_req, None).await {
+        Ok(c) => c,
+        Err(super::EngineOpen::Refused(why)) => {
+            relay.refuse(&why).await;
+            return;
         }
-        Err(e) => {
+        Err(super::EngineOpen::Unreachable(e)) => {
             relay.fail(&super::unreachable("voyage", &e)).await;
             return;
         }
+    };
+    let resp = match lines.hear("voyage", &workflow_id).await {
+        super::Heard::Event(resp) => resp,
+        super::Heard::Cancelled => return,
+        super::Heard::Failed(why) => {
+            relay.fail(&why).await;
+            return;
+        }
+    };
+    if resp["status"] != "completed" {
+        relay.fail(&super::reported("voyage", &resp)).await;
+        return;
     }
+    for f in resp["results"].as_array().into_iter().flatten() {
+        found_count += 1;
+        let result_msg = serde_json::json!({
+            "type": "result",
+            "job_id": format!("{}-{}", workflow_id, op_id),
+            "workflow_id": workflow_id,
+            "data": {
+                "target": f["ip"].as_str().unwrap_or(""),
+                "type": "origin",
+                "confidence": f["confidence"].as_str().unwrap_or(""),
+                "via_host": f["host"].as_str().unwrap_or(""),
+                "note": f["note"].as_str().unwrap_or(""),
+                "domain": domain.clone(),
+                "operation_id": op_id,
+            }
+        });
+        let _ = pub_clone
+            .publish(result_subj.clone(), result_msg.to_string().into())
+            .await;
+    }
+    println!("[op] OK origin discovery: {found_count} candidate(s)");
 
     relay.finish(found_count, None).await;
 }

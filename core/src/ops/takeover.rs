@@ -6,7 +6,6 @@
 //! below matches the vuln-scan handler rather than the enum one.
 
 use super::{OpEnv, Relay};
-use crate::*;
 
 /// Whether a `finding` event's data is a takeover found. voyage also sends a name it could
 /// not settle as a finding at `info`, which is passed on but found nothing.
@@ -72,7 +71,7 @@ pub async fn handle(env: OpEnv) {
     let mut total: i64 = 0;
     let mut last_prog = std::time::Instant::now();
 
-    let (mut lines, writer) = match super::open_engine("voyage", &req, lease).await {
+    let (mut lines, _writer) = match super::open_engine("voyage", &req, lease).await {
         Ok(c) => c,
         Err(super::EngineOpen::Refused(why)) => {
             relay.refuse(&why).await;
@@ -83,17 +82,14 @@ pub async fn handle(env: OpEnv) {
             return;
         }
     };
-    while let Ok(Some(line)) = lines.next_line().await {
-        if !workflow_id.is_empty() && is_workflow_cancelled(&workflow_id) {
-            drop(lines);
-            drop(writer);
-            return;
-        }
-        if line.trim().is_empty() {
-            continue;
-        }
-        let Ok(event) = serde_json::from_str::<serde_json::Value>(&line) else {
-            continue;
+    loop {
+        let event = match lines.hear("voyage", &workflow_id).await {
+            super::Heard::Event(e) => e,
+            super::Heard::Cancelled => return,
+            super::Heard::Failed(why) => {
+                relay.fail(&why).await;
+                return;
+            }
         };
 
         match event["type"].as_str().unwrap_or("") {
@@ -132,13 +128,6 @@ pub async fn handle(env: OpEnv) {
                 }
             }
             "done" => break,
-            "error" => {
-                eprintln!(
-                    "[op] FAIL voyage takeover error: {}",
-                    event["message"].as_str().unwrap_or("unknown")
-                );
-                break;
-            }
             _ => {}
         }
 

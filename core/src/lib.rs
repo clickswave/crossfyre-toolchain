@@ -5551,6 +5551,64 @@ mod egress_tests {
         );
     }
 
+    /// Stopping a workflow ends the op it is running: the engine's connection is closed,
+    /// which ends the scan behind it, though the engine has said nothing since its ack.
+    /// The op is left for a resume to dispatch again. A port scan never looked for a stop.
+    #[tokio::test]
+    async fn stopping_a_workflow_closes_its_engine_connection() {
+        let target = "http://127.0.0.1:9/";
+        let ports = json!({"targets": ["127.0.0.1"], "ports": "1-65535", "tasks": 1});
+        for (op_type, ext, data) in [
+            ("network-scan-ds", "doorward", ports),
+            ("web-crawl-1", "ambulo", json!({"seed": target})),
+            ("vuln-scan-1", "plessor", json!({"target": target})),
+            ("service-enum-1", "toolmark", json!({"target": target})),
+            ("takeover-1", "voyage", json!({"domain": "example.test"})),
+            (
+                "subdomain-enum-ds",
+                "voyage",
+                json!({"domain": "example.test", "disable_active": true}),
+            ),
+        ] {
+            let nats = FakeNats::start().await;
+            let platform = FakePlatform::start(|_, _| (500, json!({}))).await;
+            let st = EgressState::new(resolver(&[]));
+            st.apply_authorize(&direct_settings(1));
+            let (port, closed, started) = scanning_engine().await;
+            let c = ctx(&nats, &platform, &st).await;
+            let client = c.pub_clone.clone();
+            let op_id = format!("op-stop-{op_type}");
+            let engines = [(ext, port)];
+            let run =
+                ops::test_engines::with(&engines, run_operation(op(&op_id, op_type, data), c));
+            let stop = async {
+                started.notified().await;
+                // Let the op read the ack, so that nothing more is on its way to it.
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                cancel_workflow(&format!("wf-{op_id}"));
+            };
+            let (ran, ()) = tokio::join!(tokio::time::timeout(Duration::from_secs(3), run), stop);
+            assert!(ran.is_ok(), "{op_type} went on after its workflow stopped");
+            for _ in 0..100 {
+                if closed.load(std::sync::atomic::Ordering::SeqCst) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(
+                closed.load(std::sync::atomic::Ordering::SeqCst),
+                "{op_type}: the engine's connection stayed open"
+            );
+            client.flush().await.unwrap();
+            let types = nats.types();
+            assert!(
+                !types.iter().any(|t| t.contains("completed")),
+                "{op_type}: {types:?}"
+            );
+            assert!(!op_is_done(&op_id), "{op_type}");
+        }
+    }
+
     /// The same for a .cfx job: its helper, which asks the engines for ops with no
     /// wrapper, is ended.
     #[cfg(target_os = "linux")]
@@ -5641,12 +5699,14 @@ mod egress_tests {
 /// An op this node cannot run ends with `completed` code 1 on its result subject, as it
 /// always has, now naming the op, the node and the reason, so the scan can say why it
 /// failed. Nothing goes on the status subject: an `operation_completed` there reads as
-/// an op that ran and found nothing.
+/// an op that ran and found nothing. An op its engine did not finish ends the same way.
 #[cfg(test)]
 mod op_failure_tests {
     use super::*;
     use egress::state::EgressState;
-    use egress::testkit::{FakeNats, FakePlatform, direct_settings, http, refusing_port, resolver};
+    use egress::testkit::{
+        FakeEngine, FakeNats, FakePlatform, direct_settings, http, refusing_port, resolver,
+    };
     use serde_json::{Value, json};
 
     const NODE: &str = "node-f";
@@ -5674,10 +5734,31 @@ mod op_failure_tests {
         ext: &str,
         data: Value,
     ) -> (Value, String, Vec<String>, u16) {
+        let (_held, port) = refusing_port();
+        let nats = run_at(platform, op_id, WF, op_type, (ext, port), data).await;
+        let done = nats.wait_for("completed").await.expect("no completed");
+        let subject = nats
+            .published()
+            .into_iter()
+            .find(|(_, v)| v["type"] == "completed")
+            .map(|(s, _)| s)
+            .unwrap();
+        (done, subject, nats.types(), port)
+    }
+
+    /// Runs `op_type` of workflow `wf` on a direct node, with its engine at `place`, and
+    /// returns what it published.
+    async fn run_at(
+        platform: &FakePlatform,
+        op_id: &str,
+        wf: &str,
+        op_type: &str,
+        place: (&str, u16),
+        data: Value,
+    ) -> FakeNats {
         // On Windows an op hands its files over under the toolchain directory, so the
         // test gives it one of its own.
         let _toolchain = crate::toolchain::config::TestToolchainDir::new();
-        let (_held, port) = refusing_port();
         let nats = FakeNats::start().await;
         let st = EgressState::new(resolver(&[]));
         st.apply_authorize(&direct_settings(1));
@@ -5701,26 +5782,19 @@ mod op_failure_tests {
             first["url"] = json!(format!("{}/wl", platform.url));
         }
         let cmd = json!({
-            "type": "operation", "operation_id": op_id, "workflow_id": WF,
+            "type": "operation", "operation_id": op_id, "workflow_id": wf,
             "op_type": op_type, "pre_claimed": true, "data": data,
         });
         let client = ctx.pub_clone.clone();
         // An op that hangs fails the test in a minute, rather than holding up the run.
         tokio::time::timeout(
             std::time::Duration::from_secs(60),
-            ops::test_engines::with(&[(ext, port)], run_operation(cmd, ctx)),
+            ops::test_engines::with(&[place], run_operation(cmd, ctx)),
         )
         .await
         .expect("the op ended within a minute");
         client.flush().await.unwrap();
-        let done = nats.wait_for("completed").await.expect("no completed");
-        let subject = nats
-            .published()
-            .into_iter()
-            .find(|(_, v)| v["type"] == "completed")
-            .map(|(s, _)| s)
-            .unwrap();
-        (done, subject, nats.types(), port)
+        nats
     }
 
     async fn assert_failed_with_reason(op_type: &str, engine: &str, data: Value) {
@@ -5858,6 +5932,141 @@ mod op_failure_tests {
     async fn a_content_scan_with_ambulo_down_says_so() {
         let data = json!({"url": "http://127.0.0.1:9/", "wordlist_url": ""});
         assert_failed_with_reason("content-discovery-db", "ambulo", data).await;
+    }
+
+    /// Every op, its engine, and what that engine answers it with when it finds one thing
+    /// and finishes.
+    fn finished_ops() -> Vec<(&'static str, &'static str, Value, Vec<Value>)> {
+        let target = "http://127.0.0.1:9/";
+        let done = || json!({"type": "done"});
+        let finding = || json!({"type": "finding", "data": {"target": target}});
+        let path = json!({"type": "result", "status": "found", "url": target, "code": 200});
+        let port = json!({"type": "result", "status": "open", "host": "127.0.0.1", "port": 22});
+        let name = json!({"type": "result", "status": "found", "subdomain": "a.example.test"});
+        vec![
+            (
+                "web-crawl-1",
+                "ambulo",
+                json!({"seed": target}),
+                vec![json!({"type": "url", "url": target}), done()],
+            ),
+            (
+                "content-discovery-db",
+                "ambulo",
+                json!({"url": target, "wordlist_url": ""}),
+                vec![path, done()],
+            ),
+            (
+                "content-discovery-ds",
+                "ambulo",
+                json!({"mode": "probe", "probe_url": target}),
+                vec![json!({"status": "found", "code": 200})],
+            ),
+            (
+                "vuln-scan-1",
+                "plessor",
+                json!({"target": target}),
+                vec![finding(), done()],
+            ),
+            (
+                "service-enum-1",
+                "toolmark",
+                json!({"target": target}),
+                vec![finding(), done()],
+            ),
+            (
+                "takeover-1",
+                "voyage",
+                json!({"domain": "example.test"}),
+                vec![finding(), done()],
+            ),
+            (
+                "subdomain-enum-ds",
+                "voyage",
+                json!({"domain": "example.test", "disable_active": true}),
+                vec![name, done()],
+            ),
+            (
+                "origin-discovery-1",
+                "voyage",
+                json!({"domain": "example.test"}),
+                vec![json!({"status": "completed", "results": [{"ip": "192.0.2.1"}]})],
+            ),
+            (
+                "network-scan-ds",
+                "doorward",
+                json!({"targets": ["127.0.0.1"], "ports": [22], "tasks": 1}),
+                vec![port, done()],
+            ),
+        ]
+    }
+
+    /// Runs `op_type` with its engine answering `lines` and closing the connection:
+    /// what the op published of itself, and how many results.
+    async fn run_answered(
+        op_id: &str,
+        op_type: &str,
+        ext: &str,
+        data: Value,
+        lines: Vec<Value>,
+    ) -> (Value, FakeNats, usize) {
+        let engine = FakeEngine::start(move |_| {
+            let lines = lines.clone();
+            async move { lines }
+        })
+        .await;
+        let platform = FakePlatform::start(|_, _| (200, json!("word"))).await;
+        let place = (ext, engine.port);
+        let nats = run_at(&platform, op_id, WF, op_type, place, data).await;
+        let done = nats.wait_for("completed").await.expect("no completed");
+        let results = nats.types().iter().filter(|t| *t == "result").count();
+        (done, nats, results)
+    }
+
+    /// An engine that is killed, or that gives an op up with an error, has not finished
+    /// it. The op used to end as one that ran and found whatever had come by then.
+    #[tokio::test]
+    async fn an_op_its_engine_did_not_finish_fails_and_keeps_what_was_found() {
+        let mut wrong = Vec::new();
+        for (n, (op_type, ext, data, answer)) in finished_ops().into_iter().enumerate() {
+            let (last, found) = answer.split_last().unwrap();
+            // The two that answer in one line say an error there as their status.
+            let gave_up = match last["type"].as_str() {
+                Some(_) => json!({"type": "error", "message": "boom"}),
+                None => json!({"status": "error", "message": "boom"}),
+            };
+            let reported = format!("{ext} reported an error: boom");
+            let cut = format!("{ext} stopped before it finished");
+            let mut endings = vec![(vec![gave_up.clone()], &reported), (Vec::new(), &cut)];
+            if last["type"] == "done" {
+                endings.push((vec![gave_up, last.clone()], &reported));
+            }
+            for (e, (ending, why)) in endings.into_iter().enumerate() {
+                let op_id = format!("op-unfinished-{n}-{e}");
+                let lines = [found, &ending].concat();
+                let (done, nats, results) =
+                    run_answered(&op_id, op_type, ext, data.clone(), lines).await;
+                let failed = done["code"] == 1 && done["error"] == why.as_str();
+                let ended = nats.first("operation_completed").is_some() || op_is_done(&op_id);
+                if !failed || ended || results != found.len() {
+                    wrong.push(format!("{op_type} {e}: {done} {:?}", nats.types()));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    #[tokio::test]
+    async fn an_op_its_engine_finished_completes() {
+        for (n, (op_type, ext, data, answer)) in finished_ops().into_iter().enumerate() {
+            let op_id = format!("op-finished-{n}");
+            let (done, nats, results) = run_answered(&op_id, op_type, ext, data, answer).await;
+            assert_eq!(done["code"], 0, "{op_type}: {done}");
+            assert_eq!(results, 1, "{op_type}: {:?}", nats.types());
+            let said = nats.wait_for("operation_completed").await;
+            assert!(said.is_some(), "{op_type}: {:?}", nats.types());
+            assert!(op_is_done(&op_id), "{op_type}");
+        }
     }
 
     /// A downloaded wordlist used to be written to a fixed name in /tmp, following

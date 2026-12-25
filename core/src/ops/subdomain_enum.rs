@@ -124,7 +124,6 @@ pub async fn handle(env: OpEnv) {
     visited.insert(domain.clone());
 
     let mut found_count = 0;
-    let mut cancelled = false;
     // Live word accounting across ALL recursion levels. Each level's
     // "ack" adds its candidate count to words_total, so the bar grows as
     // found subdomains are queued for their own enumeration - instead of
@@ -173,94 +172,91 @@ pub async fn handle(env: OpEnv) {
         );
 
         match super::open_engine("voyage", &voyage_req, lease).await {
-            Ok((mut lines, writer)) => {
-                while let Ok(Some(line)) = lines.next_line().await {
-                    if line.trim().is_empty() {
-                        continue;
-                    }
-                    if !workflow_id.is_empty() && is_workflow_cancelled(&workflow_id) {
-                        println!(
-                            "[op] subdomain enum cancelled (workflow paused) - stopping stream"
-                        );
-                        cancelled = true;
-                        break;
-                    }
-                    if let Ok(event) = serde_json::from_str::<serde_json::Value>(&line) {
-                        let evt_type = event["type"].as_str().unwrap_or("");
-
-                        match evt_type {
-                            "ack" => {
-                                // Level 0's real candidate count seeds the total.
-                                // Deeper levels were already added to the total when
-                                // their subdomain was discovered (see enqueue below),
-                                // so we don't double-count them here.
-                                if depth == 0 {
-                                    words_total += event["total"].as_i64().unwrap_or(0);
-                                }
-                                emit_progress(words_done, words_total, found_count).await;
-                            }
-                            "result" => {
-                                words_done += 1;
-                                if event["status"].as_str() == Some("found") {
-                                    found_count += 1;
-                                    let subdomain =
-                                        event["subdomain"].as_str().unwrap_or("").to_string();
-                                    let source = event["source"].as_str().unwrap_or("unknown");
-                                    let result_msg = serde_json::json!({
-                                        "type": "result",
-                                        "job_id": format!("{}-{}", workflow_id, op_id),
-                                        "workflow_id": workflow_id,
-                                        "data": {
-                                            "target": subdomain.clone(),
-                                            "type": "subdomain",
-                                            "source": source,
-                                            "domain": domain.clone(),
-                                            "operation_id": op_id,
-                                        }
-                                    });
-                                    let _ = pub_clone
-                                        .publish(result_subj.clone(), result_msg.to_string().into())
-                                        .await;
-
-                                    // Enumerate found subdomains at the next level.
-                                    if recurse
-                                        && depth < recurse_depth
-                                        && !subdomain.is_empty()
-                                        && subdomain != cur_domain
-                                        && visited.insert(subdomain.clone())
-                                    {
-                                        // Grow the total now, at discovery time, so the
-                                        // bar climbs as subdomains are found.
-                                        words_total += wl_lines;
-                                        frontier.push_back((subdomain, depth + 1));
-                                    }
-                                }
-                                if last_prog.elapsed() >= std::time::Duration::from_millis(1500) {
-                                    emit_progress(words_done, words_total, found_count).await;
-                                    last_prog = std::time::Instant::now();
-                                }
-                            }
-                            "done" => {
-                                println!(
-                                    "[op] OK Enum level complete (depth {depth}): {found_count} found so far"
-                                );
-                                emit_progress(words_done, words_total, found_count).await;
-                                break;
-                            }
-                            "error" => {
-                                let msg = event["message"].as_str().unwrap_or("unknown");
-                                eprintln!("[op] FAIL voyage error: {msg}");
-                                break;
-                            }
-                            _ => {}
+            Ok((mut lines, _writer)) => {
+                loop {
+                    let event = match lines.hear("voyage", &workflow_id).await {
+                        super::Heard::Event(e) => e,
+                        super::Heard::Cancelled => {
+                            println!(
+                                "[op] subdomain enum cancelled (workflow paused) - stopping stream"
+                            );
+                            return;
                         }
-                    }
-                }
+                        super::Heard::Failed(why) => {
+                            eprintln!("[op] FAIL {why}");
+                            super::publish_failed(
+                                &pub_clone,
+                                &result_subj,
+                                &op_id,
+                                &workflow_id,
+                                &node_id,
+                                &why,
+                            )
+                            .await;
+                            return;
+                        }
+                    };
+                    match event["type"].as_str().unwrap_or("") {
+                        "ack" => {
+                            // Level 0's real candidate count seeds the total.
+                            // Deeper levels were already added to the total when
+                            // their subdomain was discovered (see enqueue below),
+                            // so we don't double-count them here.
+                            if depth == 0 {
+                                words_total += event["total"].as_i64().unwrap_or(0);
+                            }
+                            emit_progress(words_done, words_total, found_count).await;
+                        }
+                        "result" => {
+                            words_done += 1;
+                            if event["status"].as_str() == Some("found") {
+                                found_count += 1;
+                                let subdomain =
+                                    event["subdomain"].as_str().unwrap_or("").to_string();
+                                let source = event["source"].as_str().unwrap_or("unknown");
+                                let result_msg = serde_json::json!({
+                                    "type": "result",
+                                    "job_id": format!("{}-{}", workflow_id, op_id),
+                                    "workflow_id": workflow_id,
+                                    "data": {
+                                        "target": subdomain.clone(),
+                                        "type": "subdomain",
+                                        "source": source,
+                                        "domain": domain.clone(),
+                                        "operation_id": op_id,
+                                    }
+                                });
+                                let _ = pub_clone
+                                    .publish(result_subj.clone(), result_msg.to_string().into())
+                                    .await;
 
-                if cancelled {
-                    drop(lines);
-                    drop(writer);
-                    return;
+                                // Enumerate found subdomains at the next level.
+                                if recurse
+                                    && depth < recurse_depth
+                                    && !subdomain.is_empty()
+                                    && subdomain != cur_domain
+                                    && visited.insert(subdomain.clone())
+                                {
+                                    // Grow the total now, at discovery time, so the
+                                    // bar climbs as subdomains are found.
+                                    words_total += wl_lines;
+                                    frontier.push_back((subdomain, depth + 1));
+                                }
+                            }
+                            if last_prog.elapsed() >= std::time::Duration::from_millis(1500) {
+                                emit_progress(words_done, words_total, found_count).await;
+                                last_prog = std::time::Instant::now();
+                            }
+                        }
+                        "done" => {
+                            println!(
+                                "[op] OK Enum level complete (depth {depth}): {found_count} found so far"
+                            );
+                            emit_progress(words_done, words_total, found_count).await;
+                            break;
+                        }
+                        _ => {}
+                    }
                 }
             }
             Err(super::EngineOpen::Refused(why)) => {

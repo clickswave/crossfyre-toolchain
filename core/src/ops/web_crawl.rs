@@ -129,22 +129,20 @@ pub async fn handle(env: OpEnv) {
     let mut last_prog = std::time::Instant::now();
 
     match super::open_engine("ambulo", &crawl_req, lease).await {
-        Ok((mut lines, writer)) => {
-            while let Ok(Some(line)) = lines.next_line().await {
-                if !workflow_id.is_empty() && is_workflow_cancelled(&workflow_id) {
-                    println!(
-                        "[op] web-crawl cancelled (workflow paused/deleted) - stopping ambulo stream"
-                    );
-                    drop(lines);
-                    drop(writer);
-                    return;
-                }
-                if line.trim().is_empty() {
-                    continue;
-                }
-                let event = match serde_json::from_str::<serde_json::Value>(&line) {
-                    Ok(e) => e,
-                    Err(_) => continue,
+        Ok((mut lines, _writer)) => {
+            loop {
+                let event = match lines.hear("ambulo", &workflow_id).await {
+                    super::Heard::Event(e) => e,
+                    super::Heard::Cancelled => {
+                        println!(
+                            "[op] web-crawl cancelled (workflow paused/deleted) - stopping ambulo stream"
+                        );
+                        return;
+                    }
+                    super::Heard::Failed(why) => {
+                        relay.fail(&why).await;
+                        return;
+                    }
                 };
                 match event["type"].as_str().unwrap_or("") {
                     "ack" => {
@@ -187,13 +185,6 @@ pub async fn handle(env: OpEnv) {
                         }
                     }
                     "done" => break,
-                    "error" => {
-                        eprintln!(
-                            "[op] FAIL ambulo crawl error: {}",
-                            event["message"].as_str().unwrap_or("unknown")
-                        );
-                        break;
-                    }
                     _ => {}
                 }
 

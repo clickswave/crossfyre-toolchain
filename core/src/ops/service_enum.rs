@@ -176,19 +176,15 @@ async fn run_toolmark(
 
     let mut found_count: i64 = 0;
     match super::open_engine("toolmark", &req, lease).await {
-        Ok((mut lines, writer)) => {
-            while let Ok(Some(line)) = lines.next_line().await {
-                if !workflow_id.is_empty() && is_workflow_cancelled(workflow_id) {
-                    drop(lines);
-                    drop(writer);
-                    return;
-                }
-                if line.trim().is_empty() {
-                    continue;
-                }
-                let event = match serde_json::from_str::<serde_json::Value>(&line) {
-                    Ok(e) => e,
-                    Err(_) => continue,
+        Ok((mut lines, _writer)) => {
+            loop {
+                let event = match lines.hear("toolmark", workflow_id).await {
+                    super::Heard::Event(e) => e,
+                    super::Heard::Cancelled => return,
+                    super::Heard::Failed(why) => {
+                        relay.fail(&why).await;
+                        return;
+                    }
                 };
                 match event["type"].as_str().unwrap_or("") {
                     // A `service` event is inventory, not a vulnerability: what
@@ -231,13 +227,6 @@ async fn run_toolmark(
                         }
                     }
                     "done" => break,
-                    "error" => {
-                        eprintln!(
-                            "[op] FAIL toolmark error: {}",
-                            event["message"].as_str().unwrap_or("unknown")
-                        );
-                        break;
-                    }
                     _ => {}
                 }
             }
