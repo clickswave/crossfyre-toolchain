@@ -24,8 +24,9 @@ Naming the technology a host runs is toolmark's job, from its own signatures in
 
 Drop a `.yaml` file into the category folder it fits and give it a unique `id`. It ships
 in the next toolchain release; to run one before that, keep it in a folder of your own
-and pass `plessor scan <target> --templates <folder>`. A file that fails to parse, or uses
-a feature plessor does not support, is skipped without breaking the rest.
+and pass `plessor scan <target> --templates <folder>`. A file that fails to parse, has a request
+with no `path` or no matcher that can match, or uses a matcher plessor does not run is left
+out without breaking the rest, and the scan says which and why.
 
 A template about one product names it in `info.metadata` the way toolmark's signature
 for it in [`toolmark/`](../toolmark/) names it, as `vendor` and `product`, not by an alias

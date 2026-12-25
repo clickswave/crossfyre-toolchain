@@ -26,11 +26,42 @@ pub struct Template {
 }
 
 impl Template {
-    /// The template `text` holds, or None when it is not one this engine reads.
-    fn parse(text: &str) -> Option<Template> {
-        let mut template: Template = serde_yaml::from_str(text).ok()?;
+    /// The template `text` holds, or why it is not one plessor runs.
+    fn parse(text: &str) -> Result<Template, String> {
+        let mut template: Template = serde_yaml::from_str(text).map_err(|e| e.to_string())?;
+        if let Some(why) = template.checks_nothing() {
+            return Err(why);
+        }
         template.source = text.to_string();
-        Some(template)
+        Ok(template)
+    }
+
+    /// Why running it would say nothing of the target: it has no request, a request with no
+    /// path, as one written in `raw` has, a matcher of a type plessor does not run, a
+    /// pattern that does not compile, or nothing that can match.
+    fn checks_nothing(&self) -> Option<String> {
+        if self.http.is_empty() {
+            return Some("it has no request".to_string());
+        }
+        if self.http.iter().any(|h| h.path.is_empty()) {
+            return Some(
+                "a request of it has no `path`, and plessor reads no other form, `raw` included"
+                    .to_string(),
+            );
+        }
+        for m in self.http.iter().flat_map(|h| &h.matchers) {
+            if !MATCHERS.contains(&m.mtype.as_str()) {
+                return Some(format!("plessor runs no {:?} matcher", m.mtype));
+            }
+            for pattern in &m.regex {
+                if let Err(e) = Regex::new(pattern) {
+                    return Some(format!("pattern {pattern:?} does not compile: {e}"));
+                }
+            }
+        }
+        (self.http.iter())
+            .all(|h| h.matchers.is_empty() && !references_oob(h))
+            .then(|| "it has no matcher, so nothing it is answered can match".to_string())
     }
 
     /// Whether it checks `cve`, as its `info.classification.cve-id` names one or a list.
@@ -1311,7 +1342,7 @@ http:
 pub static BUILTIN: LazyLock<Vec<Template>> = LazyLock::new(|| {
     BUILTIN_YAML
         .iter()
-        .filter_map(|y| Template::parse(y))
+        .filter_map(|y| Template::parse(y).ok())
         .collect()
 });
 
@@ -1378,13 +1409,9 @@ fn read_pack(files: &[(&str, &str)]) -> Result<Vec<Template>, Vec<String>> {
     let mut problems = Vec::new();
     let mut templates = Vec::new();
     for (path, text) in files {
-        match Template::parse(text) {
-            Some(t) if t.http.is_empty() => problems.push(format!("{path}: it has no request")),
-            Some(t) => match t.path_off_target() {
-                Some(off) => problems.push(format!("{path}: {}", leaves(off))),
-                None => templates.push(t),
-            },
-            None => problems.push(format!("{path}: it is not a template plessor reads")),
+        match check(text) {
+            Ok(t) => templates.push(t),
+            Err(why) => problems.push(format!("{path}: {why}")),
         }
     }
     if problems.is_empty() {
@@ -1506,74 +1533,53 @@ impl Packs {
 
 /// Load external nuclei templates (*.yaml / *.yml) from a directory, recursing
 /// into subdirectories so a categorized pack (exposures/, cves/, panels/,
-/// ...) loads as one set. Templates that fail to parse against the supported
-/// subset, or carry no runnable request, are skipped rather than aborting the
-/// load. A hidden directory (leading dot) is skipped so stray editor/VCS state
-/// is never walked.
-pub fn load_dir(dir: &str) -> Vec<Template> {
-    let mut out = Vec::new();
-    load_dir_into(std::path::Path::new(dir), &mut out);
-    out
-}
-
-fn load_dir_into(dir: &std::path::Path, out: &mut Vec<Template>) {
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in rd.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            let hidden = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .map(|n| n.starts_with('.'))
-                .unwrap_or(false);
-            if !hidden {
-                load_dir_into(&path, out);
-            }
-            continue;
-        }
-        let is_yaml = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e == "yaml" || e == "yml")
-            .unwrap_or(false);
-        if !is_yaml {
-            continue;
-        }
-        if let Ok(text) = std::fs::read_to_string(&path)
-            && let Some(t) = Template::parse(&text)
-            && !t.http.is_empty()
-        {
-            out.push(t);
+/// ...) loads as one set. A file that is no template plessor runs is left out
+/// rather than aborting the load, and named with why beside the templates. A
+/// hidden directory (leading dot) is skipped so stray editor/VCS state is never
+/// walked.
+pub fn load_dir(dir: &str) -> (Vec<Template>, Vec<String>) {
+    let dir = std::path::Path::new(dir);
+    let mut files = Vec::new();
+    collect_yaml(dir, &mut files);
+    let mut templates = Vec::new();
+    let mut left_out = Vec::new();
+    for path in files {
+        match read(&path) {
+            Ok(t) => templates.push(t),
+            Err(why) => left_out.push(format!("{}: {why}", named_in(dir, &path))),
         }
     }
+    (templates, left_out)
+}
+
+/// The template in the file at `path`, or why there is none plessor runs.
+fn read(path: &std::path::Path) -> Result<Template, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    Template::parse(&text)
+}
+
+/// The file at `path` as the templates repository names it: from `dir`, with `/` on every
+/// system, so the same template reads the same on Windows.
+fn named_in(dir: &std::path::Path, path: &std::path::Path) -> String {
+    path.strip_prefix(dir)
+        .unwrap_or(path)
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 /// The matcher types plessor runs; any other never matches.
 const MATCHERS: &[&str] = &["status", "size", "word", "regex", "dsl"];
 
-/// Why `text` is no template plessor runs: it does not parse, has no request, a path that
-/// can leave the target, a matcher of a type plessor does not run, or a pattern that does
-/// not compile. The template when it is one.
+/// The template `text` holds, or why it has no place in the pack: it is none plessor runs,
+/// or has a path that can leave the target.
 pub fn check(text: &str) -> Result<Template, String> {
-    let template: Template = serde_yaml::from_str(text).map_err(|e| e.to_string())?;
-    if template.http.is_empty() {
-        return Err("it has no request".to_string());
+    let template = Template::parse(text)?;
+    match template.path_off_target() {
+        Some(off) => Err(leaves(off)),
+        None => Ok(template),
     }
-    if let Some(off) = template.path_off_target() {
-        return Err(leaves(off));
-    }
-    for m in template.http.iter().flat_map(|h| &h.matchers) {
-        if !MATCHERS.contains(&m.mtype.as_str()) {
-            return Err(format!("plessor runs no {:?} matcher", m.mtype));
-        }
-        for pattern in &m.regex {
-            Regex::new(pattern)
-                .map_err(|e| format!("pattern {pattern:?} does not compile: {e}"))?;
-        }
-    }
-    Ok(template)
 }
 
 /// Each template in `dir` and its subfolders, checked as [`check`] checks one, with the
@@ -1590,15 +1596,7 @@ pub fn check_dir(
     let mut problems = Vec::new();
     let mut ids: std::collections::HashMap<String, String> = Default::default();
     for path in files {
-        // A file as the templates repository names it: from `dir`, with `/` on every
-        // system, so the same template reads the same on Windows.
-        let shown = path
-            .strip_prefix(dir)
-            .unwrap_or(&path)
-            .components()
-            .map(|c| c.as_os_str().to_string_lossy())
-            .collect::<Vec<_>>()
-            .join("/");
+        let shown = named_in(dir, &path);
         let template = match std::fs::read_to_string(&path)
             .map_err(|e| e.to_string())
             .and_then(|t| check(&t))
@@ -1804,7 +1802,7 @@ pub(crate) mod tests {
             "in templates/ but not in src/template/pack.rs: {missing:?}"
         );
         assert_eq!(super::PACK_YAML.len(), walk_yaml(std::path::Path::new(dir)));
-        let mut on_disk: Vec<String> = super::load_dir(dir).into_iter().map(|t| t.id).collect();
+        let mut on_disk: Vec<String> = super::load_dir(dir).0.into_iter().map(|t| t.id).collect();
         let pack = super::Pack::compiled();
         let mut compiled: Vec<String> = pack.templates.iter().map(|t| t.id.clone()).collect();
         on_disk.sort();
@@ -1873,7 +1871,7 @@ pub(crate) mod tests {
     fn no_template_matches_its_own_payload() {
         let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/templates");
         let mut all: Vec<&super::Template> = super::BUILTIN.iter().collect();
-        let pack = super::load_dir(dir);
+        let (pack, _) = super::load_dir(dir);
         all.extend(pack.iter());
         for t in all {
             if t.info.tags.contains("reflection") {
@@ -1944,7 +1942,7 @@ pub(crate) mod tests {
             })
             .collect();
         let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/templates");
-        let pack = super::load_dir(dir);
+        let (pack, _) = super::load_dir(dir);
         // load_dir skips anything that fails to parse, which is how a broken
         // CVE template sat in the pack unnoticed and never ran. Count the files
         // so a skip is a test failure rather than a silently smaller pack.
@@ -2076,6 +2074,15 @@ pub(crate) mod tests {
             "      - type: regex\n        regex:\n          - '(unclosed'\n",
         );
         assert!(check(&regex).unwrap_err().contains("does not compile"));
+        // Neither would be sent, or could match, so finding nothing would say nothing.
+        let raw = "id: raw\ninfo:\n  name: raw\nhttp:\n  - raw:\n      - |\n        GET /x HTTP/1.1\n    \
+                   matchers:\n      - type: status\n        status:\n          - 200\n";
+        assert!(check(raw).unwrap_err().contains("no `path`"));
+        assert!(
+            check(&template("bare", "", "      []\n"))
+                .unwrap_err()
+                .contains("no matcher")
+        );
         // Each of these can go to a host that is not the target's, whatever the target.
         for path in [
             "https://other.example/c?h={{Hostname}}",

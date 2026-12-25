@@ -479,10 +479,22 @@ pub async fn run<L: crate::ledger::Ledger>(
             .templates_dir
             .clone()
             .or_else(|| std::env::var("PLESSOR_TEMPLATES_DIR").ok());
-        let external = ext_dir
+        let (external, left_out) = ext_dir
             .as_deref()
             .map(template::load_dir)
             .unwrap_or_default();
+        if !left_out.is_empty() {
+            // A folder of nuclei's own templates leaves out thousands, so a few are named.
+            const NAMED: usize = 5;
+            let more = left_out.len().saturating_sub(NAMED);
+            let _ = tx.send(json!({"type": "log", "message": format!(
+                "{} file(s) in the templates folder hold no template plessor runs, so what they \
+                 check is untested: {}{}",
+                left_out.len(),
+                left_out[..left_out.len() - more].join("; "),
+                if more > 0 { format!("; and {more} more") } else { String::new() },
+            )}));
+        }
         // Which pack it is, as the proofs of its templates name it.
         let pack_named = pack.named.as_str();
         // A directory template with a pack template's id replaces it, so a copy
@@ -774,6 +786,10 @@ pub async fn run<L: crate::ledger::Ledger>(
                     } else if tmpl.needs_oob() && oob_reg.is_none() {
                         crate::leads::Outcome::NotRun(
                             "out-of-band callbacks were unavailable".into(),
+                        )
+                    } else if ran.unanswered {
+                        crate::leads::Outcome::NotRun(
+                            "the target did not answer a request of it".into(),
                         )
                     } else {
                         crate::leads::Outcome::Ran
@@ -1512,6 +1528,56 @@ http:
         words:
           - "WORD"
 "#;
+
+    /// A lead is checked and not found only by a template that was answered. One whose
+    /// requests got no answer, and one in a form plessor does not send, leave it not
+    /// checked, and the second is named with why.
+    #[tokio::test]
+    async fn a_lead_nothing_was_answered_about_is_not_checked() {
+        let quiet = target_that_goes_quiet().await;
+        let (answering, _) = target().await;
+        let dir = std::env::temp_dir().join(format!("plessor-unasked-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cve = |id: &str| format!("  classification:\n    cve-id: {id}\nhttp:");
+        let asks = T1.replace("http:", &cve("CVE-2099-0001"));
+        std::fs::write(dir.join("asks.yaml"), asks).unwrap();
+        let raw = T1
+            .replace("id: t1", "id: t2")
+            .replace("http:", &cve("CVE-2099-0002"))
+            .replace("path:", "raw:");
+        std::fs::write(dir.join("raw.yaml"), raw).unwrap();
+        let lead = |cve: &str| json!({"cve": cve, "product": "Widget", "severity": "high"});
+        let asked = json!({
+            "templates_dir": dir.to_string_lossy(),
+            "only": ["t1", "t2"],
+            "leads": [lead("CVE-2099-0001"), lead("CVE-2099-0002")],
+        });
+        let answers = |said: &[Value]| -> Vec<(String, String)> {
+            let event = said.iter().find(|e| e["type"] == "lead_answers").unwrap();
+            let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
+            (event["answers"].as_array().unwrap().iter())
+                .map(|a| (text(&a["answer"]), text(&a["reason"])))
+                .collect()
+        };
+        let pair = |answer: &str, reason: &str| (answer.to_string(), reason.to_string());
+        let unasked = pair("not checked", "no template checks it");
+        let said = scan_with(quiet, asked.clone(), Arc::default()).await;
+        assert_eq!(
+            answers(&said),
+            [
+                pair("not checked", "the target did not answer a request of it"),
+                unasked.clone()
+            ]
+        );
+        let said = scan_with(answering, asked, Arc::default()).await;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(answers(&said), [pair("checked, not found", ""), unasked]);
+        let left_out = logged(&said);
+        assert!(
+            left_out.len() == 1 && left_out[0].contains("raw.yaml: a request of it has no `path`"),
+            "{left_out:?}"
+        );
+    }
 
     #[tokio::test]
     async fn a_template_edited_under_the_same_id_makes_another_pack() {
