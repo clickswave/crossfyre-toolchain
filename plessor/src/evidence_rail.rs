@@ -425,6 +425,10 @@ async fn reachable(roots: &[(&str, &str, Value)]) -> (Vec<(String, String)>, Str
         {"name": "System", "kind": "OBJECT", "fields": [
             field("info", json!({"kind": "OBJECT", "name": "Item"})),
             field("debug", json!({"kind": "OBJECT", "name": "Item"}))]},
+        {"name": "UserPage", "kind": "OBJECT", "fields": [
+            field("items", json!({"kind": "LIST", "ofType": {"kind": "OBJECT", "name": "Item"}})),
+            field("totalCount", scalar("Int")), field("page", scalar("Int")),
+            field("pageSize", scalar("Int"))]},
     ]);
     let declared = |of: &str| match of {
         "Boolean" | "String" => scalar(of),
@@ -448,7 +452,14 @@ async fn reachable(roots: &[(&str, &str, Value)]) -> (Vec<(String, String)>, Str
         let mut words = a.body.split(|c: char| !c.is_ascii_alphanumeric());
         let asked = words.find_map(|w| answers.iter().find(|(name, _)| name == w));
         match asked {
-            Some((name, answer)) => said(200, &json!({"data": {name: answer}}).to_string()),
+            // Of an object, the fields asked for.
+            Some((name, answer)) => {
+                let mut answer = answer.clone();
+                if let Some(fields) = answer.as_object_mut() {
+                    fields.retain(|k, v| !v.is_number() || a.body.contains(&format!(" {k} ")));
+                }
+                said(200, &json!({"data": {name: answer}}).to_string())
+            }
             None => said(400, "no such field"),
         }
     })
@@ -475,14 +486,32 @@ async fn a_privileged_query_that_tells_a_stranger_nothing_is_not_reported() {
         ("isAdmin", "Boolean", json!(false)),
         ("adminStatus", "Status", json!({"initialized": false})),
         ("adminLog", "[Item]", json!([])),
+        (
+            "adminOrders",
+            "UserPage",
+            json!({"totalCount": 0, "page": 1, "pageSize": 20}),
+        ),
         ("adminUsers", "[Item]", json!([{"id": 1}])),
+        (
+            "adminAccounts",
+            "UserPage",
+            json!({"totalCount": 3, "page": 1, "pageSize": 20}),
+        ),
     ])
     .await;
-    assert_eq!(reported, [("adminUsers".into(), "high".into())], "{said}");
-    assert!(
-        said.contains("could not be settled either way: adminLog, adminStatus, isAdmin."),
+    let high = |name: &str| (name.to_string(), "high".to_string());
+    assert_eq!(
+        reported,
+        [high("adminUsers"), high("adminAccounts")],
         "{said}"
     );
+    assert!(
+        said.contains(
+            "could not be settled either way: adminLog, adminOrders, adminStatus, isAdmin."
+        ),
+        "{said}"
+    );
+    assert!(said.contains("a count of 0 or an empty text"), "{said}");
 }
 
 /// A public query is one the home page asks for, whatever letters its name holds. One about

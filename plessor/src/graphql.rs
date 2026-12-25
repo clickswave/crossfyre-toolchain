@@ -687,7 +687,8 @@ pub async fn run(params: GraphqlParams, tx: mpsc::UnboundedSender<Value>) {
             let mut probe = f.clone();
             let mut candidates: Vec<Option<String>> = Vec::new();
             if f.needs_selection {
-                candidates.push(f.selection.clone());
+                // With none to ask for, no answer would hold anything of the data.
+                candidates.extend(f.selection.clone().map(Some));
                 candidates.extend(f.alt_selections.iter().cloned().map(Some));
             } else {
                 candidates.push(None);
@@ -772,8 +773,9 @@ pub async fn run(params: GraphqlParams, tx: mpsc::UnboundedSender<Value>) {
             inconclusive.dedup();
             let _ = tx.send(json!({"type":"log","message": format!(
                 "{} privileged operation(s) could not be settled either way: {}. Each answered 200 \
-                 with no data, or no more than an empty list or a yes or no, and with no error or \
-                 one this probe cannot read as a refusal, on every field it knew how to ask for. \
+                 with no data, or no more than an empty list, a yes or no, a count of 0 or an \
+                 empty text, and with no error or one this probe cannot read as a refusal, on \
+                 every field it knew how to ask for, those that only repeat the paging left out. \
                  Whether they are protected is untested here, not clean.",
                 inconclusive.len(),
                 inconclusive.join(", ")
@@ -1575,10 +1577,31 @@ fn scalar_leaf(t: &Value) -> Option<String> {
     scalar_leaves(t).into_iter().next()
 }
 
-/// Every freely readable scalar or enum field of this type, in schema order,
-/// capped at a few. More than one is needed because the first is not always
-/// readable: it is very often `id`, and `id` is the field most likely to be
-/// special-cased, computed, or to blow up on a singleton.
+/// The first few of [`scalar_leaves`] whose value is something of the data. More than one is
+/// needed because the first is not always readable: it is very often `id`, and `id` is the
+/// field most likely to be special-cased, computed, or to blow up on a singleton.
+fn telling_leaves(t: &Value) -> Vec<String> {
+    let mut leaves = scalar_leaves(t);
+    leaves.retain(|name| !repeats_the_paging(name));
+    leaves.truncate(4);
+    leaves
+}
+
+/// Does the field `name` say which page of a list this is, as `pageSize`, `perPage` and
+/// `offset` do? An empty page answers it as a full one does. A `totalCount` is of the data.
+fn repeats_the_paging(name: &str) -> bool {
+    const PAGING: &[&str] = &[
+        "page", "pages", "per", "size", "limit", "offset", "skip", "number", "index",
+    ];
+    let words = crate::inject::path_words(name);
+    let paging = |w: &String| PAGING.contains(&w.as_str());
+    words.iter().any(paging)
+        && words
+            .iter()
+            .all(|w| paging(w) || ["current", "total", "count", "items"].contains(&w.as_str()))
+}
+
+/// Every freely readable scalar or enum field of this type, in schema order.
 fn scalar_leaves(t: &Value) -> Vec<String> {
     let Some(fields) = t.get("fields").and_then(|f| f.as_array()) else {
         return Vec::new();
@@ -1601,7 +1624,6 @@ fn scalar_leaves(t: &Value) -> Vec<String> {
             let (kind, _) = f.get("type").map(unwrap_type).unwrap_or_default();
             matches!(kind.as_str(), "SCALAR" | "ENUM").then(|| name.to_string())
         })
-        .take(4)
         .collect()
 }
 
@@ -1641,7 +1663,7 @@ fn authz_probes(schema: &Value, roots: &[Field]) -> Vec<Field> {
     // What to select out of a field, given the type it returns.
     let selections_for = |ret: Option<&String>| -> Vec<String> {
         ret.and_then(|n| type_by_name(n))
-            .map(scalar_leaves)
+            .map(telling_leaves)
             .unwrap_or_default()
     };
 
