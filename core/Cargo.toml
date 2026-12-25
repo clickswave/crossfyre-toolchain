@@ -72,6 +72,8 @@ cfx_capture = { path = "../capture" }
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
+# Reads a wordlist as its byte order mark says, as reqwest reads a body.
+encoding_rs = "0.8"
 tokio-rustls = "0.26"
 # Reads the date the Web Tracer's saved CA expires.
 x509-cert = "0.2"

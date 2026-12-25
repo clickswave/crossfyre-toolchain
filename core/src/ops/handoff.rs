@@ -236,7 +236,8 @@ pub(crate) async fn fetch(
     Ok((path, got))
 }
 
-/// The text at `url`, of at most `max` bytes. The link is signed, so no error names it.
+/// The text at `url`, of at most `max` bytes, without the byte order mark a list saved on
+/// Windows can start with, which says whether it is UTF-16. The link is signed, so no error names it.
 async fn download(url: &str, max: usize) -> Result<String, String> {
     let said = |e: reqwest::Error| match e.is_timeout() {
         true => "the storage did not answer in time".to_string(),
@@ -261,7 +262,7 @@ async fn download(url: &str, max: usize) -> Result<String, String> {
         }
         body.extend_from_slice(&chunk);
     }
-    Ok(String::from_utf8_lossy(&body).into_owned())
+    Ok(encoding_rs::UTF_8.decode(&body).0.into_owned())
 }
 
 /// `name` with anything but letters, digits, `-`, `_` and `.` replaced by `_`, and a
@@ -411,6 +412,40 @@ mod tests {
         let url = format!("http://127.0.0.1:{port}/wl?X-Amz-Signature=abc");
         let why = download(&url, 12).await.unwrap_err();
         assert!(!why.contains("Signature"), "{why}");
+    }
+
+    // A list saved on Windows with a byte order mark is handed over as the words it has,
+    // whether it is UTF-16 or UTF-8.
+    #[tokio::test]
+    async fn a_list_with_a_byte_order_mark_is_its_words() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let text = "\u{feff}admin\r\nlogin\r\n";
+        let utf16 = |bytes: fn(u16) -> [u8; 2]| text.encode_utf16().flat_map(bytes).collect();
+        let lists: [Vec<u8>; 3] = [
+            utf16(u16::to_le_bytes),
+            utf16(u16::to_be_bytes),
+            text.into(),
+        ];
+        for body in lists {
+            let storage = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/wl", storage.local_addr().unwrap());
+            tokio::spawn(async move {
+                let (mut s, _) = storage.accept().await.unwrap();
+                let _ = s.read(&mut [0; 4096]).await;
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+                s.write_all(head.as_bytes()).await.unwrap();
+                s.write_all(&body).await.unwrap();
+            });
+            let mut handoff = None;
+            let list = Wordlist {
+                what: "wordlist",
+                url: &url,
+                words: 2,
+            };
+            let (path, words) = fetch(&mut handoff, list, "wl.txt", "ambulo").await.unwrap();
+            let written = std::fs::read_to_string(path).unwrap();
+            assert_eq!((written.as_str(), words), ("admin\r\nlogin\r\n", 2));
+        }
     }
 
     // The engines still accept the file: the path they are given opens under their own
