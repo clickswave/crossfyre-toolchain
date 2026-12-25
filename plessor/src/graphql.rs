@@ -2572,6 +2572,10 @@ mod tests {
             "resetDatabase",
             "shutdown",
             "revokeToken",
+            "s3DeleteObject",
+            "v2DeleteUser",
+            "oauth2RevokeToken",
+            "v2RunJob",
         ] {
             assert!(
                 executes_something(n),
@@ -2742,6 +2746,7 @@ mod tests {
             "systemDiagnostics",
             "importPaste",
             "banUser",
+            "v2BanUser",
         ] {
             assert!(is_privileged_name(name), "{name}");
         }

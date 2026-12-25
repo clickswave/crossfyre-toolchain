@@ -3485,11 +3485,15 @@ pub(crate) fn path_words(segment: &str) -> Vec<String> {
     let chars: Vec<char> = segment.chars().collect();
     for (i, c) in chars.iter().enumerate() {
         // A capital opens a word after a small letter, and before one: `verifyOTP`, `OTPVerify`.
+        // After a digit it takes two of them: `s3Delete`, and not `2FA` or `2Fa`.
+        let small = |at: usize| chars.get(at).is_some_and(char::is_ascii_lowercase);
         let opens = c.is_ascii_uppercase()
             && i > 0
-            && (chars[i - 1].is_ascii_lowercase()
-                || (chars[i - 1].is_ascii_uppercase()
-                    && chars.get(i + 1).is_some_and(char::is_ascii_lowercase)));
+            && match chars[i - 1] {
+                before if before.is_ascii_lowercase() => true,
+                before if before.is_ascii_uppercase() => small(i + 1),
+                before => before.is_ascii_digit() && small(i + 1) && small(i + 2),
+            };
         if opens || !c.is_ascii_alphanumeric() {
             words.push(String::new());
         }

@@ -560,6 +560,7 @@ async fn only_a_path_that_names_a_sign_in_flow_gets_the_burst() {
         "/forgot-password",
         "/verifyOTP",
         "/v1/2fa",
+        "/send2Fa",
         "/sendotp",
         "/resendotp.php",
         "/accesstoken",
