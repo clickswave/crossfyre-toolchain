@@ -667,6 +667,10 @@ pub enum HelperOutcome {
     /// The release's cfx-script cannot start on this host, so it was not installed and
     /// whatever was there before is left as it was. `output` is what it wrote.
     CannotStart { version: String, output: String },
+    /// cfx-script may not be started here, for the reason given, whatever its version (see
+    /// `executor::probe_command`). Nothing was downloaded or recorded: it is about this
+    /// host, and the next update asks again.
+    Refused(String),
     /// A package manager installed cfx-script, so it is that manager's to update.
     Owned(Manager),
 }
@@ -695,6 +699,9 @@ pub async fn install_cfx_script(
     }
     if !force && let Some(output) = still_cannot_start(&version) {
         return Ok(HelperOutcome::CannotStart { version, output });
+    }
+    if let Err(why) = crate::executor::probe_command(&dest) {
+        return Ok(HelperOutcome::Refused(why));
     }
 
     let tmp_dir = scratch_dir("cfx-install-")?;
@@ -737,6 +744,10 @@ fn report_cfx_script(result: Result<HelperOutcome, Box<dyn std::error::Error>>) 
             "[!] cfx-script {version} cannot start here, so it was not installed and {}. {}",
             without_new_helper(),
             cannot_start_note(&output)
+        ),
+        Ok(HelperOutcome::Refused(why)) => eprintln!(
+            "[!] {why}. No cfx-script was installed and {}.",
+            without_new_helper()
         ),
         Ok(
             HelperOutcome::Current { .. } | HelperOutcome::NotInRelease | HelperOutcome::Owned(_),
@@ -1742,13 +1753,8 @@ async fn update_with(
                     dim("cannot start on this host")
                 ),
             );
-            let skipped_note = |output: &str| {
-                format!(
-                    "{} Until it can, {}.",
-                    cannot_start_note(output),
-                    without_new_helper()
-                )
-            };
+            let skipped_note =
+                |note: &str| format!("{note} Until it can, {}.", without_new_helper());
             if let Some(m) = packaging::owner(CFX_SCRIPT) {
                 println!("{}", row(&check(), CFX_SCRIPT, "", &dim(&update_note(m))));
                 out.current += 1;
@@ -1771,7 +1777,7 @@ async fn update_with(
                     out.failed += 1;
                 } else if let Some(output) = still_cannot_start(&hwant).filter(|_| !force) {
                     println!("{skipped_row}");
-                    show_detail(&skipped_note(&output));
+                    show_detail(&skipped_note(&cannot_start_note(&output)));
                     out.skipped += 1;
                 } else if !writable {
                     println!(
@@ -1807,7 +1813,12 @@ async fn update_with(
                         }
                         Ok(HelperOutcome::CannotStart { output, .. }) => {
                             show_result(&skipped_row);
-                            show_detail(&skipped_note(&output));
+                            show_detail(&skipped_note(&cannot_start_note(&output)));
+                            out.skipped += 1;
+                        }
+                        Ok(HelperOutcome::Refused(why)) => {
+                            show_result(&skipped_row);
+                            show_detail(&skipped_note(&format!("{why}.")));
                             out.skipped += 1;
                         }
                         Err(e) => {
@@ -2118,6 +2129,10 @@ pub async fn ensure_node_installed() -> Result<(), Box<dyn std::error::Error>> {
     if !helper.exists()
         && let Some(sib) = sibling_of_this_binary(CFX_SCRIPT)
     {
+        if let Err(why) = crate::executor::probe_command(&sib) {
+            report_cfx_script(Ok(HelperOutcome::Refused(why)));
+            return Ok(());
+        }
         // From the same build as a node beside it. Its version is unknown, so none is
         // recorded, and the next update replaces it with the manifest's.
         let _ = fs::remove_file(ext_version_file(CFX_SCRIPT));
@@ -2939,14 +2954,14 @@ exit 127"#;
         assert_eq!(installed_node_version().as_deref(), Some("9.9.9"));
     }
 
-    /// A loopback origin for this test's thread, with a release at `v` whose crossfyre and
-    /// node print that version, and the release's manifest.
+    /// A loopback origin for this test's thread, with a release at `v` that has `names`,
+    /// which print that version, and the release's manifest.
     #[cfg(unix)]
-    async fn release_origin(s: &Scratch, v: &str) -> Manifest {
+    async fn release_origin(s: &Scratch, v: &str, names: &[&str]) -> Manifest {
         use tokio::io::AsyncWriteExt;
         let mut manifest = full_manifest(v);
         let mut files = std::collections::HashMap::new();
-        for name in ["crossfyre", "node"] {
+        for &name in names {
             let src = s.join(&format!("release-{name}"));
             fs::create_dir_all(&src).expect("mkdir");
             reports(&src, name, v);
@@ -3009,7 +3024,7 @@ exit 127"#;
         reports(&s.0, "crossfyre", "0.1.0");
         reports(&s.0, "node", "0.1.0");
         reports(&s.0, CFX_SCRIPT, "9.9.9");
-        let release = release_origin(&s, "9.9.9").await;
+        let release = release_origin(&s, "9.9.9", &["crossfyre", "node"]).await;
         let node = s.join("node");
         let update = async |running: &str| {
             update_binaries_for_dashboard(&release, &node, running)
@@ -3041,7 +3056,7 @@ exit 127"#;
         for name in ["crossfyre", "node", CFX_SCRIPT] {
             reports(&s.0, name, "9.9.9");
         }
-        let release = release_origin(&s, "9.9.9").await;
+        let release = release_origin(&s, "9.9.9", &["crossfyre", "node"]).await;
         let update = async |exe: &Path, running: &str| {
             update_binaries_for_dashboard(&release, exe, running)
                 .await
@@ -3074,7 +3089,7 @@ exit 127"#;
         reports(&s.0, "crossfyre", "0.1.0");
         reports(&s.0, "node", "0.1.0");
         reports(&s.0, CFX_SCRIPT, "9.9.9");
-        let release = release_origin(&s, "9.9.9").await;
+        let release = release_origin(&s, "9.9.9", &["crossfyre", "node"]).await;
         let node = s.join("node");
         let update = async || {
             update_binaries_for_dashboard(&release, &node, "0.1.0")
@@ -3111,7 +3126,7 @@ exit 127"#;
         reports(&s.0, "crossfyre", "0.1.0");
         reports(&s.0, "node", "9.9.9");
         reports(&s.0, CFX_SCRIPT, "9.9.8");
-        let release = release_origin(&s, "9.9.8").await;
+        let release = release_origin(&s, "9.9.8", &["crossfyre", "node"]).await;
         let err = update_binaries_for_dashboard(&release, &s.join("node"), "9.9.9")
             .await
             .expect_err("refused");
@@ -3466,6 +3481,50 @@ exit 127"#;
         let outcome = install_cfx_script(&full_manifest("9.9.9"), false).await;
         assert!(
             matches!(&outcome, Ok(HelperOutcome::Current { version }) if version == "9.9.9"),
+            "{outcome:?}"
+        );
+    }
+
+    /// A Python that root may not load is this host's, and not a fault of the release, so
+    /// the release is not recorded as one that cannot start here. Recorded, it was passed
+    /// over after the Python was put right.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_refusal_over_the_python_is_not_recorded_against_the_release() {
+        let s = Scratch::new("refused-python");
+        bin_dir_at(&s.0);
+        reports(&s.0, "node", "9.9.9");
+        old_helper(&s.0);
+        let manifest = release_origin(&s, "9.9.9", &[CFX_SCRIPT]).await;
+        let refused = refuse_the_python(&s.join("Python"));
+        for force in [false, true] {
+            let outcome = install_cfx_script(&manifest, force).await;
+            let Ok(HelperOutcome::Refused(why)) = outcome else {
+                panic!("{outcome:?}");
+            };
+            assert!(why.contains("python.org"), "{why}");
+        }
+        let out = update_with(&manifest, Some("self"), "9.9.9", Rules::default(), false)
+            .await
+            .expect("runs");
+        assert_eq!(
+            out,
+            Updated {
+                current: 2,
+                skipped: 1,
+                ..Updated::default()
+            }
+        );
+        assert!(
+            !cannot_start_file().exists(),
+            "recorded against the release"
+        );
+
+        // The Python is put right, and an update takes the release without being forced.
+        drop(refused);
+        let outcome = install_cfx_script(&manifest, false).await;
+        assert!(
+            matches!(&outcome, Ok(HelperOutcome::Installed { version, .. }) if version == "9.9.9"),
             "{outcome:?}"
         );
     }
