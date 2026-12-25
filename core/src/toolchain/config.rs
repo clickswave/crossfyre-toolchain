@@ -332,7 +332,8 @@ pub fn engine_addr(ext: &str) -> String {
 /// is a flat map of service name to port, e.g.
 /// `{ "postgres": 4440, "ambulo": 4441, "doorward": 4443 }`: "postgres" targets the
 /// database, every other key an engine daemon by its name. Missing or unknown keys
-/// keep their current value. Ensures `config.toml` exists first, and only writes when
+/// keep their current value, and so does the port of a database that is not crossfyre's
+/// own, which listens where `crossfyre db external` was told. Ensures `config.toml` exists first, and only writes when
 /// something actually changed. Returns the services whose port moved (so a live
 /// re-apply can restart exactly those), postgres included.
 pub fn apply_ports_from_json(
@@ -353,7 +354,9 @@ pub(crate) fn apply_ports_from_json_at(
     };
     let mut changed: Vec<String> = Vec::new();
 
-    if let Some(p) = obj.get("postgres").and_then(|v| v.as_u64()) {
+    if config.postgres.backend == cfx_db::Backend::Local
+        && let Some(p) = obj.get("postgres").and_then(|v| v.as_u64())
+    {
         let p = p as u16;
         if p != 0 && config.postgres.port != p {
             config.postgres.port = p;
@@ -529,6 +532,25 @@ mod tests {
             apply_ports_from_json_at(&path, &ports).unwrap().is_empty(),
             "the same map again moves nothing"
         );
+    }
+
+    /// The dashboard keeps a database port for every node made on its deploy page, and
+    /// that one took the place of an external server's at each start of the node.
+    #[test]
+    fn a_ports_map_leaves_an_external_database_s_port_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "[postgres]\nbackend = \"external\"\nhost = \"db.internal\"\nport = 5432\n\
+             user = \"postgres\"\ndb_name = \"crossfyre\"\n",
+        )
+        .unwrap();
+        let ports = serde_json::json!({"postgres": 4440, "ambulo": 4541});
+        assert_eq!(apply_ports_from_json_at(&path, &ports).unwrap(), ["ambulo"]);
+        let cfg = load_config_at(&path).unwrap();
+        assert_eq!(cfg.postgres.port, 5432);
+        assert_eq!(cfg.extensions.get("ambulo"), 4541);
     }
 
     #[cfg(unix)]
