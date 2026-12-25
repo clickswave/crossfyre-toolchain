@@ -185,6 +185,8 @@ fn names_a_session(name: &str) -> bool {
 /// rather than an object of theirs. Whoever sends one is that caller, so carrying it over to
 /// another user signs that user in as the first and says nothing about objects.
 struct Sessions {
+    /// What each step sends of the answers before it.
+    links: Vec<Vec<Link>>,
     /// What each step is signed with: the values its credential headers carry.
     signed: Vec<Vec<Link>>,
     /// Whether each step sends a password. A token of any name that it answers with is the
@@ -236,10 +238,32 @@ impl Sessions {
             }
         }
         Self {
+            links,
             signed,
             signs_in,
             sent,
         }
+    }
+
+    /// Did a replay that answered `answers` and produced `fresh` trade `value` for a session
+    /// cookie? The caller is not signed in when they send it, by a credential, by a password
+    /// or by a cookie set since the last password, and the answer sets one.
+    fn traded_for_a_cookie(
+        &self,
+        value: &String,
+        answers: &[Answer],
+        fresh: &HashMap<(usize, String), String>,
+    ) -> bool {
+        (0..answers.len()).any(|j| {
+            let last_sign_in = (0..j).rev().find(|i| self.signs_in[*i]).unwrap_or(0);
+            answers[j].sets_a_cookie
+                && self.signed[j].is_empty()
+                && !self.signs_in[j]
+                && !answers[last_sign_in..j].iter().any(|a| a.sets_a_cookie)
+                && self.links[j]
+                    .iter()
+                    .any(|l| l.resolve(fresh) == Some(value))
+        })
     }
 
     /// Is the value step `step` answered with under `key` one?
@@ -488,6 +512,8 @@ pub struct Answer {
     pub page: String,
     /// Whether the body asks for a password.
     pub signs_in: bool,
+    /// Whether it sets a cookie.
+    pub sets_a_cookie: bool,
 }
 
 impl Answer {
@@ -501,6 +527,7 @@ impl Answer {
             place: fixed_text(to.unwrap_or_default()),
             page: fixed_page(&r.body),
             signs_in: asks_for_a_password(&r.body),
+            sets_a_cookie: r.header("set-cookie").is_some(),
         }
     }
 }
@@ -1802,14 +1829,15 @@ async fn cross_identity(p: &FlowParams, label: &str, tx: &mpsc::UnboundedSender<
             .iter()
             .flatten()
             .filter_map(|l| l.resolve(&sw_vals))
-            .any(|v| first_users.contains(v));
+            .any(|v| first_users.contains(v))
+            || sessions.traded_for_a_cookie(&a_val, &sw_status, &sw_vals);
         if signed_as_the_first {
             let _ = tx.send(json!({
                 "type": "log",
                 "message": format!(
                     "{label}: carrying the first user's `{key}` got the second user a credential \
-                     of the first user's, which the later steps were sent with, so what they \
-                     answered says nothing about object authorization. Not reported as a \
+                     of the first user's or a session cookie, which the later steps were sent \
+                     with, so what they answered says nothing about object authorization. Not reported as a \
                      finding, and worth a look by hand."
                 )
             }));
@@ -2446,11 +2474,17 @@ mod replay_tests {
 
     /// An API where each user signs in for a token. `/me` shows whoever the token names, and
     /// so does everything else but `/cart/<id>`, which shows the cart's owner to any user.
-    /// The token is taken from a header that carries one, the query or the body.
+    /// The token is taken from a header that carries one, the query or the body. `/session`
+    /// takes a grant for a cookie that holds one, which every later answer sets again.
     fn api_with_tokens() -> String {
         let signed_in = std::sync::atomic::AtomicUsize::new(10);
         let (port, _) = app_that_reads(move |head, body| {
-            let ok = |answer: Value| reply("200 OK", "", &answer.to_string());
+            let cookie = header(head, "cookie").unwrap_or_default();
+            let again = match cookie {
+                "" => String::new(),
+                set => format!("Set-Cookie: {set}; Path=/\r\n"),
+            };
+            let ok = |answer: Value| reply("200 OK", &again, &answer.to_string());
             // `<kind>-<user>-<number>`, wherever the request has it. The recorded ones are
             // number 0 and have run out.
             let user_of = |text: &str, kind: &str| {
@@ -2467,6 +2501,15 @@ mod replay_tests {
                     "profile": format!("pro-{user}-77"),
                 }));
             }
+            let signs_in = match path.strip_prefix("/cookie/") {
+                Some(user) => Some(user.to_string()),
+                None if path == "/session" => user_of(body, "gra"),
+                None => None,
+            };
+            if let Some(user) = signs_in {
+                let cookie = format!("Set-Cookie: sid=a-tok-{user}-{n}; Path=/\r\n");
+                return reply("200 OK", &cookie, "{}");
+            }
             if let Some(guest) = path.strip_prefix("/guest/") {
                 return ok(json!({"cart_id": format!("cart-{guest}-{n}")}));
             }
@@ -2477,7 +2520,7 @@ mod replay_tests {
                 };
             }
             let query = path.split_once('?').map_or("", |(_, q)| q);
-            let signed = ["authorization", "x-vault-token", "private-token"]
+            let signed = ["authorization", "x-vault-token", "private-token", "cookie"]
                 .iter()
                 .find_map(|name| header(head, name))
                 .unwrap_or_default();
@@ -2626,14 +2669,28 @@ mod replay_tests {
         let (found, said) = compared(&at, switched("alice"), switched("bob")).await;
         assert_eq!(found, [] as [Value; 0], "{said}");
         assert!(said.contains("got the second user a credential"), "{said}");
+
+        // And here the sign-in hands out a ticket that gets whoever sends it a cookie.
+        let ticket_for_a_cookie: Flow = &|user| {
+            let ticket = format!("gra-{user}-0");
+            json!([
+                login(user, json!({"grant": ticket})),
+                post("/session", json!([]), format!("t={ticket}"), json!({})),
+                me(String::new(), json!([])),
+            ])
+        };
+        let (alice, bob) = (ticket_for_a_cookie("alice"), ticket_for_a_cookie("bob"));
+        let (found, said) = compared(&at, alice, bob).await;
+        assert_eq!(found, [] as [Value; 0], "{said}");
+        assert!(said.contains("or a session cookie"), "{said}");
     }
 
-    /// The cart of a flow with bearer tokens is still an object, and the finding holds no
-    /// token, though the answer to the swap does.
+    /// The cart of a flow with bearer tokens, or with a cookie that every answer sets again, is
+    /// still an object, and the finding holds no token, though the answer to the swap does.
     #[tokio::test(flavor = "multi_thread")]
     async fn another_users_cart_is_reported_without_a_token() {
         let at = api_with_tokens();
-        let flow = |user: &str, as_a_guest: bool| {
+        let flow = |user: &str, by: &str| {
             let (token, cart) = (format!("a-tok-{user}-0"), format!("cart-{user}-1"));
             let bearer = json!([["Authorization", format!("Bearer {token}")]]);
             let login = |body: String| {
@@ -2647,22 +2704,29 @@ mod replay_tests {
             };
             let open = json!({"method": "GET", "url": format!("{at}/cart/{cart}"), "status": 200,
                               "headers": bearer});
-            if as_a_guest {
-                let guest = create(format!("/guest/{user}"), &json!([]));
-                json!([guest, login(format!("password=x&cart={cart}")), open])
-            } else {
-                json!([
+            match by {
+                "a guest" => {
+                    let guest = create(format!("/guest/{user}"), &json!([]));
+                    json!([guest, login(format!("password=x&cart={cart}")), open])
+                }
+                "a cookie" => json!([
+                    {"method": "POST", "url": format!("{at}/cookie/{user}"), "status": 200,
+                     "body": "password=x", "response": "{}"},
+                    create("/cart".into(), &json!([])),
+                    {"method": "GET", "url": format!("{at}/cart/{cart}"), "status": 200},
+                ]),
+                _ => json!([
                     login("password=x".into()),
                     create("/cart".into(), &bearer),
                     open
-                ])
+                ]),
             }
         };
-        for as_a_guest in [false, true] {
-            let flow = |user: &str| flow(user, as_a_guest);
+        for by in ["a token", "a guest", "a cookie"] {
+            let flow = |user: &str| flow(user, by);
             let (found, said) = compared(&at, flow("alice"), flow("bob")).await;
             let found: Vec<&Value> = found.iter().filter(|f| f["vuln_class"] == "bola").collect();
-            assert_eq!(found.len(), 1, "{as_a_guest}: {found:?} {said}");
+            assert_eq!(found.len(), 1, "{by}: {found:?} {said}");
             assert_eq!(found[0]["param"], "cart_id");
             assert_eq!(found[0]["evidence"], "alice@shop.test");
             assert!(!found[0].to_string().contains("a-tok-"), "{found:?}");
