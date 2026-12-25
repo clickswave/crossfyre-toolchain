@@ -233,12 +233,13 @@ pub(crate) async fn list_findings(mcp: &Mcp, args: &Value) -> Result<Done, Refus
             .ok_or_else(|| Refusal::invalid("cursor is not one this server returned"))?,
         None => FindingsCursor::default(),
     };
-    if let Some(id) = &a.scan_id {
-        scan_id_arg(id)?;
-        if kept::scan(mcp, id).await.is_none() {
-            return Err(not_found("scan"));
+    let scan = match &a.scan_id {
+        Some(id) => {
+            scan_id_arg(id)?;
+            Some(kept::scan(mcp, id).await.ok_or_else(|| not_found("scan"))?)
         }
-    }
+        None => None,
+    };
     // Oldest first, after the cursor: the cursor from the last page always returns only
     // what was kept since, which is how a running scan is followed. A page is read on
     // until it holds enough at the severity asked for, or nothing more is kept. The cursor
@@ -246,9 +247,9 @@ pub(crate) async fn list_findings(mcp: &Mcp, args: &Value) -> Result<Done, Refus
     // next page.
     let mut items: Vec<Value> = Vec::new();
     let mut at = after.clone();
-    let more = loop {
-        let (page, more_kept) = kept::findings(mcp, a.scan_id.as_deref(), &at, limit).await;
-        let mut found = page.into_iter();
+    let (more, unread) = loop {
+        let page = kept::findings(mcp, scan.as_ref(), &at, limit).await;
+        let mut found = page.found.into_iter();
         for f in found.by_ref() {
             at.pass(&f);
             if findings::severity_rank(f["severity"].as_str().unwrap_or("")) >= min {
@@ -258,9 +259,9 @@ pub(crate) async fn list_findings(mcp: &Mcp, args: &Value) -> Result<Done, Refus
                 }
             }
         }
-        let more = more_kept || found.len() > 0;
+        let more = page.more || found.len() > 0;
         if items.len() == limit || !more {
-            break more;
+            break (more, page.unread);
         }
     };
     let shown: Vec<Value> = items
@@ -276,18 +277,42 @@ pub(crate) async fn list_findings(mcp: &Mcp, args: &Value) -> Result<Done, Refus
             next = at.clone();
         }
         let more = more || k < shown.len();
-        let value = json!({
+        let mut value = json!({
             "findings": shown[..k],
             "next_cursor": next.text(),
-            "more": more,
+            "more": more || !unread.is_empty(),
         });
-        let summary = format!(
+        let mut summary = format!(
             "{k} finding(s){}. Pass next_cursor to read on, or later to see only newer ones.",
             if more { ", more available" } else { "" }
         );
+        if !unread.is_empty() {
+            value["unread"] = unread_json(&unread);
+            summary.push_str(&format!(
+                " Not every finding could be read: {}. next_cursor reads them once they can be.",
+                unread_text(&unread)
+            ));
+        }
         (summary, value)
     });
     Ok(Done { value, summary })
+}
+
+/// The engines whose findings could not all be read, and why, as a result lists them.
+fn unread_json(unread: &[(&'static str, String)]) -> Value {
+    unread
+        .iter()
+        .map(|(engine, why)| json!({"engine": engine, "why": why}))
+        .collect()
+}
+
+/// [`unread_json`], as a summary says it.
+fn unread_text(unread: &[(&'static str, String)]) -> String {
+    let each: Vec<String> = unread
+        .iter()
+        .map(|(engine, why)| format!("{engine} ({why})"))
+        .collect();
+    each.join(", ")
 }
 
 /// The fields `export_findings` gives, one string a finding.
@@ -379,23 +404,19 @@ pub(crate) async fn export_findings(mcp: &Mcp, args: &Value) -> Result<Done, Ref
         ));
     }
     let distinct = a.distinct.unwrap_or(true);
-    if kept::scan(mcp, &a.scan_id).await.is_none() {
-        return Err(not_found("scan"));
-    }
+    let scan = kept::scan(mcp, &a.scan_id)
+        .await
+        .ok_or_else(|| not_found("scan"))?;
 
     let redact = mcp.settings.redact;
     let mut at = FindingsCursor::default();
     let (mut read, mut matched, mut without) = (0usize, 0usize, 0usize);
     let mut seen = HashSet::new();
     let mut values: Vec<String> = Vec::new();
-    let mut more = false;
-    loop {
-        let (page, more_kept) = kept::findings(mcp, Some(&a.scan_id), &at, EXPORT_PAGE).await;
-        if page.is_empty() {
-            break;
-        }
-        read += page.len();
-        for f in &page {
+    let (more, unread) = loop {
+        let page = kept::findings(mcp, Some(&scan), &at, EXPORT_PAGE).await;
+        read += page.found.len();
+        for f in &page.found {
             at.pass(f);
             if findings::severity_rank(f["severity"].as_str().unwrap_or("")) < min {
                 continue;
@@ -407,17 +428,13 @@ pub(crate) async fn export_findings(mcp: &Mcp, args: &Value) -> Result<Done, Ref
                 None => without += 1,
             }
         }
-        if !more_kept {
-            break;
+        if !page.more || read >= EXPORT_MAX {
+            break (page.more || !page.unread.is_empty(), page.unread);
         }
-        if read >= EXPORT_MAX {
-            more = true;
-            break;
-        }
-    }
+    };
 
     let what = format!(
-        "{matched} finding(s) of {}{}: {} {}{field} value(s){}{}.",
+        "{matched} finding(s) of {}{}: {} {}{field} value(s){}{}{}.",
         a.scan_id,
         match &a.severity_min {
             Some(s) => format!(" at {s} or above"),
@@ -434,6 +451,11 @@ pub(crate) async fn export_findings(mcp: &Mcp, args: &Value) -> Result<Done, Ref
             format!("; only the first {read} findings kept were read")
         } else {
             String::new()
+        },
+        if unread.is_empty() {
+            String::new()
+        } else {
+            format!(", as the rest could not be: {}", unread_text(&unread))
         }
     );
     let mut value = json!({
@@ -443,6 +465,9 @@ pub(crate) async fn export_findings(mcp: &Mcp, args: &Value) -> Result<Done, Ref
         "count": values.len(),
         "more": more,
     });
+    if !unread.is_empty() {
+        value["unread"] = unread_json(&unread);
+    }
     if let Some(label) = &a.save_to {
         let mut text = values.join("\n");
         if !text.is_empty() {

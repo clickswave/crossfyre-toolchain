@@ -11,7 +11,7 @@ use crate::tools::{
 use serde_json::Value;
 
 /// sha256 of `tools.json` with CRLF read as LF, so a Windows checkout agrees.
-const PINNED: &str = "a25a4e4d41719326aec9f4df1101b12cbd323d26140b1e0c7119e22a5f18450b";
+const PINNED: &str = "6235d48a0f6a311825280a65b91adb4492937705b9289bd11ad2d48bff4df90e";
 
 /// The same for `tools_workbench.json`.
 const PINNED_WORKBENCH: &str = "be7220f52ac0418607ebc6f12028189a5b72d9aefb8b364832b73e5a842ea0ae";

@@ -170,6 +170,83 @@ async fn findings_at_a_severity_page_out_with_none_left_out() {
     }
 }
 
+/// When an engine stops answering part of the way through its findings, or cannot list its
+/// scans, the answer says that findings are missing and why, and the cursor reads them
+/// once it answers. An engine that is not running is not said to be missing any.
+#[tokio::test]
+async fn findings_that_could_not_be_read_are_said_to_be_missing() {
+    let plessor = stub_engine(StubOpts::default()).await;
+    let toolmark = stub_engine(StubOpts::default()).await;
+    let id = {
+        let mut k = plessor.kept.lock().unwrap();
+        let id = k.scan("http://a.test", "completed", json!({}), &at(1));
+        for i in 1..=5 {
+            k.finding(&id, finding(i, "high"), &at(10 + i));
+        }
+        k.unread_past = Some(3);
+        format!("s_plessor_{id}")
+    };
+    let t = scope(&["a.test".into()], "")
+        .plessor(plessor.port)
+        .toolmark(toolmark.port)
+        .build();
+    let peer = FakePeer::new(Elicit::None);
+    let unread = json!([{"engine": "plessor", "why": "could not read the findings"}]);
+    let names = |v: &Value| -> Vec<String> {
+        v["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["name"].as_str().unwrap().to_string())
+            .collect()
+    };
+
+    let export = json!({"scan_id": id, "field": "name"});
+    let r = t.call(&peer, "export_findings", export.clone()).await;
+    let v = ok(&r);
+    assert_eq!(v["target_data"]["values"], json!(["f1", "f2", "f3"]));
+    assert_eq!((&v["more"], &v["unread"]), (&json!(true), &unread), "{v}");
+    assert!(r.text.contains("could not read the findings"), "{}", r.text);
+    let mut cursor = Value::Null;
+    for mut args in [json!({"scan_id": id}), json!({})] {
+        let r = t.call(&peer, "list_findings", args.clone()).await;
+        let v = ok(&r);
+        assert_eq!(names(v), ["f1", "f2", "f3"], "{args}");
+        assert_eq!((&v["more"], &v["unread"]), (&json!(true), &unread), "{v}");
+        assert!(r.text.contains("Not every finding"), "{}", r.text);
+        cursor = v["next_cursor"].clone();
+        args["cursor"] = cursor.clone();
+        let v = ok(&t.call(&peer, "list_findings", args).await).clone();
+        assert_eq!((&v["more"], &v["unread"]), (&json!(true), &unread), "{v}");
+        assert_eq!(v["next_cursor"], cursor, "the cursor keeps its place");
+    }
+
+    // An engine whose scans cannot be listed has findings this list does not show.
+    plessor.kept.lock().unwrap().no_list = true;
+    let v = ok(&t.call(&peer, "list_findings", json!({})).await).clone();
+    assert!(names(&v).is_empty(), "{v}");
+    assert_eq!(v["more"], true, "{v}");
+    assert_eq!(v["unread"][0]["engine"], "plessor", "{v}");
+
+    // Once the engine answers again, the cursor reads what was missing.
+    {
+        let mut k = plessor.kept.lock().unwrap();
+        k.no_list = false;
+        k.unread_past = None;
+    }
+    let r = t
+        .call(&peer, "list_findings", json!({"cursor": cursor}))
+        .await;
+    let v = ok(&r);
+    assert_eq!(names(v), ["f4", "f5"]);
+    assert_eq!(v["more"], false, "{v}");
+    assert!(v.get("unread").is_none(), "{v}");
+    let r = t.call(&peer, "export_findings", export).await;
+    let v = ok(&r);
+    assert_eq!((&v["count"], &v["more"]), (&json!(5), &json!(false)), "{v}");
+    assert!(v.get("unread").is_none(), "{v}");
+}
+
 /// A scan made from the command line of a target in the scope file is listed, with what
 /// it found; one of a target outside it is not, nor is what it found, and its id is
 /// answered as if there were none.
@@ -441,17 +518,20 @@ async fn export_findings_gives_one_field_of_every_finding_in_one_call() {
 }
 
 /// A scan older than those its engine lists, as one is an hour on with 200 made after it,
-/// still gives its findings when it is asked for by its handle, all of them.
+/// still gives its findings when it is asked for by its handle, all of them, and masked as
+/// those of a captured request are, whatever `--no-redact` says.
 #[tokio::test]
 async fn a_scan_no_longer_listed_still_gives_its_findings_by_its_handle() {
     let toolmark = stub_engine(StubOpts::default()).await;
     let old = {
         let mut k = toolmark.kept.lock().unwrap();
-        let old = k.scan("http://a.test", "completed", json!({}), &at(1));
+        let captured = json!({"mcp": {"source": {"entry_id": 1}}});
+        let old = k.scan("http://a.test", "completed", captured, &at(1));
         for n in 0..3 {
             k.finding(
                 &old,
-                json!({"type": "technology", "name": format!("t{n}"), "target": "http://a.test"}),
+                json!({"type": "technology", "name": format!("t{n}"),
+                       "target": "http://a.test/?token=SECRETURL"}),
                 &at(2),
             );
         }
@@ -462,6 +542,7 @@ async fn a_scan_no_longer_listed_still_gives_its_findings_by_its_handle() {
     };
     let t = scope(&["a.test".into()], "")
         .toolmark(toolmark.port)
+        .no_redact()
         .build();
     let listed = crate::kept::scans(&t.mcp).await;
     assert_eq!(listed.len(), 200);
@@ -489,6 +570,8 @@ async fn a_scan_no_longer_listed_still_gives_its_findings_by_its_handle() {
         "{}",
         r.text
     );
+    assert!(r.text.contains("http://a.test/"), "{}", r.text);
+    assert!(!r.text.contains("SECRETURL"), "{}", r.text);
 }
 
 /// A name voyage looked up says in a list of findings whether it resolves, with its

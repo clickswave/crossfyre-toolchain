@@ -211,6 +211,8 @@ pub(crate) struct FakeKept {
     pub sent_page: usize,
     /// The scans cannot be listed, as when the engine's database is away.
     pub no_list: bool,
+    /// No answer can hold a finding past this id, as when one is too large to read.
+    pub unread_past: Option<i64>,
 }
 
 impl FakeKept {
@@ -348,6 +350,10 @@ impl FakeKept {
                     .take(limit)
                     .cloned()
                     .collect();
+                let last = rows.last().and_then(|f| f["id"].as_i64());
+                if self.unread_past.is_some_and(|n| last > Some(n)) {
+                    return json!({"status": "error", "message": "could not read the findings"});
+                }
                 json!({"status": "completed", "findings": rows})
             }
             "finding" => match self.findings.iter().find(|f| f["id"] == op["id"]) {

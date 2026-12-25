@@ -434,32 +434,42 @@ impl FindingsCursor {
     }
 }
 
+/// What one read of the findings kept gave.
+pub(crate) struct FindingsPage {
+    pub found: Vec<Value>,
+    /// Whether more were read than `found` holds.
+    pub more: bool,
+    /// Each engine whose findings in scope could not all be read, and why.
+    pub unread: Vec<(&'static str, String)>,
+}
+
 /// The most findings an engine answers one `findings` request with, as `cfx_db` caps it.
 const ENGINE_FINDINGS_AT_MOST: usize = 500;
 
-/// The findings of scan `scan`, or of every scan in scope, oldest first, after `after`, at
-/// most `limit`, each as this server shows it, and whether there are more.
+/// The findings of `scan`, or of every scan listed in scope, oldest first, after `after`,
+/// at most `limit`, each as this server shows it.
 pub(crate) async fn findings(
     mcp: &Mcp,
-    scan: Option<&str>,
+    scan: Option<&JobMeta>,
     after: &FindingsCursor,
     limit: usize,
-) -> (Vec<Value>, bool) {
-    let engines: Vec<(&'static str, Option<&str>)> = match scan.and_then(parse_scan_id) {
-        Some((engine, own)) => vec![(engine, Some(own))],
-        None if scan.is_some() => Vec::new(),
-        None => ENGINES.iter().map(|e| (*e, None)).collect(),
-    };
+) -> FindingsPage {
     // The scans in scope, so a finding of one out of it is never shown, and those of a
     // request captured somewhere else, whose findings stay masked (see [`captured`]). A
-    // scan asked for by its id is read by it, as an old one is on no engine's list.
-    let in_scope: Vec<JobMeta> = match scan {
-        Some(id) => self::scan(mcp, id).await.into_iter().collect(),
-        None => scans(mcp).await,
+    // scan asked for is not looked for on its engine's list, as an old one is on none.
+    let (all, mut unread) = match scan {
+        Some(_) => (Vec::new(), Vec::new()),
+        None => listed(mcp).await,
     };
+    let in_scope = scan.map_or(all.as_slice(), std::slice::from_ref);
+    let own = scan.and_then(|m| parse_scan_id(&m.id)).map(|(_, own)| own);
     let mut found: Vec<(i64, &'static str, i64, Value)> = Vec::new();
     let mut more = false;
-    for (engine, own) in engines {
+    // An engine with no scan in scope has no finding to show.
+    for engine in ENGINES {
+        if !in_scope.iter().any(|m| m.engine == engine) {
+            continue;
+        }
         let mut from = after.0.get(engine).copied().unwrap_or(0);
         // How many to ask for at once: no more than an engine answers one request with, so
         // an answer shorter than asked for is the end, and fewer when an answer was too long
@@ -472,12 +482,20 @@ pub(crate) async fn findings(
             if let Some(own) = own {
                 op["scan"] = json!(own);
             }
-            let Some(answer) = ask(mcp, engine, op).await else {
-                if batch > 1 {
+            let answer = match answered(mcp, engine, op).await {
+                Ok(Some(answer)) => answer,
+                Err(_) if batch > 1 => {
                     batch /= 2;
                     continue;
                 }
-                break;
+                Err(why) => {
+                    unread.push((engine, why));
+                    break;
+                }
+                Ok(None) => {
+                    unread.push((engine, "it is no longer running".to_string()));
+                    break;
+                }
             };
             let rows = answer["findings"].as_array().cloned().unwrap_or_default();
             let got = rows.len();
@@ -505,7 +523,11 @@ pub(crate) async fn findings(
         more = true;
         found.truncate(limit);
     }
-    (found.into_iter().map(|(.., f)| f).collect(), more)
+    FindingsPage {
+        found: found.into_iter().map(|(.., f)| f).collect(),
+        more,
+        unread,
+    }
 }
 
 /// Finding `id` as its engine kept it, with the scan it is of, or None when there is none
