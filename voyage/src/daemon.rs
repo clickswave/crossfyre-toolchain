@@ -1271,7 +1271,10 @@ async fn handle_stream_axfr(
 /// It goes out the way the op's egress says, like every other client: a takeover
 /// check is an op a node runs too, and a proxied node's must not go out from its own
 /// address. Without a wrapper it inherits, which with `block_internal` uses no proxy
-/// from the environment.
+/// from the environment. Without `block_internal` it takes one from `HTTP_PROXY` and the
+/// like, as every client that inherits does, and whichever proxy it goes through looks
+/// the names up, where `block_metadata` cannot see what they resolve to. A redirect to a
+/// metadata address written as one is refused either way.
 fn takeover_client(
     params: &TakeoverParams,
     ua: &str,
@@ -2482,6 +2485,59 @@ mod egress_tests {
             .expect("through the proxy");
         assert_eq!(r.status().as_u16(), 200);
         assert_all_through(&fx, &proxy);
+    }
+
+    /// The check's own client, as its default parameters build it, refuses a redirect to a
+    /// cloud metadata address before the hop is asked for, and follows one to another
+    /// name. The proxy joins every destination to loopback, so nothing leaves the machine
+    /// either way. That a name which resolves to such an address is refused too has no
+    /// test here: it takes a resolver that gives one.
+    #[tokio::test]
+    async fn the_takeover_client_follows_no_redirect_to_a_metadata_address() {
+        let landing = Fixture::http("text/html", "ok".into()).await;
+        let params: TakeoverParams =
+            serde_json::from_value(serde_json::json!({"hosts": [ONLY_THE_PROXY]})).unwrap();
+        for (to, followed) in [
+            ("http://169.254.169.254/latest/meta-data/", false),
+            ("http://100.100.100.200/latest/meta-data/", false),
+            ("http://[::ffff:169.254.169.254]/", false),
+            ("http://landing.voyage.test/", true),
+        ] {
+            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let first = l.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                use tokio::io::AsyncReadExt;
+                while let Ok((mut s, _)) = l.accept().await {
+                    let mut buf = [0u8; 4096];
+                    let _ = s.read(&mut buf).await;
+                    let reply = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: {to}\r\nContent-Length: 0\r\n\
+                         Connection: close\r\n\r\n"
+                    );
+                    let _ = s.write_all(reply.as_bytes()).await;
+                }
+            });
+            let landed = landing.port;
+            let proxy = Recorder::start(move |t| {
+                let port = if t.port == first { first } else { landed };
+                Some(([127, 0, 0, 1], port).into())
+            })
+            .await;
+            let client = takeover_client(&params, "voyage-test", &proxied(&proxy)).unwrap();
+            let got = client
+                .get(format!("http://{ONLY_THE_PROXY}:{first}/"))
+                .send()
+                .await;
+            let hops = proxy.seen().len();
+            if followed {
+                assert_eq!(got.expect(to).status().as_u16(), 200, "{to}");
+                assert_eq!(hops, 2, "{to}: {:?}", proxy.seen());
+            } else {
+                let e = got.expect_err(to);
+                assert!(e.is_redirect(), "{to}: {e:?}");
+                assert_eq!(hops, 1, "{to}: {:?}", proxy.seen());
+            }
+        }
     }
 
     #[tokio::test]
