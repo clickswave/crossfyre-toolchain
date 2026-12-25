@@ -560,6 +560,9 @@ impl Cloud {
         if mcp.scope.has_entries() {
             after.push_str(" Launches are also held to the scope file's entries.");
         }
+        if let Some(n) = mcp.scope.cloud_rate_note() {
+            after.push_str(&format!(" {n}"));
+        }
         if let (true, Some(past)) = (answered, past) {
             after.push_str(&format!(
                 " The scope file's authorised_by does not answer for this launch, since the \

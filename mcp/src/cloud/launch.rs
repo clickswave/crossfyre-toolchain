@@ -345,6 +345,25 @@ pub(super) async fn run(
              the server reads it only when it starts.",
         ));
     }
+    // Nor does it take headers, and a program that asks for one asks for it on every request.
+    if !mcp.scope.request_headers.is_empty() && mcp.scope.has_entries() {
+        let names: Vec<&str> = mcp
+            .scope
+            .request_headers
+            .iter()
+            .map(|(k, _)| k.as_str())
+            .collect();
+        return Err(Refusal::new(
+            Reason::HeadersUnavailable,
+            format!(
+                "The scope file's request_headers ({}) go on every request to its hosts, and a \
+                 Cloud scan cannot be given them, so nothing was sent to the Cloud. A scan by \
+                 the local engines carries them. Only the person who wrote the scope file can \
+                 take them out, and the server reads it only when it starts.",
+                untrusted::clean(&names.join(", "), 200)
+            ),
+        ));
+    }
     if !mcp.audit.healthy() {
         return Err(Refusal::new(
             Reason::AuditUnavailable,
@@ -394,7 +413,7 @@ pub(super) async fn run(
         let w: wire::AwaitingApproval = serde_json::from_value(data).map_err(|_| shape_error())?;
         let d = super::approval::wait(mcp, cloud, tool, &w.approval, peer, ct, note).await?;
         record(note, &d);
-        return Ok(with_poll(d));
+        return Ok(finished(mcp, d));
     }
     let started: wire::Started = serde_json::from_value(data).map_err(|_| shape_error())?;
     let mut d = started_now(cloud, &started.scan, mcp.settings.redact);
@@ -408,7 +427,7 @@ pub(super) async fn run(
             record(note, &d);
         }
     }
-    Ok(with_poll(d))
+    Ok(finished(mcp, d))
 }
 
 /// What the audit line says the launch came to.
@@ -420,8 +439,12 @@ fn record(note: &mut CallNote, d: &Done) {
     note.result = Some(r);
 }
 
-/// A launch always says when to look again: 0 once there is nothing left to wait for.
-fn with_poll(mut d: Done) -> Done {
+/// A launch always says when to look again, 0 once there is nothing left to wait for, and
+/// which of the scope file's limits it runs without.
+fn finished(mcp: &Mcp, mut d: Done) -> Done {
+    if let Some(n) = mcp.scope.cloud_rate_note() {
+        d.value["rate_note"] = json!(n);
+    }
     if d.value.get("poll_after_seconds").is_none() {
         d.value["poll_after_seconds"] = json!(0);
     }

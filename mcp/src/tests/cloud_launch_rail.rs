@@ -41,6 +41,68 @@ async fn a_launch_is_refused_when_the_scope_file_sets_a_request_budget() {
     }
 }
 
+/// A Cloud scan cannot be given the headers a program asks for, so a scope file that sets
+/// one for its hosts lets none start, and one with no hosts holds none back.
+#[tokio::test]
+async fn a_launch_is_refused_when_the_scope_file_sets_request_headers() {
+    let headers = "[request_headers]\n\"X-HackerOne-Research\" = \"me-1234\"";
+    for (entries, extra, goes) in [
+        (&["app.example.com"][..], headers, false),
+        (&["app.example.com"], "", true),
+        (&[], headers, true),
+    ] {
+        let world = World::new("launch");
+        let (t, cloud, _) = fake_cloud::server_with(entries, extra, world).await;
+        let peer = FakePeer::new(Elicit::Accept);
+        for (tool, args) in [
+            ("start_crawl", json!({"url": "https://app.example.com/"})),
+            (
+                "start_vuln_scan",
+                json!({"urls": ["https://app.example.com/"]}),
+            ),
+        ] {
+            let r = t.call(&peer, tool, args).await;
+            if goes {
+                ok(&r);
+            } else {
+                assert_eq!(reason(&r), "headers_unavailable", "{}", r.text);
+                assert!(r.text.contains("X-HackerOne-Research"), "{}", r.text);
+                assert!(!r.text.contains("me-1234"), "{}", r.text);
+            }
+        }
+        assert_eq!(starts(&cloud).len(), if goes { 2 } else { 0 });
+        assert_eq!(peer.asked(), usize::from(goes));
+    }
+}
+
+/// The rate a person wrote for the file's hosts does not reach the nodes, so the question,
+/// the approval form and the result say so. A rate nobody wrote is not mentioned.
+#[tokio::test]
+async fn a_launch_says_when_the_scope_files_rate_does_not_hold_it() {
+    let app = &["app.example.com"][..];
+    for policy in ["risky", "always"] {
+        for (entries, extra, said) in [
+            (app, "requests_per_second_per_host = 2", true),
+            (app, "max_parallel_per_host = 1", true),
+            (app, "", false),
+            (&[], "requests_per_second_per_host = 2", false),
+        ] {
+            let mut world = World::new("launch");
+            world.policy = policy;
+            let (t, _, _) = fake_cloud::server_with(entries, extra, world).await;
+            let peer = FakePeer::new(Elicit::Accept);
+            let args = json!({"url": "https://app.example.com/"});
+            let v = ok(&t.call(&peer, "start_crawl", args).await).clone();
+            assert!(v["scan_id"].as_str().unwrap().starts_with("cs_"), "{v}");
+            let note = v["rate_note"].as_str().unwrap_or("");
+            assert_eq!(note.contains("the platform's own pace"), said, "{v}");
+            assert_eq!(peer.asked(), 1, "{policy}");
+            let q = peer.questions.lock().unwrap()[0].clone();
+            assert_eq!(q.contains("the platform's own pace"), said, "{policy}: {q}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_launch_outside_the_scope_file_sends_nothing() {
     // The workspace confirmed app.example.com and *.example.org for the key; the scope

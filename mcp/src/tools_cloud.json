@@ -312,7 +312,8 @@
           "approval": {"type": "object"},
           "target_data": {"type": "object"},
           "workspace_text": {"type": "object"},
-          "cloud_error": {"type": "string"}
+          "cloud_error": {"type": "string"},
+          "rate_note": {"type": "string"}
         },
         "required": ["scan_id", "backend", "status", "poll_after_seconds"]
       },
@@ -344,7 +345,8 @@
           "approval": {"type": "object"},
           "target_data": {"type": "object"},
           "workspace_text": {"type": "object"},
-          "cloud_error": {"type": "string"}
+          "cloud_error": {"type": "string"},
+          "rate_note": {"type": "string"}
         },
         "required": ["scan_id", "backend", "status", "poll_after_seconds"]
       },
@@ -377,7 +379,8 @@
           "approval": {"type": "object"},
           "target_data": {"type": "object"},
           "workspace_text": {"type": "object"},
-          "cloud_error": {"type": "string"}
+          "cloud_error": {"type": "string"},
+          "rate_note": {"type": "string"}
         },
         "required": ["scan_id", "backend", "status", "poll_after_seconds"]
       },
@@ -411,7 +414,8 @@
           "approval": {"type": "object"},
           "target_data": {"type": "object"},
           "workspace_text": {"type": "object"},
-          "cloud_error": {"type": "string"}
+          "cloud_error": {"type": "string"},
+          "rate_note": {"type": "string"}
         },
         "required": ["scan_id", "backend", "status", "poll_after_seconds"]
       },
@@ -444,7 +448,8 @@
           "approval": {"type": "object"},
           "target_data": {"type": "object"},
           "workspace_text": {"type": "object"},
-          "cloud_error": {"type": "string"}
+          "cloud_error": {"type": "string"},
+          "rate_note": {"type": "string"}
         },
         "required": ["scan_id", "backend", "status", "poll_after_seconds"]
       },
@@ -476,7 +481,8 @@
           "approval": {"type": "object"},
           "target_data": {"type": "object"},
           "workspace_text": {"type": "object"},
-          "cloud_error": {"type": "string"}
+          "cloud_error": {"type": "string"},
+          "rate_note": {"type": "string"}
         },
         "required": ["scan_id", "backend", "status", "poll_after_seconds"]
       },

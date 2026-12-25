@@ -56,6 +56,9 @@ pub(crate) enum Reason {
     BudgetSpent,
     /// The scope file sets a request budget and its count could not be kept.
     BudgetUnavailable,
+    /// The scope file sets request headers, and what would send the requests cannot be
+    /// given them.
+    HeadersUnavailable,
     AuditUnavailable,
     EngineUnavailable,
     EngineError,
@@ -118,6 +121,7 @@ impl Reason {
             Reason::ScanLimit => "scan_limit",
             Reason::BudgetSpent => "budget_spent",
             Reason::BudgetUnavailable => "budget_unavailable",
+            Reason::HeadersUnavailable => "headers_unavailable",
             Reason::AuditUnavailable => "audit_unavailable",
             Reason::EngineUnavailable => "engine_unavailable",
             Reason::EngineError => "engine_error",
