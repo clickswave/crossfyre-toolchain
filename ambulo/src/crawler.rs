@@ -355,7 +355,7 @@ static RE_OBJ_KEY: LazyLock<Regex> = LazyLock::new(|| {
 /// handful of lines.
 const CALL_WINDOW: usize = 400;
 
-/// How many API calls, and how many client-side routes, are kept of one page. The page
+/// How many API calls, forms and client-side routes are kept of one page. The page
 /// is the scanned target's to write, and 8 MiB of it can name hundreds of thousands,
 /// where the largest applications name a few thousand.
 const MAX_MINED: usize = 5000;
@@ -401,6 +401,9 @@ impl<T> std::ops::Deref for Mined<T> {
         &self.list
     }
 }
+
+/// A `<form>`: its action as written, its method, and the names of its fields.
+type Form = (String, String, Vec<String>);
 
 /// One API call mined from JS, with enough of its request shape to be testable.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -506,10 +509,10 @@ struct Page {
     /// API surface with its verb, so a mined `axios.post('/api/x')` becomes a POST operation the
     /// shape-discovery and injection engines can then work, not a param-less GET.
     api_calls: Mined<ApiCall>,
-    /// (raw_action, METHOD, field_names) per `<form>` on the page: a form's action becomes a testable
+    /// The forms of the page: a form's action becomes a testable
     /// operation carrying its fields as body params (write forms) or query params (GET forms), so the
     /// injection engine reaches SQLi/cmdi/etc. behind form submissions.
-    forms: Vec<(String, String, Vec<String>)>,
+    forms: Mined<Form>,
     /// sha256 of the response body for non-HTML text/code (js/json/xml). Empty otherwise. Lets the
     /// asset graph change-monitor JS/config bundles across scans without storing the body.
     content_hash: String,
@@ -573,7 +576,7 @@ async fn harvest_routes(
     visited: &mut HashSet<String>,
     frontier: &mut VecDeque<Queued>,
     routes: &mut RouteSense,
-    tx: &mpsc::UnboundedSender<CrawlEvent>,
+    tx: &mpsc::Sender<CrawlEvent>,
 ) {
     let Ok(probe) = seed.join(crate::routetable::PROBE_PATH) else {
         return;
@@ -608,7 +611,7 @@ async fn harvest_routes(
         if !method.is_empty() {
             ev.method = Some(method.clone());
         }
-        let _ = tx.send(ev);
+        let _ = tx.send(ev).await;
         // Only fetchable routes join the frontier. A path with a `:id` segment
         // is a real endpoint and is reported as one, but requesting it
         // literally fetches nothing and costs a page from the budget.
@@ -626,7 +629,7 @@ async fn harvest_routes(
          development error page has told every visitor its entire attack surface, including the \
          endpoints nothing links to.",
         h.framework, listed, queued
-    )));
+    ))).await;
 }
 
 /// A URL waiting in (or held back from) the frontier: where, how deep, and what
@@ -792,16 +795,16 @@ impl RouteSense {
 
 /// Tell `routes` what `url` served, and queue the values it was holding back if that settles
 /// a parameter as one that routes content.
-fn judge_params(
+async fn judge_params(
     routes: &mut RouteSense,
     url: &Url,
     structure: u64,
     frontier: &mut VecDeque<Queued>,
-    tx: &mpsc::UnboundedSender<CrawlEvent>,
+    tx: &mpsc::Sender<CrawlEvent>,
 ) {
     let (release, note) = routes.observe(url, structure);
     if let Some(n) = note {
-        let _ = tx.send(CrawlEvent::note(n));
+        let _ = tx.send(CrawlEvent::note(n)).await;
     }
     // Already registered in `visited` when the link was first seen - holding it back was a
     // queueing decision, not a dedup one - so it goes straight to the frontier. `RouteSense`
@@ -832,7 +835,7 @@ fn structure_print(page: &Page) -> u64 {
             .unwrap_or_default();
         marks.insert(format!("l:{path}?{}", keys.join(",")));
     }
-    for (action, method, fields) in &page.forms {
+    for (action, method, fields) in page.forms.iter() {
         let mut f = fields.clone();
         f.sort();
         marks.insert(format!("f:{method}:{action}:{}", f.join(",")));
@@ -851,13 +854,29 @@ fn structure_print(page: &Page) -> u64 {
 
 const MAX_VISITED: usize = 20_000;
 
+/// The longest address the crawl takes from what a site says. Servers are asked to take
+/// 8000 characters, and many take no more. Each result repeats the address it was found
+/// at, so a long one costs its length for every link and form of its page.
+const MAX_URL: usize = 8000;
+
+/// How many events may wait to be read. A crawl whose reader is slower than the site
+/// waits for it, instead of holding what the site makes it say.
+const EVENTS_AHEAD: usize = 64;
+
+/// The two ends a crawl's events go through.
+pub(crate) fn events() -> (mpsc::Sender<CrawlEvent>, mpsc::Receiver<CrawlEvent>) {
+    mpsc::channel(EVENTS_AHEAD)
+}
+
 /// Run a crawl, streaming events into `tx`. Returns when the crawl finishes,
 /// the page budget is hit, or the frontier drains.
-pub async fn run_stream(params: CrawlParams, tx: mpsc::UnboundedSender<CrawlEvent>) {
+pub async fn run_stream(params: CrawlParams, tx: mpsc::Sender<CrawlEvent>) {
     let seed = match normalize_seed(&params.seed) {
         Some(u) => u,
         None => {
-            let _ = tx.send(CrawlEvent::error(format!("invalid seed: {}", params.seed)));
+            let _ = tx
+                .send(CrawlEvent::error(format!("invalid seed: {}", params.seed)))
+                .await;
             return;
         }
     };
@@ -890,7 +909,9 @@ pub async fn run_stream(params: CrawlParams, tx: mpsc::UnboundedSender<CrawlEven
     ) {
         Ok(c) => c,
         Err(e) => {
-            let _ = tx.send(CrawlEvent::error(format!("client build failed: {e}")));
+            let _ = tx
+                .send(CrawlEvent::error(format!("client build failed: {e}")))
+                .await;
             return;
         }
     };
@@ -899,7 +920,7 @@ pub async fn run_stream(params: CrawlParams, tx: mpsc::UnboundedSender<CrawlEven
     let max_depth = params.max_depth.min(20);
     let tasks = params.tasks.clamp(1, 50);
 
-    let _ = tx.send(CrawlEvent::ack(max_pages));
+    let _ = tx.send(CrawlEvent::ack(max_pages)).await;
 
     let mut visited: HashSet<String> = HashSet::new();
     let mut frontier: VecDeque<Queued> = VecDeque::new();
@@ -927,7 +948,17 @@ pub async fn run_stream(params: CrawlParams, tx: mpsc::UnboundedSender<CrawlEven
     // a crawl that ends at one can say where it was sent.
     let mut off_scope_redirects: u32 = 0;
     let mut first_off_scope: Option<(String, String)> = None;
-    // Pages that name more calls or routes than are kept of one, and the first of them.
+    // Links, forms and calls whose address is too long to take.
+    let mut long_urls: u32 = 0;
+    let mut place = |raw: &str, base: &Url| {
+        let url = in_scope(raw, base, &params, &seed_host)?;
+        if url.as_str().len() > MAX_URL {
+            long_urls += 1;
+            return None;
+        }
+        Some(url)
+    };
+    // Pages that name more calls, forms or routes than are kept of one, and the first.
     let mut cut_pages: u32 = 0;
     let mut first_cut: Option<String> = None;
 
@@ -961,7 +992,7 @@ pub async fn run_stream(params: CrawlParams, tx: mpsc::UnboundedSender<CrawlEven
             match read.get(next.0.as_str()) {
                 // Read under the address that redirected to it. Its parameter values are
                 // still among those admitted, and what they served counts all the same.
-                Some(&print) => judge_params(&mut routes, &next.0, print, &mut frontier, &tx),
+                Some(&print) => judge_params(&mut routes, &next.0, print, &mut frontier, &tx).await,
                 None => wave.push(next),
             }
         }
@@ -1004,7 +1035,7 @@ pub async fn run_stream(params: CrawlParams, tx: mpsc::UnboundedSender<CrawlEven
                 let from = page.parent.replace(page.asked.to_string());
                 let mut ev = CrawlEvent::url_candidate(&page.asked, from, page.depth);
                 ev.params = query_keys(&page.asked);
-                let _ = tx.send(ev);
+                let _ = tx.send(ev).await;
             }
             let print = structure_print(&page);
             let known = read.contains_key(page.url.as_str());
@@ -1013,22 +1044,24 @@ pub async fn run_stream(params: CrawlParams, tx: mpsc::UnboundedSender<CrawlEven
             }
             // The scope was asked about the first address only, and an exclusion can
             // name the other.
-            let left_scope = page.url != page.asked
-                && resolve_and_scope(page.url.as_str(), &page.url, &params, &seed_host).is_none();
+            let left_scope =
+                page.url != page.asked && place(page.url.as_str(), &page.url).is_none();
             let skip = known || left_scope;
             if !skip {
-                let _ = tx.send(CrawlEvent::url_fetched(&page));
+                let _ = tx.send(CrawlEvent::url_fetched(&page)).await;
             }
 
             // What did the parameter values asked for actually serve?
-            judge_params(&mut routes, &page.asked, print, &mut frontier, &tx);
+            judge_params(&mut routes, &page.asked, print, &mut frontier, &tx).await;
             if skip {
-                let _ = tx.send(CrawlEvent::progress(pages_crawled, max_pages));
+                let _ = tx
+                    .send(CrawlEvent::progress(pages_crawled, max_pages))
+                    .await;
                 continue;
             }
 
             if let Some(loc) = &page.redirect
-                && resolve_and_scope(loc, &page.url, &params, &seed_host).is_none()
+                && in_scope(loc, &page.url, &params, &seed_host).is_none()
                 && let Ok(to) = page.url.join(loc)
                 && matches!(to.scheme(), "http" | "https")
             {
@@ -1040,7 +1073,7 @@ pub async fn run_stream(params: CrawlParams, tx: mpsc::UnboundedSender<CrawlEven
                 if visited.len() >= MAX_VISITED {
                     break;
                 }
-                let child = match resolve_and_scope(raw, &page.url, &params, &seed_host) {
+                let child = match place(raw, &page.url) {
                     Some(c) => c,
                     None => continue,
                 };
@@ -1060,11 +1093,13 @@ pub async fn run_stream(params: CrawlParams, tx: mpsc::UnboundedSender<CrawlEven
                     if !state_verbs.contains(&verb) {
                         state_verbs.push(verb);
                     }
-                    let _ = tx.send(CrawlEvent::url_candidate(
-                        &child,
-                        Some(page.url.to_string()),
-                        page.depth + 1,
-                    ));
+                    let _ = tx
+                        .send(CrawlEvent::url_candidate(
+                            &child,
+                            Some(page.url.to_string()),
+                            page.depth + 1,
+                        ))
+                        .await;
                     continue;
                 }
                 if is_static_asset(&child) {
@@ -1073,18 +1108,22 @@ pub async fn run_stream(params: CrawlParams, tx: mpsc::UnboundedSender<CrawlEven
                     // (images/fonts/av) stays dropped as noise. JS is not here - it isn't static-listed,
                     // so it's fetched above and its body hashed.
                     if params.capture_static && is_trackable_static(&child) {
-                        let _ = tx.send(CrawlEvent::url_candidate(
-                            &child,
-                            Some(page.url.to_string()),
-                            page.depth + 1,
-                        ));
+                        let _ = tx
+                            .send(CrawlEvent::url_candidate(
+                                &child,
+                                Some(page.url.to_string()),
+                                page.depth + 1,
+                            ))
+                            .await;
                     }
                     continue;
                 }
                 let child_depth = page.depth + 1;
                 let parent = Some(page.url.to_string());
                 if child_depth > max_depth {
-                    let _ = tx.send(CrawlEvent::url_candidate(&child, parent, child_depth));
+                    let _ = tx
+                        .send(CrawlEvent::url_candidate(&child, parent, child_depth))
+                        .await;
                     continue;
                 }
                 // A value of a parameter we have not judged yet is held rather
@@ -1109,7 +1148,7 @@ pub async fn run_stream(params: CrawlParams, tx: mpsc::UnboundedSender<CrawlEven
                     client_routes.push(u);
                 }
             }
-            if page.api_calls.cut || page.client_routes.cut {
+            if page.api_calls.cut || page.forms.cut || page.client_routes.cut {
                 cut_pages += 1;
                 first_cut.get_or_insert_with(|| page.url.to_string());
             }
@@ -1118,8 +1157,7 @@ pub async fn run_stream(params: CrawlParams, tx: mpsc::UnboundedSender<CrawlEven
             // the asset graph records a POST/PUT/... operation the shape-discovery and injection
             // engines can then exercise, instead of a param-less GET they skip.
             for call in page.api_calls.iter() {
-                let Some(child) = resolve_and_scope(&call.url, &page.url, &params, &seed_host)
-                else {
+                let Some(child) = place(&call.url, &page.url) else {
                     continue;
                 };
                 let mut ev =
@@ -1130,31 +1168,35 @@ pub async fn run_stream(params: CrawlParams, tx: mpsc::UnboundedSender<CrawlEven
                 // under test and the endpoint reads as clean.
                 ev.body_type = call.body_type.clone();
                 ev.body_params = call.body_params.clone();
-                let _ = tx.send(ev);
+                let _ = tx.send(ev).await;
             }
 
             // HTML forms -> testable operations. Resolve the action against the page (empty action =
             // the page's own URL), scope it, and emit with the form's method + fields so the injection
             // engine fuzzes the BODY of a POST form (SQLi/cmdi/XPath behind form submissions).
-            for (action, method, fields) in &page.forms {
+            for (action, method, fields) in page.forms.iter() {
                 let raw = if action.is_empty() {
                     page.url.as_str()
                 } else {
                     action.as_str()
                 };
-                let Some(child) = resolve_and_scope(raw, &page.url, &params, &seed_host) else {
+                let Some(child) = place(raw, &page.url) else {
                     continue;
                 };
-                let _ = tx.send(CrawlEvent::form(
-                    &child,
-                    method,
-                    fields,
-                    Some(page.url.to_string()),
-                    page.depth + 1,
-                ));
+                let _ = tx
+                    .send(CrawlEvent::form(
+                        &child,
+                        method,
+                        fields,
+                        Some(page.url.to_string()),
+                        page.depth + 1,
+                    ))
+                    .await;
             }
 
-            let _ = tx.send(CrawlEvent::progress(pages_crawled, max_pages));
+            let _ = tx
+                .send(CrawlEvent::progress(pages_crawled, max_pages))
+                .await;
         }
     }
 
@@ -1163,13 +1205,15 @@ pub async fn run_stream(params: CrawlParams, tx: mpsc::UnboundedSender<CrawlEven
     // than one that returns nothing, because the number it returns gets believed.
     if state_skipped > 0 {
         state_verbs.sort();
-        let _ = tx.send(CrawlEvent::note(format!(
-            "skipped {state_skipped} link(s) that name an action rather than a page ({}). \
+        let _ = tx
+            .send(CrawlEvent::note(format!(
+                "skipped {state_skipped} link(s) that name an action rather than a page ({}). \
              They are reported as endpoints but never requested: following one changes the \
              application, and an application that draws its settings as links will happily let \
              a crawler switch them.",
-            state_verbs.join(", ")
-        )));
+                state_verbs.join(", ")
+            )))
+            .await;
     }
     if let Some((from, to)) = &first_off_scope {
         let _ = tx.send(CrawlEvent::note(format!(
@@ -1178,13 +1222,21 @@ pub async fn run_stream(params: CrawlParams, tx: mpsc::UnboundedSender<CrawlEven
              host it asked unless that host is in its scope, so nothing past it was crawled. \
              To crawl that site, start from the address the redirect names or add its \
              host to the crawl's scope.",
-        )));
+        ))).await;
     }
     if let Some(first) = &first_cut {
         let _ = tx.send(CrawlEvent::note(format!(
-            "{cut_pages} page(s) name more than {MAX_MINED} API calls or client-side routes, the \
-             first {first}. The first {MAX_MINED} of each were kept and the rest left out.",
-        )));
+            "{cut_pages} page(s) name more than {MAX_MINED} API calls, forms or client-side routes, \
+             the first {first}. The first {MAX_MINED} of each were kept and the rest left out.",
+        ))).await;
+    }
+    if long_urls > 0 {
+        let _ = tx
+            .send(CrawlEvent::note(format!(
+                "{long_urls} link(s), form(s) or call(s) name an address longer than {MAX_URL} \
+             characters. They were left out of the crawl and of its results.",
+            )))
+            .await;
     }
     let failed: u32 = fetch_errors.values().sum();
     if failed > 0 {
@@ -1200,7 +1252,7 @@ pub async fn run_stream(params: CrawlParams, tx: mpsc::UnboundedSender<CrawlEven
             "{failed} of {pages_crawled} fetch(es) gave the crawl nothing to read ({share}%): {detail}. \
              Those pages contributed no links, no forms and no parameters, so treat this crawl's \
              coverage as that much short of what it looks like.",
-        )));
+        ))).await;
     }
 
     // Budget exhausted: surface the remaining known-but-unfetched URLs as candidates.
@@ -1210,7 +1262,7 @@ pub async fn run_stream(params: CrawlParams, tx: mpsc::UnboundedSender<CrawlEven
     let held = routes.held.into_values().flatten();
     for (u, d, parent) in frontier.into_iter().chain(held) {
         if !read.contains_key(u.as_str()) {
-            let _ = tx.send(CrawlEvent::url_candidate(&u, parent, d));
+            let _ = tx.send(CrawlEvent::url_candidate(&u, parent, d)).await;
         }
     }
 
@@ -1232,7 +1284,7 @@ pub async fn run_stream(params: CrawlParams, tx: mpsc::UnboundedSender<CrawlEven
         run_browser_tier(&seed, &seed_host, &params, &client_routes, &tx).await;
     }
 
-    let _ = tx.send(CrawlEvent::done(pages_crawled));
+    let _ = tx.send(CrawlEvent::done(pages_crawled)).await;
 }
 
 /// The note a proxied crawl gets in place of the headless tier.
@@ -1251,22 +1303,26 @@ async fn run_browser_tier(
     seed_host: &str,
     params: &CrawlParams,
     client_routes: &[Url],
-    tx: &mpsc::UnboundedSender<CrawlEvent>,
+    tx: &mpsc::Sender<CrawlEvent>,
 ) {
     // Chrome is started with no proxy of its own, and it cannot authenticate to a
     // SOCKS proxy, so through one it would load every page from this machine's own
     // address. Skipped, and said, as on a machine with no browser.
     if params.egress.is_proxied() {
-        let _ = tx.send(CrawlEvent::note(HEADLESS_SKIPPED.to_string()));
+        let _ = tx
+            .send(CrawlEvent::note(HEADLESS_SKIPPED.to_string()))
+            .await;
         return;
     }
     let Some(exe) = cfx_browser::find_browser() else {
-        let _ = tx.send(CrawlEvent::note(
-            "the headless tier was requested but no browser was found. Set CFX_BROWSER to a \
+        let _ = tx
+            .send(CrawlEvent::note(
+                "the headless tier was requested but no browser was found. Set CFX_BROWSER to a \
              Chrome or Chromium binary. Endpoints that only exist once the application is running \
              were NOT looked for in this crawl."
-                .to_string(),
-        ));
+                    .to_string(),
+            ))
+            .await;
         return;
     };
     let (browser, mut cdp) =
@@ -1276,7 +1332,7 @@ async fn run_browser_tier(
                 let _ = tx.send(CrawlEvent::note(format!(
                     "the headless tier could not start a browser ({e}). Endpoints that only exist \
                  once the application is running were NOT looked for in this crawl."
-                )));
+                ))).await;
                 return;
             }
         };
@@ -1336,7 +1392,7 @@ async fn run_browser_tier(
             }
             let mut ev = CrawlEvent::url_candidate(&child, Some(page.to_string()), 1);
             ev.method = Some(method);
-            let _ = tx.send(ev);
+            let _ = tx.send(ev).await;
         }
         // The DOM the application built, which is where a client-rendered
         // page's links live. They are not in the HTML the server sent.
@@ -1350,7 +1406,9 @@ async fn run_browser_tier(
                 if !seen.insert(("GET".to_string(), child.to_string())) {
                     continue;
                 }
-                let _ = tx.send(CrawlEvent::url_candidate(&child, Some(page.to_string()), 1));
+                let _ = tx
+                    .send(CrawlEvent::url_candidate(&child, Some(page.to_string()), 1))
+                    .await;
             }
         }
     }
@@ -1361,14 +1419,14 @@ async fn run_browser_tier(
              scope, the first {first}, where a redirect, a script or a frame pointed it. Nothing \
              was sent there. To crawl that site, add its host to the crawl's scope.",
             refused.len()
-        )));
+        ))).await;
     }
     let _ = tx.send(CrawlEvent::note(format!(
         "headless tier: loaded {visited} page(s) in a real browser and recorded {} request(s) the \
          running application made. It navigates and never clicks, because a crawler that presses \
          whatever it finds eventually presses \"delete\" on somebody's live data.",
         seen.len()
-    )));
+    ))).await;
 }
 
 // ---------------------------------------------------------------------------
@@ -1410,7 +1468,7 @@ async fn fetch_page(
         content_type: String::new(),
         links: Vec::new(),
         api_calls: Mined::default(),
-        forms: Vec::new(),
+        forms: Mined::default(),
         content_hash: String::new(),
         client_routes: Mined::default(),
         redirect: None,
@@ -1505,7 +1563,7 @@ impl Page {
         }
         if self.is_html() {
             extract_input_names(body, &mut self.params);
-            self.forms = extract_forms(body);
+            extract_forms(body, &mut self.forms);
         } else {
             // js / json / xml / text: hash the body so the asset graph can change-monitor it.
             self.content_hash = sha256_hex(body.as_bytes());
@@ -1543,7 +1601,7 @@ async fn probe_specs(
     seed: &Url,
     seed_host: &str,
     params: &CrawlParams,
-    tx: &mpsc::UnboundedSender<CrawlEvent>,
+    tx: &mpsc::Sender<CrawlEvent>,
 ) {
     const SPEC_PATHS: &[&str] = &[
         "/openapi.json",
@@ -1607,7 +1665,9 @@ async fn probe_specs(
             dedup(&mut links);
             for raw in &links {
                 if let Some(child) = resolve_and_scope(raw, &url, params, seed_host) {
-                    let _ = tx.send(CrawlEvent::url_candidate(&child, Some(url.to_string()), 1));
+                    let _ = tx
+                        .send(CrawlEvent::url_candidate(&child, Some(url.to_string()), 1))
+                        .await;
                 }
             }
         }
@@ -1622,11 +1682,10 @@ fn extract_html(body: &str, out: &mut Vec<String>) {
     }
 }
 
-/// Each `<form>` on the page as (raw_action, METHOD, field_names). Field names come from the inputs
+/// Each `<form>` on the page that has a field. Field names come from the inputs
 /// INSIDE that form, so a POST form's fields are attributed to the form's action + POST method rather
 /// than smeared across the page as query params. Empty action = submits to the page's own URL.
-fn extract_forms(body: &str) -> Vec<(String, String, Vec<String>)> {
-    let mut out = Vec::new();
+fn extract_forms(body: &str, out: &mut Mined<Form>) {
     for f in RE_FORM.captures_iter(body) {
         let attrs = f.get(1).map(|m| m.as_str()).unwrap_or("");
         let inner = f.get(2).map(|m| m.as_str()).unwrap_or("");
@@ -1648,11 +1707,10 @@ fn extract_forms(body: &str) -> Vec<(String, String, Vec<String>)> {
             }
         }
         dedup(&mut fields);
-        if !fields.is_empty() {
-            out.push((action, method, fields));
+        if !fields.is_empty() && !out.add((action, method, fields)) {
+            return;
         }
     }
-    out
 }
 
 fn extract_input_names(body: &str, out: &mut Vec<String>) {
@@ -1813,7 +1871,14 @@ fn ends_session(url: &Url) -> bool {
 
 /// Resolve a raw link against the page URL and apply scope rules. Returns the
 /// canonical (fragment-stripped) URL if it should be part of the map.
+/// Where `raw`, read at `base`, leads, when that is in the crawl's scope and no longer
+/// than [`MAX_URL`].
 fn resolve_and_scope(raw: &str, base: &Url, params: &CrawlParams, seed_host: &str) -> Option<Url> {
+    in_scope(raw, base, params, seed_host).filter(|url| url.as_str().len() <= MAX_URL)
+}
+
+/// As [`resolve_and_scope`], however long the address is.
+fn in_scope(raw: &str, base: &Url, params: &CrawlParams, seed_host: &str) -> Option<Url> {
     let raw = raw.trim();
     if raw.is_empty() {
         return None;
@@ -1993,7 +2058,7 @@ mod route_sense_tests {
             links: links.iter().map(|l| l.to_string()).collect(),
             params: Vec::new(),
             api_calls: Mined::default(),
-            forms: Vec::new(),
+            forms: Mined::default(),
             content_hash: String::new(),
             client_routes: Mined::default(),
             redirect: None,
@@ -2319,15 +2384,19 @@ mod redirect_tests {
         run(params).await
     }
 
-    async fn run(params: serde_json::Value) -> Vec<CrawlEvent> {
-        let params: CrawlParams = serde_json::from_value(params).unwrap();
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        run_stream(params, tx).await;
+    /// Every event of a crawl, until it ends.
+    async fn read(mut rx: mpsc::Receiver<CrawlEvent>) -> Vec<CrawlEvent> {
         let mut out = Vec::new();
-        while let Ok(ev) = rx.try_recv() {
+        while let Some(ev) = rx.recv().await {
             out.push(ev);
         }
         out
+    }
+
+    async fn run(params: serde_json::Value) -> Vec<CrawlEvent> {
+        let params: CrawlParams = serde_json::from_value(params).unwrap();
+        let (tx, rx) = events();
+        tokio::join!(run_stream(params, tx), read(rx)).1
     }
 
     #[tokio::test]
@@ -2472,6 +2541,95 @@ mod redirect_tests {
             notes.any(|n| n.starts_with("1 page(s) name more than") && n.contains("/app.js")),
             "no note says calls were left out"
         );
+    }
+
+    fn mentions(events: &[CrawlEvent], what: &str) -> bool {
+        let mut notes = events.iter().filter_map(|e| e.message.as_deref());
+        notes.any(|n| n.contains(what))
+    }
+
+    #[tokio::test]
+    async fn a_page_of_small_forms_gives_each_form_once_and_only_so_many() {
+        let same = "<form><input name='a'></form>".repeat(200_000);
+        let others: String = (0..=MAX_MINED)
+            .map(|n| format!("<form action='/f{n}'><input name='a'></form>"))
+            .collect();
+        for (page, forms, cut) in [(same, 1, false), (others, MAX_MINED, true)] {
+            let (port, _) = listener("127.0.0.1", move |path| match path {
+                "/" => html(&page),
+                _ => missing(),
+            });
+            let events = run(serde_json::json!({
+                "seed": format!("http://127.0.0.1:{port}/"),
+                "evasive": false,
+                "max_pages": 1,
+                "timeout_ms": 3000,
+            }))
+            .await;
+            // The page is fetched, with a status, and a form is not.
+            let found = events
+                .iter()
+                .filter(|e| e.params == ["a"] && e.status_code.is_none());
+            assert_eq!(found.count(), forms);
+            assert_eq!(mentions(&events, "1 page(s) name more than"), cut);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_crawl_waits_for_a_reader_that_is_behind() {
+        let forms: String = (0..EVENTS_AHEAD * 2)
+            .map(|n| format!("<form action='/f{n}'><input name='a'></form>"))
+            .collect();
+        let (port, seen) = listener("127.0.0.1", move |path| match path {
+            "/" => html(&format!("<a href='/next'>n</a>{forms}")),
+            "/next" => html("next"),
+            _ => missing(),
+        });
+        let params = serde_json::from_value(serde_json::json!({
+            "seed": format!("http://127.0.0.1:{port}/"),
+            "evasive": false,
+            "parse_js": false,
+            "timeout_ms": 3000,
+        }))
+        .unwrap();
+        let (tx, rx) = events();
+        let crawl = tokio::spawn(run_stream(params, tx));
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        assert_eq!((asked(&seen, "/"), asked(&seen, "/next")), (1, 0));
+        assert_eq!(rx.len(), EVENTS_AHEAD);
+        let events = read(rx).await;
+        crawl.await.unwrap();
+        assert_eq!(asked(&seen, "/next"), 1);
+        assert_eq!(events.last().unwrap().kind, "done");
+    }
+
+    #[tokio::test]
+    async fn an_address_too_long_to_take_is_left_out_and_said() {
+        let long = "a".repeat(MAX_URL);
+        let page = format!(
+            "<a href='/{long}'>a</a><a href='/moved'>m</a><script>x.post('/{long}?c')</script>\
+             <form action='/{long}?f'><input name='a'></form>"
+        );
+        let to = format!("/{long}?m");
+        let (port, seen) = listener("127.0.0.1", move |path| match path {
+            "/" => html(&page),
+            "/moved" => moved(&to),
+            // An empty action is the page's own address.
+            _ => html("<form><input name='own'></form>"),
+        });
+        let events = run(serde_json::json!({
+            "seed": format!("http://127.0.0.1:{port}/"),
+            "evasive": false,
+            "timeout_ms": 3000,
+        }))
+        .await;
+        let mut urls = events.iter().filter_map(|e| e.url.as_deref());
+        assert!(urls.all(|u| u.len() <= MAX_URL));
+        assert_eq!(asked(&seen, &format!("/{long}")), 0);
+        // Three links, as the form's action and the call's address are links too, then the
+        // call, the form and the page the redirect led to.
+        assert!(mentions(&events, "6 link(s), form(s) or call(s) name"));
+        assert!(!mentions(&events, "outside this crawl's scope"));
     }
 
     #[tokio::test]
@@ -2941,7 +3099,11 @@ mod body_cap_tests {
             .map(|n| format!("<input name=\"f{n}\">"))
             .collect();
         let page = format!("<form action=\"/save\">{inputs}{inputs}</form>");
-        let forms = in_time(move || extract_forms(&page));
+        let forms = in_time(move || {
+            let mut out = Mined::default();
+            extract_forms(&page, &mut out);
+            out
+        });
         assert_eq!(forms[0].2.len(), 100_000);
     }
 

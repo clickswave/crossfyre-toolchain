@@ -717,7 +717,7 @@ async fn handle_stream_crawl(
         }
     };
 
-    let (tx, mut rx) = mpsc::unbounded_channel::<crate::crawler::CrawlEvent>();
+    let (tx, mut rx) = crate::crawler::events();
     dguard::spawn_busy(async move {
         crate::crawler::run_stream(params, tx).await;
     });
