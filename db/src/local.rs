@@ -17,6 +17,14 @@ const LOG_FILE: &str = "server.log";
 /// What a cluster is made and run with.
 const PROGRAMS: [&str; 3] = ["initdb", "pg_ctl", "postgres"];
 
+/// The longest path a Unix socket can have, in bytes.
+#[cfg(unix)]
+const SOCKET_PATH_MAX: usize = if cfg!(any(target_os = "linux", target_os = "android")) {
+    107
+} else {
+    103
+};
+
 /// How long `pg_ctl` waits for the server to start or stop.
 const PG_CTL_WAIT: &str = "60";
 
@@ -333,6 +341,33 @@ impl Cluster {
     /// started by a crossfyre that had it listen on TCP alone, or on another port, has not.
     pub(crate) fn has_socket(&self, port: u16) -> bool {
         cfg!(windows) || self.data.join(format!(".s.PGSQL.{port}")).exists()
+    }
+
+    /// An error when the path of the socket everything here connects to is longer than a
+    /// socket's can be. The server itself starts, as it names the socket from inside its
+    /// own directory, and nothing could reach it.
+    #[cfg(unix)]
+    pub(crate) fn socket_fits(&self, port: u16) -> Result<(), NotReady> {
+        use std::os::unix::ffi::OsStrExt;
+        let socket = self.data.join(format!(".s.PGSQL.{port}"));
+        let over = socket
+            .as_os_str()
+            .as_bytes()
+            .len()
+            .saturating_sub(SOCKET_PATH_MAX);
+        if over == 0 {
+            return Ok(());
+        }
+        Err(NotReady::new(
+            format!(
+                "the path of the toolchain directory is too long by {over} bytes for the local \
+                 database: its socket would be {}, and a socket's path has at most \
+                 {SOCKET_PATH_MAX} bytes here. Set {} to a shorter one",
+                socket.display(),
+                dguard::TOOLCHAIN_DIR_ENV
+            ),
+            None,
+        ))
     }
 
     /// Whether its server says it runs: its pid file is there, and its port answers.

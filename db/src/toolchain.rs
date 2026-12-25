@@ -129,8 +129,10 @@ impl<'a> Toolchain<'a> {
                 None,
             ));
         }
-        let _lock = Lock::hold(self.account, &self.dir)?;
         let cluster = Cluster::in_toolchain(&self.dir);
+        #[cfg(unix)]
+        cluster.socket_fits(settings.port)?;
+        let _lock = Lock::hold(self.account, &self.dir)?;
         // A cluster made on a port something else holds could not start, so a held port
         // makes nothing.
         if !cluster.exists() && answers(settings.port) {
@@ -369,6 +371,42 @@ mod tests {
         let e = toolchain.up().unwrap_err();
         assert!(e.problem().contains("something else is listening"), "{e}");
         assert!(!toolchain.cluster_dir().exists(), "made a cluster");
+    }
+
+    /// A socket can be made at the longest path let through, and at one byte more none can
+    /// and no cluster is made. A server the user runs is not on that path.
+    #[cfg(unix)]
+    #[test]
+    fn a_toolchain_directory_too_long_for_a_socket_makes_no_cluster() {
+        let root = tempfile::tempdir().unwrap();
+        let account = ThisAccount::new().unwrap();
+        let socket = |dir: &Path| dir.join("postgres/.s.PGSQL.4440");
+        let room = |dir: &Path| std::os::unix::net::SocketAddr::from_pathname(socket(dir)).is_ok();
+        // The longest directory whose socket this system takes, and one byte more.
+        let longest = (1..200)
+            .map(|n| root.path().join("d".repeat(n)))
+            .take_while(|dir| room(dir))
+            .last()
+            .unwrap();
+        let over = PathBuf::from(format!("{}d", longest.display()));
+        let fits = |dir: &Path| Cluster::in_toolchain(dir).socket_fits(4440);
+        assert_eq!(fits(&longest), Ok(()));
+
+        std::fs::create_dir(&over).unwrap();
+        let toolchain = Toolchain::new(over.clone(), &account);
+        let e = toolchain.up().unwrap_err();
+        assert!(e.problem().contains("too long by 1 bytes"), "{e}");
+        assert!(e.problem().contains("CROSSFYRE_TOOLCHAIN_DIR"), "{e}");
+        assert!(!toolchain.cluster_dir().exists(), "made a cluster");
+
+        let external = Settings {
+            backend: Backend::External {
+                host: "db.internal".to_string(),
+            },
+            ..Settings::default()
+        };
+        std::fs::write(over.join(CONFIG_FILE), external.to_file()).unwrap();
+        assert_eq!(toolchain.up().unwrap().1, Up::External);
     }
 
     #[test]
