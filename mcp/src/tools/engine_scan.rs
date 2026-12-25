@@ -243,7 +243,9 @@ pub(crate) async fn start_scan(
     // sees, and dials a name only at the address the guard cleared for it. Its
     // internal-address filter is on as well, for anything else it connects to.
     let block_internal = clearance.block_internal(mcp.scope.allow_private);
-    let mut op = json!({"operation": operation, "response": "stream"});
+    // A scan asked for again is a new one: a stopped one taken up would keep the time and
+    // the stamp it was first kept with, and no cap would count it.
+    let mut op = json!({"operation": operation, "response": "stream", "fresh_start": true});
     if !matches!(plan.run, Run::Engine(_)) {
         op["target"] = json!(plan.target);
         op["test_writes"] = json!(plan.test_writes);

@@ -62,6 +62,8 @@ async fn a_port_scan_tries_only_ports_the_scope_admits_and_is_pinned() {
     );
     assert_eq!(op["block_internal"], true, "{op}");
     assert_eq!(op["mcp"]["tool"], "scan_ports", "{op}");
+    // The same scan stopped before is not taken up: that would count as no new start.
+    assert_eq!(op["fresh_start"], true, "{op}");
     let r = t.call(&peer, "list_scans", json!({})).await;
     assert_eq!(listed(&r)[0]["scan_id"], v["scan_id"], "{}", r.text);
 
@@ -103,6 +105,7 @@ async fn content_discovery_sends_its_words_and_keeps_to_one_origin() {
     assert_eq!(op["block_internal"], true, "{op}");
     assert_eq!(op["follow_redirects"], false, "{op}");
     assert!(op["wordlist_follows"].is_string(), "{op}");
+    assert_eq!(op["fresh_start"], true, "{op}");
     assert_eq!(ambulo.kept.lock().unwrap().words, ["admin", "backup.zip"]);
 
     ok(&t
@@ -160,6 +163,7 @@ async fn subdomains_need_the_domain_listed_and_a_wildcard_for_words() {
     assert_eq!(op["follow_redirects"], false, "{op}");
     assert_eq!(op["block_internal"], true, "{op}");
     assert!(op.get("wordlist_follows").is_none(), "{op}");
+    assert_eq!(op["fresh_start"], true, "{op}");
     assert_eq!(op["resolve_names"], true, "{op}");
     let r = t.call(&peer, "list_scans", json!({})).await;
     assert_eq!(listed(&r).len(), 1, "{}", r.text);

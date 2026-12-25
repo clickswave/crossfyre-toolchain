@@ -78,6 +78,7 @@ async fn a_template_scan_is_pinned_and_chosen_by_what_toolmark_saw() {
     assert_eq!(op["products"], json!(["a:apache:http_server"]), "{op}");
     assert_eq!(op["leads"][0]["cve"], "CVE-2021-41773", "{op}");
     assert_eq!(op["mcp"]["tool"], "scan_templates", "{op}");
+    assert_eq!(op["fresh_start"], true, "{op}");
 
     // What the scan said of the lead went back to toolmark, under the scan plessor kept.
     let kept_as = v["scan_id"]

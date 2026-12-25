@@ -748,7 +748,7 @@ mod kept_tests {
         let stream = TcpStream::connect(("127.0.0.1", dport)).await.unwrap();
         let (r, mut w) = stream.into_split();
         let op = serde_json::json!({"operation": "scan", "response": "stream",
-            "targets": ["127.0.0.1"], "ports": ports, "timeout": 2000,
+            "targets": ["127.0.0.1"], "ports": ports, "timeout": 2000, "fresh_start": true,
             "rate_cap": {"per_second": 20, "parallel": 2, "hosts": ["127.0.0.1"]}});
         w.write_all(format!("{op}\n").as_bytes()).await.unwrap();
         let mut lines = BufReader::new(r).lines();
@@ -775,6 +775,11 @@ mod kept_tests {
         let sent = accepted.load(Ordering::SeqCst);
         assert!((3..80).contains(&sent), "{sent} connections, {scan}");
         assert_eq!(scan["progress"]["requests"], sent, "{scan}");
+
+        // Asked for the same way again, it is a scan of its own, as `fresh_start` says.
+        let again = ask(dport, &op).await;
+        assert!(again[0]["scan"].is_string(), "{again:?}");
+        assert_ne!(again[0]["scan"], id.as_str(), "{again:?}");
         scratch.done().await;
     }
 
