@@ -732,6 +732,12 @@ fn without_new_helper() -> &'static str {
     }
 }
 
+/// What to say of a cfx-script this host refused to start as root: `why`, and what is left.
+/// One already installed is refused for the same reason, so it is no use either.
+fn refused_note(why: &str) -> String {
+    format!("{why}. Until then, .cfx scripts will not run as root; scans and everything else work.")
+}
+
 /// Say what became of the cfx-script helper, in the plain lines `node init` and the node's
 /// own update print.
 fn report_cfx_script(result: Result<HelperOutcome, Box<dyn std::error::Error>>) {
@@ -745,10 +751,7 @@ fn report_cfx_script(result: Result<HelperOutcome, Box<dyn std::error::Error>>) 
             without_new_helper(),
             cannot_start_note(&output)
         ),
-        Ok(HelperOutcome::Refused(why)) => eprintln!(
-            "[!] {why}. No cfx-script was installed and {}.",
-            without_new_helper()
-        ),
+        Ok(HelperOutcome::Refused(why)) => eprintln!("[!] {}", refused_note(&why)),
         Ok(
             HelperOutcome::Current { .. } | HelperOutcome::NotInRelease | HelperOutcome::Owned(_),
         ) => {}
@@ -1818,7 +1821,7 @@ async fn update_with(
                         }
                         Ok(HelperOutcome::Refused(why)) => {
                             show_result(&skipped_row);
-                            show_detail(&skipped_note(&format!("{why}.")));
+                            show_detail(&refused_note(&why));
                             out.skipped += 1;
                         }
                         Err(e) => {
@@ -3503,6 +3506,11 @@ exit 127"#;
                 panic!("{outcome:?}");
             };
             assert!(why.contains("python.org"), "{why}");
+            // The cfx-script installed is refused as well, so it is not said to be of use.
+            let note = refused_note(&why);
+            assert!(note.starts_with(&why), "{note}");
+            assert!(note.contains(".cfx scripts will not run as root"), "{note}");
+            assert!(!note.contains("stays in use"), "{note}");
         }
         let out = update_with(&manifest, Some("self"), "9.9.9", Rules::default(), false)
             .await
