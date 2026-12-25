@@ -20,6 +20,10 @@ use tokio::sync::mpsc::UnboundedReceiver;
 /// How often a scan's progress is written at most.
 const PROGRESS_EVERY: Duration = Duration::from_secs(1);
 
+/// How long a write of the count may hold up what the scan says next, as one does while
+/// the database cannot be reached.
+const COUNT_WITHIN: Duration = Duration::from_secs(2);
+
 /// The most findings one `findings` request is answered with.
 pub const FINDINGS_AT_MOST: i64 = 500;
 
@@ -38,7 +42,7 @@ pub struct Learned {
 pub struct Keeper {
     pool: PgPool,
     scan: Option<String>,
-    /// When progress was last written, and the progress said since and not written.
+    /// When the last write of progress ended, and the progress said since and not written.
     written: Option<Instant>,
     pending: Option<Value>,
     /// The sends the scan's cap let through, kept as `requests` in its progress.
@@ -141,15 +145,23 @@ impl Keeper {
     /// The next of the scan's `events`, or None when there are no more. While it waits,
     /// and between events that come faster, the count of a capped scan's requests is
     /// written about once a second, so a scan that says no progress has one on its row
-    /// while it runs.
+    /// while it runs. While the database cannot be reached the events still come, between
+    /// writes that are given up after [`COUNT_WITHIN`].
     pub async fn next<T>(&mut self, events: &mut UnboundedReceiver<T>) -> Option<T> {
         loop {
             let left = self.written.map_or(Duration::ZERO, |at| {
                 PROGRESS_EVERY.saturating_sub(at.elapsed())
             });
             if left.is_zero() {
-                if let Err(e) = self.flush().await {
-                    eprintln!("[db] could not keep how far a scan got: {e}");
+                let said = self.pending.clone();
+                match tokio::time::timeout(COUNT_WITHIN, self.flush()).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => eprintln!("[db] could not keep how far a scan got: {e}"),
+                    Err(_) => {
+                        eprintln!("[db] could not keep how far a scan got in time");
+                        self.pending = said;
+                        self.written = Some(Instant::now());
+                    }
                 }
                 continue;
             }
@@ -161,7 +173,13 @@ impl Keeper {
 
     /// Write the progress said and not yet written, as a scan's end does.
     pub async fn flush(&mut self) -> Result<(), sqlx::Error> {
+        let kept = self.write().await;
+        // From its end, so that one that took long is not followed at once by another.
         self.written = Some(Instant::now());
+        kept
+    }
+
+    async fn write(&mut self) -> Result<(), sqlx::Error> {
         let Some(scan) = self.scan.as_deref() else {
             return Ok(());
         };
@@ -388,6 +406,33 @@ mod tests {
         version: "0.0.1",
         migrations: &[],
     };
+
+    /// While the database refuses connections, which a pool tries again for half a minute,
+    /// a capped scan's events still come, and so does their end.
+    #[tokio::test]
+    async fn a_scan_goes_on_being_heard_while_the_database_is_away() {
+        let (port, _held) = crate::testing::closed_port();
+        let away = sqlx::postgres::PgConnectOptions::new()
+            .host("127.0.0.1")
+            .port(port)
+            .username("none")
+            .database("none");
+        let pool = sqlx::postgres::PgPoolOptions::new().connect_lazy_with(away);
+        let count = Arc::new(AtomicU64::new(1));
+        let mut keeper = Keeper::new(&pool, Some("s")).counting(Some(count));
+        let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let heard = async {
+            tx.send("open").unwrap();
+            assert_eq!(keeper.next(&mut events).await, Some("open"));
+            // Past the time the next write is due.
+            tokio::time::sleep(PROGRESS_EVERY).await;
+            drop(tx);
+            assert_eq!(keeper.next(&mut events).await, None);
+        };
+        tokio::time::timeout(Duration::from_secs(12), heard)
+            .await
+            .expect("an event and the end of the scan in time");
+    }
 
     async fn started(pool: &PgPool) -> crate::scans::Running {
         crate::scans::start(
