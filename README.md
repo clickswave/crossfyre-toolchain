@@ -136,7 +136,7 @@ Where no service manager runs, as on WSL without systemd and in most containers,
 
 ## Where scan state is kept
 
-Every engine keeps its scans in PostgreSQL. voyage, doorward and ambulo keep the state of each one, so a stopped scan picks up where it left off, and so does a plessor template scan asked for again within 24 hours. toolmark keeps what it found on each host and when that changed. `config.toml` in the toolchain directory names the database they use.
+Every engine keeps its scans in PostgreSQL. voyage and ambulo keep the state of each one, so a stopped scan picks up where it left off, and so does a plessor template scan asked for again within 24 hours. A stopped doorward scan asked for again is a new scan, and one taken up by its id starts from its first port and holds only what the new run finds. toolmark keeps what it found on each host and when that changed. `config.toml` in the toolchain directory names the database they use.
 
 By default it is a local one: a PostgreSQL cluster of your own in the toolchain directory, made with the PostgreSQL programs installed on the machine (on Debian, Ubuntu or Kali, `sudo apt install postgresql`). It runs as you, listens on 127.0.0.1 only, and its generated password is kept in `config.toml`. The engines connect to it on a socket in its own directory, which only you can enter, and on Windows on its port. The first daemon to start makes it, or `crossfyre db up` does ahead of time. `crossfyre db stop` stops it, and `crossfyre db status` says how it is.
 
