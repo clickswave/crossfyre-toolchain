@@ -12,6 +12,7 @@ pub mod creds;
 mod egress;
 pub mod executor;
 mod init_summary;
+mod nats_login;
 pub mod oast;
 mod ops;
 pub mod policy;
@@ -2960,7 +2961,7 @@ pub async fn run_daemon(
 
     // Require JWT credentials - NATS is in operator mode, anonymous connections are rejected
     let (jwt_str, seed_str) = match (&config.nats_user_jwt, &config.nats_nkey_seed) {
-        (Some(j), Some(s)) if !j.is_empty() && !s.is_empty() => (j.clone(), s.clone()),
+        (Some(j), Some(s)) if !j.is_empty() && !s.is_empty() => (j, s),
         _ => {
             eprintln!("ERROR: nats_user_jwt or nats_nkey_seed is missing from this node's config.");
             eprintln!(
@@ -2971,10 +2972,7 @@ pub async fn run_daemon(
     };
 
     println!("Authenticating to Jetstream with dynamically issued User JWT & Seed...");
-    let key_pair = std::sync::Arc::new(
-        nkeys::KeyPair::from_seed(seed_str.as_str())
-            .expect("Invalid nats_nkey_seed in config.toml"),
-    );
+    let login = nats_login::Login::new(jwt_str, seed_str)?;
 
     // rustls needs an explicit CryptoProvider when more than one is compiled in.
     // Both aws-lc-rs and ring are pulled into this workspace (plessor uses one,
@@ -3033,15 +3031,12 @@ pub async fn run_daemon(
                 std::future::ready(())
             }
         };
-        let key_pair = Arc::clone(&key_pair);
-        let opts = async_nats::ConnectOptions::with_jwt(jwt_str.clone(), move |nonce: Vec<u8>| {
-            let kp = key_pair.clone();
-            async move { kp.sign(&nonce).map_err(async_nats::AuthError::new) }
-        })
-        // Increase the subscriber buffer so large bursts (e.g. a 65k-op scan)
-        // don't overflow and drop messages as "slow consumer".
-        .subscription_capacity(1_000_000)
-        .event_callback(on_event);
+        let opts = login
+            .options()
+            // Increase the subscriber buffer so large bursts (e.g. a 65k-op scan)
+            // don't overflow and drop messages as "slow consumer".
+            .subscription_capacity(1_000_000)
+            .event_callback(on_event);
         let opts = with_node_inbox(opts, &config.node_id);
         match &root_certificate {
             Some(ca_path) => opts
@@ -3183,6 +3178,15 @@ pub async fn run_daemon(
         api_key.clone(),
         Arc::clone(&reconnected),
         egress::state::POLL_EVERY,
+    ));
+
+    // The NATS credential runs out while a node that stays up is still running.
+    tokio::spawn(login.keep_fresh(
+        publisher.clone(),
+        http_client.clone(),
+        api_url.clone(),
+        api_key.clone(),
+        nats_login::PACE,
     ));
 
     // Ask the controller to re-publish any operations that were assigned
@@ -3341,13 +3345,7 @@ pub async fn run_daemon(
     let mut heartbeat_interval = tokio::time::interval(tokio::time::Duration::from_secs(5));
     // Skip the first tick since we already sent the initial status above
     heartbeat_interval.tick().await;
-    let mut first_tick = false; // already sent full host_status above, don't duplicate it
-
-    // Proactive credential refresh - fire every 6 days (JWT has a 7-day TTL).
-    // If the daemon runs long enough, this prevents silent NATS disconnects.
-    let mut refresh_interval =
-        tokio::time::interval(tokio::time::Duration::from_secs(6 * 24 * 3600));
-    refresh_interval.tick().await; // skip immediate first tick
+    let mut reach = nats_login::Reach::default();
 
     // Catch SIGTERM (the default `kill` signal) so the egress teardown
     // path runs - without this, `kill <pid>` would bypass the Drop guard.
@@ -3410,18 +3408,6 @@ pub async fn run_daemon(
                         running.store(false, std::sync::atomic::Ordering::SeqCst);
                     });
                 }
-            }
-            // Credential refresh (every 6 days)
-            _ = refresh_interval.tick() => {
-                println!("[refresh] Proactively refreshing NATS credentials...");
-                match refresh_node_state(&mut config, &config_path, &paths.network_dir, false).await {
-                    Ok(()) => println!("[refresh] Done. New JWT will take effect on next daemon restart."),
-                    Err(e) => eprintln!("[refresh] Warning: credential refresh failed: {e}. JWT still valid for ~1 day."),
-                }
-                // we don't reconnect NATS in-flight - the current connection uses the
-                // old JWT which is still valid for ~1 more day. The refresh just ensures the
-                // *saved* config is fresh so a restart works cleanly. A full reconnect would
-                // require rebuilding subscriptions and is deferred for a future release.
             }
             // Heartbeat tick
             _ = heartbeat_interval.tick() => {
@@ -3505,40 +3491,34 @@ pub async fn run_daemon(
                     ext_status.as_object().into_iter().flat_map(|m| m.keys()),
                 );
 
-                let host_status = if first_tick {
-                    first_tick = false;
-                    serde_json::json!({
-                        "cpu": cpu_usage,
-                        "ram_used": ram_used,
-                        "ram_available": ram_avail,
-                        "ram_total": ram_total,
-                        "net_rx": 0,
-                        "net_tx": 0,
-                        "hostname": hostname,
-                        "ip": ip,
-                        "os": os_name,
-                        "arch": arch,
-                        "extension_status": ext_status,
-                        "toolchain_status": toolchain_status
-                    })
-                } else {
-                    serde_json::json!({
-                        "cpu": cpu,
-                        "ram_used": r_used,
-                        "ram_available": r_avail,
-                        "ram_total": ram_total,
-                        "net_rx": net_rx,
-                        "net_tx": net_tx,
-                        "host_seed": host_seed_str.clone(),
-                        "extension_status": ext_status,
-                        "toolchain_status": toolchain_status
-                    })
-                };
+                let connected =
+                    publisher.connection_state() == async_nats::connection::State::Connected;
+                toolchain_status["nats"] = serde_json::json!({ "connected": connected });
+
+                // Whole each time: the platform keeps all of the first heartbeat after a node
+                // was offline in place of what it had, and only what changes of the others.
+                let host_status = serde_json::json!({
+                    "cpu": cpu,
+                    "ram_used": r_used,
+                    "ram_available": r_avail,
+                    "ram_total": ram_total,
+                    "net_rx": net_rx,
+                    "net_tx": net_tx,
+                    "hostname": hostname,
+                    "ip": ip,
+                    "os": os_name,
+                    "arch": arch,
+                    "kernel": kernel,
+                    "cpu_cores": cpu_cores,
+                    "host_seed": host_seed_str,
+                    "extension_status": ext_status,
+                    "toolchain_status": toolchain_status
+                });
 
                 let status_res = http_client.post(format!("{api_url}/api/v1/node-status"))
                     .json(&serde_json::json!({
                         "api_key": &api_key,
-                        "status": "online",
+                        "status": reach.status(connected, std::time::Instant::now()),
                         "event": "heartbeat",
                         "message": serde_json::Value::Null,
                         "host_status": host_status
