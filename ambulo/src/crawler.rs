@@ -439,6 +439,10 @@ fn extract_js_calls(body: &str, out: &mut Vec<ApiCall>) {
 // ---------------------------------------------------------------------------
 
 struct Page {
+    /// The address that was asked for.
+    asked: Url,
+    /// The address that answered: `asked`, or where the redirects the client followed
+    /// ended. What the page says is resolved against this one.
     url: Url,
     depth: u32,
     parent: Option<String>,
@@ -534,6 +538,7 @@ async fn harvest_routes(
     if resp.status().is_success() {
         return;
     }
+    let answered = resp.url().clone();
     let Ok(body) = body_text(resp).await else {
         return;
     };
@@ -544,7 +549,9 @@ async fn harvest_routes(
     let mut queued = 0usize;
     let mut listed = 0usize;
     for (method, path) in &h.routes {
-        let Ok(u) = seed.join(path) else { continue };
+        let Ok(u) = answered.join(path) else {
+            continue;
+        };
         if resolve_and_scope(u.as_str(), seed, params, seed_host).is_none() {
             continue;
         }
@@ -836,6 +843,9 @@ pub async fn run_stream(params: CrawlParams, tx: mpsc::UnboundedSender<CrawlEven
     let mut client_routes: Vec<Url> = Vec::new();
     visited.insert(routes.norm_key(&seed));
     frontier.push_back((seed.clone(), 0, None));
+    // The addresses that answered. One can be reached by a redirect as well as by a link,
+    // and is read once.
+    let mut read: HashSet<String> = HashSet::new();
 
     let mut pages_crawled: u32 = 0;
     // Links that name an action: reported, never requested, and the verbs that
@@ -876,6 +886,7 @@ pub async fn run_stream(params: CrawlParams, tx: mpsc::UnboundedSender<CrawlEven
         let mut wave: Vec<Queued> = Vec::new();
         while wave.len() < tasks && pages_crawled + (wave.len() as u32) < max_pages {
             match frontier.pop_front() {
+                Some((u, _, _)) if read.contains(u.as_str()) => {}
                 Some(x) => wave.push(x),
                 None => break,
             }
@@ -898,7 +909,7 @@ pub async fn run_stream(params: CrawlParams, tx: mpsc::UnboundedSender<CrawlEven
         }
 
         while let Some(joined) = set.join_next().await {
-            let page = match joined {
+            let mut page = match joined {
                 Ok(p) => p,
                 Err(_) => {
                     pages_crawled += 1;
@@ -911,10 +922,32 @@ pub async fn run_stream(params: CrawlParams, tx: mpsc::UnboundedSender<CrawlEven
             if let Some(reason) = &page.error {
                 *fetch_errors.entry(reason.clone()).or_insert(0) += 1;
             }
-            let _ = tx.send(CrawlEvent::url_fetched(&page));
+            // A redirect led to another page: the address asked for is an endpoint with
+            // parameters of its own, and the page is filed under the one that answered.
+            let landed = routes.norm_key(&page.url);
+            if landed != routes.norm_key(&page.asked) {
+                visited.insert(landed);
+                let from = page.parent.replace(page.asked.to_string());
+                let mut ev = CrawlEvent::url_candidate(&page.asked, from, page.depth);
+                ev.params = query_keys(&page.asked);
+                let _ = tx.send(ev);
+            }
+            let known = if page.error.is_some() {
+                read.contains(page.url.as_str())
+            } else {
+                !read.insert(page.url.to_string())
+            };
+            // The scope was asked about the first address only, and an exclusion can
+            // name the other.
+            let left_scope = page.url != page.asked
+                && resolve_and_scope(page.url.as_str(), &page.url, &params, &seed_host).is_none();
+            let skip = known || left_scope;
+            if !skip {
+                let _ = tx.send(CrawlEvent::url_fetched(&page));
+            }
 
-            // What did this page's parameter values actually serve?
-            let (release, note) = routes.observe(&page.url, structure_print(&page));
+            // What did the parameter values asked for actually serve?
+            let (release, note) = routes.observe(&page.asked, structure_print(&page));
             if let Some(n) = note {
                 let _ = tx.send(CrawlEvent::note(n));
             }
@@ -924,6 +957,10 @@ pub async fn run_stream(params: CrawlParams, tx: mpsc::UnboundedSender<CrawlEven
                 // push straight to the frontier. `RouteSense` has already
                 // dropped duplicate values.
                 frontier.push_back((u, d, parent));
+            }
+            if skip {
+                let _ = tx.send(CrawlEvent::progress(pages_crawled, max_pages));
+                continue;
             }
 
             if let Some(loc) = &page.redirect
@@ -1089,6 +1126,7 @@ pub async fn run_stream(params: CrawlParams, tx: mpsc::UnboundedSender<CrawlEven
     }
 
     // Budget exhausted: surface the remaining known-but-unfetched URLs as candidates.
+    frontier.retain(|(u, _, _)| !read.contains(u.as_str()));
     while let Some((u, d, parent)) = frontier.pop_front() {
         let _ = tx.send(CrawlEvent::url_candidate(&u, parent, d));
     }
@@ -1288,6 +1326,7 @@ async fn fetch_page(
 ) -> Page {
     let mut page = Page {
         params: query_keys(&url),
+        asked: url.clone(),
         url: url.clone(),
         depth,
         parent,
@@ -1310,11 +1349,14 @@ async fn fetch_page(
     let mut attempt = client.get(url.clone()).send().await;
     if attempt.is_err() {
         tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-        attempt = client.get(url.clone()).send().await;
+        attempt = client.get(url).send().await;
     }
 
     match attempt {
         Ok(resp) => {
+            page.url = resp.url().clone();
+            page.url.set_fragment(None);
+            page.params = query_keys(&page.url);
             page.status = resp.status().as_u16();
             if resp.status().is_redirection()
                 && let Some(loc) = resp
@@ -1335,7 +1377,7 @@ async fn fetch_page(
                 .to_string();
             page.content_type = ct.split(';').next().unwrap_or("").trim().to_lowercase();
 
-            let path = url.path().to_lowercase();
+            let path = page.url.path().to_lowercase();
             let is_html = page.content_type.contains("html");
             let is_js = page.content_type.contains("javascript")
                 || path.ends_with(".js")
@@ -1368,7 +1410,7 @@ async fn fetch_page(
                     // queued rather than fetched here so it goes through the
                     // same scope, budget and dedup as anything else.
                     if parse_js && is_js {
-                        let here = url.as_str();
+                        let here = page.url.as_str();
                         if let Some(m) = crate::spa::source_map_url(here, &body) {
                             page.links.push(m);
                         }
@@ -1376,7 +1418,7 @@ async fn fetch_page(
                             page.links.push(c);
                         }
                         for r in crate::spa::route_paths(&body) {
-                            if let Ok(u) = url.join(&r) {
+                            if let Ok(u) = page.url.join(&r) {
                                 page.links.push(u.to_string());
                                 page.client_routes.push(u.to_string());
                             }
@@ -1390,7 +1432,7 @@ async fn fetch_page(
                             extract_js(&src, &mut page.links);
                             extract_js_calls(&src, &mut page.api_calls);
                             for r in crate::spa::route_paths(&src) {
-                                if let Ok(u) = url.join(&r) {
+                                if let Ok(u) = page.url.join(&r) {
                                     page.links.push(u.to_string());
                                     page.client_routes.push(u.to_string());
                                 }
@@ -1448,13 +1490,11 @@ async fn probe_specs(
         };
         let client = client.clone();
         set.spawn(async move {
-            let resp = tokio::time::timeout(
-                std::time::Duration::from_secs(5),
-                client.get(url.clone()).send(),
-            )
-            .await
-            .ok()?
-            .ok()?;
+            let resp =
+                tokio::time::timeout(std::time::Duration::from_secs(5), client.get(url).send())
+                    .await
+                    .ok()?
+                    .ok()?;
             if !resp.status().is_success() {
                 return None;
             }
@@ -1467,6 +1507,7 @@ async fn probe_specs(
             if !ct.contains("json") {
                 return None;
             }
+            let answered = resp.url().clone();
             let body = tokio::time::timeout(std::time::Duration::from_secs(6), body_text(resp))
                 .await
                 .ok()?
@@ -1478,7 +1519,7 @@ async fn probe_specs(
             {
                 return None;
             }
-            Some((url, body))
+            Some((answered, body))
         });
     }
     while let Some(joined) = set.join_next().await {
@@ -1978,6 +2019,7 @@ mod route_sense_tests {
 
     fn page(url: &str, links: &[&str], status: u16) -> Page {
         Page {
+            asked: u(url),
             url: u(url),
             depth: 0,
             parent: None,
@@ -2429,6 +2471,184 @@ mod redirect_tests {
         assert!(events.iter().any(|e| e.method.as_deref() == Some("POST")));
         let asked_next = |h: &String| h.starts_with("get /next ");
         assert!(seen.lock().unwrap().iter().any(asked_next));
+    }
+
+    fn moved(to: &str) -> String {
+        format!(
+            "HTTP/1.1 301 Moved Permanently\r\nLocation: {to}\r\nContent-Length: 0\r\n\
+             Connection: close\r\n\r\n"
+        )
+    }
+
+    fn missing() -> String {
+        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into()
+    }
+
+    fn script(body: &str) -> String {
+        html(body).replace("text/html", "application/javascript")
+    }
+
+    /// How often `path` was asked for.
+    fn asked(seen: &Seen, path: &str) -> usize {
+        let line = format!("get {path} ");
+        let seen = seen.lock().unwrap();
+        seen.iter().filter(|h| h.starts_with(&line)).count()
+    }
+
+    /// The paths a crawl from `from` reported, with the status of each that answered.
+    async fn paths_from(
+        port: u16,
+        from: &str,
+        more: serde_json::Value,
+    ) -> Vec<(String, String, Option<u16>)> {
+        let base = format!("http://127.0.0.1:{port}");
+        let mut params = serde_json::json!({
+            "seed": format!("{base}{from}"),
+            "evasive": false,
+            "timeout_ms": 3000,
+        });
+        for (k, v) in more.as_object().unwrap() {
+            params[k] = v.clone();
+        }
+        run(params)
+            .await
+            .into_iter()
+            .filter(|e| e.kind == "url")
+            .map(|e| {
+                let url = e.url.unwrap();
+                let path = url.strip_prefix(&base).unwrap_or(&url).to_string();
+                (e.method.unwrap(), path, e.status_code)
+            })
+            .collect()
+    }
+
+    fn got(method: &str, path: &str, status: Option<u16>) -> (String, String, Option<u16>) {
+        (method.into(), path.into(), status)
+    }
+
+    #[tokio::test]
+    async fn what_a_page_says_is_resolved_against_the_address_that_answered() {
+        let (port, seen) = listener("127.0.0.1", |path| match path {
+            "/docs" => moved("/docs/"),
+            "/docs/" => html(
+                r#"<a href="intro.html">i</a><script src="/app.js"></script>
+                   <script>api.post('send')</script>
+                   <form action="save" method="post"><input name="q"></form>"#,
+            ),
+            "/app.js" => moved("/static/v2/app.js"),
+            "/static/v2/app.js" => script(
+                "({12:\"admin.4f2a\"});\nlet r=[{path:\"/users\"}];\n\
+                 //# sourceMappingURL=app.js.map\n",
+            ),
+            "/docs/intro.html" | "/static/v2/admin.4f2a.js" | "/static/v2/app.js.map" => {
+                html("here")
+            }
+            _ => missing(),
+        });
+        let urls = paths_from(port, "/docs", serde_json::json!({})).await;
+        for want in [
+            got("GET", "/docs/", Some(200)),
+            got("GET", "/docs/intro.html", Some(200)),
+            got("POST", "/docs/send", None),
+            got("POST", "/docs/save", None),
+            got("GET", "/static/v2/admin.4f2a.js", Some(200)),
+        ] {
+            assert!(urls.contains(&want), "{want:?} is not in {urls:?}");
+        }
+        for wrong in ["/intro.html", "/send", "/save", "/admin.4f2a.js"] {
+            assert!(
+                !urls.iter().any(|(_, p, _)| p == wrong),
+                "{wrong}: {urls:?}"
+            );
+        }
+        assert_eq!(asked(&seen, "/docs/"), 1);
+    }
+
+    #[tokio::test]
+    async fn a_page_reached_by_a_redirect_is_read_once() {
+        // The root redirects to /app/, which links to itself. /old leads there too, and
+        // /new is linked beside an address that redirects to it.
+        let (port, seen) = listener("127.0.0.1", |path| match path {
+            "/" | "/old?from=mail" => moved("/app/"),
+            "/app/" => html(
+                r#"<a href="/app/">home</a><a href="/old?from=mail">old</a>
+                   <a href="/go">go</a><a href="/new">new</a>
+                   <form action="save" method="post"><input name="q"></form>"#,
+            ),
+            "/go" => moved("/new"),
+            "/new" => html("new"),
+            _ => missing(),
+        });
+        let urls = paths_from(port, "/", serde_json::json!({"tasks": 1})).await;
+        let times = |path: &str| urls.iter().filter(|(_, p, _)| p == path).count();
+        assert!(urls.contains(&got("GET", "/app/", Some(200))), "{urls:?}");
+        assert!(urls.contains(&got("GET", "/new", Some(200))), "{urls:?}");
+        for once in ["/", "/app/", "/old?from=mail", "/go", "/new"] {
+            assert_eq!(times(once), 1, "{once}: {urls:?}");
+        }
+        let posts = urls.iter().filter(|(m, _, _)| m == "POST").count();
+        assert_eq!(posts, 1, "{urls:?}");
+        // Once from the root and once from /old, which the client follows by itself.
+        assert_eq!(asked(&seen, "/app/"), 2);
+        assert_eq!(asked(&seen, "/new"), 1);
+    }
+
+    #[tokio::test]
+    async fn a_redirect_onto_an_excluded_address_adds_nothing_of_its_page() {
+        let (port, _) = listener("127.0.0.1", |path| match path {
+            "/" => html(r#"<a href="/in">in</a>"#),
+            "/in" => moved("/private/"),
+            _ => html(r#"<a href="/found">f</a>"#),
+        });
+        let urls = paths_from(port, "/", serde_json::json!({"exclude": ["/private"]})).await;
+        assert!(urls.contains(&got("GET", "/in", None)), "{urls:?}");
+        for left_out in ["/private/", "/found"] {
+            assert!(!urls.iter().any(|(_, p, _)| p == left_out), "{urls:?}");
+        }
+    }
+
+    /// A front controller whose pages answer from addresses of their own: its parameter
+    /// is judged by what the values asked for led to, and the values held until then are
+    /// crawled.
+    #[tokio::test]
+    async fn a_parameter_that_redirects_is_judged_by_the_values_asked_for() {
+        let (port, _) = listener("127.0.0.1", |path| match path {
+            "/" => {
+                let links = (1..=6).map(|n| format!(r#"<a href="/i?p={n}">{n}</a>"#));
+                html(&links.collect::<String>())
+            }
+            p if p.starts_with("/i?p=") => moved(&format!("/s{}", &p[5..])),
+            p if p.starts_with("/s") => html(&format!(r#"<a href="/leaf{}">l</a>"#, &p[2..])),
+            _ => html("leaf"),
+        });
+        let urls = paths_from(port, "/", serde_json::json!({})).await;
+        for n in 1..=6 {
+            let want = got("GET", &format!("/s{n}"), Some(200));
+            assert!(urls.contains(&want), "{want:?} is not in {urls:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_specs_routes_are_filed_under_the_address_it_was_served_from() {
+        let (port, _) = listener("127.0.0.1", |path| match path {
+            "/" => html("nothing"),
+            "/openapi.json" => moved("/v3/spec.json"),
+            "/v3/spec.json" => html(r#"{"openapi":"3","paths":{"/pets":{}}}"#)
+                .replace("text/html", "application/json"),
+            _ => missing(),
+        });
+        let events = run(serde_json::json!({
+            "seed": format!("http://127.0.0.1:{port}/"),
+            "evasive": false,
+            "timeout_ms": 3000,
+        }))
+        .await;
+        let pets = events
+            .iter()
+            .find(|e| e.url.as_deref().is_some_and(|u| u.ends_with("/pets")))
+            .expect("the spec's route");
+        let from = pets.discovered_from.as_deref().unwrap();
+        assert!(from.ends_with("/v3/spec.json"), "{from}");
     }
 
     #[tokio::test]
