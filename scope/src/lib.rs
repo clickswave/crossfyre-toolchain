@@ -274,17 +274,17 @@ impl Scope {
             .map(|r| format!("!{r}"))
     }
 
-    /// The `host:port` exclusion that keeps one port of `host` out, with its `!`, or
-    /// `None`. [`Scope::matching`] asked about no port in particular cannot see one, so
-    /// whatever goes on to reach every port of a host admitted that way has to ask this
-    /// as well.
-    pub fn excluding_a_port(&self, host: &str) -> Option<String> {
+    /// The `host:port` exclusion that keeps one of the ports `reached` says yes to out of
+    /// `host`, with its `!`, or `None`. [`Scope::matching`] asked about no port in
+    /// particular cannot see one, so whatever goes on to reach several ports of a host
+    /// admitted that way has to ask this as well.
+    pub fn excluding_a_port(&self, host: &str, reached: impl Fn(u16) -> bool) -> Option<String> {
         let h = bare(host);
         let addr = h.parse::<IpAddr>().ok();
         self.excluded
             .iter()
             .find(|r| match r {
-                Rule::HostPort(_, p) => takes_in(r, &h, addr, Some(*p)),
+                Rule::HostPort(_, p) => reached(*p) && takes_in(r, &h, addr, Some(*p)),
                 _ => false,
             })
             .map(|r| format!("!{r}"))
@@ -774,17 +774,19 @@ mod tests {
         ]);
         // Admitted with no port in particular, and still one port out.
         assert!(s.admits("app.example.com", None));
+        let any = |host| s.excluding_a_port(host, |_| true);
         assert_eq!(
-            s.excluding_a_port("APP.example.com").as_deref(),
+            any("APP.example.com").as_deref(),
             Some("!app.example.com:22")
         );
-        assert_eq!(
-            s.excluding_a_port("10.0.0.5").as_deref(),
-            Some("!10.0.0.5:22")
-        );
-        assert_eq!(s.excluding_a_port("[::1]").as_deref(), Some("![::1]:8080"));
-        assert_eq!(s.excluding_a_port("10.0.0.6"), None);
-        assert_eq!(s.excluding_a_port("api.example.com"), None);
+        assert_eq!(any("10.0.0.5").as_deref(), Some("!10.0.0.5:22"));
+        assert_eq!(any("[::1]").as_deref(), Some("![::1]:8080"));
+        assert_eq!(any("10.0.0.6"), None);
+        assert_eq!(any("api.example.com"), None);
+        // Only the ports reached count.
+        let app = |port| s.excluding_a_port("app.example.com", move |p| p == port);
+        assert_eq!(app(22).as_deref(), Some("!app.example.com:22"));
+        assert_eq!(app(443), None);
         // A zone admitted for active work, with names under it kept out.
         assert!(s.admits_zone("example.org", true));
         assert_eq!(

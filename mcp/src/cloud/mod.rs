@@ -479,7 +479,7 @@ impl Cloud {
                          Launches the file holds whole still start on its authorised_by. \
                          Restart the MCP server to be asked again.{}",
                         past.unwrap_or_default(),
-                        launch_answered_by_client(client_ms)
+                        launch_answered_by_client(client_ms, true)
                     ),
                 ));
             }
@@ -489,7 +489,7 @@ impl Cloud {
                     format!(
                         "Starting Cloud scans was declined in this session, so nothing was \
                          sent. Restart the MCP server to be asked again.{}",
-                        launch_answered_by_client(client_ms)
+                        launch_answered_by_client(client_ms, false)
                     ),
                 ));
             }
@@ -528,8 +528,8 @@ impl Cloud {
                          the exclusions, so it does not answer for this launch: {past}. It \
                          needs a yes to the launch question, which shows everything the key \
                          may launch against, and this client cannot show it. A launch the \
-                         file holds whole, such as one naming each host and port to reach, \
-                         starts on its authorised_by."
+                         file holds whole starts on its authorised_by, such as a port scan \
+                         given a list of ports with none the file excludes."
                     ),
                 ));
             }
@@ -622,7 +622,7 @@ impl Cloud {
                             _ => "Later launches in this session are refused without asking;"
                                 .to_string(),
                         },
-                        launch_answered_by_client(client_ms)
+                        launch_answered_by_client(client_ms, answered)
                     ),
                 ))
             }
@@ -631,7 +631,7 @@ impl Cloud {
                 format!(
                     "The confirmation was dismissed or not answered in time, so nothing was \
                      started. The next launch asks again.{}",
-                    launch_answered_by_client(client_ms)
+                    launch_answered_by_client(client_ms, answered)
                 ),
             )),
         }
@@ -659,11 +659,20 @@ impl Cloud {
 }
 
 /// Added to a launch refusal whose answer came back sooner than a person could have
-/// given it: that the client most likely gave it, and how a person answers instead.
-fn launch_answered_by_client(client_ms: Option<u128>) -> String {
+/// given it: that the client most likely gave it, and how a person answers instead. With
+/// the scope file's answer already `in_force`, the launch is one it does not answer for,
+/// so only a client that shows the question will do.
+fn launch_answered_by_client(client_ms: Option<u128>, in_force: bool) -> String {
     let Some(ms) = client_ms else {
         return String::new();
     };
+    if in_force {
+        return format!(
+            " {} The scope file's authorised_by is in force and does not answer for this \
+             launch, so it needs a client that shows the question.",
+            crate::confirm::answered_by_client(ms)
+        );
+    }
     format!(
         " {} A person can answer instead in the scope file: with entries listing the \
          destinations to launch against, and authorised_by and authorised_list_sha256 written \

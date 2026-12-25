@@ -266,7 +266,13 @@ fn narrow_locally(mcp: &Mcp, a: &Ask) -> Result<Option<String>, Refusal> {
                 port: v.port.unwrap_or(0),
                 at: "local_scope",
             });
-        } else if let Some(why) = narrow::reaches_past(&mcp.scope.scope, a.kind, &v, active) {
+        } else if let Some(why) = narrow::reaches_past(
+            &mcp.scope.scope,
+            a.kind,
+            &v,
+            active,
+            a.options.ports.as_deref(),
+        ) {
             past.push(why);
         }
     }

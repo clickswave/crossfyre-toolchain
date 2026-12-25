@@ -9,7 +9,7 @@
 //! looked up here: the workspace's nodes resolve the names, not this machine.
 
 use crate::guard;
-use cfx_cloud_wire::{LaunchType, TargetKind};
+use cfx_cloud_wire::{LaunchType, PORT_PRESETS, TargetKind};
 use cfx_scope::Scope;
 use std::net::IpAddr;
 
@@ -159,16 +159,18 @@ pub(crate) fn judge(scope: &Scope, kind: TargetKind, raw: &str, active: bool) ->
 /// Why a launch reaches past what was checked here for a target the scope file admits,
 /// or `None` when the file holds all of it. The platform's start cannot be told the
 /// exclusions, so they hold a launch only as far as this side checked it: the target
-/// itself. A port scan reaches every port of its host, a crawl follows links to any port
-/// of its host, and an authz scan replays the requests recorded on any port of its host. A
+/// itself. A port scan reaches the ports asked for (`ports`), a crawl follows links to any
+/// port of its host, and an authz scan replays the requests recorded on any port of it. A
 /// vulnerability scan keeps to its URL's port, but for a redirect from http to https on the
 /// default ports. Active recon contacts the names it finds under its domain, at whatever
-/// address they have. Content discovery follows no redirect and keeps to its URL's port.
+/// address they have, and follows none of their redirects. Content discovery follows no
+/// redirect and keeps to its URL's port.
 pub(crate) fn reaches_past(
     scope: &Scope,
     t: LaunchType,
     v: &Verdict,
     active: bool,
+    ports: Option<&str>,
 ) -> Option<String> {
     let raw = v.host.as_deref()?;
     let host = crate::untrusted::clean(raw, 200);
@@ -180,7 +182,7 @@ pub(crate) fn reaches_past(
                 LaunchType::AuthzScan => {
                     "an authz scan replays the requests recorded on any port of it"
                 }
-                _ => "a port scan reaches every port of it",
+                _ => "the ports asked for can include it",
             };
             if scope.matching(raw, None).is_none() {
                 return Some(format!(
@@ -188,7 +190,7 @@ pub(crate) fn reaches_past(
                 ));
             }
             scope
-                .excluding_a_port(raw)
+                .excluding_a_port(raw, |p| t != LaunchType::PortScan || asked_for(ports, p))
                 .map(|x| format!("{x} keeps a port of {host} out, and {what}"))
         }
         (LaunchType::VulnScan, TargetKind::Url)
@@ -217,6 +219,24 @@ pub(crate) fn reaches_past(
             }),
         _ => None,
     }
+}
+
+/// Whether a port scan given `ports` reaches `port`. A preset's list is the platform's
+/// own, and none given is one of them, so those count as every port.
+fn asked_for(ports: Option<&str>, port: u16) -> bool {
+    let Some(ports) = ports.map(str::trim) else {
+        return true;
+    };
+    if PORT_PRESETS.contains(&ports) {
+        return true;
+    }
+    ports.split(',').any(|part| {
+        let (first, last) = part.split_once('-').unwrap_or((part, part));
+        match (first.trim().parse::<u16>(), last.trim().parse::<u16>()) {
+            (Ok(first), Ok(last)) => (first..=last).contains(&port),
+            _ => true,
+        }
+    })
 }
 
 #[cfg(test)]

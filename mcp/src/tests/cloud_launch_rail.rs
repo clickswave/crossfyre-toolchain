@@ -786,12 +786,32 @@ fn answered_with(entries: &[&str], exclude: &[&str]) -> String {
 async fn the_files_answer_does_not_stand_for_a_launch_that_reaches_past_it() {
     let authz = json!({"url": "https://app.example.com/", "identities": ["admin"]});
     let active = json!({"domain": "example.org", "mode": "active"});
-    let cases: [(&[&str], &[&str], &str, serde_json::Value); 12] = [
+    let port_scan = |ports| json!({"targets": ["app.example.com"], "ports": ports});
+    let ssh_out: &[&str] = &["app.example.com:22"];
+    let cases: [(&[&str], &[&str], &str, serde_json::Value); 15] = [
         (
             &["app.example.com"],
             &["app.example.com:22"],
             "start_port_scan",
             json!({"targets": ["app.example.com"]}),
+        ),
+        (
+            &["app.example.com"],
+            ssh_out,
+            "start_port_scan",
+            port_scan("80, 20 - 25"),
+        ),
+        (
+            &["app.example.com"],
+            ssh_out,
+            "start_port_scan",
+            port_scan("22"),
+        ),
+        (
+            &["app.example.com"],
+            ssh_out,
+            "start_port_scan",
+            port_scan("common-web"),
         ),
         (
             &["app.example.com"],
@@ -874,13 +894,19 @@ async fn the_files_answer_does_not_stand_for_a_launch_that_reaches_past_it() {
 }
 
 /// A launch that cannot reach what the file keeps out starts on its answer: content
-/// discovery and a vulnerability scan keep to their URL's port, passive recon contacts
-/// nothing, and an authz scan is held whole by an entry with no port kept out.
+/// discovery and a vulnerability scan keep to their URL's port, a port scan to the ports
+/// it lists, passive recon contacts nothing, and an authz scan is held whole by an entry
+/// with no port kept out.
 #[tokio::test]
 async fn the_files_answer_stands_for_a_launch_that_keeps_to_its_target() {
     let entries = ["app.example.com", "*.example.org", "example.org"];
     let port_out: &[&str] = &["app.example.com:8443", "10.0.0.5"];
-    let cases: [(&[&str], &str, serde_json::Value); 5] = [
+    let cases: [(&[&str], &str, serde_json::Value); 6] = [
+        (
+            port_out,
+            "start_port_scan",
+            json!({"targets": ["app.example.com"], "ports": "443, 8000-8442"}),
+        ),
         (
             port_out,
             "start_content_discovery",
@@ -935,16 +961,34 @@ async fn a_no_for_a_launch_past_the_file_leaves_its_answer_for_the_rest() {
     let r = t.call(&peer, "start_recon", active.clone()).await;
     assert_eq!(reason(&r), "declined", "{}", r.text);
     assert!(r.text.contains("!admin.example.org"), "{}", r.text);
+    client_must_show_it(&r.text);
     assert_eq!(peer.asked(), 1);
     ok(&t.call(&peer, "start_crawl", crawl).await);
     assert_eq!(
         t.audit_lines().pop().unwrap()["confirmation"],
         "authorised_by"
     );
-    let r = t.call(&peer, "start_recon", active).await;
+    let r = t.call(&peer, "start_recon", active.clone()).await;
     assert_eq!(reason(&r), "declined", "{}", r.text);
+    client_must_show_it(&r.text);
     assert_eq!(peer.asked(), 1, "the no is kept");
     assert_eq!(starts(&cloud).len(), 3);
+
+    let (t, _, _) = fake_cloud::server_with(&entries, &file, World::new("launch")).await;
+    let r = t
+        .call(&FakePeer::new(Elicit::Dismiss), "start_recon", active)
+        .await;
+    assert_eq!(reason(&r), "not_confirmed", "{}", r.text);
+    client_must_show_it(&r.text);
+}
+
+/// A refusal of a launch the file's answer in force does not stand for, which the client
+/// answered on its own: it asks for a client that shows the question, and not for the
+/// answer the file already holds.
+fn client_must_show_it(text: &str) {
+    assert!(text.contains("sooner than a person"), "{text}");
+    assert!(text.contains("needs a client that shows"), "{text}");
+    assert!(!text.contains("authorised_list_sha256"), "{text}");
 }
 
 /// An answer written for another list stands for no launch: the file changed after the
