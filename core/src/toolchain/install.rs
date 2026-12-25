@@ -1449,15 +1449,28 @@ async fn update_data(out: &mut Updated) {
             ))
         );
     }
-    for (engine, said) in super::data_update::reload_engines(&report).await {
-        let status = match said {
-            Some(Ok(_)) => dim("read it again"),
-            Some(Err(why)) => format!("{YELLOW}did not read it again{RESET} {}", dim(&why)),
-            None => dim("not running: reads it when it starts"),
-        };
-        println!("{}", row(&check(), engine, "", &status));
+    for (engine, said) in super::data_update::reload_engines(&dir).await {
+        println!("{}", reload_row(&engine, &said, out));
     }
     println!();
+}
+
+/// The row for an engine told to read the data again. One that did not scans on with the
+/// data it had, so it counts in `out` as a failure.
+fn reload_row(engine: &str, said: &super::data_update::Reloaded, out: &mut Updated) -> String {
+    use super::ui::*;
+    let (symbol, status) = match said {
+        Some(Ok(())) => (check(), dim("read it again")),
+        Some(Err(why)) => {
+            out.failed += 1;
+            (
+                bang(),
+                format!("{YELLOW}did not read it again{RESET} {}", dim(why)),
+            )
+        }
+        None => (check(), dim("not running: reads it when it starts")),
+    };
+    row(&symbol, engine, "", &status)
 }
 
 /// The lines `update` closes with: the summary, and the command that finishes what this
@@ -3711,6 +3724,20 @@ exit 127"#;
             parse_reported_version(r#"{"type":"log","job_id":""}"#, CFX_SCRIPT),
             None
         );
+    }
+
+    /// An engine that did not read the new data scans on with the old, so the update that
+    /// fetched it has not succeeded. One that is not running reads it as it starts.
+    #[test]
+    fn an_engine_that_did_not_read_the_data_again_is_a_failure() {
+        let mut out = Updated::default();
+        reload_row("toolmark", &Some(Ok(())), &mut out);
+        reload_row("plessor", &None, &mut out);
+        assert!(out.succeeded());
+        let row = reload_row("plessor", &Some(Err("unauthorized".into())), &mut out);
+        assert!(row.contains("did not read it again") && row.contains("unauthorized"));
+        assert_eq!(out.failed, 1);
+        assert!(!out.succeeded());
     }
 
     #[test]
