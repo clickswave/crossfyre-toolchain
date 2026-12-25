@@ -90,24 +90,25 @@ fn client(
 
 /// Cert-transparency SAN hostnames for the domain, via crt.sh.
 async fn crt_sh_hosts(c: &transport::Client, domain: &str) -> HashSet<String> {
-    let mut out = HashSet::new();
     let url = format!("https://crt.sh/?q=%25.{domain}&output=json");
     if let Ok(resp) = c.get(&url).send().await
         && let Ok(entries) = resp.json::<Vec<CrtEntry>>().await
     {
-        let dot = format!(".{domain}");
-        for e in entries {
-            for raw in e.name_value.split(['\n', '\r']) {
-                let h = raw.trim().trim_start_matches("*.").to_lowercase();
-                if crate::scanners::passive_scan::is_host_name(&h)
-                    && (h == domain || h.ends_with(&dot))
-                {
-                    out.insert(h);
-                }
-            }
-        }
+        return hosts_in(&entries, domain);
     }
-    out
+    HashSet::new()
+}
+
+/// The host names `entries` give that are `domain` or under it.
+fn hosts_in(entries: &[CrtEntry], domain: &str) -> HashSet<String> {
+    let dot = format!(".{domain}");
+    entries
+        .iter()
+        .flat_map(|e| e.name_value.split(['\n', '\r']))
+        .map(|raw| raw.trim().trim_start_matches("*.").to_lowercase())
+        .filter(|h| crate::scanners::passive_scan::is_host_name(h))
+        .filter(|h| h == domain || h.ends_with(&dot))
+        .collect()
 }
 
 /// Cloudflare's published ranges (fetched live) plus a static fallback set, so we
@@ -331,4 +332,25 @@ pub async fn discover(
     };
     findings.sort_by_key(|f| rank(f.confidence));
     findings
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Only the host names a certificate lists under the domain are candidates.
+    #[test]
+    fn a_certificate_name_that_is_not_a_host_name_is_no_candidate() {
+        let entries = [CrtEntry {
+            name_value: "WWW.example.com\n*.my_app.example.com\nexample.com\nother.test\n\
+                         x@169.254.169.254:80/#.example.com\na b.example.com"
+                .into(),
+        }];
+        let mut hosts: Vec<String> = hosts_in(&entries, "example.com").into_iter().collect();
+        hosts.sort();
+        assert_eq!(
+            hosts,
+            ["example.com", "my_app.example.com", "www.example.com"]
+        );
+    }
 }
