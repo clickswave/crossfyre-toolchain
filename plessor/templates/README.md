@@ -25,8 +25,9 @@ Naming the technology a host runs is toolmark's job, from its own signatures in
 Drop a `.yaml` file into the category folder it fits and give it a unique `id`. It ships
 in the next toolchain release; to run one before that, keep it in a folder of your own
 and pass `plessor scan <target> --templates <folder>`. A file that fails to parse, has a request
-with no `path` or no matcher that can match, or uses a matcher plessor does not run is left
-out without breaking the rest, and the scan says which and why.
+with no `path` or no matcher that can match, or uses something plessor does not run is left
+out without breaking the rest, and the scan says which and why. See
+[Supported subset](#supported-subset).
 
 A template about one product names it in `info.metadata` the way toolmark's signature
 for it in [`toolmark/`](../toolmark/) names it, as `vendor` and `product`, not by an alias
@@ -81,9 +82,14 @@ Templates may use:
   checks need this, because the bypass depends on the target resolving the path, not
   the client.
 
-Extractors, matcher types or parts not in the lists above, and multi-document files
-are not loaded. `info.classification` and the rest of `info.metadata` are kept for
-readability and ignored when running.
+A template that would be sent or judged other than as written is not loaded: one with a
+matcher type or part not in the lists above, a matcher that lists nothing, a `dsl`
+expression with a name or function plessor does not have, `raw`, `fuzzing`, `flow`,
+`variables` or `pre-condition`, `encoding` or `case-insensitive` on a matcher, a value of
+nuclei's own such as `{{randstr}}`, or several documents in a file. An extractor is not run:
+a template that depends on what one finds, as an `internal` one or a request with no
+matcher, is not loaded, and any other extractor is ignored. `info.classification` and the
+rest of `info.metadata` are kept for readability and ignored when running.
 
 `info.tags` gives a finding its class, and says who a template asks as. One about what
 anyone can reach (`exposure`, `disclosure`, `misconfig`, `panel`, `default-login`,

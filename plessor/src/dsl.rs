@@ -5,8 +5,8 @@
 //!
 //! This is deliberately self-contained (its own tokenizer + recursive-descent
 //! parser + evaluator) so plessor gains DSL coverage without a scripting-engine
-//! dependency. Unknown identifiers/functions evaluate to a safe empty value so a
-//! template using an unsupported helper simply fails to match rather than erroring.
+//! dependency. A template that uses an identifier or a function it does not have is not
+//! loaded (see `unknown`); evaluated anyway, as a proof handed in can be, it is empty.
 
 use regex::Regex;
 
@@ -34,6 +34,43 @@ pub fn eval_bool(expr: &str, ctx: &Ctx) -> bool {
     }
 }
 
+/// Why `expr` cannot be evaluated: it does not parse, or it uses a name, a function or a
+/// pattern plessor does not have. None when it can.
+pub fn unknown(expr: &str) -> Option<String> {
+    let Some(node) = parse(expr) else {
+        return Some("it does not parse".to_string());
+    };
+    let nothing = Ctx {
+        status_code: 0,
+        body: "",
+        headers: "",
+        content_length: 0,
+    };
+    unknown_in(&node, &nothing)
+}
+
+fn unknown_in(node: &Node, ctx: &Ctx) -> Option<String> {
+    match node {
+        Node::Num(_) | Node::Str(_) | Node::Bool(_) => None,
+        Node::Var(name) => {
+            (var(name, ctx).is_none()).then(|| format!("plessor has no value {name:?}"))
+        }
+        Node::Unary(_, inner) => unknown_in(inner, ctx),
+        Node::Binary(_, l, r) => unknown_in(l, ctx).or_else(|| unknown_in(r, ctx)),
+        Node::Call(name, args) => {
+            if call(name, &[], ctx).is_none() {
+                return Some(format!("plessor has no function {name:?}"));
+            }
+            if let ("regex", Some(Node::Str(pattern))) = (name.as_str(), args.first())
+                && let Err(e) = Regex::new(pattern)
+            {
+                return Some(format!("pattern {pattern:?} does not compile: {e}"));
+            }
+            args.iter().find_map(|a| unknown_in(a, ctx))
+        }
+    }
+}
+
 /// Evaluate an expression to its string form (the extractor use), or None.
 #[allow(dead_code)] // DSL helper, no current caller
 pub fn eval_string(expr: &str, ctx: &Ctx) -> Option<String> {
@@ -41,13 +78,17 @@ pub fn eval_string(expr: &str, ctx: &Ctx) -> Option<String> {
 }
 
 fn eval_value(expr: &str, ctx: &Ctx) -> Option<Val> {
+    Some(eval(&parse(expr)?, ctx))
+}
+
+fn parse(expr: &str) -> Option<Node> {
     let toks = tokenize(expr)?;
     let mut p = Parser { toks, pos: 0 };
     let node = p.parse_or()?;
     if p.pos != p.toks.len() {
         return None; // trailing garbage
     }
-    Some(eval(&node, ctx))
+    Some(node)
 }
 
 // ---------------------------------------------------------------------------
@@ -357,18 +398,23 @@ impl Parser {
 // Evaluator
 // ---------------------------------------------------------------------------
 
+/// The response's value `name`, or None when there is no such value.
+fn var(name: &str, ctx: &Ctx) -> Option<Val> {
+    Some(match name {
+        "status_code" | "status" => Val::Num(ctx.status_code as f64),
+        "body" => Val::Str(ctx.body.to_string()),
+        "header" | "all_headers" | "headers" => Val::Str(ctx.headers.to_string()),
+        "content_length" => Val::Num(ctx.content_length as f64),
+        _ => return None,
+    })
+}
+
 fn eval(node: &Node, ctx: &Ctx) -> Val {
     match node {
         Node::Num(n) => Val::Num(*n),
         Node::Str(s) => Val::Str(s.clone()),
         Node::Bool(b) => Val::Bool(*b),
-        Node::Var(name) => match name.as_str() {
-            "status_code" | "status" => Val::Num(ctx.status_code as f64),
-            "body" => Val::Str(ctx.body.to_string()),
-            "header" | "all_headers" | "headers" => Val::Str(ctx.headers.to_string()),
-            "content_length" => Val::Num(ctx.content_length as f64),
-            _ => Val::Str(String::new()),
-        },
+        Node::Var(name) => var(name, ctx).unwrap_or(Val::Str(String::new())),
         Node::Unary(op, inner) => {
             let v = eval(inner, ctx);
             match op {
@@ -378,7 +424,10 @@ fn eval(node: &Node, ctx: &Ctx) -> Val {
             }
         }
         Node::Binary(op, l, r) => eval_binary(op, l, r, ctx),
-        Node::Call(name, args) => eval_call(name, args, ctx),
+        Node::Call(name, args) => {
+            let args: Vec<Val> = args.iter().map(|n| eval(n, ctx)).collect();
+            call(name, &args, ctx).unwrap_or(Val::Str(String::new()))
+        }
     }
 }
 
@@ -416,10 +465,10 @@ fn eval_binary(op: &Tok, l: &Node, r: &Node, ctx: &Ctx) -> Val {
     }
 }
 
-fn eval_call(name: &str, args: &[Node], ctx: &Ctx) -> Val {
-    let a: Vec<Val> = args.iter().map(|n| eval(n, ctx)).collect();
+/// What the function `name` gives for `a`, or None when there is no such function.
+fn call(name: &str, a: &[Val], ctx: &Ctx) -> Option<Val> {
     let s = |i: usize| a.get(i).map(to_str).unwrap_or_default();
-    match name {
+    Some(match name {
         "contains" => Val::Bool(s(0).contains(&s(1))),
         "icontains" => Val::Bool(s(0).to_lowercase().contains(&s(1).to_lowercase())),
         "startswith" => Val::Bool(s(0).starts_with(&s(1))),
@@ -444,8 +493,8 @@ fn eval_call(name: &str, args: &[Node], ctx: &Ctx) -> Val {
             }
         }
         "status_code" => Val::Num(ctx.status_code as f64),
-        _ => Val::Str(String::new()),
-    }
+        _ => return None,
+    })
 }
 
 fn values_eq(l: &Val, r: &Val) -> bool {
@@ -519,5 +568,35 @@ mod tests {
         assert!(eval_bool("!contains(body, \"missing\")", &c));
         assert!(eval_bool("status_code >= 200 && status_code < 300", &c));
         assert!(eval_bool("contains_all(body, \"hello\", \"admin\")", &c));
+    }
+
+    /// Why an expression cannot be evaluated is found wherever in it the reason is, also
+    /// behind an operator that would not get to it.
+    #[test]
+    fn what_an_expression_needs_and_plessor_does_not_have_is_named() {
+        for fine in [
+            "status_code == 200 && contains(tolower(all_headers), 'x')",
+            "!regex('a+', body) || content_length > 5 - -1",
+        ] {
+            assert_eq!(unknown(fine), None, "{fine}");
+        }
+        for (expr, why) in [
+            ("status_code ==", "does not parse"),
+            ("body =~ 'x'", "does not parse"),
+            (
+                "status_code == 200 && contains(body_2, 'x')",
+                "value \"body_2\"",
+            ),
+            ("true || !contains(body, version)", "value \"version\""),
+            (
+                "compare_versions(body, '< 2')",
+                "function \"compare_versions\"",
+            ),
+            ("len(md5(body)) == 32", "function \"md5\""),
+            ("regex('(x', body)", "does not compile"),
+        ] {
+            let said = unknown(expr).unwrap_or_default();
+            assert!(said.contains(why), "{expr}: {said}");
+        }
     }
 }

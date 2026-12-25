@@ -32,13 +32,18 @@ impl Template {
         if let Some(why) = template.checks_nothing() {
             return Err(why);
         }
+        if let Some(field) = unread_field(text) {
+            return Err(format!(
+                "it has `{field}`, which plessor does not read, so it would not be run as written"
+            ));
+        }
         template.source = text.to_string();
         Ok(template)
     }
 
     /// Why running it would say nothing of the target: it has no request, a request with no
-    /// path, as one written in `raw` has, a matcher of a type plessor does not run, a
-    /// pattern that does not compile, or nothing that can match.
+    /// path, as one written in `raw` has, one judged by what an extractor finds, a matcher
+    /// plessor cannot judge an answer by, or nothing that can match.
     fn checks_nothing(&self) -> Option<String> {
         if self.http.is_empty() {
             return Some("it has no request".to_string());
@@ -49,14 +54,29 @@ impl Template {
                     .to_string(),
             );
         }
-        for m in self.http.iter().flat_map(|h| &h.matchers) {
-            if !MATCHERS.contains(&m.mtype.as_str()) {
-                return Some(format!("plessor runs no {:?} matcher", m.mtype));
+        for h in &self.http {
+            // A later request is sent what an `internal` one finds, and one with no matcher
+            // matches when it finds something. Any other only adds to what a finding says.
+            if h.extractors.iter().any(|e| e.internal)
+                || (!h.extractors.is_empty() && h.matchers.is_empty() && !references_oob(h))
+            {
+                return Some(
+                    "it depends on what an extractor finds, and plessor runs none".to_string(),
+                );
             }
-            for pattern in &m.regex {
-                if let Err(e) = Regex::new(pattern) {
-                    return Some(format!("pattern {pattern:?} does not compile: {e}"));
-                }
+            if let Some(name) = h.unfilled() {
+                return Some(format!(
+                    "plessor does not fill {{{{{name}}}}} where a request of it has it"
+                ));
+            }
+            let unjudged = |m: &Matcher| m.unknown().or_else(|| m.unjudged());
+            let why = if references_oob(h) {
+                h.matchers.iter().find_map(Matcher::unknown)
+            } else {
+                h.matchers.iter().find_map(unjudged)
+            };
+            if why.is_some() {
+                return why;
             }
         }
         (self.http.iter())
@@ -191,6 +211,55 @@ pub struct HttpReq {
     /// doing the normalisation (e.g. CVE-2021-41773). nuclei's `unsafe`.
     #[serde(default, rename = "unsafe")]
     pub unsafe_raw: bool,
+    /// Never run: see [`Template::checks_nothing`] for the ones a template cannot do without.
+    #[serde(default)]
+    pub extractors: Vec<Extractor>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Extractor {
+    /// What it finds is for a later request.
+    #[serde(default)]
+    pub internal: bool,
+}
+
+impl HttpReq {
+    /// The first name in it that a template expects filled in and that would be sent, or
+    /// looked for, as written. plessor fills the target in a path, and payloads wherever
+    /// something is sent.
+    fn unfilled(&self) -> Option<String> {
+        const TARGET: &[&str] = &["BaseURL", "RootURL", "Hostname"];
+        const OTHERS: &[&str] = &[
+            "Host", "Port", "Path", "File", "Scheme", "FQDN", "RDN", "DN", "SD", "TLD",
+        ];
+        static NAMED: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"\{\{([A-Za-z_]\w*)\}\}").expect("the pattern compiles"));
+        let payload = |name: &str| self.payloads.contains_key(name);
+        let first = |text: &str, filled: &dyn Fn(&str) -> bool| {
+            let mut names = NAMED.captures_iter(text).map(|c| c[1].to_string());
+            names.find(|n| {
+                let expected = TARGET.contains(&n.as_str())
+                    || OTHERS.contains(&n.as_str())
+                    || n.starts_with("randstr")
+                    || payload(n);
+                expected && !filled(n)
+            })
+        };
+        let in_path = |n: &str| payload(n) || TARGET.contains(&n);
+        let looked_for = |m: &Matcher| {
+            let mut texts = m.words.iter().chain(&m.regex).chain(&m.dsl);
+            texts.find_map(|t| first(t, &|_| false))
+        };
+        // An out-of-band request is judged by the callback alone.
+        let judged_by: &[Matcher] = if references_oob(self) {
+            &[]
+        } else {
+            &self.matchers
+        };
+        (self.path.iter().find_map(|p| first(p, &in_path)))
+            .or_else(|| (self.headers.values().chain(&self.body)).find_map(|t| first(t, &payload)))
+            .or_else(|| judged_by.iter().find_map(looked_for))
+    }
 }
 
 /// Max concrete requests generated from one path's payload expansion (safety cap
@@ -223,6 +292,79 @@ pub struct Matcher {
     pub condition: String,
     #[serde(default)]
     pub negative: bool,
+}
+
+impl Matcher {
+    /// Why plessor does not know what it asks: its type, or a pattern that does not compile.
+    fn unknown(&self) -> Option<String> {
+        if !MATCHERS.contains(&self.mtype.as_str()) {
+            return Some(format!("plessor runs no {:?} matcher", self.mtype));
+        }
+        self.regex.iter().find_map(|pattern| {
+            let e = Regex::new(pattern).err()?;
+            Some(format!("pattern {pattern:?} does not compile: {e}"))
+        })
+    }
+
+    /// Why no answer could be judged by it: it lists nothing of its type, looks in a part
+    /// plessor does not have, or holds an expression plessor cannot evaluate.
+    fn unjudged(&self) -> Option<String> {
+        let (empty, parts): (bool, &[&str]) = match self.mtype.as_str() {
+            "status" => (self.status.is_empty(), &[]),
+            "size" => (self.size.is_empty(), &["", "body"]),
+            "word" => (self.words.is_empty(), PARTS),
+            "regex" => (self.regex.is_empty(), PARTS),
+            _ => (self.dsl.is_empty(), &[]),
+        };
+        if empty {
+            return Some(format!("a {:?} matcher of it lists nothing", self.mtype));
+        }
+        if !parts.is_empty() && !parts.contains(&self.part.as_str()) {
+            return Some(format!(
+                "plessor has no part {:?} for a {:?} matcher",
+                self.part, self.mtype
+            ));
+        }
+        self.dsl.iter().find_map(|e| {
+            let why = crate::dsl::unknown(e)?;
+            Some(format!("expression {e:?} cannot be evaluated: {why}"))
+        })
+    }
+}
+
+/// The parts of an answer a word or a pattern is looked for in; none given is the body.
+const PARTS: &[&str] = &[
+    "",
+    "body",
+    "header",
+    "all_headers",
+    "all",
+    "raw",
+    "response",
+];
+
+/// The first field of the template `text` that plessor does not read and that changes what
+/// is sent or how an answer is judged, so that without it another check would be run.
+fn unread_field(text: &str) -> Option<&'static str> {
+    let template: serde_yaml::Value = serde_yaml::from_str(text).ok()?;
+    let has = |v: &serde_yaml::Value, of: &[&'static str]| {
+        let set = |field: &&str| v.get(*field).is_some_and(|v| v.as_bool() != Some(false));
+        of.iter().copied().find(set)
+    };
+    let list = |v: &serde_yaml::Value, field: &str| {
+        let items = v.get(field).and_then(|v| v.as_sequence());
+        items.cloned().unwrap_or_default()
+    };
+    let mut requests = list(&template, "http");
+    requests.extend(list(&template, "requests"));
+    has(&template, &["flow", "variables"]).or_else(|| {
+        requests.iter().find_map(|r| {
+            has(r, &["raw", "fuzzing", "pre-condition"]).or_else(|| {
+                let matchers = list(r, "matchers");
+                (matchers.iter()).find_map(|m| has(m, &["encoding", "case-insensitive"]))
+            })
+        })
+    })
 }
 
 fn default_method() -> String {
@@ -2091,6 +2233,7 @@ pub(crate) mod tests {
     }
 
     const WORD: &str = "      - type: word\n        words:\n          - ok\n";
+    const OK: &str = "{type: word, words: [ok]}";
 
     #[test]
     fn a_template_plessor_would_not_run_does_not_pass_the_check() {
@@ -2119,6 +2262,88 @@ pub(crate) mod tests {
                 .unwrap_err()
                 .contains("no matcher")
         );
+        // Nor would any of these be sent, or an answer to it judged, as it is written.
+        let http = |h: &str| template("t", "", WORD).replace("    matchers:", h);
+        let then = |field: &str| http(&format!("    {field}\n    matchers:"));
+        let judged = |matcher: &str| template("t", "", &format!("      - {matcher}\n"));
+        for (text, why) in [
+            (judged("type: word"), "\"word\" matcher of it lists nothing"),
+            (judged("type: status"), "\"status\" matcher of it lists"),
+            (judged("type: size"), "\"size\" matcher of it lists"),
+            (judged("type: regex"), "\"regex\" matcher of it lists"),
+            (judged("type: dsl"), "\"dsl\" matcher of it lists"),
+            (
+                judged("{type: dsl, dsl: [\"contains(body_2, 'x')\"]}"),
+                "plessor has no value \"body_2\"",
+            ),
+            (
+                judged("{type: word, part: location, words: [x]}"),
+                "no part \"location\"",
+            ),
+            (
+                judged("{type: regex, part: interactsh_request, regex: [x]}"),
+                "no part \"interactsh_request\"",
+            ),
+            (
+                judged("{type: size, part: header, size: [1]}"),
+                "no part \"header\" for a \"size\"",
+            ),
+            (
+                judged("{type: word, case-insensitive: true, words: [x]}"),
+                "`case-insensitive`",
+            ),
+            (
+                judged("{type: word, encoding: hex, words: [x]}"),
+                "`encoding`",
+            ),
+            (then("raw: [\"GET /x HTTP/1.1\"]"), "`raw`"),
+            (then("fuzzing: [{part: query}]"), "`fuzzing`"),
+            (then("pre-condition: [{type: dsl}]"), "`pre-condition`"),
+            (then("raw: [x]").replace("http:", "requests:"), "`raw`"),
+            (
+                then("extractors: [{type: regex, internal: true}]"),
+                "extractor",
+            ),
+            (
+                template("t", "", "      []\n    extractors: [{type: regex}]\n"),
+                "extractor",
+            ),
+            (format!("{}flow: http(1)\n", judged(OK)), "`flow`"),
+            (
+                format!("{}variables: {{a: b}}\n", judged(OK)),
+                "`variables`",
+            ),
+            (
+                http("      - \"{{BaseURL}}/{{randstr}}\"\n    matchers:"),
+                "{{randstr}}",
+            ),
+            (then("headers: {Referer: \"{{BaseURL}}/\"}"), "{{BaseURL}}"),
+            (then("body: \"h={{Host}}\""), "{{Host}}"),
+            (
+                judged("{type: word, words: [\"{{p}}\"]}")
+                    .replace("    matchers:", "    payloads: {p: [a]}\n    matchers:"),
+                "{{p}}",
+            ),
+        ] {
+            let said = check(&text).err().unwrap_or_default();
+            assert!(said.contains(why), "{said:?} for\n{text}");
+        }
+        // What only adds to a finding, or is sent for the target to evaluate, is no reason.
+        for text in [
+            then("extractors: [{type: regex}]"),
+            then("body: \"a={{7*191}}&b={{config}}&c={{p}}\"\n    payloads: {p: [a]}"),
+            judged("{type: word, case-insensitive: false, words: [x]}"),
+            judged("{type: status, part: location, status: [200]}"),
+            // Judged by the callback alone.
+            then("body: \"{{interactsh-url}}\"")
+                .replace(
+                    "type: word",
+                    "type: word\n        part: interactsh_protocol",
+                )
+                .replace("- ok", "- \"{{Host}}\""),
+        ] {
+            assert_eq!(check(&text).err(), None, "{text}");
+        }
         // Each of these can go to a host that is not the target's, whatever the target.
         for path in [
             "https://other.example/c?h={{Hostname}}",
