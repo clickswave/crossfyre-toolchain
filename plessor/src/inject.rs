@@ -2199,9 +2199,39 @@ pub(crate) fn credential_change(names: &[String]) -> Vec<String> {
 }
 
 /// A field that could SET a credential if it rides in the request.
-fn is_credential_field(name: &str) -> bool {
+pub(crate) fn is_credential_field(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
-    n.contains("password") || n.contains("passwd") || n.contains("pwd") || n.contains("secret")
+    if ["password", "passwd", "passphrase", "pwd", "secret"]
+        .iter()
+        .any(|w| n.contains(w))
+    {
+        return true;
+    }
+    // These two are inside ordinary names as well (`passenger`, `pwa`), so they count only
+    // where a word ends, with or without a number: `pass1`, `user_pass`, `newPass`, `pw2`.
+    words(name).iter().any(|w| {
+        let w = w.trim_end_matches(|c: char| c.is_ascii_digit());
+        w == "pw" || (w.ends_with("pass") && !matches!(w, "bypass" | "compass"))
+    })
+}
+
+/// The words of a field name in lower case, split on punctuation and where a capital starts
+/// one.
+fn words(name: &str) -> Vec<String> {
+    let mut out = vec![String::new()];
+    let mut before = ' ';
+    for c in name.chars() {
+        if !c.is_ascii_alphanumeric() || (c.is_ascii_uppercase() && !before.is_ascii_uppercase()) {
+            out.push(String::new());
+        }
+        if c.is_ascii_alphanumeric() {
+            out.last_mut()
+                .expect("starts with one")
+                .push(c.to_ascii_lowercase());
+        }
+        before = c;
+    }
+    out
 }
 
 /// Remove one parameter from a URL's query entirely.
@@ -2240,9 +2270,6 @@ pub(crate) fn drop_param(url: &str, name: &str) -> String {
 /// whole rule, and it is deliberately narrow: nothing here guesses from a verb
 /// or a path, because a guess that skips an endpoint costs a real finding.
 fn changes_a_credential(names: &[String]) -> Option<String> {
-    let low: Vec<String> = names.iter().map(|n| n.to_ascii_lowercase()).collect();
-    let is_secret =
-        |n: &str| n.contains("password") || n.contains("passwd") || n.contains("secret");
     let is_confirm = |n: &str| {
         n.contains("conf")
             || n.contains("confirm")
@@ -2252,25 +2279,17 @@ fn changes_a_credential(names: &[String]) -> Option<String> {
             || n.contains("verify")
             || n.ends_with("2")
     };
-    let secret: Vec<&String> = low.iter().filter(|n| is_secret(n)).collect();
-    if secret.is_empty() {
-        return None;
-    }
+    let secret: Vec<String> = names
+        .iter()
+        .filter(|n| is_credential_field(n))
+        .map(|n| n.to_ascii_lowercase())
+        .collect();
     // A secret paired with a confirmation of it: a change form, not a login.
-    if low.iter().any(|n| is_secret(n) && is_confirm(n)) {
-        return Some(secret[0].clone());
+    if secret.iter().any(|n| is_confirm(n)) {
+        return secret.first().cloned();
     }
     // `new_password` / `password_new` says so on its own.
-    if secret.iter().any(|n| n.contains("new")) {
-        return Some(
-            secret
-                .iter()
-                .find(|n| n.contains("new"))
-                .unwrap()
-                .to_string(),
-        );
-    }
-    None
+    secret.into_iter().find(|n| n.contains("new"))
 }
 
 fn sites_for(ep: &InjEndpoint, varying: &VaryingPaths) -> Vec<Site> {
@@ -6374,6 +6393,8 @@ mod hint_tests {
                 "passwd".to_string(),
                 "Login".to_string(),
             ],
+            vec!["user".to_string(), "pwd".to_string()],
+            vec!["log".to_string(), "pass".to_string()],
             vec![
                 "email".to_string(),
                 "password".to_string(),
@@ -6722,6 +6743,18 @@ mod hint_tests {
             vec!["password".to_string(), "password_confirmation".to_string()],
             vec!["password1".to_string(), "password2".to_string()],
             vec!["newPassword".to_string()],
+            // WordPress' profile form, and the short names other forms use.
+            vec![
+                "pass1".to_string(),
+                "pass1-text".to_string(),
+                "pass2".to_string(),
+                "email".to_string(),
+            ],
+            vec!["new_pwd".to_string(), "confirm_pwd".to_string()],
+            vec!["pwd1".to_string(), "pwd2".to_string()],
+            vec!["pw1".to_string(), "pw2".to_string()],
+            vec!["newPass".to_string()],
+            vec!["passphrase".to_string(), "passphrase_again".to_string()],
         ];
         for names in cases {
             assert!(changes_a_credential(&names).is_some(), "{names:?}");
@@ -6830,10 +6863,26 @@ mod hint_tests {
             "passwd",
             "pwd",
             "client_secret",
+            "pass1-text",
+            "user[pass]",
+            "passConfirm",
+            "confirmpass",
+            "new_pw",
         ] {
             assert!(is_credential_field(n), "{n}");
         }
-        for n in ["user[id]", "username", "email", "token", "id", "Change"] {
+        for n in [
+            "user[id]",
+            "username",
+            "email",
+            "token",
+            "id",
+            "Change",
+            "passenger2",
+            "passport",
+            "compass",
+            "bypass_cache",
+        ] {
             assert!(!is_credential_field(n), "{n}");
         }
     }

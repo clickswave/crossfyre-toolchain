@@ -268,6 +268,9 @@ async fn structure_fuzzing_changes_no_password_and_requests_no_action() {
             // No values recorded: each field would go out with the same default.
             {"method": "POST", "url": "BASE/api/reset", "body_type": "json", "body": [
                 {"name": "new_password"}, {"name": "confirm_password"}]},
+            // WordPress' names, which hold the word password nowhere.
+            {"method": "POST", "url": "BASE/wp/profile", "body_type": "json", "body": [
+                {"name": "nickname"}, {"name": "pass1"}, {"name": "pass2"}]},
             {"method": "POST", "url": "BASE/api/account?action=delete", "body_type": "json",
              "body": [{"name": "reason", "value": "x"}]},
             {"method": "POST", "url": "BASE/api/account?view=list", "body_type": "json",
@@ -278,10 +281,14 @@ async fn structure_fuzzing_changes_no_password_and_requests_no_action() {
     .await;
     let bad: Vec<&String> = seen
         .iter()
-        .filter(|r| r.contains("password") || r.contains("action=delete"))
+        .filter(|r| r.contains("password") || r.contains("\"pass") || r.contains("action=delete"))
         .collect();
     assert!(bad.is_empty(), "{bad:?}");
-    for (path, field) in [("/api/users/me", "\"name\""), ("view=list", "\"reason\"")] {
+    for (path, field) in [
+        ("/api/users/me", "\"name\""),
+        ("/wp/profile", "\"nickname\""),
+        ("view=list", "\"reason\""),
+    ] {
         assert!(
             seen.iter().any(|r| r.contains(path) && r.contains(field)),
             "{path} was not fuzzed, so this proves nothing: {seen:?}"
