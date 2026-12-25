@@ -564,6 +564,11 @@ const FAR_FEWER_THAN_THE_BURST: usize = 12;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn only_a_path_that_names_a_sign_in_flow_gets_the_burst() {
+    // Filled in, so that a request to any of them is a try and only the path decides.
+    let with_a_password = |path: &str| {
+        let join = if path.contains('?') { '&' } else { '?' };
+        json!({"method": "GET", "url": format!("BASE{path}{join}password=x")})
+    };
     for path in [
         "/api/authors",
         "/presets?csrf_token=x",
@@ -580,7 +585,7 @@ async fn only_a_path_that_names_a_sign_in_flow_gets_the_burst() {
         "/weblogindex.php",
         "/dialoginput",
     ] {
-        let page = json!({"method": "GET", "url": format!("BASE{path}")});
+        let page = with_a_password(path);
         let (reported, seen) = unlimited(page, |_, _| said(200, "ok")).await;
         assert_eq!(reported, 0, "{path}");
         assert!(
@@ -611,8 +616,7 @@ async fn only_a_path_that_names_a_sign_in_flow_gets_the_burst() {
         "/loginform",
         "/loginpage",
     ] {
-        let join = if path.contains('?') { '&' } else { '?' };
-        let page = json!({"method": "GET", "url": format!("BASE{path}{join}password=x")});
+        let page = with_a_password(path);
         // A fresh token and a clock in the page are not a change of answer.
         let form = |_: &Asked, n: usize| {
             let token = token(n, |n| n == 7 || n == 12);
