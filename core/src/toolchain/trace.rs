@@ -14,14 +14,14 @@
 //! fingerprinting. This is a hunter capturing their OWN browsing, but we still minimise egress.
 //!
 //! ## Testability
-//! The pure reduction pipeline ([`redact_url`], [`parse_ek_line`], [`shape`], [`Batcher`]) is unit
-//! tested below. The capture orchestration in [`run`] shells out to `tshark`/`dumpcap` and a real
-//! browser, which cannot run in CI; it is written to be correct against real tooling and is
-//! exercised manually. `crossfyre doctor` checks for `tshark` on PATH.
+//! The pure reduction pipeline ([`redact_url`], [`parse_ek_line`], [`shape`]) is unit tested below,
+//! and the uploads in `trace_outbox`. The capture orchestration in [`run`] shells out to
+//! `tshark`/`dumpcap` and a real browser, which cannot run in CI; it is written to be correct
+//! against real tooling and is exercised manually. `crossfyre doctor` checks for `tshark` on PATH.
 
 use super::scratch::{ScratchDir, scratch_dir};
+use super::trace_outbox::Outbox;
 use crate::api::SendApi;
-use std::collections::VecDeque;
 use std::error::Error;
 
 type BoxErr = Box<dyn Error>;
@@ -234,39 +234,6 @@ fn percent_decode_key(k: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Size/flush-time batcher. Requests and their responses arrive as separate packets; correlating
-/// them into one shape is out of scope for v1, so we send request shapes as they arrive and let the
-/// server dedupe by normalized endpoint. This just bounds how often we POST.
-pub struct Batcher {
-    queue: VecDeque<TraceEvent>,
-    max: usize,
-}
-
-impl Batcher {
-    pub fn new(max: usize) -> Self {
-        Self {
-            queue: VecDeque::new(),
-            max: max.max(1),
-        }
-    }
-    /// Push an event; returns a full batch to flush if the buffer reached `max`.
-    pub fn push(&mut self, ev: TraceEvent) -> Option<Vec<TraceEvent>> {
-        self.queue.push_back(ev);
-        if self.queue.len() >= self.max {
-            Some(self.drain())
-        } else {
-            None
-        }
-    }
-    /// Take everything currently buffered (used on the timer tick and at shutdown).
-    pub fn drain(&mut self) -> Vec<TraceEvent> {
-        self.queue.drain(..).collect()
-    }
-    pub fn is_empty(&self) -> bool {
-        self.queue.is_empty()
-    }
-}
-
 /// Which capture backend a trace run uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CaptureMethod {
@@ -301,39 +268,6 @@ pub struct TraceConfig {
     /// it into the Credentials arsenal as an encrypted, host-scoped credential. Off by default; the
     /// normal capture pipeline never touches secret values.
     pub seed_credentials: bool,
-}
-
-/// POST one batch to the nodeless ingest endpoint. `ended=true` on the final flush closes the
-/// session server-side. Returns the accepted count.
-pub async fn post_batch(
-    client: &reqwest::Client,
-    cfg: &TraceConfig,
-    events: &[TraceEvent],
-    ended: bool,
-) -> Result<usize, BoxErr> {
-    let res = client
-        .post(format!(
-            "{}/api/v1/web-trace/ingest",
-            cfg.api_url.trim_end_matches('/')
-        ))
-        .json(&serde_json::json!({
-            "workflow_id": cfg.workflow_id,
-            "token": cfg.token,
-            "events": events,
-            "ended": ended,
-        }))
-        .send_api()
-        .await?;
-    let ok = res.status().is_success();
-    let body: serde_json::Value = res.json().await.unwrap_or(serde_json::json!({}));
-    if !ok {
-        let msg = body["message"]
-            .as_str()
-            .unwrap_or("ingest rejected")
-            .to_string();
-        return Err(msg.into());
-    }
-    Ok(body["data"]["accepted"].as_u64().unwrap_or(0) as usize)
 }
 
 /// POST the session credentials the proxy observed to the token-gated seed endpoint. Each entry is
@@ -470,10 +404,12 @@ pub async fn run(cfg: TraceConfig) -> Result<(), BoxErr> {
     let stdout = tshark.stdout.take().ok_or("tshark produced no stdout")?;
     let mut lines = BufReader::new(stdout).lines();
 
-    let client = crate::api::client();
-    let mut batcher = Batcher::new(cfg.batch_size);
-    let mut total = 0usize;
+    let mut outbox = Outbox::new(&cfg);
     let mut ticker = tokio::time::interval(std::time::Duration::from_secs(cfg.flush_secs.max(1)));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // One wait for the whole loop, so that a Ctrl-C during an upload is not missed.
+    let stop = tokio::signal::ctrl_c();
+    tokio::pin!(stop);
 
     loop {
         tokio::select! {
@@ -482,12 +418,7 @@ pub async fn run(cfg: TraceConfig) -> Result<(), BoxErr> {
                     Ok(Some(l)) => {
                         if let Some(raw) = parse_ek_line(&l) {
                             if let Some(ev) = shape(&raw, cfg.host_filter.as_deref()) {
-                                if let Some(batch) = batcher.push(ev) {
-                                    match post_batch(&client, &cfg, &batch, false).await {
-                                        Ok(n) => { total += n; print!("\r  captured {total} endpoints"); let _ = std::io::Write::flush(&mut std::io::stdout()); }
-                                        Err(e) => eprintln!("\n  could not send the captured requests to Crossfyre: {e}"),
-                                    }
-                                }
+                                outbox.push(ev).await;
                             }
                         }
                     }
@@ -495,24 +426,15 @@ pub async fn run(cfg: TraceConfig) -> Result<(), BoxErr> {
                     Err(e) => { eprintln!("\n  capture read error: {e}"); break; }
                 }
             }
-            _ = ticker.tick() => {
-                if !batcher.is_empty() {
-                    let batch = batcher.drain();
-                    if let Ok(n) = post_batch(&client, &cfg, &batch, false).await { total += n; }
-                }
-            }
-            _ = tokio::signal::ctrl_c() => {
+            _ = ticker.tick() => outbox.flush().await,
+            _ = &mut stop => {
                 println!("\n  stopping…");
                 break;
             }
         }
     }
 
-    // Final flush closes the session.
-    let tail = batcher.drain();
-    if let Err(e) = post_batch(&client, &cfg, &tail, true).await {
-        eprintln!("  could not send the last captured requests to Crossfyre: {e}");
-    }
+    let total = outbox.finish().await;
     let _ = tshark.start_kill();
     if let Some(mut b) = browser_child {
         let _ = b.start_kill();
@@ -752,26 +674,5 @@ mod tests {
         assert!(body_param_keys(None, b"").is_empty());
         // malformed JSON -> nothing, never panics.
         assert!(body_param_keys(Some("application/json"), b"{not json").is_empty());
-    }
-
-    #[test]
-    fn batcher_flushes_at_capacity_and_drains() {
-        let mut b = Batcher::new(2);
-        let ev = TraceEvent {
-            method: "GET".into(),
-            url: "https://h/x".into(),
-            status: None,
-            tech: None,
-            authed: false,
-            content_type: None,
-            body_params: Vec::new(),
-            ..Default::default()
-        };
-        assert!(b.push(ev.clone()).is_none());
-        let flushed = b.push(ev.clone()).expect("flush at capacity");
-        assert_eq!(flushed.len(), 2);
-        assert!(b.is_empty());
-        assert!(b.push(ev).is_none()); // one below capacity, no flush
-        assert_eq!(b.drain().len(), 1);
     }
 }

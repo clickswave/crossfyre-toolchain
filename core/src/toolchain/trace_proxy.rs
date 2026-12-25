@@ -6,7 +6,7 @@
 //! the same redacted [`TraceEvent`] shape and streamed to the control plane. The only prerequisite
 //! is a browser - no external tools.
 //!
-//! The reduction + streaming pipeline (`redact_url` / `shape` / `Batcher` / `post_batch`) is shared
+//! The reduction + streaming pipeline (`redact_url` / `shape` / `trace_outbox`) is shared
 //! verbatim with Method 1; only the capture front-end differs. Forwarding to the origin uses the
 //! crate's existing `reqwest` (redirects disabled so the browser still sees them; no body rewriting).
 
@@ -25,7 +25,8 @@ use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tokio_rustls::TlsAcceptor;
 
-use super::trace::{Batcher, RawCapture, TraceConfig, TraceEvent, host_part, post_batch, shape};
+use super::trace::{RawCapture, TraceConfig, TraceEvent, host_part, shape};
+use super::trace_outbox::Outbox;
 
 type BoxErr = Box<dyn Error + Send + Sync>;
 type Body = BoxBody<Bytes, Infallible>;
@@ -823,9 +824,12 @@ pub async fn run_proxy(cfg: TraceConfig) -> Result<(), BoxErr> {
 
     // Batch + flush loop.
     let post_client = crate::api::client();
-    let mut batcher = Batcher::new(cfg.batch_size);
-    let mut total = 0usize;
+    let mut outbox = Outbox::new(&cfg);
     let mut ticker = tokio::time::interval(std::time::Duration::from_secs(cfg.flush_secs.max(1)));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // One wait for the whole loop, so that a Ctrl-C during an upload is not missed.
+    let stop = tokio::signal::ctrl_c();
+    tokio::pin!(stop);
     // Signature of the last-seeded credential set, so periodic seeding re-posts only when the
     // observed session auth actually changed (a new host, or a rotated secret).
     let mut last_seed_sig: Option<String> = None;
@@ -834,22 +838,12 @@ pub async fn run_proxy(cfg: TraceConfig) -> Result<(), BoxErr> {
         tokio::select! {
             ev = rx.recv() => {
                 match ev {
-                    Some(ev) => {
-                        if let Some(batch) = batcher.push(ev) {
-                            match post_batch(&post_client, &cfg, &batch, false).await {
-                                Ok(n) => { total += n; print!("\r  captured {total} endpoints"); let _ = std::io::Write::flush(&mut std::io::stdout()); }
-                                Err(e) => eprintln!("\n  ingest error: {e}"),
-                            }
-                        }
-                    }
+                    Some(ev) => outbox.push(ev).await,
                     None => break,
                 }
             }
             _ = ticker.tick() => {
-                if !batcher.is_empty() {
-                    let batch = batcher.drain();
-                    if let Ok(n) = post_batch(&post_client, &cfg, &batch, false).await { total += n; }
-                }
+                outbox.flush().await;
                 // Seed observed session credentials live, so they land in the arsenal while the
                 // operator is still browsing instead of only at Ctrl-C. Idempotent upsert on the
                 // server; skip the round-trip when nothing changed since the last seed.
@@ -866,7 +860,7 @@ pub async fn run_proxy(cfg: TraceConfig) -> Result<(), BoxErr> {
                     }
                 }
             }
-            _ = tokio::signal::ctrl_c() => { println!("\n  stopping…"); break; }
+            _ = &mut stop => { println!("\n  stopping…"); break; }
         }
     }
 
@@ -881,10 +875,11 @@ pub async fn run_proxy(cfg: TraceConfig) -> Result<(), BoxErr> {
         }
     }
 
-    let tail = batcher.drain();
-    if let Err(e) = post_batch(&post_client, &cfg, &tail, true).await {
-        eprintln!("  final flush error: {e}");
+    // What was captured during the last upload is still in the channel.
+    while let Ok(ev) = rx.try_recv() {
+        outbox.push(ev).await;
     }
+    let total = outbox.finish().await;
     if let Some(mut b) = browser_child {
         let _ = b.start_kill();
     }

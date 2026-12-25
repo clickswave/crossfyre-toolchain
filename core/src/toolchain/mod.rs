@@ -31,6 +31,7 @@ pub mod service;
 pub mod status;
 pub mod sudo_user;
 pub mod trace;
+mod trace_outbox;
 pub mod trace_proxy;
 pub mod ui;
 pub mod uninstall;
