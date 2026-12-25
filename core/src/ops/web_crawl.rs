@@ -105,7 +105,7 @@ pub async fn handle(env: OpEnv) {
                 // is held to the hosts the credential is for.
                 crawl_note = super::cred_scope::crawl(&mut crawl_req, &a.hosts);
             }
-            Err(e) => eprintln!("[op] web-crawl credential resolve failed ({cid}): {e}"),
+            Err(e) => crawl_note = Some(super::cred_scope::signed_out(&e)),
         }
     }
 

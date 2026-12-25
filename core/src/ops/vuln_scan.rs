@@ -42,9 +42,10 @@ pub async fn handle(env: OpEnv) {
         // Authorization testing (BOLA/BFLA): resolve the identity
         // matrix and hand plessor the endpoints + identities.
         let idents = data["identities"].as_array().cloned().unwrap_or_default();
-        let (resolved, scopes) =
+        let (resolved, scopes, left_out) =
             creds::resolve_identities(&http, &api_url, &api_key, &idents, &host, lease).await;
         cred_scopes = scopes;
+        notes.extend(left_out);
         serde_json::json!({
             "operation": "authz",
             "response": "stream",
@@ -207,7 +208,7 @@ pub async fn handle(env: OpEnv) {
                     }
                 }
                 Ok(_) => {}
-                Err(e) => eprintln!("[op] vuln-scan credential resolve failed ({cid}): {e}"),
+                Err(e) => notes.push(super::cred_scope::signed_out(&e)),
             }
         }
         // OAST endpoint for out-of-band (blind) confirmation. Default ("" / "managed") resolves to

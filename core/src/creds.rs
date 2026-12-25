@@ -638,6 +638,8 @@ async fn oauth2_token(
     let status = resp.status();
     let text = resp.text().await.unwrap_or_default();
     if !status.is_success() {
+        // Hidden before it is cut, as part of a secret cannot be found again.
+        let text = without_secrets(text, &cred.secret);
         let snippet: String = text.chars().take(200).collect();
         return Err(format!(
             "token endpoint returned {} ({snippet})",
@@ -661,11 +663,11 @@ async fn oauth2_token(
 /// Resolve an identity matrix (each `{role, credential_id?}`) into the plessor
 /// `identities` shape: `[{"role":.., "auth":{headers,cookies}}]`. An entry with
 /// no `credential_id` is treated as the anonymous identity (empty auth). Entries
-/// whose credential fails to resolve are skipped (logged) so a partial matrix
-/// still runs.
+/// whose credential fails to resolve are skipped so a partial matrix still runs.
 ///
 /// Also returns the hosts of each credential that resolved, since every identity's
-/// auth goes to every endpoint of the pass.
+/// auth goes to every endpoint of the pass, and for the operator a line on each
+/// identity skipped, as nothing the pass finds covers it.
 pub async fn resolve_identities(
     http: &reqwest::Client,
     api_url: &str,
@@ -673,9 +675,10 @@ pub async fn resolve_identities(
     identities: &[Value],
     host: &str,
     egress: Option<&Lease>,
-) -> (Vec<Value>, Vec<Vec<String>>) {
+) -> (Vec<Value>, Vec<Vec<String>>, Vec<String>) {
     let mut out = Vec::new();
     let mut scopes = Vec::new();
+    let mut left_out = Vec::new();
     for ident in identities {
         let role = ident["role"].as_str().unwrap_or("").trim().to_string();
         if role.is_empty() {
@@ -690,7 +693,10 @@ pub async fn resolve_identities(
                         a.auth
                     }
                     Err(e) => {
-                        eprintln!("[op] authz identity '{role}' resolve failed ({id}): {e}");
+                        left_out.push(format!(
+                            "The identity '{role}' was not tested, as its credential could not \
+                             be used: {e}"
+                        ));
                         continue;
                     }
                 }
@@ -699,7 +705,7 @@ pub async fn resolve_identities(
         };
         out.push(json!({ "role": role, "auth": auth }));
     }
-    (out, scopes)
+    (out, scopes, left_out)
 }
 
 /// Resolve + build + cache in one call. Returns the `auth` JSON object to inject
@@ -797,7 +803,9 @@ pub async fn resolve_auth_scoped(
         match cache_get(credential_id, built_from) {
             Some(ctx) => ctx,
             None => {
-                let ctx = build_context(http, &cred, egress).await?;
+                let ctx = build_context(http, &cred, egress)
+                    .await
+                    .map_err(|e| without_secrets(e, &cred.secret))?;
                 cache_put(credential_id, built_from, &ctx);
                 ctx
             }
@@ -810,6 +818,24 @@ pub async fn resolve_auth_scoped(
 }
 
 // --- helpers ---------------------------------------------------------------
+
+/// `why` a credential could not be used, with none of what it keeps secret in it: a
+/// server can say back what it was sent, and this is shown to whoever reads the scan.
+fn without_secrets(why: String, secret: &Value) -> String {
+    let mut kept: Vec<&str> = secret
+        .as_object()
+        .into_iter()
+        .flat_map(|o| o.values())
+        .filter_map(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .collect();
+    // One can be part of another, which is then hidden whole.
+    kept.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    kept.into_iter().fold(why, |why, s| {
+        why.replace(s, "[hidden]")
+            .replace(&form_urlencode(s), "[hidden]")
+    })
+}
 
 /// Minimal application/x-www-form-urlencoded value encoder.
 fn form_urlencode(s: &str) -> String {
@@ -1095,7 +1121,7 @@ mod cache_tests {
         );
         let other = resolve_auth_scoped(&http, &api, "key", id, "attacker.example", None).await;
         assert!(other.is_err(), "{other:?}");
-        let (ids, _) = resolve_identities(
+        let (ids, _, left_out) = resolve_identities(
             &http,
             &api,
             "key",
@@ -1105,6 +1131,8 @@ mod cache_tests {
         )
         .await;
         assert!(ids.is_empty(), "{ids:?}");
+        assert_eq!(left_out.len(), 1, "{left_out:?}");
+        assert!(left_out[0].contains("identity 'user'"), "{left_out:?}");
         let pool = resolve_auth_pool(&http, &api, "key", id, "attacker.example", 1, None).await;
         assert!(pool.is_err(), "{pool:?}");
     }
@@ -1121,6 +1149,48 @@ mod cache_tests {
             )
         });
         (format!("http://127.0.0.1:{port}/login"), seen)
+    }
+
+    /// Why a credential could not be used is shown to whoever reads the scan, and a token
+    /// server can answer with what it was sent.
+    #[tokio::test]
+    async fn a_failed_sign_in_says_why_without_the_secret() {
+        let secret = "s3cret/of the app";
+        for before in [0, 185] {
+            let (port, _) = listener_with("127.0.0.1", move |req| {
+                let sent = req
+                    .rsplit("client_secret=")
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+                let body = format!("bad client {}{secret} {sent}", "x".repeat(before));
+                format!(
+                    "HTTP/1.1 401 Unauthorized\r\nContent-Length: {}\r\n\
+                     Connection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            });
+            let token_url = format!("http://127.0.0.1:{port}/token");
+            let (api, _) = listener_with("127.0.0.1", move |_| {
+                reply_json(&json!({"status": 200, "data": {
+                    "name": "app", "auth_type": "oauth2", "scope_hosts": [],
+                    "config": {"token_url": token_url, "client_id": "app"},
+                    "secret": {"client_secret": secret},
+                }}))
+            });
+            let why = resolve_auth(
+                &reqwest::Client::new(),
+                &format!("http://127.0.0.1:{api}"),
+                "key",
+                &format!("cred-says-why-{before}"),
+                "app.victim.example",
+                None,
+            )
+            .await
+            .unwrap_err();
+            assert!(why.contains("401 (bad client "), "{why}");
+            assert!(!why.contains("s3cret"), "{why}");
+        }
     }
 
     #[tokio::test]

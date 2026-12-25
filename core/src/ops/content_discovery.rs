@@ -409,8 +409,8 @@ pub async fn handle(env: OpEnv) {
     // (host is fixed for this op) into request auth ambulo applies to every
     // probe. Resolved here rather than per recursion level so the credential
     // is fetched a single time and every level of the crawl is authenticated
-    // the same way. A resolve failure logs and falls through to an
-    // unauthenticated scan rather than aborting the op.
+    // the same way. A resolve failure is told to the operator and falls through
+    // to an unauthenticated scan rather than aborting the op.
     let cd_auth: Option<serde_json::Value> =
         match data["credential_id"].as_str().filter(|s| !s.is_empty()) {
             Some(cid) => {
@@ -418,7 +418,9 @@ pub async fn handle(env: OpEnv) {
                 match creds::resolve_auth(&http, &api_url, &api_key, cid, &host, lease).await {
                     Ok(auth) => Some(auth),
                     Err(e) => {
-                        eprintln!("[op] content-discovery credential resolve failed ({cid}): {e}");
+                        let note = super::cred_scope::signed_out(&e);
+                        eprintln!("[op] {op_id}: {note}");
+                        relay.publish_note(&note).await;
                         None
                     }
                 }

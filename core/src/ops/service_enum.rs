@@ -30,7 +30,15 @@ pub async fn handle(env: OpEnv) {
         api_key,
         egress,
     } = env;
-    let lease = egress.as_deref();
+    let relay = Relay {
+        pubc: &pub_clone,
+        status_subj: &status_subj,
+        result_subj: &result_subj,
+        op_id: &op_id,
+        workflow_id: &workflow_id,
+        node_id: &node_id,
+        egress: egress.as_deref(),
+    };
 
     // Web/service fingerprinting via the toolmark daemon (port 4444).
     // Toolmark streams `finding` events whose `data` is the finding
@@ -66,17 +74,7 @@ pub async fn handle(env: OpEnv) {
             "timeout_ms": data["timeout_ms"].as_i64().unwrap_or(5000),
             "auth_checks": data["auth_checks"].as_bool().unwrap_or(true),
         });
-        run_toolmark(
-            req,
-            &op_id,
-            &workflow_id,
-            &node_id,
-            &pub_clone,
-            &status_subj,
-            &result_subj,
-            lease,
-        )
-        .await;
+        run_toolmark(req, &relay).await;
         return;
     }
 
@@ -94,27 +92,21 @@ pub async fn handle(env: OpEnv) {
     // into request auth and hand it to toolmark.
     if let Some(cid) = data["credential_id"].as_str().filter(|s| !s.is_empty()) {
         let host = target_host(&target);
-        match creds::resolve_auth(&http, &api_url, &api_key, cid, &host, lease).await {
+        match creds::resolve_auth(&http, &api_url, &api_key, cid, &host, relay.egress).await {
             Ok(auth) => {
                 if let Some(cr) = toolmark_req.as_object_mut() {
                     cr.insert("auth".into(), auth);
                 }
             }
-            Err(e) => eprintln!("[op] service-enum credential resolve failed ({cid}): {e}"),
+            Err(e) => {
+                let note = super::cred_scope::signed_out(&e);
+                eprintln!("[op] {op_id}: {note}");
+                relay.publish_note(&note).await;
+            }
         }
     }
 
-    run_toolmark(
-        toolmark_req,
-        &op_id,
-        &workflow_id,
-        &node_id,
-        &pub_clone,
-        &status_subj,
-        &result_subj,
-        lease,
-    )
-    .await;
+    run_toolmark(toolmark_req, &relay).await;
 }
 
 /// `host:port`, scheme stripped, path dropped: what toolmark's services pass takes.
@@ -153,29 +145,10 @@ fn is_service_port(target: &str) -> bool {
 }
 
 /// Send one request to the toolmark daemon and relay what it streams back.
-#[allow(clippy::too_many_arguments)]
-async fn run_toolmark(
-    req: serde_json::Value,
-    op_id: &str,
-    workflow_id: &str,
-    node_id: &str,
-    pub_clone: &async_nats::Client,
-    status_subj: &str,
-    result_subj: &str,
-    lease: Option<&super::Lease>,
-) {
-    let relay = Relay {
-        pubc: pub_clone,
-        status_subj,
-        result_subj,
-        op_id,
-        workflow_id,
-        node_id,
-        egress: lease,
-    };
-
+async fn run_toolmark(req: serde_json::Value, relay: &Relay<'_>) {
+    let (op_id, workflow_id) = (relay.op_id, relay.workflow_id);
     let mut found_count: i64 = 0;
-    match super::open_engine("toolmark", &req, lease).await {
+    match super::open_engine("toolmark", &req, relay.egress).await {
         Ok((mut lines, _writer)) => {
             loop {
                 let event = match lines.hear("toolmark", workflow_id).await {
@@ -216,8 +189,9 @@ async fn run_toolmark(
                             "workflow_id": workflow_id,
                             "data": fdata,
                         });
-                        let _ = pub_clone
-                            .publish(result_subj.to_string(), result_msg.to_string().into())
+                        let _ = relay
+                            .pubc
+                            .publish(relay.result_subj.to_string(), result_msg.to_string().into())
                             .await;
                     }
                     // Coverage notes: what the engine could not test, and why.

@@ -6493,19 +6493,36 @@ mod credential_scope_tests {
         data: Value,
         hosts: Value,
     ) -> (Value, Vec<String>) {
+        let saved = ok(json!({
+            "name": "app", "auth_type": "bearer", "config": {},
+            "secret": {"token": "saved-token"}, "scope_hosts": hosts,
+        }));
+        engine_request_given(op_type, ext, op_id, data, saved).await
+    }
+
+    /// [`engine_request`], with what the platform answers when asked for the credential.
+    async fn engine_request_given(
+        op_type: &str,
+        ext: &str,
+        op_id: &str,
+        mut data: Value,
+        credential: (u16, Value),
+    ) -> (Value, Vec<String>) {
         let engine = FakeEngine::start(|_| async { vec![json!({"type": "done"})] }).await;
         let nats = FakeNats::start().await;
         let platform = FakePlatform::start(move |path, _| {
             if path == "/api/v1/creds/resolve" {
-                ok(json!({
-                    "name": "app", "auth_type": "bearer", "config": {},
-                    "secret": {"token": "saved-token"}, "scope_hosts": hosts.clone(),
-                }))
+                credential.clone()
+            } else if path == "/wl" {
+                (200, json!("admin"))
             } else {
                 (404, json!({"status": 404, "message": "not here"}))
             }
         })
         .await;
+        if data.get("wordlist_url").is_some() {
+            data["wordlist_url"] = json!(format!("{}/wl", platform.url));
+        }
         let st = EgressState::new(resolver(&[]));
         st.apply_authorize(&direct_settings(1));
         let ctx = OpCtx {
@@ -6559,6 +6576,70 @@ mod credential_scope_tests {
             {"method": "GET", "url": "//m.attacker.test/z?id=1"},
             {"method": "GET", "url": "http://api.app.victim.test/b?id=1"},
         ])
+    }
+
+    /// An op whose credential cannot be used covers less than it was asked to, and says so
+    /// rather than reading as a clean scan of what is behind the sign-in.
+    #[tokio::test]
+    async fn an_op_whose_credential_cannot_be_used_says_it_ran_signed_out() {
+        let mut untold = Vec::new();
+        for (op_type, ext, mut data) in [
+            ("web-crawl-1", "ambulo", json!({"seed": TARGET})),
+            (
+                "content-discovery-db",
+                "ambulo",
+                json!({"url": TARGET, "wordlist_url": ""}),
+            ),
+            ("service-enum-1", "toolmark", json!({"target": TARGET})),
+            ("vuln-scan-1", "plessor", json!({"target": TARGET})),
+            (
+                "vuln-scan-1",
+                "plessor",
+                json!({"target": TARGET, "mode": "inject", "endpoints": endpoints()}),
+            ),
+        ] {
+            data["credential_id"] = json!("cs-revoked");
+            let id = format!(
+                "op-cs-revoked-{op_type}-{}",
+                data["mode"].as_str().unwrap_or("")
+            );
+            let refused = (
+                403,
+                json!({"status": 403, "message": "credential was revoked"}),
+            );
+            let (req, notes) = engine_request_given(op_type, ext, &id, data, refused).await;
+            assert!(req["auth"].is_null(), "{op_type}: {req}");
+            if !notes
+                .iter()
+                .any(|n| n.contains("runs signed out") && n.contains("credential was revoked"))
+            {
+                untold.push(format!("{id}: {notes:?}"));
+            }
+        }
+        assert!(untold.is_empty(), "{}", untold.join("\n"));
+    }
+
+    /// An identity an authorization test had to leave out is named, as is why.
+    #[tokio::test]
+    async fn an_identity_left_out_of_an_authorization_test_is_named() {
+        let data = json!({
+            "target": TARGET, "mode": "authz", "endpoints": endpoints(),
+            "identities": [{"role": "admin", "credential_id": "cs-revoked"}, {"role": "guest"}],
+        });
+        let refused = (
+            403,
+            json!({"status": 403, "message": "credential was revoked"}),
+        );
+        let (req, notes) =
+            engine_request_given("vuln-scan-1", "plessor", "op-cs-left-out", data, refused).await;
+        assert_eq!(req["identities"].as_array().unwrap().len(), 1, "{req}");
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains("identity 'admin' was not tested")
+                    && n.contains("credential was revoked")),
+            "{notes:?}"
+        );
     }
 
     /// Injection, structure fuzzing, request-shape discovery and authorization testing
