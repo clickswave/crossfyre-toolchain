@@ -2649,51 +2649,48 @@ async fn probe_sqli(
     // normally returns NOTHING (search boxes, login fields), where the tautology is what reveals it.
     // The `/**/`-comment pair is a WAF-evasion variant of the numeric AND-pair: inline comments for
     // whitespace slip past filters that block ` AND `/`OR ` with spaces.
+    // Kept in parts, so that a NOT can go in front of the comparison: see `Conditions`.
     let mut pairs = vec![
-        (" AND 1=1", " AND 1=2"),
-        (" AND 1=1-- -", " AND 1=2-- -"),
-        ("/**/AND/**/1=1", "/**/AND/**/1=2"),
-        ("' AND '1'='1", "' AND '1'='2"),
-        ("' OR '1'='1", "' OR '1'='2"),
-        (" OR 1=1-- -", " OR 1=2-- -"),
+        (" AND ", "1=1", "1=2", ""),
+        (" AND ", "1=1", "1=2", "-- -"),
+        ("/**/AND/**/", "1=1", "1=2", ""),
+        ("' AND ", "'1'='1", "'1'='2", ""),
+        ("' OR ", "'1'='1", "'1'='2", ""),
+        (" OR ", "1=1", "1=2", "-- -"),
     ];
     if !more_rows {
-        pairs.retain(|(t, f)| !reaches_more_rows(t) && !reaches_more_rows(f));
+        pairs.retain(|(joined, _, _, end)| !reaches_more_rows(joined) && !reaches_more_rows(end));
     }
     // Noise floor: sample the base once more and require the true/false split to clear its jitter, so
     // a page that just wobbles run-to-run (CSRF token, timestamp, ad slot) is not misread as an oracle.
-    let jitter = send_site(client, site, base)
-        .await
-        .map(|r| (r.body.len() as i64 - baseline.body.len() as i64).abs())
-        .unwrap_or(0);
-    let min_diff = (jitter * 3).max(24);
-    for (t, f) in pairs {
-        let rt = send_site(client, site, &format!("{base}{t}")).await;
-        let rf = send_site(client, site, &format!("{base}{f}")).await;
-        if let (Some(a), Some(b)) = (rt, rf) {
-            if boolean_differential(baseline, &a, &b, min_diff) {
-                let rt2 = send_site(client, site, &format!("{base}{t}")).await;
-                let rf2 = send_site(client, site, &format!("{base}{f}")).await;
-                if let (Some(a2), Some(b2)) = (rt2, rf2) {
-                    if boolean_differential(baseline, &a2, &b2, min_diff)
-                        && !inert_splits_the_same_way(client, site, base, t, f, baseline, min_diff)
-                            .await
-                    {
-                        return Some(finding(
-                            "sqli",
-                            "SQL injection (boolean-based blind)",
-                            "high",
-                            site,
-                            format!(
-                                "A tautology and a contradiction injected into the {} produced consistently different result sets (true={} bytes, false={} bytes), indicating the value is evaluated inside a SQL query.",
-                                site.where_label(),
-                                a2.body.len(),
-                                b2.body.len()
-                            ),
-                        ));
-                    }
-                }
-            }
+    let mut normal = Normal::of(baseline, 24);
+    if let Some(r) = send_site(client, site, base).await {
+        normal.add(&r);
+    }
+    for (joined, holds, fails, end) in pairs {
+        let not = if joined.contains("/**/") {
+            "NOT/**/"
+        } else {
+            "NOT "
+        };
+        let value = |not: &str, clause: &str| json!(format!("{base}{joined}{not}{clause}{end}"));
+        let asked = Conditions {
+            plain: (value("", holds), value("", fails)),
+            negated: (value(not, fails), value(not, holds)),
+        };
+        if let Some((t, f)) = splits(client, site, &mut normal, &asked).await {
+            return Some(finding(
+                "sqli",
+                "SQL injection (boolean-based blind)",
+                "high",
+                site,
+                format!(
+                    "A tautology and a contradiction injected into the {} produced consistently different result sets (true={} bytes, false={} bytes), and with a NOT in front of both conditions the two answers changed places, indicating the value is evaluated inside a SQL query.",
+                    site.where_label(),
+                    t.body.len(),
+                    f.body.len()
+                ),
+            ));
         }
     }
     // 3) time-based blind. Cover the four major engines' delay primitives, not just MySQL/Postgres:
@@ -4266,41 +4263,21 @@ async fn probe_nosql(client: &Client, site: &Site, baseline: &Resp) -> Option<Va
         return None;
     }
     let hi = "\u{ffff}\u{ffff}\u{ffff}"; // sorts after almost any real value
-    let t_op = json!({ "$gt": "" });
-    let f_op = json!({ "$gt": hi });
-    let send_op = |raw: Value| async move {
-        let (body, ctype) = site.render_body_json_raw(&raw)?;
-        send(
-            client,
-            &site.method,
-            &site.url,
-            Some((body.as_str(), ctype)),
-        )
-        .await
+    let asked = Conditions {
+        plain: (json!({ "$gt": "" }), json!({ "$gt": hi })),
+        negated: (json!({ "$lte": hi }), json!({ "$lte": "" })),
     };
-    let a = send_op(t_op.clone()).await;
-    let b = send_op(f_op.clone()).await;
-    if let (Some(a), Some(b)) = (a, b) {
-        if boolean_differential(baseline, &a, &b, 32) {
-            let a2 = send_op(t_op).await;
-            let b2 = send_op(f_op).await;
-            if let (Some(a2), Some(b2)) = (a2, b2) {
-                if boolean_differential(baseline, &a2, &b2, 32) {
-                    return Some(finding(
-                        "nosqli",
-                        "NoSQL injection (operator injection)",
-                        "high",
-                        site,
-                        format!(
-                            "A MongoDB-style operator object injected into the JSON {} changed the result set (a match-all `$gt` vs a match-none sentinel), so the value is used unsanitised in a NoSQL query -- an authentication/authorization bypass or data-exfiltration vector.",
-                            site.where_label()
-                        ),
-                    ));
-                }
-            }
-        }
-    }
-    None
+    splits(client, site, &mut Normal::of(baseline, 32), &asked).await?;
+    Some(finding(
+        "nosqli",
+        "NoSQL injection (operator injection)",
+        "high",
+        site,
+        format!(
+            "A MongoDB-style operator object injected into the JSON {} changed the result set (a match-all `$gt` vs a match-none sentinel, and the reverse with `$lte`), so the value is used unsanitised in a NoSQL query -- an authentication/authorization bypass or data-exfiltration vector.",
+            site.where_label()
+        ),
+    ))
 }
 
 // ---------------------------------------------------------------- CORS misconfiguration
@@ -5325,69 +5302,136 @@ fn secrets_sentence(reached: &[Value]) -> String {
 }
 
 // ---------------------------------------------------------------- helpers
-/// True if the true/false responses split cleanly around the baseline. `min_diff` is the noise floor
-/// derived from baseline jitter (dynamic pages with tokens/timestamps wobble in size), so a page that
-/// merely varies run-to-run does not read as a boolean oracle. Accepts EITHER direction: usually the
-/// true (baseline-equivalent) branch is the larger one (row present vs absent), but some apps render
-/// more on the false branch, so we anchor on "one branch tracks the baseline, the other diverges past
-/// the split" rather than assuming true > false.
-/// The same shape and length as a payload, with nothing SQL can act on: every
-/// character that is not a letter becomes `q`, and the digits that carry the
-/// true/false meaning go with them. Length has to survive exactly, or the
-/// control measures the wrong thing.
-fn inert_like(payload: &str) -> String {
-    payload
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphabetic() && c != 'q' {
-                c
-            } else {
-                'q'
-            }
-        })
-        .collect()
+/// How often a site is asked for its own value before a split on it is believed.
+const NORMAL_SAMPLES: usize = 5;
+
+/// What a site answers to its own value, and how much that varies by itself.
+struct Normal<'a> {
+    first: &'a Resp,
+    samples: usize,
+    /// The length of the shortest and of the longest answer.
+    lengths: (i64, i64),
+    /// Every answer so far had the same body.
+    steady: bool,
+    /// The least difference in length that counts, however steady the answers are.
+    least: i64,
 }
 
-/// Would two values that cannot possibly be SQL split the same way?
+impl<'a> Normal<'a> {
+    fn of(first: &'a Resp, least: i64) -> Self {
+        let length = first.body.len() as i64;
+        Self {
+            first,
+            samples: 1,
+            lengths: (length, length),
+            steady: true,
+            least,
+        }
+    }
+
+    fn add(&mut self, again: &Resp) {
+        let length = again.body.len() as i64;
+        self.samples += 1;
+        self.lengths = (self.lengths.0.min(length), self.lengths.1.max(length));
+        self.steady &= again.body == self.first.body;
+    }
+
+    /// The noise floor: a page with tokens, timestamps or an ad slot wobbles in size, and a
+    /// difference it makes on its own is not an answer to a condition.
+    fn floor(&self) -> i64 {
+        ((self.lengths.1 - self.lengths.0) * 3).max(self.least)
+    }
+}
+
+/// A true and a false condition, and the same pair the other way round.
 ///
-/// The true/false pair is the experiment; this is its control. Both payloads are
-/// already the same length, so reflection cannot produce the split, but anything
-/// the application itself varies can: a flash message, a rotating token, a
-/// counter. On DVWA the scanner was the cause. A concurrent worker kept
-/// submitting a password-change form, and the success banner it produced, about
-/// eighty bytes, surfaced on whichever page rendered next in that session. The
-/// oracle saw a consistent difference across two rounds and reported SQL
-/// injection in a request header on a page with no SQL on it, twice, marked
-/// confirmed.
+/// `negated` holds the true one first too, and is made from the text of the other side: a
+/// NOT in front of the comparison that fails is true. So the text that was sent as the true
+/// condition is part of the false one here. A query follows the meaning. A filter that
+/// objects to `1=1` and lets `1=2` through, or a page that prints what it was sent, follows
+/// the text, and changes sides.
+struct Conditions {
+    plain: (Value, Value),
+    negated: (Value, Value),
+}
+
+/// Send a value as [`send_site`] does, or an operator object in place of a JSON field.
+async fn send_value(client: &Client, site: &Site, value: &Value) -> Option<Resp> {
+    if let Some(text) = value.as_str() {
+        return send_site(client, site, text).await;
+    }
+    let (body, ctype) = site.render_body_json_raw(value)?;
+    send(
+        client,
+        &site.method,
+        &site.url,
+        Some((body.as_str(), ctype)),
+    )
+    .await
+}
+
+/// Does the site answer the true condition one way and the false one another, every time?
+/// Returns the first answer to each.
 ///
-/// So: send two inert values of exactly the payloads' lengths and ask whether
-/// they differ too. If they do, the endpoint is producing the difference, not the
-/// injection, and there is nothing here to report.
-async fn inert_splits_the_same_way(
+/// The pair is the experiment, and what else can make two answers differ is the
+/// application: a flash message, a rotating token, a listing in random order. On DVWA the
+/// scanner was the cause. A concurrent worker kept submitting a password-change form, and
+/// the success banner it produced, about eighty bytes, surfaced on whichever page rendered
+/// next in that session.
+///
+/// So a first difference is only a reason to look. The site's own value is asked for until
+/// how much it varies is known, and then the conditions and their negations, twice each,
+/// have to come out the same way as the first time. An answer that does not come means no
+/// claim: refusing to report is the safe direction.
+async fn splits(
     client: &Client,
     site: &Site,
-    base: &str,
-    t: &str,
-    f: &str,
-    baseline: &Resp,
-    min_diff: i64,
-) -> bool {
-    // Same shape, same length, no SQL meaning: letters only, so nothing quotes,
-    // comments or terminates a statement.
-    let (it, if_) = (inert_like(t), inert_like(f));
-    let (Some(a), Some(b)) = (
-        send_site(client, site, &format!("{base}{it}")).await,
-        send_site(client, site, &format!("{base}{if_}")).await,
-    ) else {
-        // No control means no claim. Refusing to report is the safe direction.
-        return true;
-    };
-    boolean_differential(baseline, &a, &b, min_diff)
+    normal: &mut Normal<'_>,
+    asked: &Conditions,
+) -> Option<(Resp, Resp)> {
+    let t = send_value(client, site, &asked.plain.0).await?;
+    let f = send_value(client, site, &asked.plain.1).await?;
+    boolean_differential(normal, &t, &f)?;
+    while normal.samples < NORMAL_SAMPLES {
+        let again = send_site(client, site, &site.base_value).await?;
+        if again.status != normal.first.status {
+            return None;
+        }
+        normal.add(&again);
+    }
+    let first = boolean_differential(normal, &t, &f)?;
+    for (holds, fails) in [&asked.plain, &asked.negated, &asked.plain, &asked.negated] {
+        let t = send_value(client, site, holds).await?;
+        let f = send_value(client, site, fails).await?;
+        if boolean_differential(normal, &t, &f)? != first {
+            return None;
+        }
+    }
+    Some((t, f))
 }
 
-fn boolean_differential(baseline: &Resp, t: &Resp, f: &Resp, min_diff: i64) -> bool {
+/// The condition whose answer is the site's normal one.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Tracks {
+    True,
+    False,
+}
+
+/// Which condition's answer tracks the baseline, when the two split cleanly around it.
+/// EITHER direction counts: usually the true (baseline-equivalent) branch is the larger one
+/// (row present vs absent), but some apps render more on the false branch, and a value that
+/// matches nothing makes the false branch the normal one. So we anchor on "one branch tracks
+/// the baseline, the other diverges past the noise floor" rather than on true > false.
+fn boolean_differential(normal: &Normal, t: &Resp, f: &Resp) -> Option<Tracks> {
+    let baseline = normal.first;
     if !(200..500).contains(&t.status) || !(200..500).contains(&f.status) {
-        return false;
+        return None;
+    }
+    // A true condition that is turned away, where the site's own value is not, met a filter
+    // that reads `1=1`. Not so for the false one: an application that looks for the row it
+    // checks access to, and finds none, turns the caller away too.
+    if t.status != baseline.status && matches!(t.status, 401 | 403 | 406 | 429) {
+        return None;
     }
     // Exact-match path, for the endpoint that answers in one word.
     //
@@ -5402,27 +5446,26 @@ fn boolean_differential(baseline: &Resp, t: &Resp, f: &Resp, min_diff: i64) -> b
     // non-injectable endpoint can differ: one that echoes the payload has
     // neither side matching, one that ignores the parameter has both matching,
     // and one that rejects both has the two sides equal to each other. The
-    // statuses must agree too, so a filter that blocks `1=2` and allows `1=1`
-    // shows up as the status change it is rather than as an oracle. On top of
-    // that the caller re-tests the split and runs `inert_splits_the_same_way`,
-    // which is what actually guards this: two inert values of the same length
-    // that split the same way mean the endpoint is the cause, not the injection.
-    if t.body != f.body && t.status == f.status {
-        let t_is_base = t.body == baseline.body;
-        let f_is_base = f.body == baseline.body;
-        if t_is_base != f_is_base {
-            return true;
+    // statuses must agree too, and the baseline must not vary by itself. On top
+    // of that `splits` asks again, with the conditions as sent and negated.
+    if normal.steady && t.body != f.body && t.status == f.status {
+        match (t.body == baseline.body, f.body == baseline.body) {
+            (true, false) => return Some(Tracks::True),
+            (false, true) => return Some(Tracks::False),
+            _ => {}
         }
     }
     let lb = baseline.body.len() as i64;
     let (lt, lf) = (t.body.len() as i64, f.body.len() as i64);
     let diff = (lt - lf).abs();
-    if diff < min_diff.max(16) {
-        return false;
+    if diff < normal.floor() || (lt.max(lf) - lb).abs() > diff {
+        return None;
     }
-    let t_side = lt >= lf && (lt - lb).abs() <= diff; // true tracks baseline, false shrank
-    let f_side = lf > lt && (lf - lb).abs() <= diff; // false tracks baseline, true shrank
-    t_side || f_side
+    match (lt - lb).abs().cmp(&(lf - lb).abs()) {
+        std::cmp::Ordering::Less => Some(Tracks::True),
+        std::cmp::Ordering::Greater => Some(Tracks::False),
+        std::cmp::Ordering::Equal => None,
+    }
 }
 
 fn finding(class: &str, name: &str, severity: &str, site: &Site, detail: String) -> Value {
@@ -5633,7 +5676,10 @@ mod boolean_oracle_tests {
         let base = r(200, "{ \"isCarPresent\": true}");
         let t = r(200, "{ \"isCarPresent\": true}");
         let f = r(200, "{ \"isCarPresent\": false}");
-        assert!(boolean_differential(&base, &t, &f, 24));
+        assert_eq!(
+            boolean_differential(&Normal::of(&base, 24), &t, &f),
+            Some(Tracks::True)
+        );
     }
 
     /// The three ways a non-injectable endpoint differs, all excluded.
@@ -5643,7 +5689,7 @@ mod boolean_oracle_tests {
         let base = r(200, "you searched for: 1");
         let t = r(200, "you searched for: 1 AND 1=1");
         let f = r(200, "you searched for: 1 AND 1=2");
-        assert!(!boolean_differential(&base, &t, &f, 24));
+        assert_eq!(boolean_differential(&Normal::of(&base, 24), &t, &f), None);
     }
 
     #[test]
@@ -5651,7 +5697,7 @@ mod boolean_oracle_tests {
         let base = r(200, "{ \"isCarPresent\": true}");
         let t = r(200, "{ \"isCarPresent\": true}");
         let f = r(200, "{ \"isCarPresent\": true}");
-        assert!(!boolean_differential(&base, &t, &f, 24));
+        assert_eq!(boolean_differential(&Normal::of(&base, 24), &t, &f), None);
     }
 
     #[test]
@@ -5659,7 +5705,7 @@ mod boolean_oracle_tests {
         let base = r(200, "{ \"isCarPresent\": true}");
         let t = r(200, "{ \"error\": \"id must be numeric\"}");
         let f = r(200, "{ \"error\": \"id must be numeric\"}");
-        assert!(!boolean_differential(&base, &t, &f, 24));
+        assert_eq!(boolean_differential(&Normal::of(&base, 24), &t, &f), None);
     }
 
     /// A filter that blocks one clause and allows the other changes the status,
@@ -5669,7 +5715,7 @@ mod boolean_oracle_tests {
         let base = r(200, "{ \"isCarPresent\": true}");
         let t = r(200, "{ \"isCarPresent\": true}");
         let f = r(403, "blocked");
-        assert!(!boolean_differential(&base, &t, &f, 24));
+        assert_eq!(boolean_differential(&Normal::of(&base, 24), &t, &f), None);
     }
 
     /// The length path still works where it always did, and still refuses a
@@ -5679,12 +5725,239 @@ mod boolean_oracle_tests {
         let base = r(200, &"x".repeat(900));
         let t = r(200, &"x".repeat(900));
         let f = r(200, &"x".repeat(200));
-        assert!(boolean_differential(&base, &t, &f, 24));
+        assert_eq!(
+            boolean_differential(&Normal::of(&base, 24), &t, &f),
+            Some(Tracks::True)
+        );
 
         let b2 = r(200, &"x".repeat(900));
         let t2 = r(200, &format!("{}y", "x".repeat(895)));
         let f2 = r(200, &format!("{}z", "x".repeat(896)));
-        assert!(!boolean_differential(&b2, &t2, &f2, 24));
+        assert_eq!(boolean_differential(&Normal::of(&b2, 24), &t2, &f2), None);
+    }
+
+    /// The same on a page long enough for the length path: a refusal of the true condition
+    /// is a filter. A false one refused is what a missing row can look like, and so is a
+    /// sign-in that is refused until the condition holds.
+    #[test]
+    fn a_refused_true_condition_is_not_an_oracle_by_its_length() {
+        let page = r(200, &"x".repeat(5000));
+        let blocked = r(403, &"x".repeat(300));
+        let normal = Normal::of(&page, 24);
+        assert_eq!(boolean_differential(&normal, &blocked, &page), None);
+        assert_eq!(
+            boolean_differential(&normal, &page, &blocked),
+            Some(Tracks::True)
+        );
+        assert_eq!(
+            boolean_differential(&Normal::of(&blocked, 24), &page, &blocked),
+            Some(Tracks::False)
+        );
+    }
+
+    /// Answers that vary by themselves raise the floor, and a body that matches the baseline
+    /// proves nothing when the next baseline does not.
+    #[test]
+    fn a_page_that_varies_by_itself_raises_the_floor() {
+        let (long, short) = (r(200, &"x".repeat(900)), r(200, &"x".repeat(700)));
+        let mut normal = Normal::of(&long, 24);
+        assert_eq!(normal.floor(), 24);
+        normal.add(&short);
+        assert_eq!(normal.floor(), 600);
+        assert_eq!(boolean_differential(&normal, &long, &short), None);
+    }
+
+    /// A site on a listener that answers each request with what `answer` makes of the value
+    /// it was sent, decoded, and of how many requests came before it. The value is a query
+    /// parameter, or the field of a JSON body.
+    fn site_of(json: bool, answer: impl Fn(&str, u64) -> Resp + Send + 'static) -> Site {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for (n, s) in l.incoming().enumerate() {
+                let Ok(mut s) = s else { return };
+                let mut got = Vec::new();
+                let mut buf = [0u8; 4096];
+                let text = loop {
+                    let read = s.read(&mut buf).unwrap_or(0);
+                    got.extend_from_slice(&buf[..read]);
+                    let text = String::from_utf8_lossy(&got).into_owned();
+                    let whole = match text.split_once("\r\n\r\n") {
+                        Some((_, body)) => !json || body.ends_with('}'),
+                        None => false,
+                    };
+                    if whole || read == 0 {
+                        break text;
+                    }
+                };
+                let value = if json {
+                    let body = text.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+                    let sent: Value = serde_json::from_str(body).unwrap_or_default();
+                    match sent["name"].as_str() {
+                        Some(text) => text.to_string(),
+                        None => sent["name"].to_string(),
+                    }
+                } else {
+                    let url = text.split(' ').nth(1).unwrap_or_default();
+                    crate::probe::pct_decode(url.split_once("id=").map_or("", |(_, v)| v))
+                };
+                let r = answer(&value, n as u64);
+                let _ = s.write_all(
+                    format!(
+                        "HTTP/1.1 {} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        r.status,
+                        r.body.len(),
+                        r.body
+                    )
+                    .as_bytes(),
+                );
+            }
+        });
+        let at = format!("http://127.0.0.1:{port}/item");
+        Site {
+            query: Vec::new(),
+            method: if json { "POST" } else { "GET" }.into(),
+            url: if json { at } else { format!("{at}?id=5") },
+            loc: if json { Loc::BodyJson } else { Loc::Query },
+            param: if json { "name" } else { "id" }.into(),
+            base_value: "5".into(),
+            body: vec![("name".into(), "5".into(), None)],
+            path_idx: 0,
+        }
+    }
+
+    async fn sqli_on(site: &Site) -> Option<Value> {
+        let client = transport::build_client(Default::default(), &transport::Egress::Direct)
+            .expect("a client");
+        let baseline = send_site(&client, site, "5").await.expect("a baseline");
+        probe_sqli(&client, site, &baseline, true).await
+    }
+
+    async fn nosqli_on(site: &Site) -> Option<Value> {
+        let client = transport::build_client(Default::default(), &transport::Egress::Direct)
+            .expect("a client");
+        let baseline = send_site(&client, site, "5").await.expect("a baseline");
+        probe_nosql(&client, site, &baseline).await
+    }
+
+    /// The reported case: a filter answers 403 to `1=1`, and the application ignores what
+    /// follows the 5. And two that no status gives away: the filter's page is a 200, or it
+    /// objects to `1=2`.
+    #[tokio::test]
+    async fn a_filter_that_reads_the_condition_is_not_sql() {
+        for (refused, status) in [("1=1", 403), ("1=1", 200), ("1=2", 403), ("1=2", 200)] {
+            let site = site_of(false, move |value, _| {
+                if value.contains(refused) {
+                    r(status, &"b".repeat(300))
+                } else {
+                    r(200, &"x".repeat(5000))
+                }
+            });
+            assert_eq!(sqli_on(&site).await, None, "{refused} answered {status}");
+        }
+    }
+
+    /// A query is still found: numeric, with the spaces filtered out, with a refusal for a
+    /// row that is not there, and quoted.
+    #[tokio::test]
+    async fn a_condition_that_is_evaluated_is_still_sql() {
+        // Whether the row for `5<rest>` is there, as a database would have it.
+        fn row(value: &str) -> bool {
+            let value = value.replace("/**/", " ").replace('\'', "");
+            let Some((_, condition)) = value.split_once(" AND ") else {
+                return value == "5";
+            };
+            let condition = condition.trim_end_matches("-- -");
+            let (not, comparison) = match condition.strip_prefix("NOT ") {
+                Some(rest) => (true, rest),
+                None => (false, condition),
+            };
+            comparison
+                .split_once('=')
+                .is_some_and(|(a, b)| (a == b) != not)
+        }
+        let page = |row: bool| "x".repeat(if row { 5000 } else { 300 });
+        let numeric = site_of(false, move |v, _| r(200, &page(row(v))));
+        let refused = site_of(false, move |v, _| {
+            r(if row(v) { 200 } else { 403 }, &page(row(v)))
+        });
+        let spaceless = site_of(false, move |v, _| r(200, &page(!v.contains(' ') && row(v))));
+        let one_word = site_of(false, move |v, _| {
+            r(200, if row(v) { "true" } else { "false" })
+        });
+        for (site, what) in [
+            (numeric, "numeric"),
+            (refused, "refused"),
+            (spaceless, "spaceless"),
+            (one_word, "one word"),
+        ] {
+            let found = sqli_on(&site).await.unwrap_or_default();
+            assert_eq!(found["vuln_class"], "sqli", "{what}");
+            let name = found["name"].as_str().unwrap_or_default();
+            assert!(name.contains("boolean"), "{what}: {name}");
+        }
+    }
+
+    /// An operator object that reaches a query is still found, and one that is only printed
+    /// back, four times over on a page as long as the usual one, is not.
+    #[tokio::test]
+    async fn an_operator_that_is_evaluated_is_nosql_injection() {
+        let page = |all: bool| "x".repeat(if all { 5000 } else { 300 });
+        let query = site_of(true, move |v, _| {
+            let sent: Value = serde_json::from_str(v).unwrap_or_default();
+            let (gt, lte) = (sent["$gt"].as_str(), sent["$lte"].as_str());
+            r(
+                200,
+                &page(gt == Some("") || lte.is_some_and(|v| !v.is_empty())),
+            )
+        });
+        let found = nosqli_on(&query).await.unwrap_or_default();
+        assert_eq!(found["vuln_class"], "nosqli");
+
+        let echo = site_of(true, |v, _| {
+            let object = v.starts_with('{');
+            r(200, &if object { v.repeat(4) } else { "x".repeat(76) })
+        });
+        assert_eq!(nosqli_on(&echo).await, None);
+    }
+
+    /// Pages whose size has nothing to do with what was sent: any size within a range, or
+    /// one of two.
+    #[tokio::test]
+    async fn a_page_of_changing_size_is_neither_sql_nor_nosql() {
+        // splitmix64, so each run of the test draws the same sizes.
+        fn draw(seed: u64, n: u64) -> u64 {
+            let mut z = (seed << 32 | n).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        }
+        let mut reported = Vec::new();
+        for seed in 0..200 {
+            let size = move |n: u64| {
+                let drawn = draw(seed, n);
+                let size = if seed % 2 == 0 {
+                    drawn % 3000
+                } else {
+                    drawn % 2 * 900
+                };
+                r(200, &"x".repeat(1000 + size as usize))
+            };
+            if nosqli_on(&site_of(true, move |_, n| size(n)))
+                .await
+                .is_some()
+            {
+                reported.push(("nosql", seed));
+            }
+            if sqli_on(&site_of(false, move |_, n| size(n)))
+                .await
+                .is_some()
+            {
+                reported.push(("sql", seed));
+            }
+        }
+        assert_eq!(reported, [], "of 200 pages each");
     }
 }
 
@@ -6228,27 +6501,6 @@ mod hint_tests {
     fn an_endpoint_with_no_secret_is_never_skipped() {
         let names = vec!["id".to_string(), "Submit".to_string(), "page".to_string()];
         assert_eq!(changes_a_credential(&names), None);
-    }
-
-    #[test]
-    fn the_control_keeps_the_length_and_loses_the_sql() {
-        for p in [
-            " AND 1=1",
-            " AND 1=2",
-            "' AND '1'='1",
-            "/**/AND/**/1=1",
-            " OR 1=1-- -",
-        ] {
-            let c = inert_like(p);
-            assert_eq!(c.len(), p.len(), "length must survive: {p:?} -> {c:?}");
-            for bad in ['\'', '"', '=', '-', '/', '*', '1', '2', ';'] {
-                assert!(!c.contains(bad), "{c:?} still carries {bad:?} from {p:?}");
-            }
-        }
-        // A true/false pair collapses to the same control, which is the point:
-        // two identical requests are the cleanest possible measure of whether the
-        // endpoint varies on its own.
-        assert_eq!(inert_like(" AND 1=1"), inert_like(" AND 1=2"));
     }
 
     #[test]
