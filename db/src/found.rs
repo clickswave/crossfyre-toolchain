@@ -34,9 +34,9 @@ pub const FINDINGS_AT_MOST: i64 = 500;
 #[derive(Clone, Copy)]
 pub struct Learned {
     pub fields: &'static [&'static str],
-    /// Whether what a finding says in them tells anything. One that does not is kept only
-    /// where nothing was learned before.
-    pub tells: fn(&Value) -> bool,
+    /// Whether the finding kept, the first, gives way to the same one come again, when both
+    /// say something in them. One kept without them always does.
+    pub gives_way: fn(&Value, &Value) -> bool,
 }
 
 /// Keeps what one scan's events say, as its daemon relays them.
@@ -69,7 +69,7 @@ impl Keeper {
             before: None,
             learned: Learned {
                 fields: &[],
-                tells: |_| false,
+                gives_way: |_, _| false,
             },
         }
     }
@@ -245,21 +245,44 @@ impl Keeper {
             .as_str()
             .or(kept["template_id"].as_str())
             .map(str::to_string);
-        sqlx::query(
+        let made = sqlx::query(
             "INSERT INTO findings (scan_id, kind, check_id, data, digest) \
              VALUES ($1, $2, $3, $4::jsonb, md5(($4::jsonb - 'proof' - $5::text[])::text)) \
-             ON CONFLICT (scan_id, digest) DO UPDATE SET data = excluded.data \
-             WHERE excluded.data ?| $5 AND ($6 OR NOT findings.data ?| $5)",
+             ON CONFLICT (scan_id, digest) DO NOTHING",
         )
         .bind(scan)
         .bind(kind)
         .bind(check)
         .bind(kept.to_string())
         .bind(self.learned.fields)
-        .bind((self.learned.tells)(&kept))
         .execute(&self.pool)
-        .await
-        .map(|_| ())
+        .await?;
+        let learned = |f: &Value| self.learned.fields.iter().any(|name| f.get(name).is_some());
+        if made.rows_affected() > 0 || !learned(&kept) {
+            return Ok(());
+        }
+        // Read and then written, as nothing else keeps findings of a running scan.
+        let before: Option<(i64, Value)> = sqlx::query_as(
+            "SELECT id, data FROM findings \
+             WHERE scan_id = $1 AND digest = md5(($2::jsonb - 'proof' - $3::text[])::text)",
+        )
+        .bind(scan)
+        .bind(kept.to_string())
+        .bind(self.learned.fields)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some((id, before)) = before else {
+            return Ok(());
+        };
+        if learned(&before) && !(self.learned.gives_way)(&before, &kept) {
+            return Ok(());
+        }
+        sqlx::query("UPDATE findings SET data = $2::jsonb WHERE id = $1")
+            .bind(id)
+            .bind(kept.to_string())
+            .execute(&self.pool)
+            .await
+            .map(|_| ())
     }
 }
 
@@ -569,8 +592,8 @@ mod tests {
         scratch.done().await;
     }
 
-    /// A finding is kept once whatever was learned of it, with the last that tells
-    /// anything: one that comes without it, or with nothing told, takes nothing away.
+    /// A finding is kept once whatever was learned of it, with the last the one before it gives
+    /// way to: one that comes without it takes nothing away.
     #[tokio::test]
     #[ignore = "needs PostgreSQL's programs"]
     async fn a_finding_is_kept_once_with_what_was_last_learned_of_it() {
@@ -579,7 +602,9 @@ mod tests {
         let running = started(&pool).await;
         let mut keeper = Keeper::new(&pool, Some(&running.id)).learning(Learned {
             fields: &["dns", "severity"],
-            tells: |found| found["dns"]["answer"] != "unanswered",
+            gives_way: |kept, found| {
+                kept["dns"]["answer"] != "resolves" && found["dns"]["answer"] != "unanswered"
+            },
         });
         let plain = json!({"type": "result", "subdomain": "a.app.test", "source": "crtsh"});
         let with = |dns: Value, severity: Option<&str>| {
@@ -604,7 +629,7 @@ mod tests {
             (&unanswered, &dangling),
             (&plain, &dangling),
             (&one, &one),
-            (&other, &other),
+            (&other, &one),
         ] {
             keeper.event(said).await;
             let all = answer_findings(&pool, None, None, 100).await;

@@ -58,6 +58,10 @@ pub struct Records {
     /// How many addresses were left out, as a send to them would not be allowed.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub withheld: usize,
+    /// It resolves, and one of the queries for its records was not answered, so there may be
+    /// more of them than these.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub partial: bool,
 }
 
 fn is_zero(n: &usize) -> bool {
@@ -157,6 +161,7 @@ pub async fn resolve(
         a: Vec::new(),
         aaaa: Vec::new(),
         withheld: 0,
+        partial: false,
     };
     let mut any = false;
     for (got, into) in [(&v4, &mut records.a), (&v6, &mut records.aaaa)] {
@@ -171,11 +176,13 @@ pub async fn resolve(
             }
         }
     }
-    if any {
-        return records;
-    }
     // A chain cut short by a query with no answer is not said to end anywhere.
     let cut = matches!(walked, Err(_) | Ok(Walked::Cut));
+    if any {
+        let failed = |got: &Looked| matches!(got, Looked::Failed | Looked::Servfail);
+        records.partial = cut || walked == Ok(Walked::Servfail) || failed(&v4) || failed(&v6);
+        return records;
+    }
     let dangling = match records.cname.last() {
         Some(last) if !cut => {
             // An A query for the name follows its CNAMEs, so NXDOMAIN is about their end.
@@ -229,6 +236,7 @@ mod tests {
         assert_eq!(r.a, ["203.0.113.7"]);
         assert_eq!(r.aaaa, ["2001:db8::7"]);
         assert_eq!(r.withheld, 0);
+        assert!(!r.partial);
     }
 
     #[tokio::test]
@@ -354,8 +362,16 @@ mod tests {
         for (name, answer, cname, a, aaaa) in expected {
             let by = Instant::now() + Duration::from_millis(500);
             let r = resolve(&resolver, name, &open(), by).await;
-            if (r.answer, &r.cname[..], &r.a[..], &r.aaaa[..])
-                != (answer, &owned(cname)[..], &owned(a)[..], &owned(aaaa)[..])
+            // Each of these had a query that was never answered.
+            let partial = answer == Answer::Resolves;
+            if (r.answer, &r.cname[..], &r.a[..], &r.aaaa[..], r.partial)
+                != (
+                    answer,
+                    &owned(cname)[..],
+                    &owned(a)[..],
+                    &owned(aaaa)[..],
+                    partial,
+                )
             {
                 wrong.push(format!("{name}: {r:?}"));
             }

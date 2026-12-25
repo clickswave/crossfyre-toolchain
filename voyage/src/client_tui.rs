@@ -292,6 +292,7 @@ mod tests {
             a: owned(a),
             aaaa: owned(aaaa),
             withheld,
+            partial: false,
         }
     }
 

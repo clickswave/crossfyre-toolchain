@@ -546,7 +546,11 @@ async fn handle_stream_enum(
 /// records for the first time.
 const RECORDS: cfx_db::found::Learned = cfx_db::found::Learned {
     fields: &["dns", "severity"],
-    tells: |name| name["dns"]["answer"] != "unanswered",
+    gives_way: |kept, found| {
+        let (was, is) = (&kept["dns"], &found["dns"]);
+        // Records that may not be all of them take none away.
+        is["answer"] != "unanswered" && !(is["partial"] == true && was["answer"] == "resolves")
+    },
 };
 
 /// Whether `event` is kept with its enumeration: a name found, and everything but a result.
@@ -3402,6 +3406,38 @@ mod egress_tests {
             let ask = serde_json::json!({
                 "operation": "enum", "response": response, "domain": "nodns.test",
                 "dns_server": "not-an-ip", "disable_passive": true, "fresh_start": true,
+    /// Records that may not be all a name has do not take the place of ones that resolve,
+    /// and do of anything less.
+    #[test]
+    fn a_partly_answered_lookup_takes_no_record_away() {
+        let said = |answer: &str, partial: bool| {
+            let mut dns = serde_json::json!({"answer": answer});
+            if partial {
+                dns["partial"] = Value::Bool(true);
+            }
+            serde_json::json!({"dns": dns})
+        };
+        let whole = said("resolves", false);
+        let part = said("resolves", true);
+        for (kept, found, gives_way) in [
+            (&whole, &part, false),
+            (&part, &part, false),
+            (&part, &whole, true),
+            (&whole, &whole, true),
+            (&said("dangling", false), &part, true),
+            (&said("unanswered", false), &part, true),
+            (&said("no_address", false), &part, true),
+            (&whole, &said("dangling", false), true),
+            (&whole, &said("unanswered", false), false),
+        ] {
+            assert_eq!(
+                (RECORDS.gives_way)(kept, found),
+                gives_way,
+                "{kept} {found}"
+            );
+        }
+    }
+
                 "wordlist": wl,
             });
             let said = exchange(dport, &ask).await;
