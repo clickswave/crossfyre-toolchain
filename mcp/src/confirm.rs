@@ -56,8 +56,11 @@ pub(crate) struct Confirmations {
 
 /// A write action waiting for a yes, or a read that needs one for another reason.
 pub(crate) struct WriteAsk {
-    /// `host:port` when the answer is remembered per destination for this process;
-    /// `None` when every call asks again.
+    /// The key a yes is remembered under for this process; `None` when every call asks
+    /// again. The keys of all tools are kept together, so a key names everything the yes
+    /// is limited to: `host:port` for `send_http_request`, and for `workbench_replay`
+    /// whether it is a write or a read, the project, `host:port` and the Host and
+    /// forwarding headers that name another host.
     pub remember: Option<String>,
     pub message: String,
     pub kind: AskKind,
