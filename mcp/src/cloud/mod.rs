@@ -552,36 +552,32 @@ impl Cloud {
             .iter()
             .filter_map(|e| shape::target(e))
             .collect();
-        let mut shown: Vec<String> = effective.iter().take(50).cloned().collect();
-        if effective.len() > 50 {
-            shown.push(format!("and {} more", effective.len() - 50));
-        }
         let workspace = self
             .whoami()
             .map(|w| untrusted::clean(&w.workspace.name, 200))
             .unwrap_or_else(|| "this workspace".into());
-        let mut message = format!(
-            "crossfyre mcp is about to start scans on the nodes of {workspace}. This key may \
-             launch against: {}. Confirm that you are authorised to test every destination on \
-             this list.",
-            if shown.is_empty() {
-                "nothing".to_string()
-            } else {
-                shown.join(", ")
-            }
-        );
+        let mut after = String::new();
         if mcp.scope.has_entries() {
-            message.push_str(" Launches are also held to the scope file's entries.");
+            after.push_str(" Launches are also held to the scope file's entries.");
         }
         if let (true, Some(past)) = (answered, past) {
-            message.push_str(&format!(
+            after.push_str(&format!(
                 " The scope file's authorised_by does not answer for this launch, since the \
                  platform is not told the file's exclusions: {past}."
             ));
         }
+        let question = crate::peer::Question::listing(&effective, |list| {
+            format!(
+                "crossfyre mcp is about to start scans on the nodes of {workspace}. This key \
+                 may launch against: {}. Confirm that you are authorised to test every \
+                 destination on this list.{after}",
+                if list.is_empty() { "nothing" } else { list }
+            )
+        })
+        .ok_or_else(crate::confirm::too_long)?;
         let sent = std::time::Instant::now();
         let answer = tokio::select! {
-            a = peer.confirm(message, "authorized", "I am authorised to test everything on this list") => a,
+            a = peer.confirm(question, "authorized", "I am authorised to test everything on this list") => a,
             _ = ct.cancelled() => {
                 return Err(Refusal::new(
                     Reason::Cancelled,

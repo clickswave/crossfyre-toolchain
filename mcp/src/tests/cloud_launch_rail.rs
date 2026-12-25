@@ -352,6 +352,29 @@ async fn the_person_confirms_once_and_a_no_holds() {
     assert_eq!(starts(&cloud).len(), 2);
 }
 
+/// A workspace scope too long for one question is counted, not cut: the question still
+/// ends in what the person confirms.
+#[tokio::test]
+async fn a_long_workspace_scope_does_not_cut_the_launch_question_short() {
+    let mut w = World::new("launch");
+    let label = "h".repeat(60);
+    let more: Vec<String> = (10..59)
+        .map(|n| format!("{label}.{label}.w{n}.example.net"))
+        .collect();
+    w.scope.extend(more.iter().map(|e| (e.clone(), true)));
+    let (t, _, _) = fake_cloud::server(&["app.example.com"], w).await;
+    let yes = FakePeer::new(Elicit::Accept);
+    let crawl = json!({"url": "https://app.example.com/"});
+    ok(&t.call(&yes, "start_crawl", crawl).await);
+    let q = yes.questions.lock().unwrap()[0].clone();
+    assert!(q.contains("every destination on this list."), "{q}");
+    assert!(q.ends_with("held to the scope file's entries."), "{q}");
+    let shown = more.iter().filter(|e| q.contains(e.as_str())).count();
+    // Beside those, the two entries the workspace starts with.
+    assert!((20..49).contains(&shown), "{shown}: {q}");
+    assert!(q.contains(&format!("and {} more.", 49 - shown)), "{q}");
+}
+
 #[tokio::test]
 async fn a_launch_is_followed_while_it_runs() {
     let mut w = World::new("launch");

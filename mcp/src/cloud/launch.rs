@@ -273,7 +273,9 @@ fn narrow_locally(mcp: &Mcp, a: &Ask) -> Result<Option<String>, Refusal> {
             active,
             a.options.ports.as_deref(),
         ) {
-            past.push(why);
+            if !past.contains(&why) {
+                past.push(why);
+            }
         }
     }
     if refused.is_empty() {

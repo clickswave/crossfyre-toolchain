@@ -524,3 +524,54 @@ async fn too_many_launches_waiting_is_a_limit_on_launches() {
         4
     );
 }
+
+/// Every target and option is in the form a person answers, however long one target is:
+/// a URL's query cannot take the place of the hosts and options after it.
+#[tokio::test]
+async fn a_long_target_does_not_push_the_others_out_of_the_form() {
+    let (t, cloud, _) = fake_cloud::server(&[], held("always", vec![], true)).await;
+    let yes = FakePeer::new(Elicit::Accept);
+    let long = |n: u8| format!("https://app.example.com/{n}?q={}", "a".repeat(2000));
+    let mut urls = vec![long(1), long(2)];
+    urls.extend((0..18).map(|n| format!("https://w{n}.example.org/")));
+    let args = json!({"urls": urls, "tags": ["cve"], "severity_min": "high"});
+    let v = ok(&t.call(&yes, SCAN, args).await).clone();
+    assert!(v["scan_id"].as_str().unwrap().starts_with("cs_"), "{v}");
+    let q = yes.questions.lock().unwrap()[0].clone();
+    assert!(q.contains("against 20 target(s)"), "{q}");
+    assert!(
+        q.contains("https://app.example.com/1?q=aaaa") && q.contains("... (shortened, 2028 char"),
+        "{q}"
+    );
+    for n in 0..18 {
+        assert!(
+            q.contains(&format!("https://w{n}.example.org/")),
+            "{n}: {q}"
+        );
+    }
+    assert!(
+        q.contains("tags=cve") && q.contains("severity_min=high"),
+        "{q}"
+    );
+    assert!(q.ends_with("Approve it?"), "{q}");
+    assert_eq!(decides(&cloud).len(), 1);
+}
+
+/// A launch the form cannot show whole is not asked about in it: the approval page can
+/// still decide it.
+#[tokio::test]
+async fn a_launch_too_long_for_the_form_is_left_to_the_approval_page() {
+    let (t, cloud, world) = fake_cloud::server(&[], held("always", vec![], true)).await;
+    let yes = FakePeer::new(Elicit::Accept);
+    let label = "h".repeat(60);
+    let urls: Vec<String> = (10..30)
+        .map(|n| format!("https://{label}.{label}.{label}.w{n}.example.org/"))
+        .collect();
+    let v = ok(&t.call(&yes, SCAN, json!({"urls": urls})).await).clone();
+    assert_eq!(v["status"], "awaiting_approval", "{v}");
+    let page = v["approval"]["approve_url"].as_str().unwrap();
+    assert!(page.starts_with(&cloud.url()), "{page}");
+    assert_eq!(yes.asked(), 0);
+    assert!(decides(&cloud).is_empty());
+    assert!(world.lock().unwrap().scans.is_empty());
+}

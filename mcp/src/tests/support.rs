@@ -5,7 +5,7 @@
 use crate::audit::Audit;
 use crate::core::{CallOutput, Mcp, Settings, ToolResult};
 use crate::guard::{BoxFut, Resolver};
-use crate::peer::{Answer, ClientPeer};
+use crate::peer::{Answer, ClientPeer, Question};
 use crate::scope_file;
 use crate::{EngineInfo, WorkbenchMode};
 use serde_json::{Value, json};
@@ -734,13 +734,13 @@ impl ClientPeer for FakePeer {
     }
     fn confirm<'a>(
         &'a self,
-        message: String,
+        question: Question,
         _: &'static str,
         _: &'static str,
     ) -> BoxFut<'a, Answer> {
         Box::pin(async move {
             self.asked.fetch_add(1, Ordering::SeqCst);
-            self.questions.lock().unwrap().push(message);
+            self.questions.lock().unwrap().push(question.into_text());
             if self.elicit == Elicit::Hang {
                 std::future::pending::<()>().await;
             }

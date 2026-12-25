@@ -8,8 +8,8 @@
 //!   call waits and says which phone it is waiting on;
 //! - with no phone, and a workspace that allows the fallback, the person is asked in
 //!   the agent's own client: sent to the approval page when the client can open a
-//!   URL, or else shown what would launch in a form whose answer is sent as the
-//!   decision;
+//!   URL, or else shown what would launch, when a form holds all of it, in one whose
+//!   answer is sent as the decision;
 //! - otherwise the answer is the `ap_` handle and the page where it can be decided.
 //!
 //! A form answered in the agent's client stops a model's mistake, not a stolen key; the
@@ -18,7 +18,7 @@
 use super::route::approval_result;
 use super::{Cloud, CloudNote, shape};
 use crate::core::{CallNote, Done, Mcp, Reason, Refusal};
-use crate::peer::{Answer, ClientPeer};
+use crate::peer::{Answer, ClientPeer, Question};
 use crate::untrusted;
 use cfx_cloud_wire::{self as wire, ApprovalStatus, IdKind, LaunchState};
 use serde_json::json;
@@ -54,15 +54,17 @@ fn confirmation(a: &wire::Approval) -> Option<&'static str> {
     }
 }
 
-/// What the form shows: what the platform stored, options included, so the person
-/// approves what would actually launch.
-fn summary(cloud: &Cloud, a: &wire::Approval) -> Option<String> {
+/// What the form shows: what the platform stored, options and every target included, so
+/// the person approves what would actually launch. None when that does not fit in a form,
+/// which leaves the launch to the approval page.
+fn summary(cloud: &Cloud, a: &wire::Approval) -> Option<Question> {
     let act = a.action.as_ref()?;
     let targets: Vec<String> = act
         .targets
         .iter()
-        .take(20)
-        .map(|t| shape::target(t).unwrap_or_else(|| "(a target that does not parse)".into()))
+        .map(|t| {
+            shape::target_in_brief(t).unwrap_or_else(|| "(a target that does not parse)".into())
+        })
         .collect();
     let workspace = cloud
         .whoami()
@@ -74,12 +76,13 @@ fn summary(cloud: &Cloud, a: &wire::Approval) -> Option<String> {
     } else {
         options
     };
-    Some(format!(
-        "An agent asks to start a {} scan on {} node(s) of {workspace}, against: {}, with \
-         {options}. The platform runs the request as it stored it, so nothing the agent sends \
-         later changes it. Approve it?",
+    Question::new(&format!(
+        "An agent asks to start a {} scan on {} node(s) of {workspace}, with {options}, against \
+         {} target(s): {}. The platform runs the request as it stored it, so nothing the agent \
+         sends later changes it. Approve it?",
         act.kind.as_str(),
         act.nodes,
+        targets.len(),
         targets.join(", ")
     ))
 }
@@ -209,11 +212,11 @@ pub(super) async fn wait(
         }
         "Waiting for the decision in the browser".to_string()
     } else if a.fallback && peer.can_elicit_form() {
-        let Some(message) = summary(cloud, &a) else {
+        let Some(question) = summary(cloud, &a) else {
             return approval_result(mcp, cloud, peer, tool, &a, note).await;
         };
         let asked = tokio::select! {
-            r = peer.confirm(message, "approve", "Approve this launch") => r,
+            r = peer.confirm(question, "approve", "Approve this launch") => r,
             _ = ct.cancelled() => return Err(still_pending(&ap)),
         };
         let yes = match asked {
