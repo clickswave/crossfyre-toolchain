@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use hickory_resolver::TokioResolver;
 use hickory_resolver::lookup::Lookup;
@@ -26,9 +27,17 @@ const FEWEST_ASKED: usize = 3;
 /// The most different answers a wildcard is followed through.
 const MOST_ANSWERS: usize = 50;
 
-/// How many lookups of made-up names in a row may fail before the name they were for goes
-/// without the check. The next name asks again.
+/// How many lookups of made-up names in a row may fail before the check fails: the name they
+/// were for goes without it, and so does every name that waited for it. The next name asks
+/// again.
 const MOST_FAILED: usize = 3;
+
+/// How many checks in a row may fail under one name before the names after them go without
+/// one for `PAUSE`. A failed check of lookups that time out takes most of a minute.
+const MOST_FAILED_CHECKS: usize = 3;
+
+/// How long no made-up name is asked for once that many checks failed.
+const PAUSE: Duration = Duration::from_secs(300);
 
 /// Which addresses a name is looked up for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -157,9 +166,36 @@ impl Given {
 #[derive(Default)]
 struct MadeUp {
     given: Mutex<Given>,
+    failing: Mutex<Failing>,
     /// Held by the worker that asks for more of them, so that the others wait for what it
     /// learns rather than ask the same.
     asking: tokio::sync::Mutex<()>,
+}
+
+/// The checks under one name that failed.
+#[derive(Default)]
+struct Failing {
+    /// How many in all, by which a worker that waited knows that one failed meanwhile.
+    checks: usize,
+    /// How many since a made-up name was last answered.
+    in_a_row: usize,
+    /// When the names after them ask again.
+    until: Option<Instant>,
+}
+
+impl Failing {
+    /// One more check failed.
+    fn add(&mut self) {
+        self.checks += 1;
+        self.in_a_row += 1;
+        if self.in_a_row >= MOST_FAILED_CHECKS {
+            self.until = Some(Instant::now() + PAUSE);
+        }
+    }
+
+    fn paused(&self) -> bool {
+        self.until.is_some_and(|until| Instant::now() < until)
+    }
 }
 
 /// The wildcards an enumeration has met, how many names were left out for each, and how
@@ -200,7 +236,17 @@ impl Wildcards {
         if let Some(whose) = whose(0) {
             return whose;
         }
+        let failed_before = made_up.failing.lock().unwrap().checks;
         let _asking = made_up.asking.lock().await;
+        if let Some(whose) = whose(0) {
+            return whose;
+        }
+        {
+            let failing = made_up.failing.lock().unwrap();
+            if failing.checks > failed_before || failing.paused() {
+                return Whose::Untold;
+            }
+        }
         let (mut asked, mut failed) = (0, 0);
         loop {
             if let Some(whose) = whose(asked) {
@@ -214,12 +260,14 @@ impl Wildcards {
                 Err(_) => {
                     failed += 1;
                     if failed == MOST_FAILED {
+                        made_up.failing.lock().unwrap().add();
                         return Whose::Untold;
                     }
                     continue;
                 }
             };
             made_up.given.lock().unwrap().add(given);
+            made_up.failing.lock().unwrap().in_a_row = 0;
             (asked, failed) = (asked + 1, 0);
         }
     }
@@ -338,6 +386,71 @@ mod tests {
         expected.push(Whose::Own);
         let got = whose(&Wildcards::default(), &lab, Family::V4, &names).await;
         assert_eq!(got, expected);
+    }
+
+    /// A wildcard gives one of its addresses seldom, or a third long after its second. A name
+    /// that gets it is still the wildcard's.
+    #[tokio::test]
+    async fn an_address_a_wildcard_gives_seldom_is_not_taken_for_a_name_s_own() {
+        let wildcard = Whose::Wildcard("corp.test".into());
+        // Ten made-up names got what the first word did, so www is its own. The next word gets
+        // an address nobody had, and so does the second made-up name after it.
+        let seldom = [&[5, 5][..], &[5; 10], &[6, 5, 6]].concat();
+        // Two addresses are known when a word gets a third, which the made-up names get after
+        // more than ten that did not.
+        let late = [&[5, 5, 6, 6, 7][..], &[5; 12], &[7]].concat();
+        for (given, names, expected) in [
+            (
+                seldom,
+                ["w0.corp.test", "www.corp.test", "w1.corp.test"],
+                [wildcard.clone(), Whose::Own, wildcard.clone()],
+            ),
+            (
+                late,
+                ["w0.corp.test", "w1.corp.test", "w2.corp.test"],
+                [wildcard.clone(), wildcard.clone(), wildcard.clone()],
+            ),
+        ] {
+            let lab = Lab::with_zone(&[
+                ("*.corp.test", Rec::Turns(RecordType::A, turns(given))),
+                ("www.corp.test", a("203.0.113.9")),
+            ])
+            .await;
+            let got = whose(&Wildcards::default(), &lab, Family::V4, &names).await;
+            assert_eq!(got, expected);
+        }
+    }
+
+    /// The names that wait for a check share its failure, and after a few failed ones the
+    /// names that come later ask for none for a while. Each used to make one of its own.
+    #[tokio::test]
+    async fn a_failed_check_is_not_made_again_by_every_name_that_waited() {
+        let given = turns([5; 8].into_iter().chain([0; 200]));
+        let lab =
+            Lab::with_zone(&[("*.corp.test", Rec::Turns(RecordType::A, Arc::clone(&given)))]).await;
+        let resolver = lab.resolver();
+        let names: Vec<String> = (0..8).map(|n| format!("w{n}.corp.test")).collect();
+        let mut found = Vec::new();
+        for name in &names {
+            let lookup = Family::V4.lookup(&resolver, name).await.expect(name);
+            found.push((name, lookup));
+        }
+        let wildcards = Wildcards::default();
+        let asked = || given.taken.load(Ordering::Relaxed) - names.len();
+        let a_check = MOST_FAILED * Turns::FAIL_A_LOOKUP;
+
+        let checks = found
+            .iter()
+            .map(|(name, lookup)| wildcards.whose(&resolver, name, Family::V4, lookup));
+        let got = futures_util::future::join_all(checks).await;
+        assert_eq!(got, vec![Whose::Untold; names.len()]);
+        assert_eq!(asked(), a_check, "one check for all that waited");
+
+        for (name, lookup) in &found {
+            let got = wildcards.whose(&resolver, name, Family::V4, lookup).await;
+            assert_eq!(got, Whose::Untold);
+        }
+        assert_eq!(asked(), MOST_FAILED_CHECKS * a_check);
     }
 
     /// A wildcard with a new address for every query is followed only so far, and nothing
