@@ -76,7 +76,8 @@ pub struct InjectParams {
     /// overwrite and a delete are not. Narrowing it to nothing would trade most
     /// of this engine's value for safety it does not need. What a POST is not sent
     /// is a payload that can make a DELETE or UPDATE behind it reach more rows than
-    /// the request names: see `reaches_more_rows`.
+    /// the request names: see `reaches_more_rows`. The NoSQL check is left out of it
+    /// whole, since the operator it sends matches every record.
     #[serde(default)]
     pub test_writes: bool,
     /// Which classes to run (sqli/xss/cmdi/lfi); empty/null = all.
@@ -847,6 +848,23 @@ pub async fn run(mut params: InjectParams, tx: mpsc::UnboundedSender<Value>) {
                         payloads show (a query that matches nothing for the value sent, a delay \
                         on SQL Server) is untested there, not absent. Re-run with writes enabled \
                         against a target you are willing to change."
+        }));
+    }
+    // On its own, and only where the check would have run: it needs a JSON body.
+    if (classes.is_empty() || classes.iter().any(|c| c == "nosql"))
+        && params.endpoints.iter().any(|ep| {
+            reads_only(&ep.method)
+                && !may_reach_more_rows(&ep.method, params.test_writes)
+                && ep.body_type.eq_ignore_ascii_case("json")
+                && !ep.body.is_empty()
+        })
+    {
+        let _ = tx.send(json!({
+            "type": "log",
+            "message": "NoSQL injection is not tested in the JSON body of a POST: the operator it \
+                        sends matches every record, and a delete or an update behind the request \
+                        would reach them all. It is untested there, not absent. Re-run with \
+                        writes enabled against a target you are willing to change."
         }));
     }
     let mut tasks = params.tasks.clamp(1, 16);
@@ -1855,7 +1873,8 @@ async fn run_endpoint(mut ep: InjEndpoint, ctx: EndpointCtx) -> EndpointOutcome 
                 emit(f, &mut hits);
             }
         }
-        if want("nosql") {
+        // Its first request matches every record, so there is no narrower form to send.
+        if want("nosql") && more_rows {
             if let Some(f) =
                 crate::probe::spent("nosql", probe_nosql(&client, &site, &baseline)).await
             {
@@ -2021,7 +2040,8 @@ pub(crate) fn destroys_a_resource(method: &str) -> bool {
     !reads_only(method)
 }
 
-/// May a request of this method carry a payload that [`reaches_more_rows`]?
+/// May a request of this method carry a payload that [`reaches_more_rows`], or a NoSQL
+/// operator that matches every record?
 ///
 /// On a read the worst it does is return more. On a POST the statement may be a
 /// DELETE or an UPDATE, so it waits for `test_writes`.

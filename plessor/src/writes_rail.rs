@@ -211,8 +211,8 @@ async fn and_every_one_of_them_still_works_when_asked() {
     }
 }
 
-/// A listener that answers every request with the same page and keeps the decoded form
-/// body of each POST.
+/// A listener that answers every request with the same page and keeps the decoded body of
+/// each POST and QUERY.
 async fn form_target() -> (String, Arc<Mutex<Vec<String>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");
@@ -248,7 +248,7 @@ async fn form_target() -> (String, Arc<Mutex<Vec<String>>>) {
                         Ok(n) => got.extend_from_slice(&buf[..n]),
                     }
                 }
-                if head.starts_with("post ") {
+                if head.starts_with("post ") || head.starts_with("query ") {
                     let body = String::from_utf8_lossy(&got[start..]).replace('+', " ");
                     log.lock().unwrap().push(crate::probe::pct_decode(&body));
                 }
@@ -313,5 +313,48 @@ async fn a_post_is_not_sent_a_payload_that_reaches_other_rows_by_default() {
     let sent = bodies_sent(true).await;
     for payload in ["id=5 OR 1=1-- -", "id=5 AND 1=1-- -", "id=5;sleep 5"] {
         assert!(sent.iter().any(|b| b == payload), "{payload}: {sent:#?}");
+    }
+}
+
+/// Whether the injection pass sent a NoSQL operator in this JSON body, and what it said.
+async fn operator_sent(method: &str, writes: bool) -> (bool, String) {
+    let (base, seen) = form_target().await;
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let params = serde_json::from_value(json!({
+        "target": base, "evasive": false, "timeout_ms": 2000, "tasks": 1,
+        "test_writes": writes, "classes": ["nosql"],
+        "endpoints": [{
+            "method": method,
+            "url": format!("{base}/orders"),
+            "body": [{"name": "status", "value": "open"}],
+            "body_type": "json",
+        }],
+    }))
+    .expect("inject params");
+    crate::inject::run(params, tx).await;
+    let mut said = String::new();
+    while let Ok(event) = rx.try_recv() {
+        said.push_str(event["message"].as_str().unwrap_or_default());
+    }
+    let bodies = seen.lock().unwrap();
+    assert!(
+        bodies.iter().any(|b| b == r#"{"status":"open"}"#),
+        "the pass never reached the endpoint: {bodies:#?}"
+    );
+    (bodies.iter().any(|b| b.contains(r#"{"$"#)), said)
+}
+
+/// `status` may sit in `orders.deleteMany({status})`, where `{"$gt": ""}` is every order.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_post_is_not_sent_an_operator_that_matches_every_record_by_default() {
+    let (sent, said) = operator_sent("POST", false).await;
+    assert!(!sent, "an operator went out with writes off");
+    assert!(said.contains("NoSQL injection is not tested"), "{said}");
+
+    // Asked for, or on a method that only reads, the check runs and nothing is missing.
+    for (method, writes) in [("POST", true), ("QUERY", false)] {
+        let (sent, said) = operator_sent(method, writes).await;
+        assert!(sent, "{method} with writes {writes} was not tested");
+        assert!(!said.contains("NoSQL"), "{method}: {said}");
     }
 }

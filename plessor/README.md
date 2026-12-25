@@ -73,6 +73,8 @@ be piped in. It only sends GET and POST: a DELETE, PUT or PATCH could change or
 remove what it tests, and the engine needs a separate opt-in for those. A POST is
 tested without the SQL payloads that can make a DELETE or UPDATE behind it reach other
 rows (an `OR`, or a comment or `;` that ends the statement early), and the pass says so.
+The JSON body of a POST, which the engine takes from other callers, is not tested for
+NoSQL injection without that opt-in either: the operator it would send matches every record.
 
 ## Out-of-band confirmation
 
