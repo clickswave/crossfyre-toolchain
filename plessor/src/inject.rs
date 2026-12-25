@@ -19,6 +19,7 @@ use crate::probe::{
     self, Resp, is_server_error, json_typed, pct_decode, pct_encode, send, send_with, typed_default,
 };
 use cfx_finding::Finding;
+use cfx_surface::action;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -60,7 +61,7 @@ pub struct InjectParams {
     /// (DELETE, PUT, PATCH). Off by default, which is the same rail the
     /// authorization engine states: read-only is the safe default.
     ///
-    /// This engine already refuses a URL whose query names an action, and the
+    /// This engine already refuses a URL that names an action, and the
     /// comment beside that refusal says testing a button "can also log the scan
     /// out, harden the target, or delete a customer's data; the second outcome is
     /// not worth the first". That reasoning applies word for word to a `DELETE`
@@ -1584,7 +1585,7 @@ async fn run_endpoint(mut ep: InjEndpoint, ctx: EndpointCtx) -> EndpointOutcome 
             starved: false,
         };
     }
-    if !keep_to_a_test(&mut ep, &tx) {
+    if !keep_to_a_test(&mut ep, test_writes, &tx) {
         return EndpointOutcome {
             found: 0,
             starved: false,
@@ -2079,78 +2080,6 @@ fn reaches_more_rows(payload: &str) -> bool {
             .any(|w| w.eq_ignore_ascii_case("or"))
 }
 
-/// a noun. Testing a button can find a real bug, and it can also log the scan
-/// out, harden the target, or delete a customer's data; the second outcome is
-/// not worth the first.
-fn names_an_action(url: &str) -> Option<String> {
-    const VERBS: &[&str] = &[
-        "toggle",
-        "enable",
-        "disable",
-        "activate",
-        "deactivate",
-        "delete",
-        "destroy",
-        "remove",
-        "reset",
-        "revoke",
-        "purge",
-        "truncate",
-        "wipe",
-        "shutdown",
-        "restart",
-        "reboot",
-        "install",
-        "uninstall",
-        "impersonate",
-        "approve",
-        "reject",
-        "publish",
-        "unpublish",
-        "ban",
-        "unban",
-        "lock",
-        "unlock",
-        "archive",
-        "logout",
-        "signout",
-        "logoff",
-        "deauth",
-        "drop",
-    ];
-    // Same shape as the crawler's rule, and the same reason for its narrowness: a
-    // key that is a verb says it outright, while a verb in a VALUE only counts
-    // under a key that dispatches actions. `?category=archive` is content and
-    // skipping it costs a real endpoint; `?do=toggle-security` is not.
-    const DISPATCH_KEYS: &[&str] = &[
-        "do", "action", "act", "op", "cmd", "task", "mode", "func", "function", "method", "page",
-        "route", "view", "step", "event",
-    ];
-    let tokens = |s: &str| -> Vec<String> {
-        s.split(|c: char| !c.is_ascii_alphanumeric())
-            .filter(|t| !t.is_empty())
-            .map(|t| t.to_ascii_lowercase())
-            .collect()
-    };
-    let q = url.split('?').nth(1)?;
-    for pair in q.split('&') {
-        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-        for t in tokens(k) {
-            if VERBS.contains(&t.as_str()) {
-                return Some(t);
-            }
-        }
-        if DISPATCH_KEYS.contains(&k.to_ascii_lowercase().as_str()) {
-            for t in tokens(v) {
-                if VERBS.contains(&t.as_str()) {
-                    return Some(t);
-                }
-            }
-        }
-    }
-    None
-}
-
 /// Hold `ep` to what is a test of it rather than a use of it, before anything is sent:
 /// false when it must not be sent at all, and otherwise with the fields that would change a
 /// credential gone from it. Both are said on `tx`.
@@ -2161,8 +2090,12 @@ fn names_an_action(url: &str) -> Option<String> {
 /// `?action=delete` link was requested and DVWA's password-change link went out with its
 /// password fields on it. Structure fuzzing did not have it at all, and sent a JSON
 /// password change whole (action_rail.rs holds each).
-pub(crate) fn keep_to_a_test(ep: &mut InjEndpoint, tx: &mpsc::UnboundedSender<Value>) -> bool {
-    if is_an_action(&ep.method, &ep.url, tx) {
+pub(crate) fn keep_to_a_test(
+    ep: &mut InjEndpoint,
+    test_writes: bool,
+    tx: &mpsc::UnboundedSender<Value>,
+) -> bool {
+    if is_an_action(&ep.method, &ep.url, &ep.body, test_writes, tx) {
         return false;
     }
     let mut names: Vec<String> = if ep.params.is_empty() {
@@ -2206,18 +2139,50 @@ pub(crate) fn keep_to_a_test(ep: &mut InjEndpoint, tx: &mpsc::UnboundedSender<Va
     left > 0
 }
 
-/// Whether requesting `url` performs an action, by [`names_an_action`], which is said on
-/// `tx` when it does.
-pub(crate) fn is_an_action(method: &str, url: &str, tx: &mpsc::UnboundedSender<Value>) -> bool {
-    let Some(verb) = names_an_action(url) else {
-        return false;
+/// Whether a request to `url` with the `body` as recorded performs an action, which is said
+/// on `tx` when it does.
+///
+/// Testing a button can find a real bug, and it can also log the scan out, harden the
+/// target, or delete a customer's data; the second outcome is not worth the first. A
+/// `_method` that asks for DELETE is the method and not a button, so `test_writes` allows
+/// it as it allows a DELETE.
+pub(crate) fn is_an_action(
+    method: &str,
+    url: &str,
+    body: &[BodyField],
+    test_writes: bool,
+    tx: &mpsc::UnboundedSender<Value>,
+) -> bool {
+    let named = action::in_url(url).map(|verb| (verb, "URL")).or_else(|| {
+        body.iter()
+            .find_map(|f| action::in_field(&f.name, &f.value))
+            .map(|verb| (verb, "body"))
+    });
+    if let Some((verb, place)) = named {
+        let _ = tx.send(json!({"type":"log","message": format!(
+            "skipped {method} {url} without testing it: `{verb}` in its {place} names an action, \
+             and requesting it performs that action. The crawler reports these and does not \
+             follow them; neither does this. A finding behind a button is not worth logging the \
+             scan out to reach."
+        )}));
+        return true;
+    }
+    let asks_for_delete = |name: &str, value: &str| {
+        name.eq_ignore_ascii_case("_method") && value.trim().eq_ignore_ascii_case("delete")
     };
-    let _ = tx.send(json!({"type":"log","message": format!(
-        "skipped {method} {url} without testing it: `{verb}` in the query names an action, and \
-         requesting it performs that action. The crawler reports these and does not follow them; \
-         neither does this. A finding behind a button is not worth logging the scan out to reach."
-    )}));
-    true
+    let overridden = body.iter().any(|f| asks_for_delete(&f.name, &f.value))
+        || query_param_names(url)
+            .iter()
+            .any(|n| current_value(url, n).is_some_and(|v| asks_for_delete(n, &v)));
+    if overridden && !test_writes {
+        let _ = tx.send(json!({"type":"log","message": format!(
+            "skipped {method} {url} without sending anything at it: its `_method` field asks for \
+             DELETE, so the request IS the damage. Untested here, not clean. Re-run with writes \
+             enabled against a target you are willing to change."
+        )}));
+        return true;
+    }
+    false
 }
 
 /// Of `names`, the fields of one request, those to leave out of it: every one that could set
@@ -2506,7 +2471,12 @@ type VaryingPaths = HashMap<String, HashMap<usize, Vec<String>>>;
 fn varying_path_indices(endpoints: &[InjEndpoint]) -> VaryingPaths {
     // key: host + segment count + the segments with position i blanked.
     let mut buckets: HashMap<(String, usize, usize, String), HashSet<String>> = HashMap::new();
-    for ep in endpoints {
+    // `/account/logout` beside `/account/profile` is an action and not another account, and
+    // a value kept here is requested in the place of its neighbour's.
+    for ep in endpoints
+        .iter()
+        .filter(|e| action::in_url(&e.url).is_none())
+    {
         let host = host_of(&ep.url);
         let path = path_only(&ep.url);
         let segs: Vec<&str> = path.split('/').collect();
@@ -6765,32 +6735,6 @@ mod hint_tests {
     }
 
     #[test]
-    fn an_action_endpoint_is_not_requested() {
-        for u in [
-            "http://h/index.php?do=toggle-enforce-ssl&page=home.php",
-            "http://h/index.php?do=toggle-security&page=home.php",
-            "http://h/admin?action=delete&id=3",
-            "http://h/x?logout=1",
-        ] {
-            assert!(names_an_action(u).is_some(), "{u}");
-        }
-    }
-
-    #[test]
-    fn an_ordinary_endpoint_is_still_tested() {
-        for u in [
-            "http://h/index.php?page=user-info.php",
-            "http://h/hints-page-wrapper.php?level1HintIncludeFile=1",
-            "http://h/search?q=archives",
-            "http://h/api/locks?id=2",
-            "http://h/password/reset?token=abc",
-            "http://h/vulnerabilities/sqli/?id=1&Submit=Submit",
-        ] {
-            assert_eq!(names_an_action(u), None, "{u}");
-        }
-    }
-
-    #[test]
     fn the_rate_limit_burst_cannot_lock_a_real_account() {
         let u = anonymise_query("http://h/login.php?username=admin&password=hunter2&Login=Login");
         assert!(u.contains("username=cfx-ratelimit-probe-"), "{u}");
@@ -6827,18 +6771,6 @@ mod hint_tests {
         // A submit control that repeats its own name is a button, not a person.
         assert!(!is_identity_field("Login", "Login"));
         assert!(!is_identity_field("login", "login"));
-    }
-
-    #[test]
-    fn a_verb_in_an_ordinary_value_is_still_tested() {
-        for u in [
-            "http://h/posts?category=archive",
-            "http://h/items?status=archive&sort=date",
-            "http://h/ui?tab=lock",
-            "http://h/index.php?page=2",
-        ] {
-            assert_eq!(names_an_action(u), None, "{u}");
-        }
     }
 
     #[test]

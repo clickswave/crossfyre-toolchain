@@ -166,7 +166,7 @@ pub async fn run(mut params: DiscoverParams, tx: mpsc::UnboundedSender<Value>) {
             let _ = tx.send(json!({"type":"progress","processed": done, "total": total}));
             continue;
         }
-        if crate::inject::is_an_action(&ep.method, &ep.url, &tx) {
+        if crate::inject::is_an_action(&ep.method, &ep.url, &[], params.test_writes, &tx) {
             done += 1;
             let _ = tx.send(json!({"type":"progress","processed": done, "total": total}));
             continue;

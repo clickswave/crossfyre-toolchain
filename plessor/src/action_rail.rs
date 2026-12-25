@@ -1,6 +1,6 @@
 //! The two request guards in the injection pass have to run before anything is sent.
 //!
-//! `names_an_action` skips a link whose query names an action, and
+//! `is_an_action` skips an endpoint that names an action, and
 //! `changes_a_credential` strips the fields that would set a password. Both sat
 //! after the inventory, rate-limit, CORS, XXE and exposure probes, and those
 //! probes send the endpoint's URL as recorded, query string included. So a
@@ -124,6 +124,112 @@ async fn a_link_that_names_an_action_is_never_requested() {
         seen.iter().any(|l| l.contains("/admin/users")),
         "the ordinary endpoint beside it was not probed either, so this proves nothing: {seen:?}"
     );
+}
+
+/// The endpoints whose path or recorded body names an action, each with the text only its
+/// own request carries, and an ordinary one beside them.
+fn actions_without_a_query_verb() -> (serde_json::Value, Vec<&'static str>) {
+    let endpoints = json!([
+        {"method": "GET", "url": "BASE/account/logout"},
+        {"method": "POST", "url": "BASE/users/sign_out", "body": [{"name": "k", "value": "v"}]},
+        {"method": "POST", "url": "BASE/account/destroy", "body_type": "json",
+         "body": [{"name": "reason", "value": "x"}]},
+        {"method": "POST", "url": "BASE/items/form", "body_type": "form",
+         "body": [{"name": "action", "value": "delete"}, {"name": "id", "value": "5"}]},
+        {"method": "POST", "url": "BASE/items/json", "body_type": "json",
+         "body": [{"name": "do", "value": "remove-item"}, {"name": "id", "value": "5"}]},
+        {"method": "POST", "url": "BASE/items/5", "body_type": "json",
+         "body": [{"name": "_method", "value": "DELETE"}, {"name": "id", "value": "5"}]},
+        {"method": "POST", "url": "BASE/items/6?_method=delete", "body_type": "json",
+         "body": [{"name": "id", "value": "6"}]},
+        {"method": "GET", "url": "BASE/account/profile"},
+        {"method": "POST", "url": "BASE/items/new", "body_type": "json",
+         "body": [{"name": "action", "value": "save"}, {"name": "id", "value": "5"}]},
+    ]);
+    let paths = vec![
+        "/account/logout",
+        "/users/sign_out",
+        "/account/destroy",
+        "/items/form",
+        "/items/json",
+        "/items/5",
+        "/items/6",
+    ];
+    (endpoints, paths)
+}
+
+/// `/account/logout` has no query to read a verb from, and a form that posts
+/// `action=delete` says it in its body: neither is requested by any of the three passes,
+/// each is said, and the endpoint beside them is still tested.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_action_named_by_a_path_or_a_body_is_never_requested() {
+    let (endpoints, paths) = actions_without_a_query_verb();
+    // An answer with a person in it, so the exposure probe reads the neighbours of
+    // `/account/profile`, of which `/account/logout` is one in this list.
+    let person = r#"{"id":1,"email":"ann@corp.test"}"#;
+    // Discovery takes no body values, so what only a value says is not its to see.
+    let in_url = [
+        "/account/logout",
+        "/users/sign_out",
+        "/account/destroy",
+        "/items/6",
+    ];
+    let mut requested = Vec::new();
+    let mut unsaid = Vec::new();
+    for (pass, (seen, said), kept_out) in [
+        (
+            "inject",
+            run_engine(person, endpoints.clone(), crate::inject::run).await,
+            paths.clone(),
+        ),
+        (
+            "fuzz",
+            run_engine(person, endpoints.clone(), crate::fuzz::run).await,
+            paths.clone(),
+        ),
+        (
+            "discover",
+            run_engine(person, endpoints, crate::discover::run).await,
+            in_url.to_vec(),
+        ),
+    ] {
+        for path in kept_out {
+            if seen.iter().any(|r| {
+                let target = r.split(' ').nth(1).unwrap_or("");
+                target.split('?').next() == Some(path)
+            }) {
+                requested.push((pass, path));
+            }
+            if !said
+                .iter()
+                .any(|m| m.contains("skipped") && m.contains(path))
+            {
+                unsaid.push((pass, path));
+            }
+        }
+        assert!(
+            seen.iter().any(|r| r.contains("/items/new")),
+            "{pass} sent nothing to the ordinary endpoint, so this proves nothing: {seen:?}"
+        );
+    }
+    assert!(requested.is_empty(), "requested: {requested:?}");
+    assert!(unsaid.is_empty(), "skipped without a word: {unsaid:?}");
+}
+
+/// A `_method` that asks for DELETE is held as a DELETE is: `test_writes` lets it be tested.
+#[tokio::test(flavor = "multi_thread")]
+async fn writes_enabled_allow_a_delete_asked_for_by_override() {
+    let (seen, _) = run_engine(
+        OK,
+        json!([{"method": "POST", "url": "BASE/items/5", "body_type": "json",
+                "body": [{"name": "_method", "value": "DELETE"}, {"name": "id", "value": "5"}]}]),
+        |mut p: crate::fuzz::FuzzParams, tx| {
+            p.test_writes = true;
+            crate::fuzz::run(p, tx)
+        },
+    )
+    .await;
+    assert!(seen.iter().any(|r| r.contains("/items/5")), "{seen:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

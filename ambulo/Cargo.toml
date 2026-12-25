@@ -29,6 +29,8 @@ adaptive = { path = "../adaptive" }
 cfx_pacing = { path = "../pacing" }
 transport = { path = "../transport" }
 cfx_browser = { path = "../browser" }
+# Which URLs perform an action, so the crawler does not follow them.
+cfx_surface = { path = "../surface" }
 tokio = { version = "1.47.1", features = ["rt", "rt-multi-thread", "macros", "net", "io-util", "process", "time"] }
 clap = { version = "4.5.42", features = ["derive"] }
 clap_complete = "4.6.9"

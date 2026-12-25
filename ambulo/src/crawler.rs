@@ -1055,7 +1055,7 @@ pub async fn run_stream(params: CrawlParams, tx: mpsc::UnboundedSender<CrawlEven
                 // A link naming an action is a button someone drew as a link.
                 // Report it, so the operator knows the endpoint is there, and do
                 // not press it.
-                if let Some(verb) = changes_state(&child) {
+                if let Some(verb) = cfx_surface::action::in_url(child.as_str()) {
                     state_skipped += 1;
                     if !state_verbs.contains(&verb) {
                         state_verbs.push(verb);
@@ -1746,18 +1746,6 @@ fn normalize_seed(seed: &str) -> Option<Url> {
     Url::parse(&with_scheme).ok()
 }
 
-/// Resolve a raw link against the page URL and apply scope rules. Returns the
-/// canonical (fragment-stripped) URL if it should be part of the map.
-/// Does this URL end the session we are crawling with?
-///
-/// An authenticated crawl that follows a logout link destroys its own session
-/// and silently finishes the job as an anonymous one. Nothing errors: the
-/// remaining pages come back as the login form, they crawl fine, and the run
-/// looks successful while covering none of the authenticated surface. Measured
-/// against DVWA and bWAPP, that is exactly what happened - the injection pass
-/// that followed found 2 and 1 findings where it had found 9 and 7.
-///
-/// Only consulted when the crawl carries credentials. Without them there is no
 /// Reduce a transport failure to a short, countable reason.
 ///
 /// The wording matters more than it looks. "141 fetches returned nothing" sends
@@ -1793,118 +1781,16 @@ fn fetch_reason(e: &transport::Error) -> String {
     "request failed".into()
 }
 
-/// Verbs that name an action rather than a destination. A link carrying one of
-/// these is a button someone drew as a link, and a crawler must not press it.
-const STATE_VERBS: &[&str] = &[
-    "toggle",
-    "enable",
-    "disable",
-    "activate",
-    "deactivate",
-    "delete",
-    "destroy",
-    "remove",
-    "reset",
-    "revoke",
-    "purge",
-    "truncate",
-    "wipe",
-    "shutdown",
-    "restart",
-    "reboot",
-    "install",
-    "uninstall",
-    "impersonate",
-    "approve",
-    "reject",
-    "publish",
-    "unpublish",
-    "ban",
-    "unban",
-    "lock",
-    "unlock",
-    "archive",
-    "logout",
-    "signout",
-    "logoff",
-    "deauth",
-    "drop",
-];
-
-/// Query keys whose VALUE names what to do rather than what to show. These are
-/// the front controller's own dispatch parameters; everywhere else a value is
-/// content and must not be read as an instruction.
-const DISPATCH_KEYS: &[&str] = &[
-    "do", "action", "act", "op", "cmd", "task", "mode", "func", "function", "method", "page",
-    "route", "view", "step", "event",
-];
-
-/// Path segments that are an action on their own, whatever the query says. Kept
-/// deliberately short: `/password/reset` renders a form and is worth crawling,
-/// while `/logout` is not, and only the unambiguous ones belong here.
-const STATE_PATHS: &[&str] = &[
-    "logout", "signout", "log-out", "sign-out", "logoff", "deauth", "destroy", "truncate",
-    "shutdown",
-];
-
-/// Split on anything that is not a letter or digit, so `toggle-enforce-ssl`
-/// yields `toggle`, and `password_resets` yields `resets` rather than `reset`.
-fn verb_tokens(s: &str) -> impl Iterator<Item = &str> {
-    s.split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|t| !t.is_empty())
-}
-
-/// Does following this link change the application rather than navigate it?
-/// Returns the word that gave it away, for the note the operator reads.
+/// Does this URL end the session we are crawling with?
 ///
-/// This exists because of a measured failure, not a theory. Mutillidae draws its
-/// settings as links: one GET to `index.php?do=toggle-enforce-ssl` puts the
-/// session into SSL-enforced mode, after which every page 302s to `https` on a
-/// port that speaks only HTTP, so every later fetch dies in the TLS handshake.
-/// A crawl of 223 pages came back with 141 of them empty, and the scan that
-/// followed never saw the two forms carrying the answer key. The neighbouring
-/// link, `do=toggle-security`, raises the security level: the crawler hardens
-/// the very target it is about to test.
+/// An authenticated crawl that follows a logout link destroys its own session
+/// and silently finishes the job as an anonymous one. Nothing errors: the
+/// remaining pages come back as the login form, they crawl fine, and the run
+/// looks successful while covering none of the authenticated surface. Measured
+/// against DVWA and bWAPP, that is exactly what happened - the injection pass
+/// that followed found 2 and 1 findings where it had found 9 and 7.
 ///
-/// The rule is narrow on purpose. A verb in the QUERY is the classic
-/// GET-as-a-button (`?action=delete`, `?do=reset`); a verb in the PATH is
-/// usually just a noun in a URL, so only whole segments that cannot be anything
-/// else count. The link is still reported as a discovered endpoint. Knowing a
-/// destructive endpoint exists is worth having. Requesting it is not ours to do.
-fn changes_state(url: &Url) -> Option<String> {
-    for (k, v) in url.query_pairs() {
-        // A key that is itself a verb is the whole message: `?logout=1`.
-        for tok in verb_tokens(&k) {
-            let t = tok.to_ascii_lowercase();
-            if STATE_VERBS.contains(&t.as_str()) {
-                return Some(t);
-            }
-        }
-        // A verb in a VALUE only counts under a key that dispatches actions.
-        // Reading every value would cost real pages: `?category=archive` and
-        // `?tab=locked` are content, and a crawler that skips them is worse than
-        // one that never had the rule. `?do=toggle-security` is not content.
-        if DISPATCH_KEYS.contains(&k.to_ascii_lowercase().as_str()) {
-            for tok in verb_tokens(&v) {
-                let t = tok.to_ascii_lowercase();
-                if STATE_VERBS.contains(&t.as_str()) {
-                    return Some(t);
-                }
-            }
-        }
-    }
-    for seg in url.path().split('/') {
-        let s = seg
-            .trim_end_matches(".php")
-            .trim_end_matches(".aspx")
-            .to_ascii_lowercase();
-        if STATE_PATHS.contains(&s.as_str()) {
-            return Some(s);
-        }
-    }
-    None
-}
-
+/// Only consulted when the crawl carries credentials. Without them there is no
 /// session to protect and a logout page is an ordinary page.
 fn ends_session(url: &Url) -> bool {
     const MARKS: &[&str] = &[
@@ -1925,6 +1811,8 @@ fn ends_session(url: &Url) -> bool {
     MARKS.iter().any(|m| path.contains(m) || query.contains(m))
 }
 
+/// Resolve a raw link against the page URL and apply scope rules. Returns the
+/// canonical (fragment-stripped) URL if it should be part of the map.
 fn resolve_and_scope(raw: &str, base: &Url, params: &CrawlParams, seed_host: &str) -> Option<Url> {
     let raw = raw.trim();
     if raw.is_empty() {
@@ -2240,88 +2128,6 @@ mod template_tests {
         );
         assert!(out.iter().any(|u| u == "/api/plain"));
         assert!(out.iter().any(|u| u == "/static/app.js"));
-    }
-
-    #[test]
-    fn action_links_are_not_followed() {
-        // The link that started this: one GET and the whole crawl is talking to a
-        // port that does not speak TLS.
-        for u in [
-            "http://h/index.php?do=toggle-enforce-ssl&page=home.php",
-            "http://h/index.php?do=toggle-security&page=home.php",
-            "http://h/app?action=delete&id=7",
-            "http://h/admin?op=reset",
-            "http://h/x?logout=1",
-            "http://h/logout",
-            "http://h/account/signout",
-            "http://h/index.php?page=logout.php",
-        ] {
-            assert!(
-                changes_state(&Url::parse(u).unwrap()).is_some(),
-                "should not be followed: {u}"
-            );
-        }
-    }
-
-    #[test]
-    fn ordinary_pages_are_still_followed() {
-        // Every one of these has a verb somewhere in it and is a page, not a
-        // button. A guard that blocks these costs more coverage than it saves.
-        for u in [
-            "http://h/password/reset",             // renders a form
-            "http://h/password_resets",            // RailsGoat's answer key lives here
-            "http://h/posts/how-to-delete-a-user", // a verb inside a slug
-            "http://h/clearance/policy",           // "clear" is not a token here
-            "http://h/index.php?page=user-info.php",
-            "http://h/index.php?page=dns-lookup.php",
-            "http://h/products?sort=name&page=2",
-            "http://h/archives/2026", // plural noun, not the verb
-            "http://h/api/v1/locks",  // plural noun
-        ] {
-            assert_eq!(
-                changes_state(&Url::parse(u).unwrap()),
-                None,
-                "should still be crawled: {u}"
-            );
-        }
-    }
-
-    #[test]
-    fn the_verb_is_named_so_the_note_can_say_why() {
-        assert_eq!(
-            changes_state(&Url::parse("http://h/i.php?do=toggle-security").unwrap()),
-            Some("toggle".to_string())
-        );
-    }
-
-    #[test]
-    fn a_verb_in_an_ordinary_value_is_content() {
-        // These cost real pages if the rule reads every value as an instruction.
-        for u in [
-            "http://h/posts?category=archive",
-            "http://h/ui?tab=lock",
-            "http://h/items?status=archive&sort=date",
-            "http://h/search?q=how+to+delete+a+user",
-            "http://h/index.php?page=2",
-        ] {
-            assert_eq!(
-                changes_state(&Url::parse(u).unwrap()),
-                None,
-                "should still be crawled: {u}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_verb_under_a_dispatch_key_is_still_an_action() {
-        for u in [
-            "http://h/index.php?do=toggle-security",
-            "http://h/i.php?action=delete&id=1",
-            "http://h/index.php?page=logout.php",
-            "http://h/x?mode=reset",
-        ] {
-            assert!(changes_state(&Url::parse(u).unwrap()).is_some(), "{u}");
-        }
     }
 
     #[test]
