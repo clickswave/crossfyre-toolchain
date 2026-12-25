@@ -1379,7 +1379,7 @@ async fn run_browser_tier(
         std::sync::Arc::new(move |u: &str| in_scope(u, &base, &scope, &host).is_some())
     };
 
-    let mut seen: HashSet<(String, String)> = HashSet::new();
+    let mut seen = Seen::default();
     let mut visited = 0usize;
     let mut refused: Vec<String> = Vec::new();
     for url in &plan {
@@ -1403,7 +1403,7 @@ async fn run_browser_tier(
             let Some(child) = place(&raw, &page) else {
                 continue;
             };
-            if !seen.insert((method.clone(), child.to_string())) {
+            if !seen.is_new(&method, &child) {
                 continue;
             }
             let mut ev = CrawlEvent::url_candidate(&child, Some(page.to_string()), 1);
@@ -1419,7 +1419,7 @@ async fn run_browser_tier(
                 let Some(child) = place(&raw, &page) else {
                     continue;
                 };
-                if !seen.insert(("GET".to_string(), child.to_string())) {
+                if !seen.is_new("GET", &child) {
                     continue;
                 }
                 let _ = tx
@@ -1437,12 +1437,46 @@ async fn run_browser_tier(
             refused.len()
         ))).await;
     }
+    if seen.cut {
+        let _ = tx
+            .send(CrawlEvent::note(format!(
+                "headless tier: its pages name more than {MAX_VISITED} different requests and \
+                 links. The first {MAX_VISITED} were kept and the rest left out.",
+            )))
+            .await;
+    }
     let _ = tx.send(CrawlEvent::note(format!(
         "headless tier: loaded {visited} page(s) in a real browser and recorded {} request(s) the \
          running application made. It navigates and never clicks, because a crawler that presses \
          whatever it finds eventually presses \"delete\" on somebody's live data.",
-        seen.len()
+        seen.kept.len()
     ))).await;
+}
+
+/// The requests and links the headless tier has reported, each as a hash: a page can build
+/// any number of links, and each is as long as the page's own path with it.
+#[derive(Default)]
+struct Seen {
+    kept: HashSet<u64>,
+    hasher: std::hash::RandomState,
+    /// Whether one was left out for being past [`MAX_VISITED`].
+    cut: bool,
+}
+
+impl Seen {
+    /// Whether this one is to be reported: it was not yet, and there is room for it.
+    fn is_new(&mut self, method: &str, url: &Url) -> bool {
+        use std::hash::BuildHasher;
+        let hash = self.hasher.hash_one((method, url.as_str()));
+        if self.kept.contains(&hash) {
+            return false;
+        }
+        if self.kept.len() >= MAX_VISITED {
+            self.cut = true;
+            return false;
+        }
+        self.kept.insert(hash)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2165,6 +2199,21 @@ mod route_sense_tests {
         held.sort();
         assert_eq!(released, held);
         assert_eq!(notes.len(), 2, "{notes:?}");
+    }
+
+    #[test]
+    fn the_headless_tier_reports_only_so_many_addresses() {
+        fn new(seen: &mut Seen) -> usize {
+            let links = (0..MAX_VISITED).map(|n| u(&format!("http://h/{n}")));
+            links.filter(|link| seen.is_new("GET", link)).count()
+        }
+        let mut seen = Seen::default();
+        assert_eq!(new(&mut seen), MAX_VISITED);
+        assert!(!seen.cut);
+        assert_eq!(new(&mut seen), 0);
+        assert!(!seen.cut, "one reported already is not left out");
+        assert!(!seen.is_new("POST", &u("http://h/0")) && seen.cut);
+        assert_eq!(seen.kept.len(), MAX_VISITED);
     }
 
     #[test]
@@ -3106,6 +3155,31 @@ mod redirect_tests {
         };
         assert!(urls(&events).iter().any(|u| u.ends_with("/from-script")));
         assert!(!mentions(&events, "name an address longer than"));
+    }
+
+    /// A page can build any number of links. The tier reports so many and says so.
+    #[tokio::test]
+    async fn a_page_that_builds_links_without_end_is_read_only_so_far() {
+        let page = format!(
+            "<body><script>for (let n = 0; n < {}; n++) {{ const a = document.createElement('a'); \
+             a.setAttribute('href', 'built-' + n); document.body.append(a) }}</script>",
+            MAX_VISITED + 500
+        );
+        let (port, _) = listener("127.0.0.1", move |_| html(&page));
+        let seed = format!("http://127.0.0.1:{port}/");
+        let Some(events) = browser_crawl(&seed, &[]).await else {
+            eprintln!("no browser on PATH; skipped");
+            return;
+        };
+        let built = urls(&events)
+            .iter()
+            .filter(|u| u.contains("/built-"))
+            .count();
+        assert!(
+            (MAX_VISITED - 100..=MAX_VISITED).contains(&built),
+            "{built}"
+        );
+        assert!(mentions(&events, "were kept and the rest left out"));
     }
 
     #[tokio::test]
