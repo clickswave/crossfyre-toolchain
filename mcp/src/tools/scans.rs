@@ -241,27 +241,28 @@ pub(crate) async fn list_findings(mcp: &Mcp, args: &Value) -> Result<Done, Refus
     }
     // Oldest first, after the cursor: the cursor from the last page always returns only
     // what was kept since, which is how a running scan is followed. A page is read on
-    // until it holds enough at the severity asked for, or nothing more is kept.
+    // until it holds enough at the severity asked for, or nothing more is kept. The cursor
+    // stands after the last finding looked at, so those past the limit are left for the
+    // next page.
     let mut items: Vec<Value> = Vec::new();
     let mut at = after.clone();
-    let mut more;
-    loop {
-        let (page, next, more_kept) = kept::findings(mcp, a.scan_id.as_deref(), &at, limit).await;
-        let read_any = !page.is_empty();
-        for f in page {
-            if items.len() < limit
-                && findings::severity_rank(f["severity"].as_str().unwrap_or("")) >= min
-            {
+    let more = loop {
+        let (page, more_kept) = kept::findings(mcp, a.scan_id.as_deref(), &at, limit).await;
+        let mut found = page.into_iter();
+        for f in found.by_ref() {
+            at.pass(&f);
+            if findings::severity_rank(f["severity"].as_str().unwrap_or("")) >= min {
                 items.push(f);
+                if items.len() == limit {
+                    break;
+                }
             }
         }
-        more = more_kept;
-        if items.len() >= limit || !more_kept || !read_any {
-            at = next;
-            break;
+        let more = more_kept || found.len() > 0;
+        if items.len() == limit || !more {
+            break more;
         }
-        at = next;
-    }
+    };
     let shown: Vec<Value> = items
         .iter()
         .map(|f| findings::list_view(f, mcp.settings.redact))
@@ -269,9 +270,7 @@ pub(crate) async fn list_findings(mcp: &Mcp, args: &Value) -> Result<Done, Refus
     let (summary, value) = fit(shown.len(), |k| {
         let mut next = after.clone();
         for f in &items[..k] {
-            if let Some((engine, id)) = f["id"].as_str().and_then(engine_and_id) {
-                next.0.insert(engine, id);
-            }
+            next.pass(f);
         }
         if k == shown.len() {
             next = at.clone();
@@ -391,12 +390,13 @@ pub(crate) async fn export_findings(mcp: &Mcp, args: &Value) -> Result<Done, Ref
     let mut values: Vec<String> = Vec::new();
     let mut more = false;
     loop {
-        let (page, next, more_kept) = kept::findings(mcp, Some(&a.scan_id), &at, EXPORT_PAGE).await;
+        let (page, more_kept) = kept::findings(mcp, Some(&a.scan_id), &at, EXPORT_PAGE).await;
         if page.is_empty() {
             break;
         }
         read += page.len();
         for f in &page {
+            at.pass(f);
             if findings::severity_rank(f["severity"].as_str().unwrap_or("")) < min {
                 continue;
             }
@@ -407,7 +407,6 @@ pub(crate) async fn export_findings(mcp: &Mcp, args: &Value) -> Result<Done, Ref
                 None => without += 1,
             }
         }
-        at = next;
         if !more_kept {
             break;
         }
@@ -497,16 +496,6 @@ pub(crate) async fn export_findings(mcp: &Mcp, args: &Value) -> Result<Done, Ref
         }
         k -= (k / 10).max(1);
     }
-}
-
-/// The engine and its own id a finding id names.
-fn engine_and_id(id: &str) -> Option<(&'static str, i64)> {
-    let rest = id.strip_prefix("f_")?;
-    let (engine, own) = rest.split_once('_')?;
-    Some((
-        kept::ENGINES.iter().find(|e| **e == engine)?,
-        own.parse().ok()?,
-    ))
 }
 
 #[derive(Deserialize)]

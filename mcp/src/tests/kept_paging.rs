@@ -124,6 +124,52 @@ async fn five_hundred_findings_page_out_with_no_repeats_and_then_only_newer_ones
     assert_eq!(v["findings"].as_array().unwrap().len(), 0);
 }
 
+/// Findings at or above a severity page out whole wherever they lie among the others: a
+/// page of the engine's that holds more of them than the answer has room for is not
+/// passed over, whether or not more pages follow it.
+#[tokio::test]
+async fn findings_at_a_severity_page_out_with_none_left_out() {
+    for (kept, high) in [
+        (40, [1..=5, 21..=40].to_vec()),
+        (100, [1..=8, 21..=34, 61..=100].to_vec()),
+    ] {
+        let expected: Vec<String> = high
+            .into_iter()
+            .flatten()
+            .map(|i| format!("f{i}"))
+            .collect();
+        let plessor = stub_engine(StubOpts::default()).await;
+        let id = {
+            let mut k = plessor.kept.lock().unwrap();
+            let id = k.scan("http://a.test", "completed", json!({}), &at(1));
+            for i in 1..=kept {
+                let severity = if expected.contains(&format!("f{i}")) {
+                    "high"
+                } else {
+                    "info"
+                };
+                k.finding(&id, finding(i, severity), &at(10 + i));
+            }
+            format!("s_plessor_{id}")
+        };
+        let t = scope(&["a.test".into()], "").plessor(plessor.port).build();
+        let peer = FakePeer::new(Elicit::None);
+        let mut args = json!({"scan_id": id, "severity_min": "high", "limit": 20});
+        let mut names: Vec<String> = Vec::new();
+        for _ in 0..10 {
+            let v = ok(&t.call(&peer, "list_findings", args.clone()).await).clone();
+            for f in v["findings"].as_array().unwrap() {
+                names.push(f["name"].as_str().unwrap().to_string());
+            }
+            if v["more"] == false {
+                break;
+            }
+            args["cursor"] = v["next_cursor"].clone();
+        }
+        assert_eq!(names, expected, "of {kept} kept");
+    }
+}
+
 /// A scan made from the command line of a target in the scope file is listed, with what
 /// it found; one of a target outside it is not, nor is what it found, and its id is
 /// answered as if there were none.

@@ -425,20 +425,26 @@ impl FindingsCursor {
         }
         Some(Self(at))
     }
+
+    /// Stand after `f`, a finding as this server shows it.
+    pub(crate) fn pass(&mut self, f: &Value) {
+        if let Some((engine, id)) = f["id"].as_str().and_then(parse_finding_id) {
+            self.0.insert(engine, id);
+        }
+    }
 }
 
 /// The most findings an engine answers one `findings` request with, as `cfx_db` caps it.
 const ENGINE_FINDINGS_AT_MOST: usize = 500;
 
 /// The findings of scan `scan`, or of every scan in scope, oldest first, after `after`, at
-/// most `limit`, each as this server shows it, with where the list stands after them and
-/// whether there are more.
+/// most `limit`, each as this server shows it, and whether there are more.
 pub(crate) async fn findings(
     mcp: &Mcp,
     scan: Option<&str>,
     after: &FindingsCursor,
     limit: usize,
-) -> (Vec<Value>, FindingsCursor, bool) {
+) -> (Vec<Value>, bool) {
     let engines: Vec<(&'static str, Option<&str>)> = match scan.and_then(parse_scan_id) {
         Some((engine, own)) => vec![(engine, Some(own))],
         None if scan.is_some() => Vec::new(),
@@ -499,11 +505,7 @@ pub(crate) async fn findings(
         more = true;
         found.truncate(limit);
     }
-    let mut next = after.clone();
-    for (_, engine, id, _) in &found {
-        next.0.insert(engine, *id);
-    }
-    (found.into_iter().map(|(.., f)| f).collect(), next, more)
+    (found.into_iter().map(|(.., f)| f).collect(), more)
 }
 
 /// Finding `id` as its engine kept it, with the scan it is of, or None when there is none
