@@ -294,35 +294,78 @@ mod imp {
         }
     }
 
+    /// The directory of the units of the user whose home is `home`.
+    fn user_units(home: &Path) -> PathBuf {
+        home.join(".config/systemd/user")
+    }
+
+    /// The link in the directory of units `units` that starts engine `ext` with its user's
+    /// service manager.
+    fn wants_link(units: &Path, ext: &str) -> PathBuf {
+        units
+            .join("default.target.wants")
+            .join(dguard::unit_name(ext))
+    }
+
+    /// The engines to take from root, whose units are in `units`, and of them those to start
+    /// for the account, whose units are in `given`.
+    ///
+    /// An engine with no link beside root's was disabled by someone, and stays so. Where no
+    /// engine is enabled for either account nobody chose: crossfyre writes a unit that is
+    /// missing without enabling it, so all are to start.
+    fn engines_of_root(units: &Path, given: &Path) -> (Vec<&'static str>, Vec<&'static str>) {
+        let enabled = |units: &Path, e: &str| wants_link(units, e).is_symlink();
+        let names = || ENGINES.iter().map(|e| e.name);
+        let of_root: Vec<_> = names()
+            .filter(|e| units.join(dguard::unit_name(e)).exists() || enabled(units, e))
+            .collect();
+        let start = if names().any(|e| enabled(units, e) || enabled(given, e)) {
+            let enabled = of_root.iter().copied().filter(|e| enabled(units, e));
+            enabled.collect()
+        } else {
+            of_root.clone()
+        };
+        (of_root, start)
+    }
+
+    /// Remove root's unit of engine `ext` from `units`, and the link that starts it. With
+    /// `to_start`, when the account's could not be started, the link is there afterwards: it
+    /// runs nothing without the unit, and [`engines_of_root`] finds the engine by it.
+    fn take_from_root(units: &Path, ext: &str, to_start: bool) -> io::Result<()> {
+        let (unit, link) = (units.join(dguard::unit_name(ext)), wants_link(units, ext));
+        if !to_start {
+            let _ = std::fs::remove_file(link);
+        } else if !link.is_symlink() {
+            std::fs::create_dir_all(units.join("default.target.wants"))?;
+            std::os::unix::fs::symlink(&unit, link)?;
+        }
+        let _ = std::fs::remove_file(unit);
+        Ok(())
+    }
+
     /// Give the account's service manager the engines root's ran, or every one installed for
     /// the nodes here where root had no such manager, and take them from root. `old` is
     /// root's own toolchain directory and `new` the account's.
     fn move_engines(old: &Path, new: &Path) {
-        let Some(root) = operator::look_up("root").map(|r| r.account) else {
+        let (Some(root), Some(given)) = (operator::look_up("root"), service::user_unit_dir())
+        else {
             return;
         };
-        let units = root.2.join(".config/systemd/user");
-        let unit = |e: &str| units.join(dguard::unit_name(e));
-        let link = |e: &str| {
-            units
-                .join("default.target.wants")
-                .join(dguard::unit_name(e))
-        };
-        let of_root: Vec<&str> = ENGINES
-            .iter()
-            .map(|e| e.name)
-            .filter(|e| unit(e).exists())
-            .collect();
-        // Those to hand over, and of them those to start: an engine someone disabled stays so.
-        let (all, start): (Vec<&str>, Vec<&str>) = if !of_root.is_empty() {
-            let enabled = of_root.iter().copied().filter(|e| link(e).is_symlink());
-            (of_root.clone(), enabled.collect())
-        } else if has_nodes(new) && !ENGINES.iter().any(|e| service::has_service_file(e.name)) {
+        let root = root.account;
+        let units = user_units(&root.2);
+        let (of_root, start) = engines_of_root(&units, &given);
+        let (all, mut start) = if !of_root.is_empty() {
+            (of_root.clone(), start)
+        } else if has_nodes(new)
+            && !ENGINES.iter().any(|e| service::has_service_file(e.name))
+            && service::user_manager_started()
+        {
             let all: Vec<&str> = ENGINES.iter().map(|e| e.name).collect();
             (all.clone(), all)
         } else {
             (Vec::new(), Vec::new())
         };
+        start.retain(|e| config::is_extension_installed(e));
         let all: Vec<&str> = all
             .into_iter()
             .filter(|e| config::is_extension_installed(e))
@@ -342,15 +385,20 @@ mod imp {
                 ui::warn(&format!("The database could not be started: {why}"));
             }
             for e in &all {
-                if let Err(why) = give_unit(e, &units, start.contains(e)) {
-                    ui::warn(&format!("{e} could not be handed to {SERVICE}: {why}"));
+                match give_unit(e, &units, &given, start.contains(e)) {
+                    Ok(()) => start.retain(|s| s != e),
+                    Err(why) => ui::warn(&format!(
+                        "{e} could not be handed to {SERVICE}, which the next start of the \
+                         node tries again: {why}"
+                    )),
                 }
             }
         }
-        for e in &of_root {
-            as_root(&["disable", &dguard::unit_name(e)]);
-            let _ = std::fs::remove_file(link(e));
-            let _ = std::fs::remove_file(unit(e));
+        // Those left in `start` were not started.
+        for e in of_root.iter().chain(&start) {
+            if let Err(why) = take_from_root(&units, e, start.contains(e)) {
+                ui::warn(&format!("{e} could not be taken from root: {why}"));
+            }
         }
         if !of_root.is_empty() {
             as_root(&["daemon-reload"]);
@@ -363,13 +411,17 @@ mod imp {
         let _ = std::fs::remove_dir(old);
     }
 
-    /// Engine `ext`'s unit for the account, with the drop-ins beside root's in `units`.
-    fn give_unit(ext: &str, units: &Path, start: bool) -> Result<(), Box<dyn std::error::Error>> {
+    /// Engine `ext`'s unit for the account in `given`, with the drop-ins beside root's in
+    /// `units`.
+    fn give_unit(
+        ext: &str,
+        units: &Path,
+        given: &Path,
+        start: bool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let drop_ins = format!("{}.d", dguard::unit_name(ext));
-        if let Some(dir) = service::user_unit_dir()
-            && units.join(&drop_ins).is_dir()
-        {
-            move_entry(&units.join(&drop_ins), &dir.join(&drop_ins))?;
+        if units.join(&drop_ins).is_dir() {
+            move_entry(&units.join(&drop_ins), &given.join(&drop_ins))?;
         }
         if !service::has_service_file(ext) {
             service::create_service_file(ext)?;
@@ -397,6 +449,11 @@ mod imp {
         };
         if let Some(own) = own_dir().filter(|_| purge) {
             let _ = std::fs::remove_dir_all(own);
+        }
+        if let Some(root) = operator::look_up("root") {
+            for e in ENGINES {
+                let _ = take_from_root(&user_units(&root.account.2), e.name, false);
+            }
         }
         // Its service manager has to be gone, or the account counts as logged in.
         if service::systemd_runs() {
@@ -441,6 +498,80 @@ mod imp {
         use super::super::super::sudo_user::act_as_root;
         use super::*;
         use std::fs;
+
+        /// Which engines are started for the account, by what root's units and links and the
+        /// account's links say.
+        #[test]
+        fn an_engine_stays_stopped_only_where_somebody_chose_it() {
+            let t = tempfile::tempdir().expect("tempdir");
+            let (units, given) = (t.path().join("root"), t.path().join("account"));
+            let make = |dir: &Path, e: &str, enabled: bool| {
+                fs::create_dir_all(dir.join("default.target.wants")).expect("units");
+                fs::write(dir.join(dguard::unit_name(e)), e).expect("unit");
+                if enabled {
+                    std::os::unix::fs::symlink(dir.join(dguard::unit_name(e)), wants_link(dir, e))
+                        .expect("link");
+                }
+            };
+            let pair = |of_root: &[&'static str], start: &[&'static str]| {
+                assert_eq!(
+                    engines_of_root(&units, &given),
+                    (of_root.to_vec(), start.to_vec())
+                );
+            };
+            let of_root: Vec<_> = ENGINES.iter().map(|e| e.name).collect();
+            pair(&[], &[]);
+
+            // Units crossfyre wrote and nobody enabled.
+            for e in &of_root {
+                make(&units, e, false);
+            }
+            pair(&of_root, &of_root);
+
+            // The account runs them, one of which was disabled, and root's are written again.
+            make(&given, of_root[1], true);
+            pair(&of_root, &[]);
+            fs::remove_dir_all(&given).expect("given");
+
+            // Root ran two, and somebody disabled the rest.
+            make(&units, of_root[3], false);
+            for e in [of_root[0], of_root[3]] {
+                fs::remove_file(units.join(dguard::unit_name(e))).expect("unit");
+                make(&units, e, true);
+            }
+            pair(&of_root, &[of_root[0], of_root[3]]);
+        }
+
+        /// An engine that could not be started for the account runs as root no more, and is
+        /// started for it the next time, whatever else crossfyre wrote in the meantime.
+        #[test]
+        fn an_engine_that_could_not_be_started_is_found_again() {
+            let t = tempfile::tempdir().expect("tempdir");
+            let (units, given) = (t.path().join("root"), t.path().join("account"));
+            let [first, second] = [ENGINES[0].name, ENGINES[1].name];
+            fs::create_dir_all(&units).expect("units");
+            for e in [first, second] {
+                fs::write(units.join(dguard::unit_name(e)), e).expect("unit");
+            }
+
+            take_from_root(&units, first, false).expect("take");
+            for _ in 0..2 {
+                take_from_root(&units, second, true).expect("take");
+                for e in [first, second] {
+                    assert!(!units.join(dguard::unit_name(e)).exists(), "{e} was left");
+                }
+                // The account has a unit of each, and runs the first.
+                fs::create_dir_all(given.join("default.target.wants")).expect("given");
+                for e in [first, second] {
+                    fs::write(given.join(dguard::unit_name(e)), e).expect("unit");
+                }
+                let _ = std::os::unix::fs::symlink("unit", wants_link(&given, first));
+                let found = engines_of_root(&units, &given);
+                assert_eq!(found, (vec![second], vec![second]));
+            }
+            take_from_root(&units, second, false).expect("take");
+            assert_eq!(engines_of_root(&units, &given), (vec![], vec![]));
+        }
 
         #[test]
         fn root_s_directory_is_moved_whole_but_for_what_stays_root_s() {
