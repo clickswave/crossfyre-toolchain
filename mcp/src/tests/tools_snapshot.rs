@@ -240,8 +240,12 @@ fn the_manual_lists_every_tool_and_counts_them() {
     }
     let with_read = NAMES.len() + read.len();
     for count in [
-        format!("the {} local ones: {with_read} in all", NAMES.len()),
-        format!("six more: {}.", with_read + launch.len()),
+        format!(
+            "{} tools are added to the {} local ones: {with_read} in all",
+            read.len(),
+            NAMES.len()
+        ),
+        format!("adds {} more: {}.", launch.len(), with_read + launch.len()),
     ] {
         assert!(manual.contains(&count), "{count}");
     }
