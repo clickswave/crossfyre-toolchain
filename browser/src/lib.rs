@@ -561,14 +561,14 @@ impl Cdp {
     }
 
     /// Give the user and password of `login` to every page of its origin that asks for
-    /// them, in the visits after this. A page opened at an address that has them reads
+    /// them, in the visits after this, and of the https one when it is on http. A page opened at an address that has them reads
     /// them back in its own links, and its scripts' requests fail.
     pub fn sign_in(&mut self, login: transport::Url) {
         self.login = Some(login);
     }
 
     /// Answer a server's challenge for a user and password if `v` is one: with the login,
-    /// when the login's origin asks, and once for a request, as a login refused is asked
+    /// when a page [`Cdp::sign_in`] names asks, and once for a request, as a login refused is asked
     /// for again without end. Any other gets none, and the page is what came with the
     /// challenge. Returns whether `v` was a challenge.
     async fn answer_challenge(&mut self, v: &Value) -> bool {
@@ -589,7 +589,7 @@ impl Cdp {
         };
         let answer = match (&self.login, asking) {
             (Some(login), Some(asking))
-                if login.origin() == asking.origin()
+                if transport::keeps_origin(login, &asking)
                     && self.signed.insert(request_id.to_string()) =>
             {
                 json!({
@@ -1389,6 +1389,48 @@ mod tests {
         assert!(!remote.ip().is_loopback(), "connect refuses this");
         let local: std::net::SocketAddr = "127.0.0.1:41233".parse().unwrap();
         assert!(local.ip().is_loopback());
+    }
+
+    /// A login on http is given to the same host's https page, where a site that moves there
+    /// asks for it, and to no other port or host.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_login_is_given_on_https_too_and_nowhere_else() {
+        use tokio::net::unix::pipe::{Receiver, Sender};
+        let (commands_r, commands_w) = std::io::pipe().unwrap();
+        let (replies_r, _replies_w) = std::io::pipe().unwrap();
+        let mut cdp = Cdp::new(Wire::Pipe {
+            tx: Sender::from_owned_fd(commands_w.into()).unwrap(),
+            rx: BufReader::new(Receiver::from_owned_fd(replies_r.into()).unwrap()),
+            partial: Vec::new(),
+        });
+        cdp.sign_in(transport::Url::parse("http://u:p%40ss@app.test/").unwrap());
+        let mut commands = std::io::BufReader::new(commands_r);
+        for (n, (origin, given)) in [
+            ("http://app.test", true),
+            ("https://app.test", true),
+            ("https://app.test:8443", false),
+            ("http://app.test:8080", false),
+            ("https://other.test", false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let asks = json!({"method": "Fetch.authRequired", "params": {
+                "requestId": n.to_string(), "authChallenge": {"origin": origin}}});
+            assert!(cdp.answer_challenge(&asks).await);
+            let mut said = Vec::new();
+            std::io::BufRead::read_until(&mut commands, 0, &mut said).unwrap();
+            said.pop();
+            let said: Value = serde_json::from_slice(&said).unwrap();
+            let answer = &said["params"]["authChallengeResponse"];
+            assert_eq!(
+                answer["response"] == "ProvideCredentials",
+                given,
+                "{origin}"
+            );
+            assert_eq!(answer["password"] == "p@ss", given, "{origin}");
+        }
     }
 
     #[test]

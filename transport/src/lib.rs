@@ -435,7 +435,7 @@ pub fn peer_certificate(response: &Response) -> Option<&[u8]> {
 /// True when a redirect from `from` to `to` stays where `from`'s credentials
 /// belong: the same host on the same scheme and port, or the same host moved from
 /// `http` to `https` with both on their default ports.
-fn keeps_origin(from: &Url, to: &Url) -> bool {
+pub fn keeps_origin(from: &Url, to: &Url) -> bool {
     if from.host_str() != to.host_str() {
         return false;
     }

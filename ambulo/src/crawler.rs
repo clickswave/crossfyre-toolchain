@@ -564,7 +564,8 @@ const MAX_HELD_VALUES: usize = 400;
 const MAX_PARAMS: usize = 100_000;
 
 /// What the crawl fetches with: its client, and the seed as it was written when that has a
-/// user and password, which every request to the seed's origin signs in with.
+/// user and password, which every request to the seed's origin signs in with, and to the
+/// https one of a seed on http.
 #[derive(Clone)]
 struct Client {
     http: transport::Client,
@@ -574,12 +575,33 @@ struct Client {
 impl Client {
     fn get(&self, mut url: Url) -> transport::RequestBuilder {
         if let Some(login) = &self.login
-            && login.origin() == url.origin()
+            && transport::keeps_origin(login, &url)
         {
             let _ = url.set_username(login.username());
             let _ = url.set_password(login.password());
         }
         self.http.get(url)
+    }
+
+    /// Ask for `url`. The client follows a move from http to https by itself and leaves the
+    /// login behind there, so a page that asks for it after one is asked for again with it.
+    async fn send(&self, url: Url) -> Result<transport::Response, transport::Error> {
+        let answer = self.get(url.clone()).send().await?;
+        if self.login_was_dropped(&url, answer.status().as_u16(), answer.url()) {
+            return self.get(answer.url().clone()).send().await;
+        }
+        Ok(answer)
+    }
+
+    /// Whether `answered`, where a request for `asked` ended with `status`, wants a login
+    /// it would be given and was not sent.
+    fn login_was_dropped(&self, asked: &Url, status: u16, answered: &Url) -> bool {
+        status == 401
+            && asked.origin() != answered.origin()
+            && self
+                .login
+                .as_ref()
+                .is_some_and(|login| transport::keeps_origin(login, answered))
     }
 }
 
@@ -611,7 +633,7 @@ async fn harvest_routes(
     let Ok(probe) = seed.join(crate::routetable::PROBE_PATH) else {
         return;
     };
-    let Ok(resp) = client.get(probe).send().await else {
+    let Ok(resp) = client.send(probe).await else {
         return;
     };
     // A site that answers a made-up path with a 200 is answering everything
@@ -1568,10 +1590,10 @@ async fn fetch_page(
     // so twice. Either way the reason is kept, because a crawl that turns every
     // transport failure into an empty page is the cheapest way to report that a
     // site has nothing on it.
-    let mut attempt = client.get(url.clone()).send().await;
+    let mut attempt = client.send(url.clone()).await;
     if attempt.is_err() {
         tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-        attempt = client.get(url).send().await;
+        attempt = client.send(url).await;
     }
 
     match attempt {
@@ -1714,11 +1736,10 @@ async fn probe_specs(
         };
         let client = client.clone();
         set.spawn(async move {
-            let resp =
-                tokio::time::timeout(std::time::Duration::from_secs(5), client.get(url).send())
-                    .await
-                    .ok()?
-                    .ok()?;
+            let resp = tokio::time::timeout(std::time::Duration::from_secs(5), client.send(url))
+                .await
+                .ok()?
+                .ok()?;
             if !resp.status().is_success() {
                 return None;
             }
@@ -2715,6 +2736,47 @@ mod redirect_tests {
         let other_seen = other_seen.lock().unwrap();
         assert!(!other_seen.is_empty() && !other_seen.iter().any(signed_in));
         assert!(!urls(&events).iter().any(|u| u.contains("u:p")));
+    }
+
+    /// A site that moves http to https keeps the login of a seed on http: its https pages are
+    /// asked for with it, and the page the client was moved to without it is asked for again.
+    /// Another port or host is not given it, nor is http by a seed on https.
+    #[test]
+    fn a_login_in_a_seed_on_http_goes_with_the_site_to_https() {
+        let client = |seed: &str| Client {
+            http: transport::Client::new(),
+            login: without_login(Url::parse(seed).unwrap()).1,
+        };
+        let u = |s: &str| Url::parse(s).unwrap();
+        let http = client("http://u:p@h.test/");
+        for (login, url, given) in [
+            (&http, "http://h.test/x", true),
+            (&http, "https://h.test/x", true),
+            (&http, "https://h.test:8443/x", false),
+            (&http, "http://h.test:8080/x", false),
+            (&http, "https://other.test/x", false),
+            (&client("https://u:p@h.test/"), "http://h.test/x", false),
+            (
+                &client("http://u:p@h.test:8080/"),
+                "https://h.test/x",
+                false,
+            ),
+        ] {
+            let request = login.get(u(url)).build().unwrap();
+            assert_eq!(
+                request.headers().contains_key("authorization"),
+                given,
+                "{url}"
+            );
+        }
+
+        let (asked, moved) = (u("http://h.test/x"), u("https://h.test/x"));
+        assert!(http.login_was_dropped(&asked, 401, &moved));
+        assert!(!http.login_was_dropped(&asked, 200, &moved));
+        assert!(!http.login_was_dropped(&asked, 401, &asked), "it was sent");
+        assert!(!client("http://h.test/").login_was_dropped(&asked, 401, &moved));
+        let other = u("https://other.test/");
+        assert!(!http.login_was_dropped(&other, 401, &u("https://other.test/y")));
     }
 
     #[tokio::test]
