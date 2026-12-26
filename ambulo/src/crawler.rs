@@ -1879,12 +1879,12 @@ fn extract_js(body: &str, out: &mut Vec<String>) {
     extract_js_templates(body, out);
 }
 
-/// Template-literal URLs: `` fetch(`${API}/users/${id}/orders`) ``.
+/// Template-literal URLs, in a call or not: `` `${API}/users/${id}/orders` ``.
 ///
-/// The other two patterns require a plain quoted string, so every URL a modern
-/// bundle builds by interpolation was invisible - and interpolation is how a
-/// bundle writes any URL with an id in it, which is most of the interesting
-/// ones. A crawl of an SPA saw the static asset paths and none of the API.
+/// The other two patterns find such a path only as the argument of a call. This one
+/// finds it wherever it is written, as in `` const u = `${API}/users/${id}`; fetch(u) ``:
+/// interpolation is how a bundle writes any URL with an id in it, which is most of the
+/// interesting ones.
 ///
 /// A leading `${...}` is a base-URL constant and is dropped; the rest has to
 /// start with `/` to be a path we can resolve. Interior interpolations become
@@ -1928,53 +1928,57 @@ fn script_address(raw: &str, template: bool) -> Option<String> {
 /// `${API}/users/${id}/orders` -> `/users/1/orders`, and `${API}/search?q=${text}` ->
 /// `/search?q=1`. `None` when the result is not an address we could ask for.
 fn template_to_path(raw: &str) -> Option<String> {
-    let mut s = raw.trim();
-    // A leading interpolation is a base-URL constant, not a segment.
-    let based = s.starts_with("${");
-    if based {
-        s = &s[s.find('}')? + 1..];
-        if !s.starts_with('/') {
+    // Stands for each interpolation until its place in the address is known. No text of
+    // an address has one: a template with a brace of its own is not a URL to begin with.
+    const HOLE: char = '{';
+    let mut filled = String::with_capacity(raw.len());
+    let mut rest = raw.trim();
+    loop {
+        let at = rest.find("${");
+        let text = &rest[..at.unwrap_or(rest.len())];
+        if text.contains(['{', '}', ' ', '`']) {
             return None;
         }
+        filled.push_str(text);
+        let Some(at) = at else { break };
+        filled.push(HOLE);
+        rest = &rest[at + rest[at..].find('}')? + 1..];
+    }
+    // A leading interpolation is a base-URL constant, not a segment.
+    let based = filled.strip_prefix(HOLE);
+    let s = based.unwrap_or(&filled);
+    if based.is_some() && !s.starts_with('/') {
+        return None;
     }
     // A host is taken only when all of it is written there.
     let host = s
         .find("//")
-        .filter(|at| !s[..*at].contains(['/', '?', '$']))
+        .filter(|at| !s[..*at].contains(['/', '?', HOLE]))
         .and_then(|at| s[at + 2..].split(['/', '?']).next());
-    if host.is_some_and(|h| h.contains("${")) {
+    if host.is_some_and(|h| h.contains(HOLE)) {
         return None;
     }
-    let mut out = String::with_capacity(s.len());
-    let mut rest = s;
-    // Whether the path has a word of its own, and whether `out` has reached the query.
-    let (mut named, mut query) = (false, false);
-    loop {
-        let at = rest.find("${");
-        let text = &rest[..at.unwrap_or(rest.len())];
-        let path = text.split('?').next().unwrap_or_default();
-        named |= !query && path.contains(char::is_alphanumeric);
-        query |= path.len() < text.len();
-        out.push_str(text);
-        let Some(at) = at else { break };
-        rest = &rest[at + rest[at..].find('}')? + 1..];
-        if query && out.ends_with(['?', '&']) {
-            // A parameter whose name is not known here is left out whole.
-            rest = rest.find('&').map_or("", |end| &rest[end + 1..]);
-        } else {
-            out.push('1');
-        }
-    }
+    let (path, query) = s.split_once('?').unwrap_or((s, ""));
     // `${this.host}/${id}` says nothing of where it goes: the path is in the constant.
-    if based && !named {
+    if based.is_some() && !path.contains(char::is_alphanumeric) {
         return None;
     }
-    // Neither a path nor a query, as in `key-${id}`, or still carrying JS syntax: not a
-    // URL to begin with.
-    if !out.contains(['/', '?']) || out.contains(['{', '}', ' ', '`']) {
+    // Neither a path nor a query, as in `key-${id}`.
+    if !s.contains(['/', '?']) {
         return None;
     }
-    out.truncate(out.trim_end_matches(['?', '&']).len());
+    // A parameter whose name is not known here, in whole or in part, is left out.
+    let known = |pair: &&str| {
+        let name = pair.split('=').next().unwrap_or_default();
+        !pair.is_empty() && !name.contains(HOLE)
+    };
+    let query: Vec<&str> = query.split('&').filter(known).collect();
+    let mut out = path.to_string();
+    if !query.is_empty() {
+        out.push('?');
+        out.push_str(&query.join("&"));
+    }
+    let out = out.replace(HOLE, "1");
     (out.len() >= 2).then_some(out)
 }
 
@@ -2488,6 +2492,11 @@ mod template_tests {
             ("${h}/search?q=${t}&page=${p}", "/search?q=1&page=1"),
             ("${h}/search?${rest}&page=${p}", "/search?page=1"),
             ("${h}/search?${k}=${v}", "/search"),
+            ("${h}/search?${k}=${a&&b}&page=${p}", "/search?page=1"),
+            ("${h}/search?q=${a&&b}&page=${p}", "/search?q=1&page=1"),
+            ("${h}/list?sort_${k}=${v}", "/list"),
+            ("${h}/list?filter[${k}]=${v}&page=${p}", "/list?page=1"),
+            ("${h}/list?ids[]=${a}&${b}", "/list?ids[]=1"),
             ("${h}/odata/Users?$filter=${f}", "/odata/Users?$filter=1"),
             ("api/users/${id}", "api/users/1"),
             ("/${slug}", "/1"),
