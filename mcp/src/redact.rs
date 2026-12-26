@@ -2033,12 +2033,12 @@ mod unit {
             ),
             ("a=b'x' PASSWORD='+s3cret'", "a=b'x' PASSWORD='[redacted]'"),
             (
-                r#"{"b":"{\"env\":\"A=1 # users' own\\nPASSWORD='+s3cret'\\n\"}"}"#,
-                r#"{"b":"{\"env\":\"A=1 # users' own\\nPASSWORD='[redacted]'\\n\"}"}"#,
+                r#"{"b":"{\"env\":\"A=1 # 'tis own\\nPASSWORD='+s3cret'\\n\"}"}"#,
+                r#"{"b":"{\"env\":\"A=1 # 'tis own\\nPASSWORD='[redacted]'\\n\"}"}"#,
             ),
             (
-                r#"{"env":"A=users' \\\nPASSWORD='+s3cret'"}"#,
-                r#"{"env":"A=users' \\\nPASSWORD='[redacted]'"}"#,
+                r#"{"env":"A='tis \\\nPASSWORD='+s3cret'"}"#,
+                r#"{"env":"A='tis \\\nPASSWORD='[redacted]'"}"#,
             ),
             (
                 "the admins' vault: SECRET_KEY='/s3cret'",
