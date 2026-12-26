@@ -4353,7 +4353,11 @@ mod injection_elsewhere {
             )
             .await;
         assert_eq!(reason(&r), "engine_unavailable", "{}", r.text);
-        assert!(r.text.contains("only on Linux"), "{}", r.text);
+        assert!(
+            r.text.contains("does not say who owns a loopback port"),
+            "{}",
+            r.text
+        );
         assert!(plessor.ops().is_empty());
     }
 }
