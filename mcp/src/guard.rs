@@ -30,10 +30,15 @@ pub(crate) struct Dest {
 }
 
 impl Dest {
+    /// The host and port, one key for a name with and without the dot that ends a full
+    /// one, as the scope admits both.
     pub(crate) fn key(&self) -> String {
         match self.ip {
             Some(IpAddr::V6(_)) => format!("[{}]:{}", self.host, self.port),
-            _ => format!("{}:{}", self.host, self.port),
+            _ => {
+                let host = self.host.strip_suffix('.').unwrap_or(&self.host);
+                format!("{host}:{}", self.port)
+            }
         }
     }
 
@@ -212,6 +217,25 @@ mod unit {
         let d = parse_target("[fd00::1]:8080").unwrap();
         assert_eq!((d.host.as_str(), d.port), ("fd00::1", 8080));
         assert_eq!(d.key(), "[fd00::1]:8080");
+    }
+
+    /// The scope admits a name with the dot that ends a full one, so both spellings take
+    /// their turn in one queue.
+    #[tokio::test]
+    async fn a_name_and_the_same_with_its_ending_dot_are_paced_as_one_host() {
+        let key = |u: &str| parse_target(u).unwrap().key();
+        let dotted = parse_target("https://App.example.test./x").unwrap();
+        assert_eq!(dotted.host, "app.example.test.", "it is dialled as written");
+        let pacer = crate::limits::HostPacer::new(2);
+        let t = std::time::Instant::now();
+        for _ in 0..2 {
+            pacer.wait(&key("https://app.example.test/")).await.unwrap();
+            pacer.wait(&dotted.key()).await.unwrap();
+        }
+        // Four slots half a second apart: the fourth is 1.5 s after the first.
+        let took = t.elapsed();
+        assert!(took >= std::time::Duration::from_millis(1400), "{took:?}");
+        assert_eq!(key("http://10.0.0.5./"), "10.0.0.5:80");
     }
 
     #[test]
