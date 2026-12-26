@@ -2971,27 +2971,44 @@ mod redirect_tests {
                 r#"<script src="/app.js"></script><script src="/app.js.map"></script>
                    <script src="/gone.js"></script><script src="/gone.mjs"></script>"#,
             ),
-            "/app.js" => html(r#"t=`<a href="/orders/${id}">x</a><input name="${k}">`"#),
+            "/app.js" => html(
+                r#"t=`<a href="/orders/${id}">x</a><input name="${k}">
+                   <form action="/pay"><input name="${n}"></form>`"#,
+            ),
             "/app.js.map" => html(r#"{"sourcesContent":["t=`<a href='/items/${id}'>x</a>`"]}"#),
-            "/gone.js" => html("\n<a href='/price/${usd}'>p</a>"),
+            "/gone.js" => html("\n<a href='/price/${usd}'>p</a><input name='${sku}'>"),
             "/gone.mjs" => html("\u{feff}<a href='/cost/${usd}'>p</a>"),
             _ => html("here"),
         });
-        let urls = paths_from(port, "/", serde_json::json!({})).await;
-        let mut paths: Vec<&str> = urls.iter().map(|(_, p, _)| p.as_str()).collect();
-        paths.sort_unstable();
+        let base = format!("http://127.0.0.1:{port}");
+        let events = run(serde_json::json!({
+            "seed": base.clone(),
+            "evasive": false,
+            "timeout_ms": 3000,
+        }))
+        .await;
+        // What was reported, with the names of its fields.
+        let mut found: Vec<(&str, &[String])> = events
+            .iter()
+            .filter(|e| e.kind == "url")
+            .map(|e| (e.url.as_deref().unwrap(), e.params.as_slice()))
+            .map(|(url, params)| (url.strip_prefix(&base).unwrap_or(url), params))
+            .collect();
+        found.sort_unstable();
+        let none: &[String] = &[];
         assert_eq!(
-            paths,
+            found,
             [
-                "/",
-                "/app.js",
-                "/app.js.map",
-                "/cost/$%7Busd%7D",
-                "/gone.js",
-                "/gone.mjs",
-                "/items/1",
-                "/orders/1",
-                "/price/$%7Busd%7D",
+                ("/", none),
+                ("/app.js", none),
+                ("/app.js.map", none),
+                ("/cost/$%7Busd%7D", none),
+                ("/gone.js", &["${sku}".to_string()]),
+                ("/gone.mjs", none),
+                ("/items/1", none),
+                ("/orders/1", none),
+                ("/pay", none),
+                ("/price/$%7Busd%7D", none),
             ]
         );
         assert_eq!(asked(&seen, "/orders/$%7bid%7d"), 0);
