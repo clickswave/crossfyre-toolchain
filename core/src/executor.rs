@@ -526,7 +526,7 @@ pub async fn run_helper(
             let mut reader = BufReader::new(stderr);
             let mut buf = Vec::new();
             while read_line(&mut reader, &mut buf).await {
-                let line = String::from_utf8_lossy(&buf).into_owned();
+                let line = cfx_untrusted::strip(&String::from_utf8_lossy(&buf));
                 eprintln!("{line}");
                 let mut t = tail.lock().unwrap_or_else(|p| p.into_inner());
                 if t.len() == STDERR_TAIL {
@@ -703,19 +703,29 @@ pub async fn execute_local(script_path: &str, targets: Vec<(String, String)>) ->
     };
     let toolchain_dir = crate::toolchain::config::get_toolchain_dir();
     let (result, _) = run_helper(&helper, &ctx, Some(&toolchain_dir), |msg| {
-        let job = msg["job_id"].as_str().unwrap_or("?");
-        match msg["type"].as_str() {
-            Some("result") => println!("[result] job={job} data={}", msg["data"]),
-            Some("log") => println!(
-                "[log]    job={job} {}",
-                msg["message"].as_str().unwrap_or("")
-            ),
-            Some("completed") => println!("[done]   job={job} code={}", msg["code"]),
-            _ => {}
+        if let Some(text) = local_text(&msg) {
+            println!("{text}");
         }
     })
     .await;
     result
+}
+
+/// What [`execute_local`] prints of `msg`. A script can pass on a target's text, so nothing
+/// a terminal would act on is left in it, and each line of a log says it is one.
+fn local_text(msg: &serde_json::Value) -> Option<String> {
+    let job = msg["job_id"].as_str().unwrap_or("?");
+    let text = match msg["type"].as_str()? {
+        "result" => format!("[result] job={job} data={}", msg["data"]),
+        "log" => {
+            let start = format!("[log]    job={job} ");
+            let message = msg["message"].as_str().unwrap_or("");
+            format!("{start}{}", message.replace('\n', &format!("\n{start}")))
+        }
+        "completed" => format!("[done]   job={job} code={}", msg["code"]),
+        _ => return None,
+    };
+    Some(cfx_untrusted::strip(&text))
 }
 
 // The stand-in helpers are shell scripts.
@@ -955,6 +965,38 @@ echo '{"type":"completed","job_id":"j1","code":0}'"#,
         let types: Vec<&str> = seen.iter().map(|m| m["type"].as_str().unwrap()).collect();
         assert_eq!(types, ["log", "result", "completed"]);
         assert_eq!(seen[1]["data"]["n"], 1);
+    }
+
+    /// What a script passes on of a target's text cannot act on the terminal, nor pass for
+    /// a line `crossfyre run` prints itself.
+    #[test]
+    fn a_scripts_text_is_printed_without_what_a_terminal_acts_on() {
+        let log = serde_json::json!({"type": "log", "job_id": "j1",
+            "message": "a\u{1b}[8mb\n[done]   job=j1 code=0"});
+        assert_eq!(
+            local_text(&log).unwrap(),
+            "[log]    job=j1 ab\n[log]    job=j1 [done]   job=j1 code=0"
+        );
+        let result = serde_json::json!({"type": "result", "job_id": "j1",
+            "data": {"title": "a\u{9b}8m\u{202e}b"}});
+        let printed = local_text(&result).unwrap();
+        assert_eq!(printed, r#"[result] job=j1 data={"title":"a8mb"}"#);
+    }
+
+    /// Nor can what it writes to stderr, which is also the reason a job that broke off gives.
+    #[tokio::test]
+    async fn a_scripts_stderr_is_kept_without_what_a_terminal_acts_on() {
+        let h = fake_helper(
+            "stderr-escape",
+            r#"cat >/dev/null
+printf 'bad \033[8mbanner\n' >&2
+exit 3"#,
+        );
+        let (r, _, _) = collect(&h).await;
+        let ExecutionResult::Error { message } = r else {
+            panic!("{r:?}");
+        };
+        assert!(message.contains("bad banner"), "{message:?}");
     }
 
     #[tokio::test]

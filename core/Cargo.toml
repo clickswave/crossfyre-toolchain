@@ -21,6 +21,8 @@ cfx_cve = { path = "../cve" }
 # The engines' database settings in config.toml, and the password they get.
 cfx_db = { path = "../db" }
 adaptive = { path = "../adaptive" }
+# What a script prints, which can be a target's text, made safe for the terminal.
+cfx_untrusted = { path = "../untrusted" }
 # Installs the pacing module, after checking it as an engine will (components.rs).
 cfx_pacing = { path = "../pacing" }
 async-nats = "0.50.0"

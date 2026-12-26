@@ -832,6 +832,7 @@ dependencies = [
  "cfx_policy",
  "cfx_scope",
  "cfx_tunnel",
+ "cfx_untrusted",
  "clap",
  "dguard",
  "dialoguer 0.12.0",
