@@ -168,11 +168,11 @@ pub(crate) struct Past {
 }
 
 impl Past {
-    fn entries(how: String) -> Vec<Past> {
-        vec![Past {
+    fn entries(how: String) -> Past {
+        Past {
             how,
             excluded: Vec::new(),
-        }]
+        }
     }
 
     /// `None` when it reaches no exclusion that way.
@@ -237,25 +237,24 @@ pub(crate) fn reaches_past(
             } else {
                 format!("an authz scan of {host} replays the requests recorded on any port of it")
             };
-            if scope.matching(raw, None).is_none() {
-                return Past::entries(format!(
+            let unlisted = scope.matching(raw, None).is_none().then(|| {
+                Past::entries(format!(
                     "the scope file does not list {host} on every port, and {what}"
-                ));
-            }
-            Past::exclusions(
+                ))
+            });
+            let excluded = Past::exclusions(
                 format!("{what}, such as one kept out by"),
                 scope.excluding_a_port(raw, |_| true),
-            )
-            .into_iter()
-            .collect()
+            );
+            unlisted.into_iter().chain(excluded).collect()
         }
         (LaunchType::VulnScan, TargetKind::Url)
             if v.port == Some(80) && !scope.admits(raw, Some(443)) =>
         {
-            Past::entries(format!(
+            vec![Past::entries(format!(
                 "the scope file does not admit {host}:443, and a vulnerability scan follows a \
                  redirect there from port 80"
-            ))
+            ))]
         }
         (LaunchType::Recon, TargetKind::Zone) if active => [
             Past::exclusions(

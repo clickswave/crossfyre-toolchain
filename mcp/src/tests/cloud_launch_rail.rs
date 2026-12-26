@@ -940,7 +940,7 @@ async fn only_a_yes_that_names_it_stands_for_a_launch_that_reaches_past_the_file
     let active = json!({"domain": "example.org", "mode": "active"});
     let port_scan = |ports| json!({"targets": ["app.example.com"], "ports": ports});
     let ssh_out: &[&str] = &["app.example.com:22"];
-    let cases: [(&[&str], &[&str], &str, serde_json::Value); 15] = [
+    let cases: [(&[&str], &[&str], &str, serde_json::Value); 17] = [
         (
             &["app.example.com"],
             &["app.example.com:22"],
@@ -976,6 +976,18 @@ async fn only_a_yes_that_names_it_stands_for_a_launch_that_reaches_past_the_file
             &[],
             "start_crawl",
             json!({"url": "https://app.example.com/"}),
+        ),
+        (
+            &["app.example.com:443"],
+            ssh_out,
+            "start_crawl",
+            json!({"url": "https://app.example.com/"}),
+        ),
+        (
+            &["app.example.com:443"],
+            ssh_out,
+            "start_authz_scan",
+            authz.clone(),
         ),
         (
             &["*.example.org"],
@@ -1054,12 +1066,19 @@ async fn only_a_yes_that_names_it_stands_for_a_launch_that_reaches_past_the_file
                 [x] => *x,
                 _ => "the scope file",
             };
-            let past = line["result"]["past_scope_file"][0].as_str().unwrap();
-            assert!(past.contains(kept_out), "{tool} {args}: {past}");
+            let past = line["result"]["past_scope_file"].as_array().unwrap();
+            let past: Vec<&str> = past.iter().map(|p| p.as_str().unwrap()).collect();
+            let named = |p: &&str| p.contains(kept_out);
+            assert!(past.iter().any(named), "{tool} {args}: {past:?}");
+            if !entries.contains(&"app.example.com") && tool != "start_recon" {
+                assert!(past[0].starts_with("the scope file does not"), "{past:?}");
+            }
             let q = peer.questions.lock().unwrap()[0].clone();
-            assert!(q.contains(past), "{tool} {args}: {q}");
             let note = v["scope_note"].as_str().unwrap();
-            assert!(note.contains(past), "{tool} {args}: {note}");
+            for past in past {
+                assert!(q.contains(past), "{tool} {args}: {q}");
+                assert!(note.contains(past), "{tool} {args}: {note}");
+            }
         }
     }
 }
