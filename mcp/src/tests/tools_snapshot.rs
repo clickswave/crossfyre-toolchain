@@ -222,6 +222,31 @@ fn a_workbench_and_a_cloud_key_list_their_tools_side_by_side() {
     }
 }
 
+/// The manual has a row for every tool a client can be shown, and says how many a Cloud
+/// key gives it.
+#[test]
+fn the_manual_lists_every_tool_and_counts_them() {
+    let manual = include_str!("../../../crossfyre/MCP.md");
+    let (read, launch) = (crate::cloud::READ_NAMES, crate::cloud::LAUNCH_NAMES);
+    let rows: Vec<&str> = manual
+        .lines()
+        .filter(|l| l.starts_with('|'))
+        .filter_map(|l| l.split('|').nth(1))
+        .collect();
+    let local = NAMES.iter().chain(WORKBENCH_NAMES.iter());
+    for name in local.chain(read.iter()).chain(launch.iter()) {
+        let named = format!("`{name}`");
+        assert!(rows.iter().any(|r| r.contains(&named)), "{name}");
+    }
+    let with_read = NAMES.len() + read.len();
+    for count in [
+        format!("the {} local ones: {with_read} in all", NAMES.len()),
+        format!("six more: {}.", with_read + launch.len()),
+    ] {
+        assert!(manual.contains(&count), "{count}");
+    }
+}
+
 /// A refusal says which backend refused by its reason alone, and an id says which
 /// backend it belongs to by its prefix alone, so neither is read as the other's.
 #[test]

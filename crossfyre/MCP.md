@@ -248,7 +248,7 @@ When there is no file, `CROSSFYRE_MCP_CLOUD_KEY` is read instead, and that key g
 
 ### What the agent gets
 
-With a read key, the shared tools take Cloud ids as well as local ones, and four tools are added: 15 in all, not counting the `workbench_*` tools. A launch key adds six more: 21. If the platform refuses the key, at start or later in the session, the Cloud tools are withdrawn, and a client that already has the list is told it changed.
+With a read key, the shared tools take Cloud ids as well as local ones, and four tools are added to the 22 local ones: 26 in all, not counting the `workbench_*` tools. A launch key adds six more: 32. If the platform refuses the key, at start or later in the session, the Cloud tools are withdrawn, and a client that already has the list is told it changed.
 
 | Tool | With a Cloud key |
 | --- | --- |
