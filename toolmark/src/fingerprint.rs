@@ -542,7 +542,7 @@ async fn one<O: crate::observe::Observer>(
                     continue;
                 }
                 Err(reason) => {
-                    let location = capped(cfx_db::scans::safe_url(&location), 2048);
+                    let location = capped(cfx_db::scans::safe_reference(&location), 2048);
                     stopped = json!({"location": location, "reason": reason});
                 }
             }
@@ -588,12 +588,12 @@ async fn one<O: crate::observe::Observer>(
     // only on the target's own origin, a fence only while it stays inside, and
     // none at all with follow_redirects off. Where it pointed is reported, so
     // the finding says what the target does rather than reading as a site with
-    // nothing on it. It can be a path, and hold the token of a sign-in.
+    // nothing on it. It can be relative to the page, and hold the token of a sign-in.
     let redirect_location = (300..400)
         .contains(&status)
         .then(|| signatures::header_val(&headers, "location"))
         .flatten()
-        .map(|to| cfx_db::scans::safe_url(&to));
+        .map(|to| cfx_db::scans::safe_reference(&to));
     let (waf, cdn) = signatures::waf_cdn(&headers, &cookies);
 
     let favicon = if params.favicon && params.depth_tier >= 1 {
@@ -1080,10 +1080,12 @@ mod redirect_tests {
         names_the_redirect("https://www.example.test/", "https://www.example.test/").await;
     }
 
-    /// A sign-in can answer with a path on its own host, and the token in it.
+    /// A sign-in can answer with an address on its own host, and the token in it.
     #[tokio::test]
     async fn the_token_in_a_redirect_not_followed_is_not_in_the_finding() {
         names_the_redirect("/cb#access_token=t-1&state=s", "/cb#access_token=&state=s").await;
+        names_the_redirect("cb#access_token=t-1&state=s", "cb#access_token=&state=s").await;
+        names_the_redirect("home.php?session_id=t-1", "home.php?session_id=").await;
     }
 
     /// Scan a site that answers with a redirect to `location`, and check that the finding
@@ -1612,7 +1614,7 @@ mod redirect_tests {
     async fn a_chain_of_redirects_stops_after_five_hops() {
         let (a, a_asked) = serve(|_, n| {
             let token = if n == 6 { "#access_token=t-1" } else { "" };
-            let to = format!("Location: /hop{n}{token}\r\n");
+            let to = format!("Location: hop{n}{token}\r\n");
             (302, to, String::new())
         });
         let events = fenced(
@@ -1627,7 +1629,7 @@ mod redirect_tests {
         assert_eq!(s["target"], format!("http://127.0.0.1:{a}/hop5"), "{s}");
         assert_eq!(
             s["redirect_stopped"],
-            json!({"location": "/hop6#access_token=", "reason": "too_many_redirects"}),
+            json!({"location": "hop6#access_token=", "reason": "too_many_redirects"}),
             "{s}"
         );
     }

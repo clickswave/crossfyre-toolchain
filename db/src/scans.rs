@@ -75,6 +75,17 @@ pub fn safe_url_keeping(url: &str, placeholder: &str) -> String {
     clean_url(url, Some(placeholder))
 }
 
+/// `reference`, an address as a Location header gives it, made safe as [`safe_url`] makes a
+/// URL. It can be written relative to the page, as `home.php?token=...` or `#token=...`
+/// are, which [`safe_url`] takes for text that is no URL.
+pub fn safe_reference(reference: &str) -> String {
+    let safe = clean_tail(reference, None);
+    match safe.strip_prefix("//") {
+        Some(rest) => format!("//{}", clean_host_on(rest, None)),
+        None => clean_url(&safe, None),
+    }
+}
+
 fn clean_url(url: &str, placeholder: Option<&str>) -> String {
     let Some((scheme, rest)) = url.split_once("://") else {
         // A path, as a request line or a link gives one, is made safe the same way.
@@ -83,12 +94,18 @@ fn clean_url(url: &str, placeholder: Option<&str>) -> String {
             false => url.to_string(),
         };
     };
+    format!("{scheme}://{}", clean_host_on(rest, placeholder))
+}
+
+/// `rest`, what a URL has after its `//`, with no user or password before its host, and
+/// what follows the host made safe.
+fn clean_host_on(rest: &str, placeholder: Option<&str>) -> String {
     let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let (authority, tail) = rest.split_at(end);
     let host = authority
         .rsplit_once('@')
         .map_or(authority, |(_, host)| host);
-    format!("{scheme}://{host}{}", clean_tail(tail, placeholder))
+    format!("{host}{}", clean_tail(tail, placeholder))
 }
 
 /// `tail`, what a URL has after its host, with its query and its fragment made safe (see
@@ -1393,6 +1410,40 @@ mod tests {
         assert!(carries_credentials(
             r#"{"target": "https://app.test/?api-key=k-1"}"#
         ));
+    }
+
+    /// A Location can be written relative to the page, and name another URL in its query.
+    #[test]
+    fn an_address_relative_to_the_page_keeps_no_credential() {
+        for (reference, safe) in [
+            ("home.php?session_id=k-1&x=1", "home.php?session_id=&x=1"),
+            ("cb#access_token=k-1&state=s", "cb#access_token=&state=s"),
+            ("?code=k-1", "?code="),
+            ("#access_token=k-1", "#access_token="),
+            ("/cb?code=k-1", "/cb?code="),
+            (
+                "cb?next=https://app.test/&token=k-1",
+                "cb?next=https://app.test/&token=",
+            ),
+            (
+                "/cb?token=k-1&next=https://app.test/",
+                "/cb?token=&next=https://app.test/",
+            ),
+            (
+                "cb?next=https://u:k-1@app.test/",
+                "cb?next=https://app.test/",
+            ),
+            ("//u:k-1@app.test/cb?code=k-1", "//app.test/cb?code="),
+            (
+                "https://u:k-1@app.test/cb?code=k-1",
+                "https://app.test/cb?code=",
+            ),
+            ("home.php?x=1#top", "home.php?x=1#top"),
+            ("home", "home"),
+            ("", ""),
+        ] {
+            assert_eq!(safe_reference(reference), safe);
+        }
     }
 
     async fn status(pool: &PgPool, id: &str) -> String {

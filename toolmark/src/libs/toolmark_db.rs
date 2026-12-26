@@ -605,6 +605,8 @@ fn kept_headers(headers: &[(String, String)]) -> Vec<Value> {
                 Value::String(format!("{}=", cookie.trim()))
             } else if cfx_db::scans::secret_name(name) {
                 Value::Null
+            } else if matches!(name.as_str(), "location" | "content-location") {
+                Value::String(cfx_db::scans::safe_reference(value))
             } else {
                 Value::String(cfx_db::scans::safe_text(value))
             };
@@ -866,9 +868,11 @@ mod tests {
     fn a_header_keeps_no_credential_and_no_url_that_carried_one() {
         let seen = [
             ("location", "https://app.example/callback?code=c-1&state=s"),
+            ("location", "home.php?session_id=s-1"),
             ("refresh", "0; url=https://app.example/?token=t-1"),
             ("link", "<https://app.example/next?sig=g-1>; rel=\"next\""),
             ("content-location", "https://u:p-1@app.example/a"),
+            ("content-location", "a?token=t-1"),
             ("set-cookie", "sid=k-1; Path=/; HttpOnly"),
             ("authorization", "Bearer b-1"),
             ("server", "Apache/2.4.49 (Debian)"),
@@ -878,9 +882,11 @@ mod tests {
             Value::Array(kept_headers(&seen)),
             serde_json::json!([
                 ["location", "https://app.example/callback?code=&state=s"],
+                ["location", "home.php?session_id="],
                 ["refresh", "0; url=https://app.example/?token="],
                 ["link", "<https://app.example/next?sig=>; rel=\"next\""],
                 ["content-location", "https://app.example/a"],
+                ["content-location", "a?token="],
                 ["set-cookie", "sid="],
                 ["authorization", null],
                 ["server", "Apache/2.4.49 (Debian)"],
