@@ -847,6 +847,51 @@ async fn a_form_known_by_its_fields_alone_is_tried_with_a_made_up_password() {
     assert_eq!(unlimited(bare, refused).await.0, 0);
 }
 
+/// An application checks a form's own token before the sign-in sees the form, and what it says
+/// of a bad one is not an answer to the password.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_form_refused_for_its_token_is_not_an_attempt() {
+    let form = |url: &str, token: &str, value: &str| {
+        let mut body = vec![
+            json!({"name": "email", "value": ""}),
+            json!({"name": "password", "value": "x"}),
+        ];
+        if !token.is_empty() {
+            body.push(json!({"name": token, "value": value}));
+        }
+        json!({"method": "POST", "url": url, "body": body})
+    };
+    let blank = [
+        form("BASE/login", "_token", ""),
+        form("BASE/login", "form[_token]", ""),
+        form("BASE/login", "authenticity_token", ""),
+        form("BASE/login?_csrf=", "", ""),
+    ];
+    // Recorded with a token that is no good by now, or known not to have one.
+    let filled = form("BASE/login", "__RequestVerificationToken", "a1");
+    let bare = form("BASE/login", "", "");
+    let refused = blank
+        .iter()
+        .flat_map(|form| [200, 302, 400, 403, 419, 422].map(|status| (form, status)))
+        .chain([(&filled, 400), (&filled, 419), (&bare, 419)]);
+    for (form, status) in refused {
+        let refuses = move |a: &Asked, _: usize| match a.path.as_str() {
+            "/signin" => said(200, "sign in"),
+            _ if status == 302 => (302, "Location: /signin\r\n".to_string(), String::new()),
+            _ => said(status, "Page Expired"),
+        };
+        let (reported, seen) = unlimited(form.clone(), refuses).await;
+        assert_eq!(reported, 0, "HTTP {status} to {form}");
+        let tries = seen.iter().filter(|a| a.body.contains("cfx-ratelimit-probe-"));
+        assert_eq!(tries.count(), 1, "HTTP {status} to {form}");
+    }
+    // A refusal of the password, by one that checks no token or was sent a good one.
+    for (form, status) in [(&blank[0], 401), (&filled, 200), (&filled, 422)] {
+        let wrong = move |_: &Asked, _: usize| said(status, "wrong password");
+        assert_eq!(unlimited(form.clone(), wrong).await.0, 1, "{status}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_request_turned_away_for_what_it_lacks_is_not_an_attempt() {
     let refuses = |status: u16| move |_: &Asked, _: usize| said(status, "username is required");

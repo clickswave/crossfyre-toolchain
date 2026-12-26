@@ -3852,6 +3852,11 @@ async fn probe_ratelimit(
     let mut wordings: HashMap<String, usize> = HashMap::new();
     let mut last = None;
     let mut alike = 0usize;
+    // Whether the form has a token of its own, and whether that is blank.
+    let mut tokens = every_field(&burst_url, &asked.body);
+    tokens.retain(|(n, _)| is_anti_forgery(n));
+    let has_token = !tokens.is_empty();
+    let blank_token = tokens.iter().any(|(_, v)| v.is_empty());
     for _ in 0..BURST {
         let body_ref = body_owned.as_ref().map(|(b, ct)| (b.as_str(), *ct));
         let Some(r) = probe::send(client, &method, &burst_url, body_ref).await else {
@@ -3868,6 +3873,19 @@ async fn probe_ratelimit(
                 && matches!(r.status, 400 | 411 | 422)
                 && !r.body.contains("invalid_grant"))
         {
+            return None;
+        }
+        // An application turns a form away for its token before it looks at the password: with a
+        // 419 or a 400, and one sent with a blank token with a redirect or its own page as well.
+        // Only a 401 to that one is about the password.
+        let of_the_form =
+            r.status == 419 || (has_token && r.status == 400) || (blank_token && r.status != 401);
+        if first.is_none() && of_the_form {
+            let _ = tx.send(json!({"type":"log","message": format!(
+                "rate limit check on {host}: stopped on {method} {}, because its HTTP {} can be \
+                 a refusal of the form for its anti-forgery token, which says nothing about a \
+                 limit on tries", path_only(&ep.url), r.status
+            )}));
             return None;
         }
         let shape = answer_shape(&r);
