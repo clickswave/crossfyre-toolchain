@@ -91,14 +91,17 @@ fn parse_doc(content: &str) -> Result<Value, String> {
 fn read_yaml(content: &str, time: Duration) -> Result<Value, serde_yaml::Error> {
     let mut limits = YamlLimits {
         budget: Budget::new(MAX_YAML_VALUES, "values"),
-        until: Instant::now() + time,
+        time,
+        until: None,
     };
     YamlValue(&mut limits).deserialize(serde_yaml::Deserializer::from_str(content))
 }
 
 struct YamlLimits {
     budget: Budget,
-    until: Instant,
+    /// How long after its first number the document may still hold one, and until when that is.
+    time: Duration,
+    until: Option<Instant>,
 }
 
 /// Reads one YAML value into the `Value` serde_json would make of it, within the limits. An alias
@@ -107,8 +110,11 @@ struct YamlValue<'b>(&'b mut YamlLimits);
 
 impl YamlValue<'_> {
     /// A number arrives without its text, so a long one that aliases repeat is held by the clock.
+    /// The whole document is scanned before any value of it is read, so the clock starts here.
     fn number<E: Error>(self, v: impl Into<Value>) -> Result<Value, E> {
-        if Instant::now() > self.0.until {
+        let now = Instant::now();
+        let time = self.0.time;
+        if now > *self.0.until.get_or_insert_with(|| now + time) {
             return Err(E::custom("the numbers in it take too long to read"));
         }
         Ok(v.into())
@@ -211,7 +217,7 @@ const MAX_READS: usize = 500_000;
 /// How many values a YAML document may hold, those an alias repeats counted at each place.
 const MAX_YAML_VALUES: usize = 1_000_000;
 
-/// How long after its first value a YAML document may still hold a number to read.
+/// How long after its first number a YAML document may still hold a number to read.
 const MAX_YAML_TIME: Duration = Duration::from_secs(5);
 
 /// How many bytes of text one document may have read, following every reference and alias.
@@ -1535,6 +1541,10 @@ mod tests {
             .expect("the document was not read in ten seconds")
             .expect_err("refused");
         assert!(e.to_string().contains("take too long to read"), "{e}");
+        // The first number is read however long the scan before it took.
+        let one = read_yaml("a: 1\n", Duration::ZERO).expect("one number");
+        assert_eq!(one, serde_json::json!({"a": 1}));
+        assert!(read_yaml("a: 1\nb: 2\n", Duration::ZERO).is_err());
     }
 
     #[test]
