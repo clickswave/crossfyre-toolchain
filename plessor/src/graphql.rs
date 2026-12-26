@@ -717,9 +717,11 @@ pub async fn run(params: GraphqlParams, tx: mpsc::UnboundedSender<Value>) {
                             ),
                         )
                     } else {
-                        let value: String = value_of(&r.body, &probe)
-                            .map(|v| v.to_string().chars().take(200).collect())
-                            .unwrap_or_default();
+                        // The field and not what it holds, which can be a password.
+                        let place = match &probe.selection {
+                            Some(leaf) => format!("in `{leaf}`"),
+                            None => "of its own".to_string(),
+                        };
                         finding(
                             "graphql_bfla",
                             "GraphQL settings or system state readable without authorization",
@@ -727,7 +729,7 @@ pub async fn run(params: GraphqlParams, tx: mpsc::UnboundedSender<Value>) {
                             &url,
                             "POST",
                             &format!(
-                                "The {} `{}` answered a caller sending no credential at all, beginning `{value}`. Its name says it holds the application's own set-up, which many APIs publish for their pages to read, so whether an authorization check is missing depends on what came back: look for anything only an administrator should see.",
+                                "The {} `{}` answered a caller sending no credential at all with a value {place}, which is not repeated here. Its name says it holds the application's own set-up, which many APIs publish for their pages to read, so whether an authorization check is missing depends on what came back: look for anything only an administrator should see.",
                                 f.op, name
                             ),
                         )

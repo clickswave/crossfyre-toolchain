@@ -419,9 +419,10 @@ async fn a_wildcard_origin_is_not_a_reflected_one() {
 }
 
 /// What the authorization class reports of a GraphQL API whose queries give anyone the answers
-/// of `roots`, as (operation, severity), and what the pass said. Each root is a name, the type
-/// it is declared with and its answer, a text being the message it is refused with. `Status`
-/// holds a yes or no and nothing else, and `UserConnection` no value of its own.
+/// of `roots`, as (operation, severity), and what the pass said of them and in its log. Each
+/// root is a name, the type it is declared with and its answer, a text being the message it is
+/// refused with. `Status` holds a yes or no and nothing else, and `UserConnection` no value of
+/// its own.
 async fn reachable(roots: &[(&str, &str, Value)]) -> (Vec<(String, String)>, String) {
     let scalar = |name: &str| json!({"kind": "SCALAR", "name": name});
     let field = |name: &str, of: Value| json!({"name": name, "args": [], "type": of});
@@ -438,9 +439,11 @@ async fn reachable(roots: &[(&str, &str, Value)]) -> (Vec<(String, String)>, Str
             field("lastPage", scalar("Int")), field("take", scalar("Int"))]},
         {"name": "UserConnection", "kind": "OBJECT", "fields": [
             field("nodes", json!({"kind": "LIST", "ofType": {"kind": "OBJECT", "name": "Item"}}))]},
+        {"name": "Settings", "kind": "OBJECT", "fields": [
+            field("smtpPassword", scalar("String")), field("siteName", scalar("String"))]},
     ]);
     let declared = |of: &str| match of {
-        "Boolean" | "String" => scalar(of),
+        "Boolean" | "Int" | "String" => scalar(of),
         "[Item]" => json!({"kind": "LIST", "ofType": {"kind": "OBJECT", "name": "Item"}}),
         _ => json!({"kind": "OBJECT", "name": of}),
     };
@@ -493,7 +496,7 @@ async fn reachable(roots: &[(&str, &str, Value)]) -> (Vec<(String, String)>, Str
         .collect();
     let logs = events
         .iter()
-        .filter_map(|e| e["message"].as_str())
+        .filter_map(|e| e["message"].as_str().or(e["data"]["description"].as_str()))
         .collect::<Vec<_>>()
         .join("\n");
     (reported, logs)
@@ -572,6 +575,25 @@ async fn a_public_query_is_not_a_privileged_one() {
         as_said("adminUsers", "high"),
     ];
     assert_eq!(reported, expected, "{said}");
+}
+
+/// What a set-up query answers a stranger with can be a password. The field that answered is
+/// named, and what it holds is in nothing the pass says.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_set_up_query_answers_is_not_repeated() {
+    let (reported, said) = reachable(&[
+        (
+            "siteSettings",
+            "Settings",
+            json!({"smtpPassword": "hunter2-9041", "siteName": "Shop"}),
+        ),
+        ("appConfig", "Int", json!(90417263)),
+    ])
+    .await;
+    let info = |name: &str| (name.to_string(), "info".to_string());
+    assert_eq!(reported, [info("siteSettings"), info("appConfig")]);
+    assert!(said.contains("in `smtpPassword`"), "{said}");
+    assert!(!said.contains("9041"), "{said}");
 }
 
 /// How many missing rate limits one pass reports of a sign-in endpoint that answers as `answer`
