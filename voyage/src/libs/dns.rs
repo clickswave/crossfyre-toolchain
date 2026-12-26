@@ -36,14 +36,15 @@ impl IntoName for Asked<'_> {
 }
 
 /// A name from a DNS answer as text that [`Asked`] reads back as the same name, without the
-/// root's dot. Each label is as it was sent, an `xn--` one too. One that holds anything
-/// but a host's characters, such as a dot, keeps its escaped form.
+/// root's dot. Each label is as it was sent, an `xn--` one too. In one that holds anything
+/// but a host's characters, such as a dot or a control character, those are escaped, and
+/// no lookup asks for an `xn--` one of those.
 pub fn written(name: &Name) -> String {
     let labels: Vec<String> = name
         .iter()
         .map(|l| match std::str::from_utf8(l) {
             Ok(text) if is_host_label(text) => text.to_string(),
-            _ => Label::from_raw_bytes(l).map_or_else(|_| String::new(), |l| l.to_utf8()),
+            _ => Label::from_raw_bytes(l).map_or_else(|_| String::new(), |l| l.to_ascii()),
         })
         .collect();
     labels.join(".")
@@ -165,6 +166,20 @@ mod tests {
             assert_eq!(written(&name), text);
             let asked = Asked(text).into_name().expect(text);
             assert!(asked.iter().eq(name.iter()), "{text}");
+        }
+    }
+
+    /// Whoever runs the name server picks the bytes of a label, and what follows `xn--` can
+    /// decode to an escape sequence or a line of its own. They are written escaped.
+    #[test]
+    fn a_label_holding_control_characters_is_written_escaped() {
+        for (label, text) in [
+            (&b"xn--\x1b[8m-epa"[..], "xn--\\033\\[8m-epa.test"),
+            (b"xn--\nok.example-lbb", "xn--\\012ok\\.example-lbb.test"),
+            (b"\x1b[8m", "\\033\\[8m.test"),
+        ] {
+            let name = Name::from_labels([label, b"test"]).unwrap();
+            assert_eq!(written(&name), text);
         }
     }
 
