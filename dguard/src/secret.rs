@@ -87,7 +87,12 @@ fn write_new(dir: &Path, path: &Path) -> io::Result<String> {
     }
     #[cfg(unix)]
     not_anothers(dir)?;
-    std::fs::create_dir_all(dir)?;
+    // Windows says AlreadyExists when a file stands where a directory should, which here
+    // would read as a token that is there.
+    std::fs::create_dir_all(dir).map_err(|e| match e.kind() {
+        io::ErrorKind::AlreadyExists => io::Error::new(io::ErrorKind::NotADirectory, e),
+        _ => e,
+    })?;
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes).map_err(|e| io::Error::other(format!("no randomness: {e}")))?;
     let token: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
