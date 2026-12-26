@@ -2474,6 +2474,19 @@ mod redirect_tests {
 
     type Seen = Arc<Mutex<Vec<String>>>;
 
+    /// What a client sent up to the end of a request's headers, in lower case.
+    fn read_head(s: &mut impl Read) -> String {
+        let mut head = Vec::new();
+        let mut buf = [0u8; 4096];
+        while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+            match s.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => head.extend_from_slice(&buf[..n]),
+            }
+        }
+        String::from_utf8_lossy(&head).to_ascii_lowercase()
+    }
+
     fn listener(ip: &str, reply: impl Fn(&str) -> String + Send + 'static) -> (u16, Seen) {
         let l = std::net::TcpListener::bind((ip, 0)).unwrap();
         let port = l.local_addr().unwrap().port();
@@ -2482,15 +2495,7 @@ mod redirect_tests {
         std::thread::spawn(move || {
             for s in l.incoming() {
                 let Ok(mut s) = s else { return };
-                let mut head = Vec::new();
-                let mut buf = [0u8; 4096];
-                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
-                    match s.read(&mut buf) {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => head.extend_from_slice(&buf[..n]),
-                    }
-                }
-                let head = String::from_utf8_lossy(&head).to_ascii_lowercase();
+                let head = read_head(&mut s);
                 let path = head.split_whitespace().nth(1).unwrap_or("/").to_string();
                 log.lock().unwrap().push(head);
                 let _ = s.write_all(reply(&path).as_bytes());
@@ -2777,6 +2782,105 @@ mod redirect_tests {
         assert!(!client("http://h.test/").login_was_dropped(&asked, 401, &moved));
         let other = u("https://other.test/");
         assert!(!http.login_was_dropped(&other, 401, &u("https://other.test/y")));
+    }
+
+    /// A proxy that is all of `h.test`: on http every address moves to https, and there a
+    /// request without a login is answered 401. It keeps the requests that came over https.
+    fn site_that_moves_to_https() -> (u16, Seen) {
+        let key = rcgen::generate_simple_self_signed(["h.test".to_string()]).unwrap();
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![key.cert.der().clone()],
+            rustls::pki_types::PrivateKeyDer::try_from(key.signing_key.serialize_der()).unwrap(),
+        )
+        .unwrap();
+        let config = Arc::new(config);
+        let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = proxy.local_addr().unwrap().port();
+        let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        std::thread::spawn(move || {
+            for s in proxy.incoming() {
+                let Ok(mut s) = s else { return };
+                let (config, log) = (Arc::clone(&config), Arc::clone(&log));
+                std::thread::spawn(move || {
+                    let head = read_head(&mut s);
+                    if !head.starts_with("connect h.test:443 ") {
+                        let to = head.split_whitespace().nth(1).unwrap_or_default();
+                        let to = to.replacen("http://", "https://", 1);
+                        let _ = s.write_all(moved(&to).as_bytes());
+                        return;
+                    }
+                    let _ = s.write_all(b"HTTP/1.1 200 OK\r\n\r\n");
+                    let mut conn = rustls::ServerConnection::new(config).unwrap();
+                    let mut tls = rustls::Stream::new(&mut conn, &mut s);
+                    let head = read_head(&mut tls);
+                    let answer = if head.contains("authorization: basic dtpw") {
+                        html("signed in")
+                    } else {
+                        html("who?").replace("200 OK", "401 Unauthorized")
+                    };
+                    if !head.is_empty() {
+                        log.lock().unwrap().push(head);
+                    }
+                    let _ = tls.write_all(answer.as_bytes());
+                    tls.conn.send_close_notify();
+                    let _ = tls.flush();
+                });
+            }
+        });
+        (port, seen)
+    }
+
+    /// The client follows a move to https without the login, and what it is refused there is
+    /// asked for again with it: the seed, the address no route has and the places of a spec.
+    /// Runs again in a process of its own, whose proxy is the site.
+    #[tokio::test]
+    async fn a_crawl_moved_to_https_signs_in_there() {
+        if std::env::var_os(transport::EGRESS_PROXY_VAR).is_none() {
+            let (port, seen) = site_that_moves_to_https();
+            let out = tokio::process::Command::new(std::env::current_exe().unwrap())
+                .args(["a_crawl_moved_to_https_signs_in_there", "--nocapture"])
+                .env(
+                    transport::EGRESS_PROXY_VAR,
+                    format!("http://127.0.0.1:{port}"),
+                )
+                .output()
+                .await
+                .unwrap();
+            let said = [out.stdout, out.stderr].concat();
+            let said = String::from_utf8_lossy(&said);
+            assert!(out.status.success(), "{said}");
+            assert!(said.contains("1 passed"), "{said}");
+            let seen = seen.lock().unwrap();
+            for path in ["/", crate::routetable::PROBE_PATH, "/openapi.json"] {
+                let line = format!("get {} ", path.to_ascii_lowercase());
+                let signed_in: Vec<bool> = seen
+                    .iter()
+                    .filter(|h| h.starts_with(&line))
+                    .map(|h| h.contains("authorization: basic dtpw"))
+                    .collect();
+                assert_eq!(signed_in, [false, true], "{path}");
+            }
+            return;
+        }
+        let events = run(serde_json::json!({
+            "seed": "http://u:p@h.test/",
+            "evasive": false,
+            "timeout_ms": 5000,
+        }))
+        .await;
+        let landed: Vec<_> = events
+            .iter()
+            .filter(|e| e.url.as_deref() == Some("https://h.test/"))
+            .map(|e| e.status_code)
+            .collect();
+        assert_eq!(landed, [Some(200)], "{:?}", urls(&events));
     }
 
     #[tokio::test]
