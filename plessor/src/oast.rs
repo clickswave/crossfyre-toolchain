@@ -308,7 +308,8 @@ impl OastClient {
 pub const CORR_LEN: usize = 20;
 
 /// The OAST server's API on loopback, for the tests of the checks that wait on callbacks.
-#[cfg(all(test, feature = "daemon"))]
+#[cfg(test)]
+#[cfg(feature = "daemon")]
 pub(crate) mod fake {
     use super::*;
     use crate::listen::Listening;
