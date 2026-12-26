@@ -90,7 +90,8 @@ matcher type or part not in the lists above, a matcher or a payload list that is
 method that is not one or is `CONNECT` without `unsafe: true`, a `dsl` expression with a
 name or function plessor does not have, `raw`, `fuzzing`, `flow`, `variables` or
 `pre-condition`, `encoding` or `case-insensitive` on a matcher, a value of nuclei's own such
-as `{{randstr}}`, or several documents in a file. An extractor is not run: a template that
+as `{{randstr}}`, one of those or `{{Hostname}}` in the value of a payload, or several
+documents in a file. An extractor is not run: a template that
 depends on what one finds, as an `internal` one or a request with no matcher, is not loaded, and any other extractor is ignored. `info.classification` and the
 rest of `info.metadata` are kept for readability and ignored when running.
 

@@ -240,7 +240,7 @@ pub struct Extractor {
 impl HttpReq {
     /// The first name in it that a template expects filled in and that would be sent, or
     /// looked for, as written. plessor fills the target in a path, and payloads wherever
-    /// something is sent.
+    /// something is sent, and nothing in the value of a payload.
     fn unfilled(&self) -> Option<String> {
         const TARGET: &[&str] = &["BaseURL", "RootURL", "Hostname"];
         const OTHERS: &[&str] = &[
@@ -264,6 +264,9 @@ impl HttpReq {
             let mut texts = m.words.iter().chain(&m.regex).chain(&m.dsl);
             texts.find_map(|t| first(t, &|_| false))
         };
+        let mut sent_payloads = (self.payloads.iter())
+            .filter(|(name, _)| self.sends_payload(name))
+            .flat_map(|(_, values)| values);
         // An out-of-band request is judged by the callback alone.
         let judged_by: &[Matcher] = if references_oob(self) {
             &[]
@@ -272,24 +275,29 @@ impl HttpReq {
         };
         (self.path.iter().find_map(|p| first(p, &in_path)))
             .or_else(|| (self.headers.values().chain(&self.body)).find_map(|t| first(t, &payload)))
+            .or_else(|| sent_payloads.find_map(|value| first(value, &|_| false)))
             .or_else(|| judged_by.iter().find_map(looked_for))
     }
 }
 
 impl HttpReq {
+    /// Whether it sends the values of the payload list `name`.
+    fn sends_payload(&self, name: &str) -> bool {
+        let placeholder = format!("{{{{{name}}}}}");
+        let mut texts = self
+            .path
+            .iter()
+            .chain(self.headers.values())
+            .chain(&self.body);
+        texts.any(|t| t.contains(&placeholder))
+    }
+
     /// The payload list it sends the values of and that has none.
     fn empty_payload(&self) -> Option<&str> {
-        let sends = |name: &str| {
-            let placeholder = format!("{{{{{name}}}}}");
-            let mut texts = self
-                .path
-                .iter()
-                .chain(self.headers.values())
-                .chain(&self.body);
-            texts.any(|t| t.contains(&placeholder))
-        };
         let mut empty = self.payloads.iter().filter(|(_, values)| values.is_empty());
-        empty.find(|(name, _)| sends(name)).map(|(name, _)| &**name)
+        empty
+            .find(|(name, _)| self.sends_payload(name))
+            .map(|(name, _)| &**name)
     }
 }
 
@@ -2480,6 +2488,22 @@ pub(crate) mod tests {
             (then("headers: {Referer: \"{{BaseURL}}/\"}"), "{{BaseURL}}"),
             (then("body: \"h={{Host}}\""), "{{Host}}"),
             (
+                then(
+                    "headers: {Origin: \"{{p}}\"}\n    payloads: {p: [\"https://{{Hostname}}.x\"]}",
+                ),
+                "{{Hostname}}",
+            ),
+            (
+                then("body: \"{{p}}\"\n    payloads: {p: [a, \"{{randstr}}\"]}"),
+                "{{randstr}}",
+            ),
+            (
+                http(
+                    "      - \"{{BaseURL}}/{{p}}\"\n    payloads: {p: [\"{{q}}\"], q: [a]}\n    matchers:",
+                ),
+                "{{q}}",
+            ),
+            (
                 judged("{type: word, words: [\"{{p}}\"]}")
                     .replace("    matchers:", "    payloads: {p: [a]}\n    matchers:"),
                 "{{p}}",
@@ -2492,6 +2516,8 @@ pub(crate) mod tests {
         for text in [
             then("extractors: [{type: regex}]"),
             then("payloads: {p: []}"),
+            then("payloads: {p: [\"{{Hostname}}\"]}"),
+            then("body: \"{{p}}\"\n    payloads: {p: [\"{{7*191}}\", \"{{interactsh-url}}\"]}"),
             judged(OK).replace("method: GET", "method: PROPFIND"),
             then("body: \"a={{7*191}}&b={{config}}&c={{p}}\"\n    payloads: {p: [a]}"),
             judged("{type: word, case-insensitive: false, words: [x]}"),
