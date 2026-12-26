@@ -255,7 +255,7 @@ jobs:
       # below run them, so this comes first.
       - name: Give lo0 more addresses
         if: runner.os == 'macOS'
-        run: for n in $(seq 2 20); do sudo ifconfig lo0 alias "127.0.0.$n" up; done
+        run: for n in $(seq 2 50); do sudo ifconfig lo0 alias "127.0.0.$n" up; done
 
       - name: test (impersonate feature, each engine as released)
         env:
