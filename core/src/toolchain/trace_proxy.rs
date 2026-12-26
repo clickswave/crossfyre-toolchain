@@ -48,7 +48,8 @@ fn empty() -> Body {
 use super::capture::{self, SessionCa};
 
 /// On-disk home for the persistent CA: `web-tracer` in the toolchain directory (honors SUDO_USER,
-/// same base as the node configs), or in root's own where the engines have a system account.
+/// same base as the node configs), or in root's own, whatever `--data-dir` names, where the engines
+/// have a system account.
 fn ca_dir() -> std::path::PathBuf {
     let base = crate::toolchain::config::get_toolchain_dir();
     crate::toolchain::service_account::web_tracer_dir(&base)

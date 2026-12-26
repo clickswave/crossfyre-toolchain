@@ -25,6 +25,10 @@ const WEB_TRACER_DIR: &str = "web-tracer";
 /// to act for.
 #[cfg(unix)]
 fn own_dir() -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(dir) = TEST_OWN_DIR.with(|d| d.borrow().clone()) {
+        return Some(dir);
+    }
     operator::service()?;
     let (_, _, home, _) = operator::look_up("root")?.account;
     Some(super::sudo_user::config_root_in(&home).join("crossfyre"))
@@ -33,6 +37,22 @@ fn own_dir() -> Option<PathBuf> {
 #[cfg(not(unix))]
 fn own_dir() -> Option<PathBuf> {
     None
+}
+
+#[cfg(all(test, unix))]
+thread_local! {
+    static TEST_OWN_DIR: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// What `f` returns on this thread where `own` is root's own toolchain directory, as it is
+/// for a process that runs as root with the service account to act for.
+#[cfg(all(test, unix))]
+pub(super) fn with_own_dir<T>(own: &Path, f: impl FnOnce() -> T) -> T {
+    TEST_OWN_DIR.with(|d| *d.borrow_mut() = Some(own.to_path_buf()));
+    let got = f();
+    TEST_OWN_DIR.with(|d| *d.borrow_mut() = None);
+    got
 }
 
 /// The data directory `named` on a command line, or the one its contents were moved to by
@@ -45,26 +65,24 @@ pub fn moved(named: &Path) -> PathBuf {
         .unwrap_or_else(|| named.to_path_buf())
 }
 
-/// Where `crossfyre mcp` keeps its files for the data directory `base`. For root they stay
-/// in root's own home: the scope file says what root may contact, and one in the service
-/// account's home could be changed by that account.
+/// Where `crossfyre mcp` keeps its files for the data directory `base`. Where that is the
+/// service account's, they stay in root's own: the scope file says what root may contact,
+/// and one in the account's home could be changed by that account.
 pub fn mcp_dir(base: &Path) -> PathBuf {
-    kept_by_root(base).join(MCP_DIR)
-}
-
-/// Where the Web Tracer keeps its CA for the data directory `base`. For root it stays in
-/// root's own home: a browser that trusts the CA takes any site from whoever has its key,
-/// and the service account's engines read what scanned systems send.
-pub fn web_tracer_dir(base: &Path) -> PathBuf {
-    kept_by_root(base).join(WEB_TRACER_DIR)
-}
-
-/// The directory for what the service account may not have of the data directory `base`:
-/// root's own where `base` is that account's, and otherwise `base`.
-fn kept_by_root(base: &Path) -> PathBuf {
     own_dir()
         .filter(|_| super::config::default_toolchain_dir().as_deref() == Some(base))
         .unwrap_or_else(|| base.to_path_buf())
+        .join(MCP_DIR)
+}
+
+/// Where the Web Tracer keeps its CA for the data directory `base`. For root it is in root's
+/// own home whatever `base` is, since what root writes in any other directory is given to
+/// the service account: a browser that trusts the CA takes any site from whoever has its
+/// key, and that account's engines read what scanned systems send.
+pub fn web_tracer_dir(base: &Path) -> PathBuf {
+    own_dir()
+        .unwrap_or_else(|| base.to_path_buf())
+        .join(WEB_TRACER_DIR)
 }
 
 /// Whether `path` is in root's own toolchain directory, where what root writes stays its
@@ -801,6 +819,31 @@ mod imp {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    /// The Web Tracer's CA is in root's own directory whichever one `--data-dir` names, where
+    /// what root writes stays root's, and the MCP server's files only where the directory
+    /// would be the account's.
+    #[test]
+    fn what_the_account_may_not_have_is_in_root_s_own_directory() {
+        let own = Path::new("/root/.config/crossfyre");
+        let account_s = super::super::config::default_toolchain_dir().expect("a directory");
+        let named = Path::new("/srv/nodes");
+        with_own_dir(own, || {
+            for base in [&account_s, named] {
+                let dir = web_tracer_dir(base);
+                assert_eq!(dir, own.join("web-tracer"), "{}", base.display());
+                assert!(stays_root_s(&dir.join("ca-key.pem")));
+            }
+            assert_eq!(mcp_dir(&account_s), own.join("mcp"));
+            assert_eq!(mcp_dir(named), named.join("mcp"));
+            assert!(!stays_root_s(named));
+        });
+        // With no such account everything is where the rest is.
+        for base in [&account_s, named] {
+            assert_eq!(web_tracer_dir(base), base.join("web-tracer"));
+            assert_eq!(mcp_dir(base), base.join("mcp"));
+        }
+    }
 
     #[test]
     fn a_user_who_is_gone_is_named_with_what_to_do() {
