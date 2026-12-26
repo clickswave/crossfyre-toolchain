@@ -328,13 +328,16 @@ async fn a_password_change_link_never_carries_its_password_fields() {
         {"method": "GET", "url": "BASE/account?mail=a&pass%5Bpass1%5D=x1&pass%5Bpass2%5D=x1",
          "params": ["mail", "pass[pass1]", "pass[pass2]"]},
         {"method": "GET", "url": "BASE/profile?mail=a&pass%5Bpass1%5D=x1&pass%5Bpass2%5D=x1"},
+        // The names as they stand in the URL, which is how a capture hands them in.
+        {"method": "GET", "url": "BASE/captured?mail=a&pass%5Bpass1%5D=x1&pass%5Bpass2%5D=x1",
+         "params": ["mail", "pass%5Bpass1%5D", "pass%5Bpass2%5D"]},
     ]))
     .await;
     let carried: Vec<&String> = seen
         .iter()
         .filter(|l| l.contains("password_new") || l.contains("pass%5B") || l.contains("pass[p"))
         .collect();
-    for path in ["/account?mail=", "/profile?mail="] {
+    for path in ["/account?mail=", "/profile?mail=", "/captured?mail="] {
         assert!(seen.iter().any(|l| l.contains(path)), "{path}: {seen:?}");
     }
     assert!(
@@ -346,6 +349,44 @@ async fn a_password_change_link_never_carries_its_password_fields() {
         seen.iter().any(|l| l.contains("/vulnerabilities/csrf/")),
         "the endpoint was not tested at all, so this proves nothing: {seen:?}"
     );
+}
+
+/// A name handed in as it stands in the URL is the parameter there, and so is the same name
+/// decoded: each request holds it once, with the recorded value or the payload. One the URL
+/// does not have is added, encoded.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_parameter_named_as_it_stands_in_the_url_is_tested_in_its_place() {
+    let seen = run_pass(json!([
+        {"method": "GET", "url": "BASE/items?filter%5Bstatus%5D=open&id=7",
+         "params": ["filter%5Bstatus%5D", "id", "filter[status]", "sort%5Bby%5D"]},
+    ]))
+    .await;
+    let queries: Vec<&str> = seen
+        .iter()
+        .filter_map(|r| r.split(' ').nth(1)?.strip_prefix("/items?"))
+        .collect();
+    let value = |query: &str, name: &str| -> Vec<String> {
+        let pairs = query.split('&').filter_map(|pair| pair.split_once('='));
+        let of_it = pairs.filter(|(k, _)| *k == name);
+        of_it.map(|(_, v)| v.to_string()).collect()
+    };
+    let (mut tested, mut others) = (0, 0);
+    for query in &queries {
+        let [filter] = &value(query, "filter%5Bstatus%5D")[..] else {
+            panic!("not once: {query}");
+        };
+        assert!(!query.contains("filter["), "{query}");
+        assert!(value(query, "sort%5Bby%5D").len() <= 1, "{query}");
+        let [id] = &value(query, "id")[..] else {
+            panic!("not once: {query}");
+        };
+        tested += usize::from(filter != "open");
+        others += usize::from(filter == "open" && id != "7");
+        assert!(filter == "open" || id == "7", "{query}");
+    }
+    assert!(tested > 0 && others > 0, "{tested}, {others}: {queries:?}");
+    let sorted = |q: &&str| value(q, "sort%5Bby%5D").iter().any(|v| v != "1");
+    assert!(queries.iter().any(sorted), "{queries:?}");
 }
 
 /// A JSON password change is fuzzed without the fields that would set the password, in the

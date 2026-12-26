@@ -164,7 +164,8 @@ pub struct InjEndpoint {
     #[serde(default = "d_get")]
     pub method: String,
     pub url: String,
-    /// Query param names to fuzz. Empty = every query param present in `url`.
+    /// Query param names to fuzz, decoded or as they stand in `url`. Empty = every query param
+    /// present in `url`.
     #[serde(default)]
     pub params: Vec<String>,
     /// Body fields to fuzz (their baseline values keep the request well-formed).
@@ -2157,6 +2158,7 @@ pub(crate) fn keep_to_a_test(
     if is_an_action(&ep.method, &ep.url, &ep.body, test_writes, tx) {
         return false;
     }
+    ep.params = decoded_names(&ep.url, &ep.params);
     let mut names: Vec<String> = if ep.params.is_empty() {
         query_param_names(&ep.url)
     } else {
@@ -6039,6 +6041,24 @@ pub(crate) fn query_param_names(url: &str) -> Vec<String> {
     out
 }
 
+/// `params`, the names handed in for the query of `url`, decoded and each once. A capture hands
+/// in a name as it stands in the URL, `filter%5Bstatus%5D`, and a crawl both that and the name
+/// it is read as.
+fn decoded_names(url: &str, params: &[String]) -> Vec<String> {
+    let in_url = query_param_names(url);
+    let mut out = Vec::new();
+    for name in params {
+        let name = match in_url.contains(name) {
+            true => name.clone(),
+            false => pct_decode(name),
+        };
+        if !out.contains(&name) {
+            out.push(name);
+        }
+    }
+    out
+}
+
 fn current_value(url: &str, param: &str) -> Option<String> {
     let q = url
         .split_once('?')
@@ -6077,7 +6097,7 @@ fn set_param(url: &str, param: &str, value: &str) -> String {
         }
     }
     if !replaced {
-        parts.push(format!("{param}={enc}"));
+        parts.push(format!("{}={enc}", pct_encode(param)));
     }
     let mut out = format!("{path}?{}", parts.join("&"));
     if let Some(f) = frag {
@@ -7276,5 +7296,17 @@ mod hint_tests {
             "http://h/x"
         );
         assert_eq!(drop_param("http://h/x", "password"), "http://h/x");
+    }
+
+    /// A name is one parameter however it is written, and a percent sign or a plus that is
+    /// part of a name the URL has is not taken for an encoding.
+    #[test]
+    fn the_names_handed_in_are_those_the_url_has() {
+        let url = "http://h/x?a%5Bb%5D=1&c%2Bd=2&e%2525=3";
+        let given = ["a%5Bb%5D", "a[b]", "c+d", "c%2Bd", "e%25", "f+g"].map(String::from);
+        assert_eq!(
+            super::decoded_names(url, &given),
+            ["a[b]", "c+d", "e%25", "f g"]
+        );
     }
 }
