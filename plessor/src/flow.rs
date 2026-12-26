@@ -47,6 +47,7 @@
 //!     the recording. Following one here would turn an answer of "sign in first"
 //!     into the 200 of the sign-in page.
 
+use crate::inject::{current_value, query_param_names};
 use regex::Regex;
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
@@ -656,6 +657,8 @@ pub fn reproduced(steps: &[Step], replayed: &[Answer]) -> Result<(), Diverged> {
     // count, since a form in steps goes to /step2 and then to /step3, and so does the query
     // in a flow where every step redirects to the next one, which may be ?step=2 and then
     // ?step=3. One step that does may be a guest sent to a sign-in that is the next step.
+    // Where steps of the flow are themselves at that place, what tells them apart there, as
+    // ?route= does, tells it from a sign-in as well, which is one page for all of them.
     let path = |address: &str| {
         let path = address.split(['?', ';']).next();
         path.unwrap_or_default().to_string()
@@ -666,8 +669,23 @@ pub fn reproduced(steps: &[Step], replayed: &[Answer]) -> Result<(), Diverged> {
     {
         let place = path(&first.target);
         let in_the_flow = replayed.windows(2).all(|w| w[0].target == w[1].address);
-        let same =
-            |a: &Answer| a.target == first.target || (!in_the_flow && path(&a.target) == place);
+        let there: Vec<&str> = replayed
+            .iter()
+            .map(|a| a.address.as_str())
+            .filter(|at| path(at) == place)
+            .collect();
+        let mut fields: Vec<String> = there.iter().flat_map(|at| query_param_names(at)).collect();
+        fields.retain(|f| {
+            let of_the_first = current_value(there[0], f);
+            there.iter().any(|at| current_value(at, f) != of_the_first)
+        });
+        let one_page = |a: &Answer| {
+            path(&a.target) == place
+                && fields
+                    .iter()
+                    .all(|f| current_value(&a.target, f) == current_value(&first.target, f))
+        };
+        let same = |a: &Answer| a.target == first.target || (!in_the_flow && one_page(a));
         if rest.iter().all(|a| class(a.status) == 3 && same(a)) {
             return Err(Diverged {
                 step: 0,
@@ -1058,6 +1076,31 @@ mod tests {
             posted_to("/checkout?step=3", "/checkout?step=4"),
         ];
         assert_eq!(reproduced(&steps, &onwards), Ok(()));
+        // The pages between the posts were left out, or one of the posts is elsewhere.
+        for onwards in [
+            [
+                posted_to("/index.php?route=cart/add", "/index.php?route=cart"),
+                posted_to("/index.php?route=address", "/index.php?route=pay"),
+                posted_to("/index.php?route=pay", "/index.php?route=confirm"),
+            ],
+            [
+                posted_to("/checkout?cart=7&step=1", "/checkout?cart=7&step=2"),
+                posted_to("/address", "/checkout?cart=7&step=3"),
+                posted_to("/checkout?cart=7&step=3", "/checkout?cart=7&step=4"),
+            ],
+        ] {
+            assert_eq!(reproduced(&steps, &onwards), Ok(()), "{onwards:?}");
+        }
+        // One sign-in for all of them, whatever else its address says.
+        let to_sign_in = [
+            posted_to("/index.php?route=login", "/index.php?route=login&error=1"),
+            posted_to(
+                "/index.php?route=address",
+                "/index.php?route=login&next=address",
+            ),
+            posted_to("/index.php?route=pay", "/index.php?route=login&next=pay"),
+        ];
+        assert!(reproduced(&steps, &to_sign_in).is_err());
     }
 
     #[test]

@@ -6111,7 +6111,7 @@ fn holds_an_encoding(name: &str) -> bool {
         .any(|w| w[0] == b'%' && hex(w[1]) && hex(w[2]))
 }
 
-fn current_value(url: &str, param: &str) -> Option<String> {
+pub(crate) fn current_value(url: &str, param: &str) -> Option<String> {
     let q = url
         .split_once('?')
         .map(|(_, q)| q.split('#').next().unwrap_or(q))?;
