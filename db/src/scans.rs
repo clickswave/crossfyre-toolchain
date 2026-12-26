@@ -93,7 +93,8 @@ fn clean_url(url: &str, placeholder: Option<&str>) -> String {
 
 /// `tail`, what a URL has after its host, with its query and its fragment made safe (see
 /// [`clean_query`]). A fragment can be written as a query is, as a sign-in's answer gives
-/// its token, or be a path with a query of its own, as a page's routes are.
+/// its token, or be a path with a query of its own, as a page's routes are, and such a path
+/// can hold a `=` too.
 fn clean_tail(tail: &str, placeholder: Option<&str>) -> String {
     let with_query = |text: &str| match text.split_once('?') {
         Some((path, query)) => format!("{path}?{}", clean_query(query, placeholder)),
@@ -103,7 +104,11 @@ fn clean_tail(tail: &str, placeholder: Option<&str>) -> String {
         Some((before, fragment)) => {
             let route = fragment.split('?').next().unwrap_or_default();
             let fragment = match route.contains('=') {
-                true => clean_query(fragment, placeholder),
+                true => fragment
+                    .split('&')
+                    .map(|pair| with_query(&clean_query(pair, placeholder)))
+                    .collect::<Vec<_>>()
+                    .join("&"),
                 false => with_query(fragment),
             };
             format!("{}#{fragment}", with_query(before))
@@ -1363,6 +1368,11 @@ mod tests {
             ("cb#access_token=k-1?&state=s", "cb#access_token=&state=s"),
             ("cb?x=1#id_token=k-1", "cb?x=1#id_token="),
             ("#/cb?code=k-1&x=1", "#/cb?code=&x=1"),
+            (
+                "#/org=acme/cb?access_token=k-1&x=1",
+                "#/org=acme/cb?access_token=&x=1",
+            ),
+            ("#/org=acme/cb?x=1&code=k-1", "#/org=acme/cb?x=1&code="),
             ("a?q=1#f", "a?q=1#f"),
             ("#/route", "#/route"),
             ("#/route?x=1", "#/route?x=1"),
