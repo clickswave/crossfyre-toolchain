@@ -923,4 +923,39 @@ mod tests {
         assert!(reload_installed(dir, |_| true).await.is_empty());
         assert_eq!(reads.lock().unwrap().len(), 1, "it is not asked again");
     }
+
+    /// `crossfyre update data` asks an engine that has not read what is here to read it, also
+    /// when the data manifest cannot be had, or none is published.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_update_without_a_manifest_asks_an_engine_that_has_not_read_what_is_here() {
+        use super::super::packaging::{Found, Packaging, pretend};
+        let (none, _) = origin(BTreeMap::new()).await;
+        let (_held, port) = crate::egress::testkit::refusing_port();
+        let away = format!("http://127.0.0.1:{port}");
+        for (base, failed) in [(none, 0), (away, 1)] {
+            let tools = super::super::config::TestToolchainDir::new();
+            let dir = tools.path();
+            super::super::install::TEST_ORIGIN.set(Some(base.leak()));
+            // toolmark is the engine installed here.
+            let package = serde_json::json!({"manager": "nix", "owns": ["ambulo"], "bin_dir": dir});
+            let path = dir.join("packaging.json");
+            let package = Packaging::parse(&package.to_string(), path, true).unwrap();
+            pretend(Found::Packaged(package));
+            std::fs::write(dir.join("toolmark"), "").unwrap();
+            let unread = Accepted {
+                unread: BTreeSet::from(["toolmark".to_string()]),
+                ..Accepted::default()
+            };
+            write_record(dir, &unread).unwrap();
+            let toolmark = daemon(dir, "toolmark", DONE).await;
+            let data = Some(super::super::install::DATA);
+            let out = super::super::install::update(data, "0.0.0", false, false, dir)
+                .await
+                .unwrap();
+            assert_eq!(out.failed, failed);
+            assert_eq!(toolmark.lock().unwrap().len(), 1, "{failed}");
+            assert_eq!(read_record(dir), Accepted::default());
+        }
+    }
 }

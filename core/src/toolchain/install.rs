@@ -53,7 +53,7 @@ pub(crate) fn bins_origin() -> &'static str {
 #[cfg(test)]
 thread_local! {
     /// The origin a test serves itself, for the thread it runs on.
-    static TEST_ORIGIN: std::cell::Cell<Option<&'static str>> =
+    pub(super) static TEST_ORIGIN: std::cell::Cell<Option<&'static str>> =
         const { std::cell::Cell::new(None) };
     /// What [`show_detail`] and [`warn`] printed on the thread of a test.
     static TEST_PRINTED: std::cell::RefCell<Vec<String>> =
@@ -1392,7 +1392,6 @@ fn print_heading() {
 /// data manifest on the bins origin (`data_update`), and the engines told to read them
 /// again. Its rows go under their own heading, and count in `out`.
 async fn update_data(out: &mut Updated) {
-    use super::data_update::Outcome;
     use super::ui::*;
     println!("  {}", dim("Data"));
     let dir = super::config::get_toolchain_dir();
@@ -1407,13 +1406,11 @@ async fn update_data(out: &mut Updated) {
         now,
     )
     .await;
-    let report = match fetched {
+    match fetched {
         Ok(report) if !report.published => {
             println!("{}", row(&check(), "data", "", &dim("none published yet")));
-            println!();
-            return;
         }
-        Ok(report) => report,
+        Ok(report) => print_report(&report, out),
         Err(why) => {
             println!(
                 "{}",
@@ -1425,10 +1422,19 @@ async fn update_data(out: &mut Updated) {
                 )
             );
             out.failed += 1;
-            println!();
-            return;
         }
-    };
+    }
+    // What is here may have been taken by an earlier run that an engine did not hear of.
+    for (engine, said) in super::data_update::reload_engines(&dir).await {
+        println!("{}", reload_row(&engine, &said, out));
+    }
+    println!();
+}
+
+/// The rows for what an update of the data did, counted in `out`.
+fn print_report(report: &super::data_update::Report, out: &mut Updated) {
+    use super::data_update::Outcome;
+    use super::ui::*;
     for (name, outcome) in [("templates", &report.pack), ("dataset", &report.dataset)] {
         let line = match outcome {
             None => continue,
@@ -1475,10 +1481,6 @@ async fn update_data(out: &mut Updated) {
             ))
         );
     }
-    for (engine, said) in super::data_update::reload_engines(&dir).await {
-        println!("{}", reload_row(&engine, &said, out));
-    }
-    println!();
 }
 
 /// The row for an engine told to read the data again. One that did not scans on with the
