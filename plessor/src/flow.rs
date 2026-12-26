@@ -654,8 +654,8 @@ pub fn reproduced(steps: &[Step], replayed: &[Answer]) -> Result<(), Diverged> {
     // shows in a flow of nothing else only by every one going to the same place, whatever
     // page the query says to come back to and whatever session id follows a `;`. Numbers
     // count, since a form in steps goes to /step2 and then to /step3, and so does the query
-    // in a flow where a step redirects to the next one, which may be ?step=2 and then
-    // ?step=3. A sign-in that is a step itself is no such flow.
+    // in a flow where every step redirects to the next one, which may be ?step=2 and then
+    // ?step=3. One step that does may be a guest sent to a sign-in that is the next step.
     let path = |address: &str| {
         let path = address.split(['?', ';']).next();
         path.unwrap_or_default().to_string()
@@ -665,7 +665,7 @@ pub fn reproduced(steps: &[Step], replayed: &[Answer]) -> Result<(), Diverged> {
         && class(first.status) == 3
     {
         let place = path(&first.target);
-        let in_the_flow = replayed.windows(2).any(|w| w[0].target == w[1].address);
+        let in_the_flow = replayed.windows(2).all(|w| w[0].target == w[1].address);
         let same =
             |a: &Answer| a.target == first.target || (!in_the_flow && path(&a.target) == place);
         if rest.iter().all(|a| class(a.status) == 3 && same(a)) {
@@ -1039,6 +1039,25 @@ mod tests {
             posted_to("/pay", "/login?next=/pay"),
         ];
         assert!(reproduced(&steps, &to_sign_in).is_err());
+        // The step before it sends a guest to it, or it is posted in two halves.
+        let to_sign_in = [
+            posted_to("/cart", "/login"),
+            posted_to("/login", "/login?error"),
+            posted_to("/pay", "/login?next=/pay"),
+        ];
+        assert!(reproduced(&steps, &to_sign_in).is_err());
+        let to_sign_in = [
+            posted_to("/login", "/login"),
+            posted_to("/login", "/login?error"),
+            posted_to("/pay", "/login?next=/pay"),
+        ];
+        assert!(reproduced(&steps, &to_sign_in).is_err());
+        let onwards = [
+            posted_to("/checkout?step=1", "/checkout?step=2"),
+            posted_to("/checkout?step=2", "/checkout?step=3"),
+            posted_to("/checkout?step=3", "/checkout?step=4"),
+        ];
+        assert_eq!(reproduced(&steps, &onwards), Ok(()));
     }
 
     #[test]
