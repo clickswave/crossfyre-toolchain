@@ -284,12 +284,13 @@ impl Keeper {
                 if self.marked.is_some_and(|at| at.elapsed() < MARKED_EVERY) {
                     return Ok(());
                 }
-                self.marked = Some(Instant::now());
-                return sqlx::query("UPDATE scans SET updated_at = now() WHERE id = $1")
+                sqlx::query("UPDATE scans SET updated_at = now() WHERE id = $1")
                     .bind(scan)
                     .execute(&self.pool)
-                    .await
-                    .map(|_| ());
+                    .await?;
+                // Not before the database answered: one it did not get is made again.
+                self.marked = Some(Instant::now());
+                return Ok(());
             };
             return sqlx::query(
                 "UPDATE scans SET progress = (CASE WHEN jsonb_typeof(progress) = 'object' \
@@ -1019,6 +1020,18 @@ mod tests {
         assert!(!marks(&mut keeper).await, "marked seconds ago");
         keeper.marked = Instant::now().checked_sub(MARKED_EVERY);
         assert!(marks(&mut keeper).await, "marked a minute ago");
+        // One made while the database was away is not taken for made: a pool with its one
+        // connection taken gets none.
+        let one = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect_lazy_with((*pool.connect_options()).clone());
+        let mut keeper = Keeper::new(&one, Some(&running.id));
+        let taken = one.acquire().await.unwrap();
+        keeper.flush().await;
+        assert!(keeper.away);
+        drop(taken);
+        assert!(marks(&mut keeper).await, "marked once the database is back");
+        one.close().await;
         let progress: Value = sqlx::query_scalar("SELECT progress FROM scans")
             .fetch_one(&pool)
             .await
