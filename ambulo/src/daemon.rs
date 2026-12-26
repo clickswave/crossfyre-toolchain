@@ -691,7 +691,7 @@ async fn run_kept(
     }
     // Once nothing more is sent, and before the scan can be taken up again, which adds
     // to the count its row has.
-    keeper.flush().await;
+    keeper.end().await;
     // Stopped when the caller went away before every request was sent, so that the
     // same scan again takes it up where it was.
     let ended = db.end_scan(running, results.is_err()).await;

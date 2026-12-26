@@ -550,7 +550,7 @@ async fn run_kept(
     }
     // Once nothing more is sent, and before the enumeration can be taken up again, which
     // adds to the count its row has.
-    keeper.flush().await;
+    keeper.end().await;
     let ended = match ran {
         // Every word tried, and the names the passive sources gave not all looked up.
         Ok(false) => {
@@ -1793,9 +1793,19 @@ async fn handle_stream_takeover(
         ran = ran => Some(ran),
         () = cancel_asked(lines, gate) => None,
     };
-    // However it ended, what it sent is on its row once nothing more goes.
+    let cancelled = serde_json::json!({
+        "type": "done",
+        "operation_id": operation_id,
+        "cancelled": true,
+    });
+    // However it ended, what it sent is on its row once nothing more goes. A cancel is
+    // answered after that, but does not wait for a database that is away or slow.
     checks.shutdown().await;
-    keeper.flush().await;
+    let mut told = None;
+    if ran.is_none() && !keeper.flush().await {
+        told = Some(write_json(&mut writer, &cancelled).await);
+    }
+    keeper.end().await;
     if let Some(r) = running {
         let status = if matches!(ran, Some(Ok(()))) {
             cfx_db::scans::Status::Completed
@@ -1804,19 +1814,9 @@ async fn handle_stream_takeover(
         };
         let _ = cfx_db::scans::finish(r, status).await;
     }
-    match ran {
-        Some(ran) => ran,
-        None => {
-            write_json(
-                &mut writer,
-                &serde_json::json!({
-                    "type": "done",
-                    "operation_id": operation_id,
-                    "cancelled": true,
-                }),
-            )
-            .await
-        }
+    match ran.or(told) {
+        Some(ended) => ended,
+        None => write_json(&mut writer, &cancelled).await,
     }
 }
 

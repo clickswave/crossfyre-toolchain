@@ -563,7 +563,7 @@ where
                     acked(&mut ev, id.as_deref());
                     if let Err(e) = write_line(writer, &ev).await {
                         op.abort();
-                        keeper.flush().await;
+                        keeper.end().await;
                         db.finish(scan, Status::Stopped).await;
                         return Err(e);
                     }
@@ -573,7 +573,7 @@ where
                         Ok(()) => Status::Completed,
                         Err(_) => Status::Failed,
                     };
-                    keeper.flush().await;
+                    keeper.end().await;
                     db.finish(scan, ended).await;
                     return Ok(());
                 }
@@ -583,14 +583,17 @@ where
                     if is_cancel(&l, gate) {
                         op.abort();
                         let _ = op.await;
-                        keeper.flush().await;
+                        let cancelled = serde_json::json!({"type": "done", "cancelled": true});
+                        // Answered once the scan can be taken up again, but without waiting
+                        // for a database that is away or slow.
+                        if keeper.flush().await {
+                            db.finish(scan, Status::Stopped).await;
+                            return write_line(writer, &cancelled).await;
+                        }
+                        let told = write_line(writer, &cancelled).await;
+                        keeper.end().await;
                         db.finish(scan, Status::Stopped).await;
-                        write_line(
-                            writer,
-                            &serde_json::json!({"type": "done", "cancelled": true}),
-                        )
-                        .await?;
-                        return Ok(());
+                        return told;
                     }
                 }
                 Ok(None) | Err(_) => reading = false,
@@ -1672,6 +1675,77 @@ mod tests {
         let (settings, taken) = db.taken_up(&id).await.expect("taken up by its id");
         assert_eq!(settings["target"], "http://app.test/");
         db.finish(Some(taken), Status::Stopped).await;
+        scratch.done().await;
+    }
+
+    /// A cancel is answered while the database is away, and what the scan found is on its
+    /// record once the database is back.
+    #[tokio::test]
+    #[ignore = "needs PostgreSQL's programs"]
+    async fn a_cancel_does_not_wait_for_the_database() {
+        #[derive(Deserialize)]
+        struct Nothing {}
+        impl Routed for Nothing {
+            fn route(&mut self, _: transport::Egress) {}
+        }
+        let scratch = cfx_db::testing::Scratch::new(&crate::plessor_db::ENGINE).await;
+        let params = serde_json::json!({"target": "http://app.test/"});
+        let kept = PlessorDb::new(scratch.pool.clone());
+        let taken = kept.start("scan", &params).await;
+        // A pool with its one connection taken gets none, as while the server is away.
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect_lazy_with((*scratch.pool.connect_options()).clone());
+        let held = pool.acquire().await.unwrap();
+        let db = PlessorDb::new(pool);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let to = listener.local_addr().unwrap();
+        let (client, served) = tokio::join!(TcpStream::connect(to), listener.accept());
+        let serving = tokio::spawn(async move {
+            let (reader, mut writer) = served.unwrap().0.into_split();
+            let mut lines = dguard::Lines::new(BufReader::new(reader));
+            let run = |_: Nothing, tx: mpsc::UnboundedSender<Value>, _| async move {
+                let found = serde_json::json!({"type": "finding", "data": {"type": "x"}});
+                tx.send(found).unwrap();
+                std::future::pending::<()>().await;
+            };
+            let gate = dguard::Gate::default();
+            let egress = transport::Egress::default();
+            run_op(
+                params,
+                egress,
+                "scan",
+                run,
+                &mut writer,
+                &mut lines,
+                &gate,
+                &db,
+                taken,
+            )
+            .await
+            .map_err(|e| e.to_string())
+        });
+        let (reader, mut writer) = client.unwrap().into_split();
+        let mut said = BufReader::new(reader).lines();
+        let found = said.next_line().await.unwrap().unwrap();
+        assert!(found.contains("finding"), "{found}");
+        writer
+            .write_all(b"{\"operation\":\"cancel\"}\n")
+            .await
+            .unwrap();
+        let answer = tokio::time::timeout(Duration::from_secs(8), said.next_line())
+            .await
+            .expect("an answer while the database is away");
+        assert!(answer.unwrap().unwrap().contains("cancelled"));
+        drop(held);
+        serving.await.unwrap().unwrap();
+        let (status, findings): (String, i64) =
+            sqlx::query_as("SELECT status, (SELECT count(*) FROM findings) FROM scans")
+                .fetch_one(&scratch.pool)
+                .await
+                .unwrap();
+        assert_eq!((status.as_str(), findings), ("stopped", 1));
         scratch.done().await;
     }
 

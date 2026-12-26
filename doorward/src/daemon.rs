@@ -284,7 +284,7 @@ async fn handle_stream_scan(
     };
     // Once nothing more is sent, and before the scan can be taken up again, which adds to
     // the count its row has.
-    keeper.flush().await;
+    keeper.end().await;
     db.finish_scan(scan, ended).await;
     let _ = cfx_db::scans::finish_operation(&db.pool, &operation_id, ended, None).await;
     served

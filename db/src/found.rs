@@ -10,7 +10,8 @@
 //! the count of a capped scan's requests written that often too, whatever the scan says,
 //! and the row of a scan with neither marked as changed about once a minute, so the row
 //! says when a scan that broke off last ran. While the database cannot be reached the
-//! events are still relayed, and what they said is written once it answers again.
+//! events are still relayed, and what they said is written once it answers again, which the
+//! end of a scan waits for ([`Keeper::end`]).
 
 use crate::scans::{safe_stream, safe_text};
 use serde_json::{Value, json};
@@ -30,6 +31,9 @@ const MARKED_EVERY: Duration = Duration::from_secs(60);
 /// How long a write may hold up what the scan says next, as one does while the database
 /// cannot be reached.
 const WRITE_WITHIN: Duration = Duration::from_secs(2);
+
+/// How long the end of a scan waits for a database that does not answer.
+const END_WITHIN: Duration = Duration::from_secs(30);
 
 /// The most findings and log lines held for a database that cannot be reached.
 const OWED_AT_MOST: usize = 10_000;
@@ -64,6 +68,8 @@ pub struct Keeper {
     lost: usize,
     /// Whether the database did not answer the last write.
     away: bool,
+    /// Whether the last write of what is owed was left part way, having taken its time.
+    behind: bool,
     /// The sends the scan's cap let through, kept as `requests` in its progress.
     sends: Option<Arc<AtomicU64>>,
     /// The requests the scan's row already held when this run first wrote, from an
@@ -84,6 +90,7 @@ impl Keeper {
             owed: VecDeque::new(),
             lost: 0,
             away: false,
+            behind: false,
             sends: None,
             before: None,
             learned: Learned {
@@ -110,9 +117,9 @@ impl Keeper {
     }
 
     /// Keep what `event` says. A failure is only said: a scan goes on whether or not what
-    /// it found could be kept. What the database does not answer for in [`WRITE_WITHIN`]
-    /// is held for a later write, and none is tried for the next [`PROGRESS_EVERY`], so
-    /// that a scan that finds a lot is not held up once for each.
+    /// it found could be kept. What the database does not answer for in [`WRITE_WITHIN`],
+    /// or does not take in about that, is held for a later write, and none is tried for the
+    /// next [`PROGRESS_EVERY`], so that a scan that finds a lot is not held up once for each.
     pub async fn event(&mut self, event: &Value) {
         if self.scan.is_none() {
             return;
@@ -139,7 +146,7 @@ impl Keeper {
             _ => return,
         }
         let recent = self.written.is_some_and(|at| at.elapsed() < PROGRESS_EVERY);
-        if recent && (self.away || kind == "progress") {
+        if recent && (self.away || self.behind || kind == "progress") {
             return;
         }
         if matches!(kind, "progress" | "done" | "error") {
@@ -174,13 +181,21 @@ impl Keeper {
     }
 
     /// Write the findings and log lines not written yet, in the order they were said, up
-    /// to the first the database does not answer for. Whether it answered for all. A log
-    /// line whose answer came too late is written again.
+    /// to the first the database does not answer for, and for about [`WRITE_WITHIN`], as
+    /// the scan's next event waits. Whether it answered. A log line whose answer came too
+    /// late is written again.
     async fn write_owed(&mut self) -> bool {
+        self.behind = false;
         let Some(scan) = self.scan.clone() else {
             return true;
         };
+        let from = Instant::now();
         while let Some(event) = self.owed.front() {
+            if from.elapsed() >= WRITE_WITHIN {
+                self.behind = true;
+                self.written = Some(Instant::now());
+                break;
+            }
             let kept = tokio::time::timeout(WRITE_WITHIN, self.keep(&scan, event)).await;
             if !self.answered(&scan, kept) {
                 return false;
@@ -237,10 +252,11 @@ impl Keeper {
         }
     }
 
-    /// Write what was said and is not written yet, as a scan's end does, and the count of
-    /// its requests. With no progress and no count to keep, the row is marked as changed
-    /// when it was not for a minute.
-    pub async fn flush(&mut self) {
+    /// Write what was said and is not written yet, and the count of the scan's requests.
+    /// With no progress and no count to keep, the row is marked as changed when it was not
+    /// for a minute. Whether all of it is written: a database that does not answer, or takes
+    /// long over it, is not waited for, as an answer to a cancel should not.
+    pub async fn flush(&mut self) -> bool {
         if self.write_owed().await {
             let scan = self.scan.clone().unwrap_or_default();
             let kept = tokio::time::timeout(WRITE_WITHIN, self.write_progress()).await;
@@ -250,6 +266,28 @@ impl Keeper {
         }
         // From its end, so that one that took long is not followed at once by another.
         self.written = Some(Instant::now());
+        !self.away && !self.behind
+    }
+
+    /// Write all that is not written yet, at the end of a scan. A database that does not
+    /// answer is asked again each second, for [`END_WITHIN`] after it last did, and what it
+    /// has not taken by then is lost, and counted. A daemon calls this once its client has
+    /// all the scan says.
+    pub async fn end(self) {
+        self.end_within(END_WITHIN).await;
+    }
+
+    async fn end_within(mut self, limit: Duration) {
+        let mut answered = Instant::now();
+        while !self.flush().await {
+            if !self.away {
+                answered = Instant::now();
+            } else if answered.elapsed() >= limit {
+                return;
+            } else {
+                tokio::time::sleep(PROGRESS_EVERY).await;
+            }
+        }
     }
 
     async fn write_progress(&mut self) -> Result<(), sqlx::Error> {
@@ -370,9 +408,18 @@ impl Keeper {
     }
 }
 
-/// Whether `e` says that the database did not answer, and not that it refused.
+/// Whether `e` says that the database did not answer, and not that it refused. A server that
+/// is stopping, or that another of its processes brought down, ends what it was running with
+/// an error of its own.
 fn unanswered(e: &sqlx::Error) -> bool {
-    matches!(e, sqlx::Error::PoolTimedOut | sqlx::Error::Io(_))
+    match e {
+        sqlx::Error::PoolTimedOut | sqlx::Error::Io(_) => true,
+        // admin_shutdown, crash_shutdown and cannot_connect_now.
+        sqlx::Error::Database(e) => {
+            matches!(e.code().as_deref(), Some("57P01" | "57P02" | "57P03"))
+        }
+        _ => false,
+    }
 }
 
 /// `value` with U+FFFD in place of each U+0000 in its text, as PostgreSQL keeps no text that
@@ -644,6 +691,169 @@ mod tests {
         );
         assert_eq!(scan["scan"]["progress"], json!({"processed": 2}));
         pool.close().await;
+        crate::scans::finish(running, Status::Completed)
+            .await
+            .unwrap();
+        scratch.done().await;
+    }
+
+    /// A result of a port scan that found `port` open.
+    fn open(port: i64) -> Value {
+        json!({"type": "result", "status": "open", "port": port})
+    }
+
+    /// The ports kept with scan `id`, in the order they were written.
+    async fn ports(pool: &PgPool, id: &str) -> Vec<i64> {
+        sqlx::query_scalar(
+            "SELECT (data->>'port')::bigint FROM findings WHERE scan_id = $1 ORDER BY id",
+        )
+        .bind(id)
+        .fetch_all(pool)
+        .await
+        .unwrap()
+    }
+
+    /// A scan that ends while the database is away waits for it, and what it holds is on
+    /// its record; and it does not wait for ever.
+    #[tokio::test]
+    #[ignore = "needs PostgreSQL's programs"]
+    async fn a_scan_that_ends_while_the_database_is_away_is_kept_once_it_is_back() {
+        let scratch = crate::testing::Scratch::new(&ENGINE).await;
+        let running = started(&scratch.pool).await;
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect_lazy_with((*scratch.pool.connect_options()).clone());
+        let taken = pool.acquire().await.unwrap();
+        let mut keeper = Keeper::new(&pool, Some(&running.id));
+        for port in [80, 443] {
+            keeper.event(&open(port)).await;
+        }
+        let back = async {
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            drop(taken);
+        };
+        tokio::join!(keeper.end(), back);
+        assert_eq!(ports(&scratch.pool, &running.id).await, [80, 443]);
+
+        let taken = pool.acquire().await.unwrap();
+        let mut keeper = Keeper::new(&pool, Some(&running.id));
+        keeper.event(&open(22)).await;
+        let ended = keeper.end_within(Duration::from_secs(1));
+        tokio::time::timeout(Duration::from_secs(12), ended)
+            .await
+            .expect("an end without the database");
+        drop(taken);
+        pool.close().await;
+        crate::scans::finish(running, Status::Completed)
+            .await
+            .unwrap();
+        scratch.done().await;
+    }
+
+    /// A stopped local database leaves no socket to connect to, which is said at once and is
+    /// no refusal.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[ignore = "needs PostgreSQL's programs"]
+    async fn what_was_said_while_there_was_no_socket_is_kept() {
+        let scratch = crate::testing::Scratch::new(&ENGINE).await;
+        let running = started(&scratch.pool).await;
+        let nowhere = tempfile::tempdir().unwrap();
+        let there = (*scratch.pool.connect_options()).clone();
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy_with(there.clone().socket(nowhere.path()));
+        let mut keeper = Keeper::new(&pool, Some(&running.id));
+        let from = Instant::now();
+        keeper.event(&open(80)).await;
+        assert!(from.elapsed() < WRITE_WITHIN, "said at once");
+        assert_eq!((keeper.owed.len(), keeper.away), (1, true));
+        pool.set_connect_options(there);
+        assert!(keeper.flush().await);
+        assert_eq!(ports(&scratch.pool, &running.id).await, [80]);
+        pool.close().await;
+        crate::scans::finish(running, Status::Completed)
+            .await
+            .unwrap();
+        scratch.done().await;
+    }
+
+    /// A write that the server ends because it is stopping is made again, and one it does not
+    /// get to within its limit holds up neither the next event nor the scan's own end.
+    #[tokio::test]
+    #[ignore = "needs PostgreSQL's programs"]
+    async fn a_write_the_server_broke_off_is_made_again() {
+        let scratch = crate::testing::Scratch::new(&ENGINE).await;
+        let running = started(&scratch.pool).await;
+        let pool = sqlx::PgPool::connect_lazy_with((*scratch.pool.connect_options()).clone());
+        let mut held = scratch.pool.begin().await.unwrap();
+        sqlx::query("LOCK TABLE findings, scans IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *held)
+            .await
+            .unwrap();
+        let mut keeper = Keeper::new(&pool, Some(&running.id));
+        let from = Instant::now();
+        let stopping = async {
+            let mut ended = 0;
+            while ended == 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                ended = sqlx::query(
+                    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
+                     WHERE wait_event_type = 'Lock'",
+                )
+                .execute(&scratch.pool)
+                .await
+                .unwrap()
+                .rows_affected();
+            }
+        };
+        let write = open(80);
+        tokio::join!(keeper.event(&write), stopping);
+        assert!(from.elapsed() < WRITE_WITHIN, "ended by the server");
+        assert_eq!((keeper.owed.len(), keeper.away), (1, true));
+
+        // The scan's own connection waits for the table too.
+        let from = Instant::now();
+        let ended = crate::scans::finish(running, Status::Completed).await;
+        assert!(ended.is_err());
+        assert!(from.elapsed() < Duration::from_secs(8), "{ended:?}");
+
+        held.rollback().await.unwrap();
+        assert!(keeper.flush().await);
+        let kept: Vec<Value> = sqlx::query_scalar("SELECT data->'port' FROM findings")
+            .fetch_all(&scratch.pool)
+            .await
+            .unwrap();
+        assert_eq!(kept, [json!(80)]);
+        pool.close().await;
+        scratch.done().await;
+    }
+
+    /// What is held for a database that is back and slow is written a part at a time, with
+    /// the scan's events passed on between, and all of it at the scan's end.
+    #[tokio::test]
+    #[ignore = "needs PostgreSQL's programs"]
+    async fn a_long_backlog_does_not_hold_up_a_scan() {
+        let scratch = crate::testing::Scratch::new(&ENGINE).await;
+        let running = started(&scratch.pool).await;
+        for sql in [
+            "CREATE FUNCTION slow() RETURNS trigger LANGUAGE plpgsql AS \
+             'BEGIN PERFORM pg_sleep(0.3); RETURN NEW; END'",
+            "CREATE TRIGGER slow BEFORE INSERT ON findings FOR EACH ROW EXECUTE FUNCTION slow()",
+        ] {
+            sqlx::query(sql).execute(&scratch.pool).await.unwrap();
+        }
+        let mut keeper = Keeper::new(&scratch.pool, Some(&running.id));
+        keeper.owed = (0..20).map(open).collect();
+        let from = Instant::now();
+        assert!(!keeper.flush().await, "all of it was written");
+        assert!(from.elapsed() < WRITE_WITHIN * 2, "{:?}", from.elapsed());
+        assert!(!keeper.away);
+        let from = Instant::now();
+        keeper.event(&open(20)).await;
+        assert!(from.elapsed() < Duration::from_millis(200), "held up again");
+        keeper.end().await;
+        let all: Vec<i64> = (0..=20).collect();
+        assert_eq!(ports(&scratch.pool, &running.id).await, all);
         crate::scans::finish(running, Status::Completed)
             .await
             .unwrap();
