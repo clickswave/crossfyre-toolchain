@@ -135,19 +135,52 @@ impl Keeper {
     /// it found could be kept. What the database does not answer for in [`WRITE_WITHIN`],
     /// or does not take in about that, is held for a later write, and none is tried for the
     /// next [`PROGRESS_EVERY`], so that a scan that finds a lot is not held up once for each.
+    /// Once as much is held as may be, a database that answers takes some of it before more
+    /// is, and what the scan says meanwhile waits where it is said.
     pub async fn event(&mut self, event: &Value) {
-        if self.scan.is_none() {
+        let recent =
+            |written: Option<Instant>| written.is_some_and(|w| w.elapsed() < PROGRESS_EVERY);
+        if self.owed.len() >= OWED_AT_MOST && !(self.away && recent(self.written)) {
+            self.write_owed().await;
+        }
+        if !self.hold(event) {
             return;
         }
         let kind = event["type"].as_str().unwrap_or_default();
+        if recent(self.written) && (self.away || self.behind || kind == "progress") {
+            return;
+        }
+        if matches!(kind, "progress" | "done" | "error") {
+            self.flush().await;
+        } else {
+            self.write_owed().await;
+        }
+    }
+
+    /// Take up what `event` says for the next write, and write nothing: for what a scan had
+    /// said when it was stopped and nobody had read. Whether it says something to keep. With
+    /// [`OWED_AT_MOST`] held already a log line is lost, the latest first, and a finding only
+    /// where no log line is held.
+    pub fn hold(&mut self, event: &Value) -> bool {
+        if self.scan.is_none() {
+            return false;
+        }
+        let kind = event["type"].as_str().unwrap_or_default();
         match kind {
-            "service" if self.own.is_none() => return,
+            "service" if self.own.is_none() => return false,
             "finding" | "result" | "takeover" | "log" | "error" | "service" => {
-                if self.owed.len() < OWED_AT_MOST {
-                    self.owed.push_back(event.clone());
-                } else {
+                if self.owed.len() >= OWED_AT_MOST {
                     self.lost += 1;
+                    let line = match kind {
+                        "log" => None,
+                        _ => self.owed.iter().rposition(|held| held["type"] == "log"),
+                    };
+                    let Some(line) = line else {
+                        return true;
+                    };
+                    self.owed.remove(line);
                 }
+                self.owed.push_back(event.clone());
             }
             "progress" => {
                 let mut progress = event.clone();
@@ -159,17 +192,9 @@ impl Keeper {
                 self.pending = Some(progress);
             }
             "done" => {}
-            _ => return,
+            _ => return false,
         }
-        let recent = self.written.is_some_and(|at| at.elapsed() < PROGRESS_EVERY);
-        if recent && (self.away || self.behind || kind == "progress") {
-            return;
-        }
-        if matches!(kind, "progress" | "done" | "error") {
-            self.flush().await;
-        } else {
-            self.write_owed().await;
-        }
+        true
     }
 
     /// Write `event`, a finding or a log line of scan `scan`.
@@ -883,6 +908,69 @@ mod tests {
             .await
             .unwrap();
         scratch.done().await;
+    }
+
+    /// With as much held as may be and a database that is back and slow, nothing more is
+    /// taken than it makes room for, so none of what the scan says is lost.
+    #[tokio::test]
+    #[ignore = "needs PostgreSQL's programs"]
+    async fn a_scan_that_says_more_than_a_slow_database_takes_loses_nothing() {
+        let scratch = crate::testing::Scratch::new(&ENGINE).await;
+        let running = started(&scratch.pool).await;
+        for sql in [
+            "CREATE FUNCTION slow() RETURNS trigger LANGUAGE plpgsql AS \
+             'BEGIN PERFORM pg_sleep(0.3); RETURN NEW; END'",
+            "CREATE TRIGGER slow BEFORE INSERT ON findings FOR EACH ROW EXECUTE FUNCTION slow()",
+        ] {
+            sqlx::query(sql).execute(&scratch.pool).await.unwrap();
+        }
+        let mut keeper = Keeper::new(&scratch.pool, Some(&running.id));
+        let held = OWED_AT_MOST as i64;
+        keeper.owed = (0..held).map(open).collect();
+        assert!(!keeper.flush().await, "all of it was written");
+        for port in held..held + 20 {
+            keeper.event(&open(port)).await;
+        }
+        assert!(keeper.owed.len() <= OWED_AT_MOST);
+        assert_eq!(keeper.lost, 0);
+        sqlx::query("DROP TRIGGER slow ON findings")
+            .execute(&scratch.pool)
+            .await
+            .unwrap();
+        keeper.end().await;
+        let all: Vec<i64> = (0..held + 20).collect();
+        assert_eq!(ports(&scratch.pool, &running.id).await, all);
+        crate::scans::finish(running, Status::Completed)
+            .await
+            .unwrap();
+        scratch.done().await;
+    }
+
+    /// Where more is said than is held for a database that is away, the log lines go before
+    /// the findings do.
+    #[tokio::test]
+    async fn a_finding_takes_the_place_of_a_log_line() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy_with(sqlx::postgres::PgConnectOptions::new());
+        let mut keeper = Keeper::new(&pool, Some("s"));
+        let line = |n: usize| json!({"type": "log", "message": n});
+        assert!(keeper.hold(&open(0)));
+        for n in 1..OWED_AT_MOST {
+            assert!(keeper.hold(&line(n)));
+        }
+        for event in [open(1), line(0), open(2)] {
+            assert!(keeper.hold(&event));
+        }
+        assert_eq!((keeper.owed.len(), keeper.lost), (OWED_AT_MOST, 3));
+        assert_eq!(keeper.owed[0], open(0));
+        assert_eq!(keeper.owed[OWED_AT_MOST - 3], line(OWED_AT_MOST - 3));
+        assert_eq!(keeper.owed[OWED_AT_MOST - 2], open(1));
+        assert_eq!(keeper.owed[OWED_AT_MOST - 1], open(2));
+        // With no log line left to give way, the finding said last is the one lost.
+        keeper.owed = (0..OWED_AT_MOST as i64).map(open).collect();
+        assert!(keeper.hold(&open(-1)));
+        assert_eq!((keeper.owed.len(), keeper.lost), (OWED_AT_MOST, 4));
+        assert_eq!(keeper.owed.back(), Some(&open(OWED_AT_MOST as i64 - 1)));
     }
 
     async fn started(pool: &PgPool) -> crate::scans::Running {
