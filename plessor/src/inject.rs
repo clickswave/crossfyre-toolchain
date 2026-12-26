@@ -2161,12 +2161,14 @@ pub(crate) fn keep_to_a_test(
         return false;
     }
     ep.params = decoded_names(&ep.url, &ep.params);
-    let mut names: Vec<String> = if ep.params.is_empty() {
-        query_param_names(&ep.url)
-    } else {
-        ep.params.clone()
-    };
-    names.extend(ep.body.iter().map(|b| b.name.clone()));
+    // All the request carries: a parameter of the URL goes out with each test of another one,
+    // whether or not it was handed in to be tested itself.
+    let mut names = query_param_names(&ep.url);
+    for name in ep.params.iter().chain(ep.body.iter().map(|b| &b.name)) {
+        if !names.contains(name) {
+            names.push(name.clone());
+        }
+    }
     // Drop the fields that could set the secret; keep the endpoint.
     //
     // The first version of this skipped the whole endpoint, on the reasoning that every

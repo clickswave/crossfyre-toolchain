@@ -331,13 +331,21 @@ async fn a_password_change_link_never_carries_its_password_fields() {
         // The names as they stand in the URL, which is how a capture hands them in.
         {"method": "GET", "url": "BASE/captured?mail=a&pass%5Bpass1%5D=x1&pass%5Bpass2%5D=x1",
          "params": ["mail", "pass%5Bpass1%5D", "pass%5Bpass2%5D"]},
+        // Only the parameter to test is named, and the URL has the others.
+        {"method": "GET", "url": "BASE/named?mail=a&password_new=x1&password_conf=x1",
+         "params": ["mail"]},
     ]))
     .await;
     let carried: Vec<&String> = seen
         .iter()
         .filter(|l| l.contains("password_new") || l.contains("pass%5B") || l.contains("pass[p"))
         .collect();
-    for path in ["/account?mail=", "/profile?mail=", "/captured?mail="] {
+    for path in [
+        "/account?mail=",
+        "/profile?mail=",
+        "/captured?mail=",
+        "/named?mail=",
+    ] {
         assert!(seen.iter().any(|l| l.contains(path)), "{path}: {seen:?}");
     }
     assert!(
