@@ -17,7 +17,7 @@ clap = { version = "4.5.42", features = ["derive"] }
 dirs = "6"
 serde_json = "1"
 # The daemons' token.
-getrandom = "0.3"
+getrandom = "0.4"
 # config.toml's [extensions], where an engine's port is moved.
 toml = "1.0.3"
 tokio = { version = "1", features = ["time", "macros", "rt", "net", "io-util", "fs"] }
