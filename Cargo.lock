@@ -777,6 +777,7 @@ version = "0.0.1"
 dependencies = [
  "futures-util",
  "libc",
+ "percent-encoding",
  "serde_json",
  "tokio",
  "tokio-tungstenite",

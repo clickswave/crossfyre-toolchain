@@ -1415,11 +1415,8 @@ async fn run_browser_tier(
         std::sync::Arc::new(move |u: &str| in_scope(u, &base, &scope, &host).is_some())
     };
 
-    // Loading the seed as written signs the browser in to its origin. What that page asks
-    // for is not recorded: its address has the password, and a script's own requests fail on
-    // a page that has one.
     if let Some(login) = login {
-        let _ = cfx_browser::visit(&mut cdp, login.as_str(), gate.clone(), false).await;
+        cdp.sign_in(login.clone());
     }
 
     let mut seen = Seen::default();
@@ -3246,24 +3243,39 @@ mod redirect_tests {
         }
     }
 
+    /// A listener that serves `page`, and answers a request whose path `asks` picks with a
+    /// challenge until it has `key`, a user and password in base64. The key is in lower case,
+    /// as the listener keeps what it is sent.
+    fn behind_login(
+        page: String,
+        asks: impl Fn(&str) -> bool + Send + 'static,
+        key: &str,
+    ) -> (u16, Seen) {
+        let own = Arc::new(std::sync::OnceLock::<Seen>::new());
+        let sent = Arc::clone(&own);
+        let key = format!("authorization: basic {key}\r\n");
+        let (port, seen) = listener("127.0.0.1", move |path| {
+            let sent = sent.get().unwrap().lock().unwrap();
+            if !asks(path) || sent.last().is_some_and(|head| head.contains(&key)) {
+                return html(&page);
+            }
+            "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"r\"\r\n\
+             Content-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_string()
+        });
+        own.set(Arc::clone(&seen)).unwrap();
+        (port, seen)
+    }
+
     /// So it does one with a user and password, which sign it in and are in no event.
     #[tokio::test]
     async fn the_browser_reads_a_long_address_the_crawl_started_from() {
-        // The base64 of u:p, in lower case as the listener keeps what it is sent.
-        let signed_in = |head: &String| head.contains("authorization: basic dtpw");
         for login in ["", "u:p@"] {
-            let own = Arc::new(std::sync::OnceLock::<Seen>::new());
-            let sent = Arc::clone(&own);
-            let (port, seen) = listener("127.0.0.1", move |_| {
-                let sent = sent.get().unwrap().lock().unwrap();
-                if login.is_empty() || sent.last().is_some_and(signed_in) {
-                    return html("<script>fetch('/' + 'from-script')</script>");
-                }
-                "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"r\"\r\n\
-                 Content-Length: 0\r\nConnection: close\r\n\r\n"
-                    .to_string()
-            });
-            own.set(Arc::clone(&seen)).unwrap();
+            let (port, seen) = behind_login(
+                "<script>fetch('/' + 'from-script')</script>".into(),
+                move |_| !login.is_empty(),
+                "dtpw",
+            );
             let seed = format!("http://{login}127.0.0.1:{port}/{}", "a".repeat(MAX_URL));
             let Some(events) = browser_crawl(&seed, &[]).await else {
                 eprintln!("no browser on PATH; skipped");
@@ -3276,10 +3288,94 @@ mod redirect_tests {
             assert!(!said.contains("u:p@"), "{said}");
             let sent = seen.lock().unwrap();
             let answered = |h: &String| {
-                h.starts_with("get /from-script ") && (login.is_empty() || signed_in(h))
+                h.starts_with("get /from-script ")
+                    && (login.is_empty() || h.contains("authorization: basic dtpw\r\n"))
             };
             assert!(sent.iter().any(answered), "{login}");
         }
+    }
+
+    /// The login in the seed signs the browser in where the site asks for it, though the
+    /// seed itself is public. One the site refuses is tried once for a request.
+    #[tokio::test]
+    async fn a_login_in_the_seed_signs_the_browser_in_past_a_public_page() {
+        // The keys are those of u:p@ss and u:no.
+        for (login, key) in [("u:p%40ss", "dtpwqhnz"), ("u:no", "dtpubw==")] {
+            let refused = login == "u:no";
+            let (port, seen) = behind_login(
+                "<script>if (location.pathname === '/') fetch('/' + 'from-script')</script>".into(),
+                |path| path == "/from-script",
+                if refused { "another" } else { key },
+            );
+            let seed = format!("http://{login}@127.0.0.1:{port}/");
+            if browser_crawl(&seed, &[]).await.is_none() {
+                eprintln!("no browser on PATH; skipped");
+                return;
+            }
+            let sent = seen.lock().unwrap();
+            let asked: Vec<&String> = sent
+                .iter()
+                .filter(|h| h.starts_with("get /from-script "))
+                .collect();
+            let key = format!("authorization: basic {key}\r\n");
+            let with_key = asked.iter().filter(|h| h.contains(&key)).count();
+            assert_eq!(with_key, 1, "{login}: {asked:?}");
+            assert_eq!(asked.len(), 2, "{login}: {asked:?}");
+        }
+    }
+
+    /// Another host in scope that asks the browser for a login is not given the seed's.
+    #[tokio::test]
+    async fn the_browser_gives_the_login_in_the_seed_to_no_other_host() {
+        let (other, other_seen) = listener("127.0.0.2", |_| {
+            html("asks").replace(
+                "200 OK",
+                "401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"r\"",
+            )
+        });
+        let page = format!("<script>location.href = 'http://127.0.0.2:{other}/o'</script>");
+        let (port, _) = listener("127.0.0.1", move |_| html(&page));
+        let seed = format!("http://u:p@127.0.0.1:{port}/");
+        if browser_crawl(&seed, &["127.0.0.2"]).await.is_none() {
+            eprintln!("no browser on PATH; skipped");
+            return;
+        }
+        let sent = other_seen.lock().unwrap();
+        assert!(!sent.is_empty());
+        assert!(
+            !sent.iter().any(|h| h.contains("authorization:")),
+            "{sent:?}"
+        );
+    }
+
+    /// An exclusion written as a full address holds for the browser with a login in the
+    /// seed too.
+    #[tokio::test]
+    async fn the_browser_signed_in_by_the_seed_keeps_to_the_exclusions() {
+        if cfx_browser::find_browser().is_none() {
+            eprintln!("no browser on PATH; skipped");
+            return;
+        }
+        // The script names them, so the static tier sees neither.
+        let page = "<script>for (const to of ['/private/x', '/open/x']) {\
+                    const f = document.createElement('iframe');\
+                    f.src = to; document.documentElement.append(f); }</script>";
+        let (port, seen) = listener("127.0.0.1", move |path| match path {
+            "/" => html(page),
+            _ => html("here"),
+        });
+        run(serde_json::json!({
+            "seed": format!("http://u:p@127.0.0.1:{port}/"),
+            "evasive": false,
+            "parse_js": false,
+            "timeout_ms": 3000,
+            "browser": true,
+            "browser_pages": 1,
+            "exclude": [format!("http://127.0.0.1:{port}/private")],
+        }))
+        .await;
+        assert!(asked(&seen, "/open/x") > 0);
+        assert_eq!(asked(&seen, "/private/x"), 0);
     }
 
     /// A page can build any number of links. The tier reports so many and says so.

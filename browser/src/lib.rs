@@ -538,6 +538,10 @@ pub struct Cdp {
     pinned: HashSet<String>,
     /// What each name a page asked for resolved to, internal or not, in this visit.
     resolved: std::collections::HashMap<String, bool>,
+    /// See [`Cdp::sign_in`].
+    login: Option<transport::Url>,
+    /// The requests of the current visit whose challenge the login was given to.
+    signed: HashSet<String>,
 }
 
 impl Cdp {
@@ -551,7 +555,66 @@ impl Cdp {
             block_internal: false,
             pinned: std::collections::HashSet::new(),
             resolved: std::collections::HashMap::new(),
+            login: None,
+            signed: HashSet::new(),
         }
+    }
+
+    /// Give the user and password of `login` to every page of its origin that asks for
+    /// them, in the visits after this. A page opened at an address that has them reads
+    /// them back in its own links, and its scripts' requests fail.
+    pub fn sign_in(&mut self, login: transport::Url) {
+        self.login = Some(login);
+    }
+
+    /// Answer a server's challenge for a user and password if `v` is one: with the login,
+    /// when the login's origin asks, and once for a request, as a login refused is asked
+    /// for again without end. Any other gets none, and the page is what came with the
+    /// challenge. Returns whether `v` was a challenge.
+    async fn answer_challenge(&mut self, v: &Value) -> bool {
+        if v.get("method").and_then(|m| m.as_str()) != Some("Fetch.authRequired") {
+            return false;
+        }
+        let Some(request_id) = v.pointer("/params/requestId").and_then(|x| x.as_str()) else {
+            return true;
+        };
+        let asking = v
+            .pointer("/params/authChallenge/origin")
+            .and_then(|x| x.as_str())
+            .and_then(|o| transport::Url::parse(o).ok());
+        let plain = |s: &str| {
+            percent_encoding::percent_decode_str(s)
+                .decode_utf8_lossy()
+                .into_owned()
+        };
+        let answer = match (&self.login, asking) {
+            (Some(login), Some(asking))
+                if login.origin() == asking.origin()
+                    && self.signed.insert(request_id.to_string()) =>
+            {
+                json!({
+                    "response": "ProvideCredentials",
+                    "username": plain(login.username()),
+                    "password": plain(login.password().unwrap_or_default()),
+                })
+            }
+            _ => json!({"response": "CancelAuth"}),
+        };
+        let params = json!({"requestId": request_id, "authChallengeResponse": answer});
+        self.answer(v, "Fetch.continueWithAuth", params).await;
+        true
+    }
+
+    /// Send the answer to the event `v`, without waiting for its reply. Nothing is waiting
+    /// on that id, so the reply is read and dropped like any other stray.
+    async fn answer(&mut self, v: &Value, method: &str, params: Value) {
+        let id = self.next_id;
+        self.next_id += 1;
+        let mut msg = json!({"id": id, "method": method, "params": params});
+        if let Some(s) = v.get("sessionId") {
+            msg["sessionId"] = s.clone();
+        }
+        let _ = self.wire.send(msg.to_string()).await;
     }
 
     /// Whether a request the page makes itself may go out of the scope: it is http or
@@ -601,9 +664,6 @@ impl Cdp {
     /// too, or out of the scope when [`Cdp::may_leave_scope`] lets it: a site's own CDN
     /// loads, an internal address does not. With `block_internal`, what the gate allows
     /// is held to [`Cdp::may_dial`] as well. Returns whether `v` was a paused request.
-    ///
-    /// The answer is sent without waiting for its reply. Nothing is waiting on
-    /// that id, so the reply is read and dropped like any other stray.
     async fn answer_paused(&mut self, v: &Value) -> bool {
         if v.get("method").and_then(|m| m.as_str()) != Some("Fetch.requestPaused") {
             return false;
@@ -636,13 +696,7 @@ impl Cdp {
                 json!({"requestId": request_id, "errorReason": "BlockedByClient"}),
             )
         };
-        let id = self.next_id;
-        self.next_id += 1;
-        let mut msg = json!({"id": id, "method": method, "params": params});
-        if let Some(s) = v.get("sessionId") {
-            msg["sessionId"] = s.clone();
-        }
-        let _ = self.wire.send(msg.to_string()).await;
+        self.answer(v, method, params).await;
         true
     }
 
@@ -714,7 +768,7 @@ impl Cdp {
                 }
                 return Ok(v.get("result").cloned().unwrap_or(json!({})));
             }
-            if self.answer_paused(&v).await {
+            if self.answer_paused(&v).await || self.answer_challenge(&v).await {
                 continue;
             }
             if v.get("method").is_some() {
@@ -756,7 +810,7 @@ impl Cdp {
             let Ok(v) = serde_json::from_str::<Value>(&t) else {
                 continue;
             };
-            if self.answer_paused(&v).await {
+            if self.answer_paused(&v).await || self.answer_challenge(&v).await {
                 continue;
             }
             if v.get("method").and_then(|x| x.as_str()) == Some("Page.loadEventFired") {
@@ -832,6 +886,7 @@ pub async fn visit(
     cdp.block_internal = block_internal;
     cdp.resolved.clear();
     cdp.refused.clear();
+    cdp.signed.clear();
     let out = visit_gated(cdp, url).await;
     cdp.gate = None;
     let refused = std::mem::take(&mut cdp.refused);
@@ -879,7 +934,10 @@ async fn visit_gated(cdp: &mut Cdp, url: &str) -> Result<Visit, String> {
     let gated = cdp
         .call(
             "Fetch.enable",
-            json!({"patterns": [{"urlPattern": "*", "requestStage": "Request"}]}),
+            json!({
+                "patterns": [{"urlPattern": "*", "requestStage": "Request"}],
+                "handleAuthRequests": cdp.login.is_some(),
+            }),
             s,
             NAV_TIMEOUT,
         )
