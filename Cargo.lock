@@ -1412,7 +1412,7 @@ checksum = "61803da095bee82a81bb1a452ecc25d3b2f1416d1897eb86430c6159ef717c17"
 
 [[package]]
 name = "crossfyre"
-version = "0.1.53"
+version = "0.1.54"
 dependencies = [
  "cfx_bridge",
  "cfx_core",
@@ -6242,7 +6242,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "voyage"
-version = "0.0.25"
+version = "0.0.26"
 dependencies = [
  "adaptive",
  "cfx_db",
