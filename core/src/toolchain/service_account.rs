@@ -206,7 +206,7 @@ mod imp {
         }
         let said = String::from_utf8_lossy(&out.stderr);
         Err(match said.lines().next().map(str::trim) {
-            Some(line) if !line.is_empty() => line.to_string(),
+            Some(line) if !line.is_empty() => line.trim_end_matches('.').to_string(),
             _ => format!("{program} exited with {}", out.status),
         })
     }
@@ -385,7 +385,15 @@ mod imp {
     }
 
     pub fn remove(purge: bool) -> Option<Result<String, String>> {
-        let (uid, _, home, name) = operator::service()?;
+        let Some((uid, _, home, name)) = operator::service() else {
+            // An uninstall before this one removed the account and kept its home.
+            let kept = Path::new(SERVICE_HOME);
+            let gone = purge
+                && crate::os::is_elevated()
+                && operator::sudo_user().is_none()
+                && kept.exists();
+            return gone.then(|| purge_home(kept));
+        };
         if let Some(own) = own_dir().filter(|_| purge) {
             let _ = std::fs::remove_dir_all(own);
         }
@@ -408,17 +416,23 @@ mod imp {
             return Some(Err(format!("Kept the system account {name}: {why}")));
         }
         let kept = if purge {
-            root_fs::remove_dir_all(&home)
+            purge_home(&home).map(|_| ())
         } else {
             root_fs::chown_tree(&home, uid, 0, 0)
+                .map_err(|e| format!("{} could not all be made root's: {e}", home.display()))
         };
         Some(match kept {
             Ok(()) => Ok(format!("Removed the system account {name}.")),
-            Err(e) => Err(format!(
-                "Removed the system account {name}, and not all of {}: {e}",
-                home.display()
-            )),
+            Err(why) => Err(format!("Removed the system account {name}. {why}")),
         })
+    }
+
+    /// Remove the account's home `home`, and the directory it is in once nothing else is.
+    fn purge_home(home: &Path) -> Result<String, String> {
+        root_fs::remove_dir_all(home)
+            .map_err(|e| format!("Not all of {} could be removed: {e}", home.display()))?;
+        let _ = std::fs::remove_dir(node_config::root_state_dir());
+        Ok(format!("Removed {}.", home.display()))
     }
 
     #[cfg(test)]
@@ -478,16 +492,28 @@ mod imp {
             let t = tempfile::tempdir().expect("tempdir");
             let (from, to) = (t.path().join("root"), t.path().join("home"));
             let etc = t.path().join("etc");
-            for dir in [&from.join("nodes.d"), &to, &etc] {
+            for dir in [&from, &to, &etc] {
                 fs::create_dir_all(dir).expect("dir");
             }
-            fs::write(from.join("nodes.d/n.toml"), "a node").expect("config");
-            std::os::unix::fs::symlink(&etc, to.join("nodes.d")).expect("link");
-
             let _root = act_as_root();
+
+            // A linked file is replaced, and what it leads to is left as it is.
+            fs::write(etc.join("victim"), "root's").expect("victim");
+            fs::write(from.join("config.toml"), "a config").expect("config");
+            std::os::unix::fs::symlink(etc.join("victim"), to.join("config.toml")).expect("link");
+            assert!(move_config(&from, &to).expect("move"));
+            assert_eq!(fs::read_to_string(etc.join("victim")).unwrap(), "root's");
+            assert_eq!(
+                fs::read_to_string(to.join("config.toml")).unwrap(),
+                "a config"
+            );
+
+            // A linked directory is refused, and what was to go there stays.
+            fs::create_dir_all(from.join("nodes.d/n.network")).expect("nodes.d");
+            std::os::unix::fs::symlink(&etc, to.join("nodes.d")).expect("link");
             assert!(move_config(&from, &to).is_err(), "moved through a link");
-            assert!(!etc.join("n.toml").exists());
-            assert!(from.join("nodes.d/n.toml").exists(), "lost the config");
+            assert!(!etc.join("n.network").exists());
+            assert!(from.join("nodes.d/n.network").exists(), "lost it");
         }
 
         #[test]
