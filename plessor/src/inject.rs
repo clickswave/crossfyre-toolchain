@@ -2160,9 +2160,7 @@ pub(crate) fn keep_to_a_test(
     // A capture can hand in a form's name as it was sent, `user%5Bemail%5D`, and it is encoded
     // again on its way out.
     if !ep.body_type.eq_ignore_ascii_case("json") {
-        for f in ep.body.iter_mut().filter(|f| holds_an_encoding(&f.name)) {
-            f.name = pct_decode(&f.name);
-        }
+        ep.body = decoded_fields(std::mem::take(&mut ep.body));
     }
     if is_an_action(&ep.method, &ep.url, &ep.body, test_writes, tx) {
         return false;
@@ -6103,12 +6101,42 @@ fn decoded_names(url: &str, params: &[String]) -> Vec<String> {
     out
 }
 
-/// Whether `name` has a character written as a percent sign and two hex digits.
-fn holds_an_encoding(name: &str) -> bool {
+/// The fields of a form under the names the application reads. One handed in under two spellings,
+/// `user%5Bemail%5D` and `user[email]`, is one field, with the value and the type of either. A
+/// name repeated in one spelling stays repeated, as `tag[]` may be.
+fn decoded_fields(body: Vec<BodyField>) -> Vec<BodyField> {
+    let mut out: Vec<(String, BodyField)> = Vec::new();
+    for mut f in body {
+        let name = decoded_field_name(&f.name);
+        let spelling = std::mem::replace(&mut f.name, name);
+        let same = |(as_sent, kept): &&mut (String, BodyField)| {
+            kept.name == f.name && *as_sent != spelling
+        };
+        if let Some((_, kept)) = out.iter_mut().find(same) {
+            if kept.value.is_empty() {
+                kept.value = f.value;
+            }
+            kept.ty = kept.ty.take().or(f.ty);
+        } else {
+            out.push((spelling, f));
+        }
+    }
+    out.into_iter().map(|(_, f)| f).collect()
+}
+
+/// The name of a form field, decoded where it has a character written as a percent sign and two
+/// hex digits.
+pub(crate) fn decoded_field_name(name: &str) -> String {
     let hex = |b: u8| b.is_ascii_hexdigit();
-    name.as_bytes()
+    let encoded = name
+        .as_bytes()
         .windows(3)
-        .any(|w| w[0] == b'%' && hex(w[1]) && hex(w[2]))
+        .any(|w| w[0] == b'%' && hex(w[1]) && hex(w[2]));
+    if encoded {
+        pct_decode(name)
+    } else {
+        name.to_string()
+    }
 }
 
 pub(crate) fn current_value(url: &str, param: &str) -> Option<String> {

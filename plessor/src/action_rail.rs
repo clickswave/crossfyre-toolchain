@@ -416,6 +416,28 @@ async fn a_form_field_named_as_it_was_sent_is_tested_under_its_own_name() {
     }
 }
 
+/// A field handed in both as it was sent and decoded is one field: each request has it once,
+/// with the value either came with. One handed in twice in one spelling is sent twice.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_form_field_handed_in_under_two_names_is_sent_once() {
+    let seen = run_pass(json!([
+        {"method": "POST", "url": "BASE/users", "body": [
+            {"name": "user[email]", "value": ""}, {"name": "user%5Bemail%5D", "value": "a"},
+            {"name": "user%5Bname%5D", "value": "b"}, {"name": "user%5bname%5d", "value": ""},
+            {"name": "user[name]", "value": ""},
+            {"name": "tag[]", "value": "1"}, {"name": "tag[]", "value": "2"}]},
+    ]))
+    .await;
+    let bodies: Vec<&String> = seen.iter().filter(|r| r.contains("tag%5B%5D=")).collect();
+    for body in &bodies {
+        assert_eq!(body.matches("user%5Bemail%5D=").count(), 1, "{body}");
+        assert_eq!(body.matches("user%5Bname%5D=").count(), 1, "{body}");
+        assert_eq!(body.matches("tag%5B%5D=").count(), 2, "{body}");
+    }
+    let recorded = "user%5Bemail%5D=a&user%5Bname%5D=b&tag%5B%5D=";
+    assert!(bodies.iter().any(|b| b.contains(recorded)), "{seen:?}");
+}
+
 /// A JSON password change is fuzzed without the fields that would set the password, in the
 /// baseline and in every mutated body, and an endpoint whose query names an action is not
 /// requested at all.
