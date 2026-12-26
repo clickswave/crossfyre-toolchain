@@ -18,6 +18,9 @@ use std::path::{Path, PathBuf};
 /// Where the MCP server keeps its scope file, keys and records.
 const MCP_DIR: &str = "mcp";
 
+/// Where the Web Tracer keeps its CA and that CA's key.
+const WEB_TRACER_DIR: &str = "web-tracer";
+
 /// Root's own toolchain directory, for a process that runs as root with the service account
 /// to act for.
 #[cfg(unix)]
@@ -46,8 +49,29 @@ pub fn moved(named: &Path) -> PathBuf {
 /// in root's own home: the scope file says what root may contact, and one in the service
 /// account's home could be changed by that account.
 pub fn mcp_dir(base: &Path) -> PathBuf {
-    let own = own_dir().filter(|_| super::config::default_toolchain_dir().as_deref() == Some(base));
-    own.as_deref().unwrap_or(base).join(MCP_DIR)
+    kept_by_root(base).join(MCP_DIR)
+}
+
+/// Where the Web Tracer keeps its CA for the data directory `base`. For root it stays in
+/// root's own home: a browser that trusts the CA takes any site from whoever has its key,
+/// and the service account's engines read what scanned systems send.
+pub fn web_tracer_dir(base: &Path) -> PathBuf {
+    kept_by_root(base).join(WEB_TRACER_DIR)
+}
+
+/// The directory for what the service account may not have of the data directory `base`:
+/// root's own where `base` is that account's, and otherwise `base`.
+fn kept_by_root(base: &Path) -> PathBuf {
+    own_dir()
+        .filter(|_| super::config::default_toolchain_dir().as_deref() == Some(base))
+        .unwrap_or_else(|| base.to_path_buf())
+}
+
+/// Whether `path` is in root's own toolchain directory, where what root writes stays its
+/// own though it acts for the service account.
+#[cfg(unix)]
+pub(super) fn stays_root_s(path: &Path) -> bool {
+    own_dir().is_some_and(|own| path.starts_with(own))
 }
 
 /// For root itself, with no sudo user: make the account the engines and their database run
@@ -121,7 +145,7 @@ mod imp {
 #[cfg(target_os = "linux")]
 mod imp {
     use super::super::{ENGINES, config, linger, node_config, root_fs, service, sudo_user, ui};
-    use super::{MCP_DIR, own_dir};
+    use super::{MCP_DIR, WEB_TRACER_DIR, own_dir};
     use dguard::operator::{self, Account, SERVICE, SERVICE_HOME};
     use std::io;
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
@@ -249,9 +273,15 @@ mod imp {
         Ok(())
     }
 
-    /// What of root's own toolchain directory is not moved: the MCP server's files stay
-    /// root's (see [`super::mcp_dir`]), and the other two are about engines that ran as root.
-    const NOT_MOVED: [&str; 3] = [MCP_DIR, dguard::secret::FILE, linger::RECORD];
+    /// What of root's own toolchain directory is not moved: the files of the MCP server and
+    /// the Web Tracer stay root's (see [`super::mcp_dir`] and [`super::web_tracer_dir`]), and
+    /// the other two are about engines that ran as root.
+    const NOT_MOVED: [&str; 4] = [
+        MCP_DIR,
+        WEB_TRACER_DIR,
+        dguard::secret::FILE,
+        linger::RECORD,
+    ];
 
     /// Move root's own toolchain directory `from` to `to`, which is the service account's.
     /// Whether there was anything to move.
@@ -596,12 +626,14 @@ mod imp {
             let (from, to) = (t.path().join("root"), t.path().join("home/crossfyre"));
             fs::create_dir_all(from.join("nodes.d/n.network")).expect("nodes.d");
             fs::create_dir_all(from.join("mcp")).expect("mcp");
+            fs::create_dir_all(from.join("web-tracer")).expect("web-tracer");
             for file in [
                 "config.toml",
                 "auth.toml",
                 "nodes.d/n.toml",
                 "nodes.d/n.network/wg0.conf",
                 "mcp/scope.toml",
+                "web-tracer/ca-key.pem",
                 "daemon.token",
                 "lingering",
             ] {
@@ -638,7 +670,12 @@ mod imp {
                 let mode = fs::metadata(to.join(file)).unwrap().mode();
                 assert_eq!(mode & 0o777, 0o600, "{file}");
             }
-            for file in ["mcp/scope.toml", "daemon.token", "lingering"] {
+            for file in [
+                "mcp/scope.toml",
+                "web-tracer/ca-key.pem",
+                "daemon.token",
+                "lingering",
+            ] {
                 assert_eq!(fs::read_to_string(from.join(file)).expect(file), file);
                 assert!(!to.join(file).exists(), "{file} was handed over");
             }

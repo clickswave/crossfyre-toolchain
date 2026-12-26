@@ -11,6 +11,20 @@ use std::process::Command;
 /// engines, their clients and crossfyre alike.
 pub use dguard::operator::{Account as Operator, operator};
 
+/// Who is given what this process, run as root, writes at `path`: whom it acts for, or root
+/// itself for what stays in root's own toolchain directory (see `service_account`).
+#[cfg(unix)]
+fn owner_of(path: &std::path::Path) -> Option<(u32, u32)> {
+    owner_unless(super::service_account::stays_root_s(path), operator())
+}
+
+#[cfg(unix)]
+fn owner_unless(root_s: bool, operator: Option<Operator>) -> Option<(u32, u32)> {
+    operator
+        .filter(|_| !root_s)
+        .map(|(uid, gid, _, _)| (uid, gid))
+}
+
 /// Home directory of the invoking user. Falls back to dirs::home_dir() (which
 /// resolves to /root under sudo) only when there is no one to act for.
 pub fn invoking_user_home() -> PathBuf {
@@ -128,8 +142,7 @@ pub fn first_missing(dir: &std::path::Path) -> Option<std::path::PathBuf> {
 pub fn create_dir_all_for_invoking_user(dir: &std::path::Path) -> std::io::Result<()> {
     #[cfg(unix)]
     if root_guards() {
-        let owner = operator().map(|(uid, gid, _, _)| (uid, gid));
-        return super::root_fs::create_dir_all(dir, owner);
+        return super::root_fs::create_dir_all(dir, owner_of(dir));
     }
     #[cfg(windows)]
     if root_guards() {
@@ -228,8 +241,7 @@ pub fn write_for_invoking_user(
     #[cfg(unix)]
     {
         if root_guards() {
-            let owner = operator().map(|(uid, gid, _, _)| (uid, gid));
-            return super::root_fs::replace_file(path, contents, mode, owner);
+            return super::root_fs::replace_file(path, contents, mode, owner_of(path));
         }
         use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
@@ -274,7 +286,7 @@ pub fn replace_for_invoking_user(
         .ok_or_else(|| std::io::Error::other(format!("{} is in no folder", path.display())))?;
     #[cfg(unix)]
     if root_guards() {
-        let owner = operator().map(|(uid, gid, _, _)| (uid, gid));
+        let owner = owner_of(path);
         super::root_fs::create_dir_all(parent, owner)?;
         return super::root_fs::replace_file(path, contents, mode, owner);
     }
@@ -318,8 +330,7 @@ pub fn append_for_invoking_user(
 ) -> std::io::Result<std::fs::File> {
     #[cfg(unix)]
     if root_guards() {
-        let owner = operator().map_or((0, 0), |(uid, gid, _, _)| (uid, gid));
-        return super::root_fs::open_append(path, mode, owner);
+        return super::root_fs::open_append(path, mode, owner_of(path).unwrap_or((0, 0)));
     }
     let mut options = std::fs::OpenOptions::new();
     options.create(true).append(true);
@@ -405,6 +416,14 @@ mod root_link_tests {
         }
         let own = unsafe { libc::getegid() };
         groups[..n as usize].iter().copied().find(|g| *g != own)
+    }
+
+    #[test]
+    fn what_stays_in_root_s_own_directory_is_given_to_nobody() {
+        let service = || Some((998, 997, PathBuf::from("/home"), "service".to_string()));
+        assert_eq!(owner_unless(false, service()), Some((998, 997)));
+        assert_eq!(owner_unless(true, service()), None);
+        assert_eq!(owner_unless(false, None), None);
     }
 
     #[test]
