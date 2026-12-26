@@ -3806,7 +3806,9 @@ async fn probe_ratelimit(
     for f in &mut asked.body {
         if is_identity_field(&f.name, &f.value) {
             f.value = ident.clone();
-            names_nobody = true;
+            // `login` is the name of a form's button as often as of its account, and a crawl
+            // lists both alike.
+            names_nobody |= !f.name.eq_ignore_ascii_case("login");
         }
     }
     if !acts {

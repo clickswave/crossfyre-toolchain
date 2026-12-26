@@ -550,7 +550,7 @@ async fn a_privileged_query_that_tells_a_stranger_nothing_is_not_reported() {
 }
 
 /// A public query is one the home page asks for, whatever letters its name holds. One about
-/// the shop's set-up is listed with what it answered, and says no more than that.
+/// the shop's set-up is listed with the field that answered, and says no more than that.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_public_query_is_not_a_privileged_one() {
     let items = || json!([{"id": 1}]);
@@ -762,6 +762,10 @@ async fn a_request_that_tries_nothing_is_not_sent_in_a_burst() {
         post("/login", &[("password", ""), ("token", "a1")]),
         post("/confirm-password", &[("password", "")]),
         post("/verify", &[("otp", ""), ("token", "a1")]),
+        // The button of the form, as a crawl lists it and as a capture does.
+        post("/login", &[("password", ""), ("login", "")]),
+        post("/login", &[("password", ""), ("Login", "Sign in")]),
+        post("/verify", &[("otp", ""), ("login", "")]),
         post("/send-otp", &[("phone", ""), ("csrf", "a1")]),
         post("/auth/google", &[("authenticity_token", "a1")]),
         post("/auth/google", &[("__RequestVerificationToken", "a1")]),
@@ -831,6 +835,12 @@ async fn a_form_known_by_its_fields_alone_is_tried_with_a_made_up_password() {
             assert_eq!(reported, 0, "HTTP {status} to {form}");
         }
     }
+    // A button named `login` takes nothing from the account beside it.
+    let button = json!({"method": "POST", "url": "BASE/login", "body": [
+        {"name": "username", "value": ""}, {"name": "password", "value": ""},
+        {"name": "login", "value": ""}]});
+    let wrong = |_: &Asked, _: usize| said(401, "wrong password");
+    assert_eq!(unlimited(button, wrong).await.0, 1);
     let bare = json!({"method": "POST", "url": "BASE/login", "body": [
         {"name": "username", "value": ""}, {"name": "password", "value": ""}]});
     let refused = |_: &Asked, _: usize| said(400, "invalid");
