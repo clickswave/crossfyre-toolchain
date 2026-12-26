@@ -1313,9 +1313,16 @@ pub async fn run_stream(params: CrawlParams, tx: mpsc::Sender<CrawlEvent>) {
 
     // The headless tier last, on the routes everything above discovered.
     if params.browser {
-        // Its first page is the seed as written, which signs the browser in.
-        let seed = client.login.as_ref().unwrap_or(&seed);
-        run_browser_tier(seed, &seed_host, &params, &client_routes, &mut place, &tx).await;
+        run_browser_tier(
+            &seed,
+            client.login.as_ref(),
+            &seed_host,
+            &params,
+            &client_routes,
+            &mut place,
+            &tx,
+        )
+        .await;
     }
 
     // Last, as every tier above leaves such addresses out.
@@ -1342,8 +1349,11 @@ pub(crate) const HEADLESS_SKIPPED: &str = "headless tier skipped: Chrome cannot 
 /// Runs last, and never blocks the crawl: a node without a browser gets a note
 /// saying the tier did not run, which is a different result from it running and
 /// finding nothing. A scan that confuses those two is lying about its coverage.
+///
+/// `login` is the seed as it was written, when that has a user and password.
 async fn run_browser_tier(
     seed: &Url,
+    login: Option<&Url>,
     seed_host: &str,
     params: &CrawlParams,
     client_routes: &[Url],
@@ -1404,6 +1414,13 @@ async fn run_browser_tier(
         let (base, scope, host) = (seed.clone(), params.clone(), seed_host.to_string());
         std::sync::Arc::new(move |u: &str| in_scope(u, &base, &scope, &host).is_some())
     };
+
+    // Loading the seed as written signs the browser in to its origin. What that page asks
+    // for is not recorded: its address has the password, and a script's own requests fail on
+    // a page that has one.
+    if let Some(login) = login {
+        let _ = cfx_browser::visit(&mut cdp, login.as_str(), gate.clone(), false).await;
+    }
 
     let mut seen = Seen::default();
     let mut visited = 0usize;
@@ -3225,18 +3242,40 @@ mod redirect_tests {
         }
     }
 
+    /// So it does one with a user and password, which sign it in and are in no event.
     #[tokio::test]
     async fn the_browser_reads_a_long_address_the_crawl_started_from() {
-        let (port, _) = listener("127.0.0.1", |_| {
-            html("<script>fetch('/' + 'from-script')</script>")
-        });
-        let seed = format!("http://127.0.0.1:{port}/{}", "a".repeat(MAX_URL));
-        let Some(events) = browser_crawl(&seed, &[]).await else {
-            eprintln!("no browser on PATH; skipped");
-            return;
-        };
-        assert!(urls(&events).iter().any(|u| u.ends_with("/from-script")));
-        assert!(!mentions(&events, "name an address longer than"));
+        // The base64 of u:p, in lower case as the listener keeps what it is sent.
+        let signed_in = |head: &String| head.contains("authorization: basic dtpw");
+        for login in ["", "u:p@"] {
+            let own = Arc::new(std::sync::OnceLock::<Seen>::new());
+            let sent = Arc::clone(&own);
+            let (port, seen) = listener("127.0.0.1", move |_| {
+                let sent = sent.get().unwrap().lock().unwrap();
+                if login.is_empty() || sent.last().is_some_and(signed_in) {
+                    return html("<script>fetch('/' + 'from-script')</script>");
+                }
+                "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"r\"\r\n\
+                 Content-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_string()
+            });
+            own.set(Arc::clone(&seen)).unwrap();
+            let seed = format!("http://{login}127.0.0.1:{port}/{}", "a".repeat(MAX_URL));
+            let Some(events) = browser_crawl(&seed, &[]).await else {
+                eprintln!("no browser on PATH; skipped");
+                return;
+            };
+            let from_script = |u: &&str| u.ends_with("/from-script");
+            assert!(urls(&events).iter().any(from_script), "{login}");
+            assert!(!mentions(&events, "name an address longer than"), "{login}");
+            let said = serde_json::to_string(&events).unwrap();
+            assert!(!said.contains("u:p@"), "{said}");
+            let sent = seen.lock().unwrap();
+            let answered = |h: &String| {
+                h.starts_with("get /from-script ") && (login.is_empty() || signed_in(h))
+            };
+            assert!(sent.iter().any(answered), "{login}");
+        }
     }
 
     /// A page can build any number of links. The tier reports so many and says so.
