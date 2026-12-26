@@ -778,7 +778,9 @@ pub(crate) mod lab {
         /// configuration often has.
         pub(crate) fn resolver_searching(&self, search: &[&str]) -> TokioResolver {
             use hickory_resolver::config::{NameServerConfig, ResolverConfig};
-            let mut ns = NameServerConfig::udp_and_tcp(IpAddr::V4(Ipv4Addr::LOCALHOST));
+            // Over TCP alone: a query over UDP is sent again when its answer is a third of a
+            // second late, and takes one more of a `Turns` that the test counted on.
+            let mut ns = NameServerConfig::tcp(IpAddr::V4(Ipv4Addr::LOCALHOST));
             for c in ns.connections.iter_mut() {
                 c.port = self.port;
             }
