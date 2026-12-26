@@ -496,7 +496,7 @@ fn bridge_label(raw: &str) -> String {
 /// Returns the name lowercased (brackets kept) and the port. Anything else, such as a
 /// percent sign, a non-ASCII letter, a slash or a `#`, is `None`: a URL parser and a
 /// front end can read such a value as two different hosts.
-fn plain_host(raw: &str) -> Option<(String, Option<u16>)> {
+pub(crate) fn plain_host(raw: &str) -> Option<(String, Option<u16>)> {
     let t = ows(raw).to_ascii_lowercase();
     let (name, port) = if t.starts_with('[') {
         let end = t.find(']')?;
@@ -535,10 +535,10 @@ fn plain_host(raw: &str) -> Option<(String, Option<u16>)> {
     Some((name.to_string(), port))
 }
 
-/// Whether a Host value, as it goes out, names the host the Workbench dials (or one the
-/// browser sent this request under): the same plain name, with no port or with the
+/// Whether a Host value, as it goes out, names the host the request is dialled at (or one
+/// the browser sent it under): the same plain name, with no port or with the
 /// URL's port or the scheme's default.
-fn names_dest(raw: &str, dest: &guard::Dest, captured: &[String]) -> bool {
+pub(crate) fn names_dest(raw: &str, dest: &guard::Dest, captured: &[String]) -> bool {
     let Some((name, port)) = plain_host(raw) else {
         return false;
     };
@@ -656,7 +656,7 @@ fn ows(s: &str) -> &str {
 
 /// A value as a question shows it: in quotes, with anything but printable ASCII spelt
 /// out as an escape, so an invisible character is seen rather than dropped.
-fn quoted(raw: &str) -> String {
+pub(crate) fn quoted(raw: &str) -> String {
     let mut out = String::from("\"");
     for c in raw.chars() {
         match c {
@@ -684,18 +684,18 @@ const FORWARDING: [&str; 6] = [
 
 /// The longest host name a forwarding header's entry shows: 253 characters of name,
 /// brackets and a port. A longer one is refused.
-const NAME_MAX: usize = 262;
+pub(crate) const NAME_MAX: usize = 262;
 
 /// The longest one entry of the other-host list may be as shown. A Host value longer
 /// than that, escapes included, is refused.
-const SHOWN_MAX: usize = 300;
+pub(crate) const SHOWN_MAX: usize = 300;
 
 /// The most entries the other-host list shows. A request naming more is refused, so a
 /// yes never covers a name the question left out.
-const SHOWN_ENTRIES: usize = 6;
+pub(crate) const SHOWN_ENTRIES: usize = 6;
 
 /// The forwarding header a name is, ignoring case, with `_` read as `-`.
-pub(super) fn forwarding(name: &str) -> Option<&'static str> {
+pub(crate) fn forwarding(name: &str) -> Option<&'static str> {
     let name = name.trim().replace('_', "-");
     FORWARDING
         .into_iter()
@@ -704,7 +704,7 @@ pub(super) fn forwarding(name: &str) -> Option<&'static str> {
 
 /// The host names a forwarding header's value gives: each item of a list, or each
 /// `host=` parameter of `Forwarded`, unquoted. An empty item names nothing.
-fn forwarded_names(header: &str, value: &str) -> Vec<String> {
+pub(crate) fn forwarded_names(header: &str, value: &str) -> Vec<String> {
     if header != "Forwarded" {
         return value
             .split(',')

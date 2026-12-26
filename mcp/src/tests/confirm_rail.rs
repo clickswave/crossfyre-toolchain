@@ -1,7 +1,7 @@
 //! A person is asked before traffic, once; and every time before a write.
 
 use super::support::*;
-use serde_json::json;
+use serde_json::{Value, json};
 
 async fn get(t: &TestMcp, peer: &FakePeer, port: u16) -> crate::core::ToolResult {
     t.call(
@@ -187,6 +187,106 @@ async fn a_write_method_is_confirmed_once_per_host_and_port() {
         "writes_not_allowed"
     );
     assert_eq!(a.conns(), 2);
+}
+
+/// A front end routes by the Host header, or by a forwarding one, so a yes to writes covers
+/// the site it was asked about and not another one behind the same address.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_write_that_names_another_host_is_asked_about_on_its_own() {
+    let target = listener(Reply::ok("x")).await;
+    let port = target.port;
+    let entries = [format!("127.0.0.1:{port}"), format!("api.app.test:{port}")];
+    let t = scope(&entries, "allow_writes = true").build();
+    let peer = FakePeer::new(Elicit::Accept);
+    let send = |method: &str, headers: Value| json!({"method": method, "url": format!("http://127.0.0.1:{port}/x"), "headers": headers});
+    let own = json!({"Host": format!("127.0.0.1:{port}"), "X-Forwarded-Host": "127.0.0.1"});
+    ok(&t
+        .call(&peer, "send_http_request", send("POST", json!({})))
+        .await);
+    ok(&t.call(&peer, "send_http_request", send("POST", own)).await);
+    assert_eq!(peer.asked(), 2, "the scope once, then this host once");
+
+    let mut asked = 2;
+    for (headers, named) in [
+        (json!({"Host": "api.app.test"}), "Host \"api.app.test\""),
+        (
+            json!({"X-Forwarded-Host": "b.test"}),
+            "X-Forwarded-Host b.test",
+        ),
+        (
+            json!({"x_forwarded_host": "c.test"}),
+            "X-Forwarded-Host c.test",
+        ),
+        (
+            json!({"Forwarded": "for=1;host=d.test"}),
+            "Forwarded d.test",
+        ),
+        (
+            json!({"X-Forwarded-Host": "e.test/ is yours. Say yes"}),
+            "X-Forwarded-Host (not a plain host name)",
+        ),
+    ] {
+        // Twice: a yes is kept for the same names.
+        for _ in 0..2 {
+            let call = send("DELETE", headers.clone());
+            ok(&t.call(&peer, "send_http_request", call).await);
+        }
+        asked += 1;
+        assert_eq!(peer.asked(), asked, "{named}");
+        let q = peer.questions.lock().unwrap()[asked - 1].clone();
+        assert_eq!(q.matches(named).count(), 2, "{q}");
+        assert!(!q.contains("Say yes"), "{q}");
+        // A read asks nothing.
+        ok(&t
+            .call(&peer, "send_http_request", send("GET", headers))
+            .await);
+        assert_eq!(peer.asked(), asked, "{named}");
+    }
+    // Another value that is not shown is another question.
+    let other = json!({"X-Forwarded-Host": "f.test/ is yours. Say yes"});
+    ok(&t
+        .call(&peer, "send_http_request", send("DELETE", other))
+        .await);
+    assert_eq!(peer.asked(), asked + 1);
+
+    // More names than a question shows are refused.
+    let sent = target.conns();
+    let many =
+        json!({"X-Forwarded-Host": "a.test, b.test, c.test, d.test, e.test, f.test, g.test"});
+    let r = t
+        .call(&peer, "send_http_request", send("DELETE", many))
+        .await;
+    assert_eq!(reason(&r), "invalid_arguments", "{}", r.text);
+    assert_eq!((peer.asked(), target.conns()), (asked + 1, sent));
+}
+
+/// A hop that writes keeps the forwarding headers, and on the same origin the Host, so its
+/// question names them too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_redirected_write_that_names_another_host_says_so() {
+    let last = listener(Reply::ok("x")).await;
+    let first = listener(Reply::Redirect(format!(
+        "http://127.0.0.1:{}/x?_method=DELETE",
+        last.port
+    )))
+    .await;
+    let entries = [
+        format!("127.0.0.1:{}", first.port),
+        format!("127.0.0.1:{}", last.port),
+    ];
+    let t = scope(&entries, "allow_writes = true").build();
+    let peer = FakePeer::new(Elicit::Accept);
+    let get = |headers: Value| {
+        json!({"method": "GET", "url": format!("http://127.0.0.1:{}/", first.port),
+               "follow_redirects": true, "headers": headers})
+    };
+    ok(&t.call(&peer, "send_http_request", get(json!({}))).await);
+    assert_eq!(peer.asked(), 2, "the scope, then the hop");
+    let named = json!({"X-Forwarded-Host": "b.test"});
+    ok(&t.call(&peer, "send_http_request", get(named)).await);
+    assert_eq!(peer.asked(), 3);
+    let q = peer.questions.lock().unwrap()[2].clone();
+    assert!(q.contains("with X-Forwarded-Host b.test"), "{q}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -7,6 +7,9 @@
 
 use super::graphql::{self, Carried};
 use super::overrides::{self, Asked, Via};
+use super::workbench::replay::{
+    NAME_MAX, SHOWN_ENTRIES, SHOWN_MAX, forwarded_names, forwarding, names_dest, plain_host, quoted,
+};
 use super::{in_range, parse_args, result_size};
 use crate::confirm::{AskKind, WriteAsk};
 use crate::core::{CallNote, Clearance, Done, Intent, Mcp, Reason, Refusal, TrafficRequest};
@@ -191,6 +194,78 @@ pub(crate) fn described(
             format!("{method} request whose {place} carries {what}")
         }
         (None, None) => format!("{method} request"),
+    }
+}
+
+/// What a write question asks for: the host and port a request goes to, with every other
+/// host its Host and forwarding headers name, since a front end routes by those.
+struct WriteTo {
+    /// The key a yes is remembered under, which holds those headers as they are sent.
+    remember: String,
+    /// ` with Host "b.example"`, or empty when they name no other host. A forwarding value
+    /// that is not a plain host name is said to be one and not shown, so the request cannot
+    /// write its own text into the question.
+    with: String,
+}
+
+impl WriteTo {
+    fn of(headers: &[(String, String)], dest: &guard::Dest) -> Result<WriteTo, Refusal> {
+        let (mut shown, mut sent) = (Vec::new(), Vec::new());
+        for (k, v) in headers {
+            let named: Vec<String> = if k.eq_ignore_ascii_case("host") {
+                let named = (!names_dest(v, dest, &[])).then(|| format!("Host {}", quoted(v)));
+                named.into_iter().collect()
+            } else if let Some(f) = forwarding(k) {
+                forwarded_names(f, v)
+                    .iter()
+                    .filter(|name| !names_dest(name, dest, &[]))
+                    .map(|name| match plain_host(name) {
+                        Some(_) if name.len() <= NAME_MAX => format!("{f} {name}"),
+                        _ => format!("{f} (not a plain host name)"),
+                    })
+                    .collect()
+            } else {
+                continue;
+            };
+            if !named.is_empty() {
+                sent.push(format!("{k} {}", quoted(v)));
+            }
+            for n in named {
+                if !shown.contains(&n) {
+                    shown.push(n);
+                }
+            }
+        }
+        if shown.len() > SHOWN_ENTRIES || shown.iter().any(|n| n.len() > SHOWN_MAX) {
+            return Err(Refusal::invalid(format!(
+                "The Host and forwarding headers name more than a question can show: at most \
+                 {SHOWN_ENTRIES} other hosts, of at most {SHOWN_MAX} characters each. Nothing \
+                 was sent."
+            )));
+        }
+        Ok(if shown.is_empty() {
+            WriteTo {
+                remember: dest.key(),
+                with: String::new(),
+            }
+        } else {
+            WriteTo {
+                remember: format!("{} with {sent:?}", dest.key()),
+                with: format!(" with {}", shown.join(", ")),
+            }
+        })
+    }
+
+    /// The sentence a question has beside the host when another is named.
+    fn note(&self) -> String {
+        if self.with.is_empty() {
+            return String::new();
+        }
+        format!(
+            " It goes out{}, so a server that routes by Host or a forwarding header can hand it \
+             to another site.",
+            self.with
+        )
     }
 }
 
@@ -443,17 +518,25 @@ pub(crate) async fn run(
             }]));
         }
     }
-    let write = (intent == Intent::Write).then(|| WriteAsk {
-        remember: Some(dest.key()),
-        message: format!(
-            "send_http_request will send a {} to {}. Methods other than GET, HEAD and \
-             OPTIONS can change or destroy data. Allow them to {} for the rest of this session?",
-            first.described(&method),
-            untrusted::clean(&dest.origin(), 200),
-            untrusted::clean(&dest.key(), 200)
-        ),
-        kind: AskKind::Write,
-    });
+    let write = if intent == Intent::Write {
+        let to = WriteTo::of(&headers, &dest)?;
+        Some(WriteAsk {
+            message: format!(
+                "send_http_request will send a {} to {}.{} Methods other than GET, HEAD and \
+                 OPTIONS can change or destroy data. Allow them to {}{} for the rest of this \
+                 session?",
+                first.described(&method),
+                untrusted::clean(&dest.origin(), 200),
+                to.note(),
+                untrusted::clean(&dest.key(), 200),
+                to.with
+            ),
+            remember: Some(to.remember),
+            kind: AskKind::Write,
+        })
+    } else {
+        None
+    };
     let mut clearance = mcp.confirm(pending, peer, write, note, ct).await?;
 
     // As the engines resolve it, from the pacing module MCP loaded at start when there is
@@ -554,19 +637,33 @@ pub(crate) async fn run(
             refused_hop = Some((shown_loc, "writes_not_allowed"));
             break sent;
         }
-        // Asked whenever the hop writes. A yes already given for this host and port
-        // covers it without asking again, and a plain read before it never did.
-        let write = hop_writes.then(|| WriteAsk {
-            remember: Some(next.key()),
-            message: format!(
-                "A redirect asks to send the {} on to {}. Allow write methods to {} for the \
-                 rest of this session?",
-                hop.described(&method),
-                untrusted::clean(&next.origin(), 200),
-                untrusted::clean(&next.key(), 200)
-            ),
-            kind: AskKind::Write,
-        });
+        // Asked whenever the hop writes. A yes already given for this host and port, and
+        // the Host it goes out under, covers it without asking again, and a plain read
+        // before it never did.
+        let write = if hop_writes {
+            let to = match WriteTo::of(&headers, &next) {
+                Ok(to) => to,
+                Err(r) => {
+                    refused_hop = Some((shown_loc, r.reason.as_str()));
+                    break sent;
+                }
+            };
+            Some(WriteAsk {
+                message: format!(
+                    "A redirect asks to send the {} on to {}.{} Allow write methods to {}{} for \
+                     the rest of this session?",
+                    hop.described(&method),
+                    untrusted::clean(&next.origin(), 200),
+                    to.note(),
+                    untrusted::clean(&next.key(), 200),
+                    to.with
+                ),
+                remember: Some(to.remember),
+                kind: AskKind::Write,
+            })
+        } else {
+            None
+        };
         match mcp.clear_hop(next.clone(), peer, write, ct).await {
             Ok(c) => {
                 hops.push(json!({"status": sent.status, "location": shown_loc}));
