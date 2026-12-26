@@ -32,7 +32,7 @@ pub fn parse(text: &str) -> Option<String> {
 
 /// The token kept in the toolchain directory `dir`, if a daemon wrote one.
 pub(crate) fn kept_in(dir: &Path) -> Option<String> {
-    parse(&std::fs::read_to_string(dir.join(FILE)).ok()?)
+    parse(&crate::operator::read_to_string(&dir.join(FILE)).ok()?)
 }
 
 /// The token kept in the toolchain directory `dir`, written first when there is none.

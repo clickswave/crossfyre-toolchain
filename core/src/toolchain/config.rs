@@ -179,7 +179,7 @@ impl Drop for TestToolchainDir {
 /// the engines read one config.toml: `~/.config/crossfyre` on Linux whatever
 /// XDG_CONFIG_HOME says.
 pub fn default_toolchain_dir() -> Option<PathBuf> {
-    if let Some((_, _, home, _)) = super::sudo_user::sudo_user_info() {
+    if let Some((_, _, home, _)) = super::sudo_user::operator() {
         return Some(super::sudo_user::config_root_in(&home).join("crossfyre"));
     }
     dguard::toolchain_dir()

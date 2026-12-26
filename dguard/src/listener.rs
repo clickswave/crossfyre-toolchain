@@ -50,7 +50,8 @@ pub fn check(ends: (SocketAddr, SocketAddr), trusted: &[u32]) -> Result<(), NotO
 }
 
 /// Refused when the connection `ends` is to a listener that must not see the token kept in
-/// the toolchain directory: one that is neither this account's nor root's. A token set in
+/// the toolchain directory: one that is neither this account's nor root's, nor the
+/// account's the engines run as for root (see [`crate::operator::service`]). A token set in
 /// [`crate::TOKEN_ENV`] is for daemons wherever and as whoever the operator runs them, and
 /// goes to any listener.
 pub async fn before_token(ends: (SocketAddr, SocketAddr)) -> io::Result<()> {
@@ -64,7 +65,8 @@ pub async fn before_token(ends: (SocketAddr, SocketAddr)) -> io::Result<()> {
         .map_err(|e| e.into_io(ends.1))
 }
 
-/// This account and root, which can read this account's token anyway.
+/// This account, root, which can read this account's token anyway, and for root itself the
+/// account the engines run as.
 fn this_account() -> Vec<u32> {
     #[cfg(test)]
     if let Ok(uids) = THIS_ACCOUNT.try_with(Clone::clone) {
@@ -73,7 +75,9 @@ fn this_account() -> Vec<u32> {
     #[cfg(unix)]
     {
         // SAFETY: geteuid has no preconditions and cannot fail.
-        vec![0, unsafe { libc::geteuid() }]
+        let own = [0, unsafe { libc::geteuid() }];
+        let service = crate::operator::service().map(|(uid, ..)| uid);
+        own.into_iter().chain(service).collect()
     }
     #[cfg(not(unix))]
     {

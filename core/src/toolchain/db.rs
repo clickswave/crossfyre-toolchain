@@ -329,15 +329,15 @@ pub fn restart_engines() {
     }
 }
 
-/// The account the database belongs to: this process's, or as root the user crossfyre
-/// was run for through sudo, whom the node's service acts for as well. Never root.
+/// The account the database belongs to: this process's, or as root the one crossfyre acts
+/// for (see [`sudo_user::operator`]), as the node's service does. Never root.
 pub fn account() -> Result<Box<dyn Account>, Box<dyn std::error::Error>> {
     #[cfg(unix)]
     if crate::os::is_elevated() {
-        let Some((uid, gid, _, _)) = sudo_user::sudo_user_info() else {
+        let Some((uid, gid, _, _)) = sudo_user::operator() else {
             return Err(
-                "as root, with no sudo user to act for, there is nobody to make the \
-                        database for. Run this as the user whose engines use it"
+                "root has no engines here whose database this would be: run \
+                        `crossfyre node init` first, or this as the user whose engines use it"
                     .into(),
             );
         };

@@ -173,7 +173,7 @@ fn helper_command_for(
 pub fn probe_command(helper: &Path) -> Result<std::process::Command, String> {
     #[cfg(unix)]
     if cfg!(target_os = "macos")
-        && let Some(user) = crate::toolchain::sudo_user::sudo_user_info()
+        && let Some(user) = crate::toolchain::sudo_user::operator()
     {
         return Ok(command_as(helper, &user));
     }
@@ -184,7 +184,7 @@ pub fn probe_command(helper: &Path) -> Result<std::process::Command, String> {
 #[cfg(unix)]
 fn command_as(
     helper: &Path,
-    user: &crate::toolchain::sudo_user::SudoUser,
+    user: &crate::toolchain::sudo_user::Operator,
 ) -> std::process::Command {
     let mut command = start_command(helper);
     crate::toolchain::sudo_user::become_user(&mut command, user);

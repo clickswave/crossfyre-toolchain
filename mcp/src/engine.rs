@@ -313,12 +313,14 @@ pub(crate) fn event_type(v: &Value) -> &str {
     v.get("type").and_then(|t| t.as_str()).unwrap_or("")
 }
 
-/// Every uid found has to be this process's, and at least one has to be found.
+/// Every uid found has to be this process's, or for root itself the one the engines run
+/// as, and at least one has to be found.
 #[cfg(unix)]
 fn owned_by_me(owners: &[u32]) -> Result<(), String> {
     // SAFETY: geteuid has no preconditions and cannot fail.
     let me = unsafe { libc::geteuid() };
-    match owners.iter().find(|u| **u != me) {
+    let service = dguard::operator::service().map(|(uid, ..)| uid);
+    match owners.iter().find(|u| **u != me && Some(**u) != service) {
         _ if owners.is_empty() => Err("the kernel lists no socket for it".into()),
         Some(u) => Err(format!("it belongs to uid {u}, not to uid {me}")),
         None => Ok(()),

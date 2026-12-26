@@ -286,6 +286,25 @@ pub fn install_node_service(
     Ok(())
 }
 
+/// Whether the node service runs the nodes registered in `data_dir`.
+pub fn node_service_names(data_dir: &std::path::Path) -> bool {
+    let names = format!(" --data-dir {}", data_dir.display());
+    std::fs::read_to_string(dguard::operator::NODE_UNIT)
+        .is_ok_and(|unit| unit.lines().any(|l| l.ends_with(&names)))
+}
+
+/// Write the node service that is there again, for `data_dir`, and restart it if it runs.
+pub fn renew_node_service(
+    cli: &std::path::Path,
+    data_dir: &std::path::Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    node::create(cli, data_dir)?;
+    if matches!(node::status().as_str(), "running" | "activating") {
+        node::action("restart")?;
+    }
+    Ok(())
+}
+
 /// The node worker the node unit runs: the one in the bin directory.
 pub fn node_binary() -> std::path::PathBuf {
     super::config::get_bin_dir().join(super::config::file_name("node"))
@@ -942,7 +961,7 @@ mod node {
     use std::fs;
 
     const UNIT: &str = "crossfyre-node.service";
-    const UNIT_PATH: &str = "/etc/systemd/system/crossfyre-node.service";
+    const UNIT_PATH: &str = dguard::operator::NODE_UNIT;
 
     fn require_root() -> Result<(), Box<dyn std::error::Error>> {
         if unsafe { libc::geteuid() } != 0 {
@@ -961,7 +980,7 @@ mod node {
         if !super::systemd_runs() {
             return Err("systemd is not running here, so the node cannot run as a service".into());
         }
-        let sudo_user = super::super::sudo_user::sudo_user_info().map(|(_, _, _, name)| name);
+        let sudo_user = dguard::operator::sudo_user();
         // The supervisor is the separate `node` worker binary in the bin directory,
         // and it runs as root, so it has to be a file only root can replace.
         super::root_may_run(&super::node_binary())?;
@@ -1197,7 +1216,7 @@ mod node {
         data_dir: &std::path::Path,
     ) -> Result<(), Box<dyn std::error::Error>> {
         require_root()?;
-        let sudo_user = super::super::sudo_user::sudo_user_info().map(|(_, _, _, name)| name);
+        let sudo_user = dguard::operator::sudo_user();
         // The daemon runs the node worker as root, so it has to be a file only root can
         // replace.
         super::root_may_run(&super::node_binary())?;
@@ -1584,8 +1603,7 @@ mod imp {
 #[cfg(target_os = "macos")]
 mod imp {
     use super::super::sudo_user::{
-        create_dir_all_for_invoking_user, invoking_user_home, sudo_user_info,
-        write_for_invoking_user,
+        create_dir_all_for_invoking_user, invoking_user_home, operator, write_for_invoking_user,
     };
     use super::launchd;
     use std::path::PathBuf;
@@ -1605,7 +1623,7 @@ mod imp {
 
     /// The user whose agents these are: the invoking one under sudo.
     fn domain() -> String {
-        let uid = sudo_user_info()
+        let uid = operator()
             .map(|(uid, _, _, _)| uid)
             .unwrap_or_else(|| unsafe { libc::getuid() });
         launchd::user_domain(uid)

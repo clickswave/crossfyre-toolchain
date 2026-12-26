@@ -1,59 +1,20 @@
 // Helpers for running commands and resolving paths as the invoking user
-// when crossfyre is run via `sudo`. systemctl --user, ~/.config/systemd/user,
-// and DBus session communication all require the invoking user's identity
-// and runtime environment - root has none of those.
+// when crossfyre is run via `sudo`, or as the system account that stands in for
+// one when root itself runs it (see `service_account`). systemctl --user,
+// ~/.config/systemd/user, and DBus session communication all require that
+// user's identity and runtime environment - root has none of those.
 
 use std::path::PathBuf;
 use std::process::Command;
 
-/// The user behind sudo: uid, gid, home and name.
-pub type SudoUser = (u32, u32, PathBuf, String);
-
-/// Returns Some((uid, gid, home, name)) if running as root via sudo, else None.
-/// Plain root with no SUDO_USER returns None and callers fall back to the
-/// root identity, which is what they want for non-user-scoped operations.
-#[cfg(unix)]
-pub fn sudo_user_info() -> Option<SudoUser> {
-    let euid = unsafe { libc::geteuid() };
-    if euid != 0 {
-        return None;
-    }
-    let sudo_user = std::env::var("SUDO_USER").ok()?;
-    if sudo_user.is_empty() || sudo_user == "root" {
-        return None;
-    }
-    use std::ffi::CString;
-    let c = CString::new(sudo_user.clone()).ok()?;
-    unsafe {
-        let pwd = libc::getpwnam(c.as_ptr());
-        if pwd.is_null() {
-            return None;
-        }
-        let uid = (*pwd).pw_uid;
-        let gid = (*pwd).pw_gid;
-        let home_ptr = (*pwd).pw_dir;
-        let home = if home_ptr.is_null() {
-            PathBuf::from(format!("/home/{sudo_user}"))
-        } else {
-            PathBuf::from(
-                std::ffi::CStr::from_ptr(home_ptr)
-                    .to_string_lossy()
-                    .into_owned(),
-            )
-        };
-        Some((uid, gid, home, sudo_user))
-    }
-}
-
-#[cfg(not(unix))]
-pub fn sudo_user_info() -> Option<SudoUser> {
-    None
-}
+/// Whom this process acts for when it runs as root, which is decided in one place for the
+/// engines, their clients and crossfyre alike.
+pub use dguard::operator::{Account as Operator, operator};
 
 /// Home directory of the invoking user. Falls back to dirs::home_dir() (which
-/// resolves to /root under sudo) only when SUDO_USER isn't set.
+/// resolves to /root under sudo) only when there is no one to act for.
 pub fn invoking_user_home() -> PathBuf {
-    if let Some((_, _, home, _)) = sudo_user_info() {
+    if let Some((_, _, home, _)) = operator() {
         home
     } else {
         dirs::home_dir().expect("Could not find home directory")
@@ -112,7 +73,7 @@ pub fn operator_account() -> Result<String, String> {
 #[cfg(unix)]
 pub fn cmd_as_invoking_user<S: AsRef<std::ffi::OsStr>>(program: S) -> Command {
     let mut cmd = Command::new(program);
-    if let Some(user) = sudo_user_info() {
+    if let Some(user) = operator() {
         become_user(&mut cmd, &user);
     }
     cmd
@@ -120,7 +81,7 @@ pub fn cmd_as_invoking_user<S: AsRef<std::ffi::OsStr>>(program: S) -> Command {
 
 /// Have `cmd` run as `user`, with the environment [`cmd_as_invoking_user`] describes.
 #[cfg(unix)]
-pub fn become_user(cmd: &mut Command, (uid, gid, home, name): &SudoUser) {
+pub fn become_user(cmd: &mut Command, (uid, gid, home, name): &Operator) {
     use std::os::unix::process::CommandExt;
     cmd.uid(*uid).gid(*gid);
     cmd.env("HOME", home);
@@ -167,7 +128,7 @@ pub fn first_missing(dir: &std::path::Path) -> Option<std::path::PathBuf> {
 pub fn create_dir_all_for_invoking_user(dir: &std::path::Path) -> std::io::Result<()> {
     #[cfg(unix)]
     if root_guards() {
-        let owner = sudo_user_info().map(|(uid, gid, _, _)| (uid, gid));
+        let owner = operator().map(|(uid, gid, _, _)| (uid, gid));
         return super::root_fs::create_dir_all(dir, owner);
     }
     #[cfg(windows)]
@@ -191,7 +152,7 @@ pub fn create_dir_all_for_invoking_user(dir: &std::path::Path) -> std::io::Resul
 /// [`super::root_fs::chown_tree`].
 #[cfg(unix)]
 pub fn chown_to_invoking_user(path: &std::path::Path) {
-    let Some((uid, gid, _, _)) = sudo_user_info() else {
+    let Some((uid, gid, _, _)) = operator() else {
         return;
     };
     chown_recursive(path, uid, gid);
@@ -201,7 +162,7 @@ pub fn chown_to_invoking_user(_path: &std::path::Path) {}
 
 #[cfg(unix)]
 fn chown_recursive(path: &std::path::Path, uid: u32, gid: u32) {
-    if let Err(e) = super::root_fs::chown_tree(path, uid, gid)
+    if let Err(e) = super::root_fs::chown_tree(path, 0, uid, gid)
         && e.kind() != std::io::ErrorKind::NotFound
     {
         eprintln!("[!] chown {} failed: {e}", path.display());
@@ -267,7 +228,7 @@ pub fn write_for_invoking_user(
     #[cfg(unix)]
     {
         if root_guards() {
-            let owner = sudo_user_info().map(|(uid, gid, _, _)| (uid, gid));
+            let owner = operator().map(|(uid, gid, _, _)| (uid, gid));
             return super::root_fs::replace_file(path, contents, mode, owner);
         }
         use std::io::Write;
@@ -313,7 +274,7 @@ pub fn replace_for_invoking_user(
         .ok_or_else(|| std::io::Error::other(format!("{} is in no folder", path.display())))?;
     #[cfg(unix)]
     if root_guards() {
-        let owner = sudo_user_info().map(|(uid, gid, _, _)| (uid, gid));
+        let owner = operator().map(|(uid, gid, _, _)| (uid, gid));
         super::root_fs::create_dir_all(parent, owner)?;
         return super::root_fs::replace_file(path, contents, mode, owner);
     }
@@ -357,7 +318,7 @@ pub fn append_for_invoking_user(
 ) -> std::io::Result<std::fs::File> {
     #[cfg(unix)]
     if root_guards() {
-        let owner = sudo_user_info().map_or((0, 0), |(uid, gid, _, _)| (uid, gid));
+        let owner = operator().map_or((0, 0), |(uid, gid, _, _)| (uid, gid));
         return super::root_fs::open_append(path, mode, owner);
     }
     let mut options = std::fs::OpenOptions::new();

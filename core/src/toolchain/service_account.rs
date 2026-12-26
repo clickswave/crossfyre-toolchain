@@ -1,0 +1,502 @@
+//! The system account the engines and their database run as where root itself runs
+//! crossfyre, on Linux.
+//!
+//! Neither runs as root. Run through sudo, crossfyre acts for the sudo user; where root
+//! logs in there is no such user, so crossfyre makes an account that nobody can log in as
+//! ([`operator::SERVICE`]) and acts for that one in the same way
+//! (`dguard::operator::operator` is where the two are told apart). The node goes on running
+//! as root. The account's home is inside the directory root keeps its own state in, which
+//! the account cannot change.
+//!
+//! An install root made before there was such an account kept its configuration in root's
+//! home and gave the engines units of root's. [`ensure`] moves both over.
+
+use dguard::operator;
+use std::path::{Path, PathBuf};
+
+/// Where the MCP server keeps its scope file, keys and records.
+const MCP_DIR: &str = "mcp";
+
+/// Root's own toolchain directory, for a process that runs as root with the service account
+/// to act for.
+#[cfg(unix)]
+fn own_dir() -> Option<PathBuf> {
+    operator::service()?;
+    let (_, _, home, _) = operator::look_up("root")?.account;
+    Some(super::sudo_user::config_root_in(&home).join("crossfyre"))
+}
+
+#[cfg(not(unix))]
+fn own_dir() -> Option<PathBuf> {
+    None
+}
+
+/// The data directory `named` on a command line, or the one its contents were moved to by
+/// [`ensure`]: a node unit made before the move goes on naming the old one.
+pub fn moved(named: &Path) -> PathBuf {
+    let from_root = own_dir().is_some_and(|own| own == named);
+    from_root
+        .then(super::config::default_toolchain_dir)
+        .flatten()
+        .unwrap_or_else(|| named.to_path_buf())
+}
+
+/// Where `crossfyre mcp` keeps its files for the data directory `base`. For root they stay
+/// in root's own home: the scope file says what root may contact, and one in the service
+/// account's home could be changed by that account.
+pub fn mcp_dir(base: &Path) -> PathBuf {
+    let own = own_dir().filter(|_| super::config::default_toolchain_dir().as_deref() == Some(base));
+    own.as_deref().unwrap_or(base).join(MCP_DIR)
+}
+
+/// For root itself, with no sudo user: make the account the engines and their database run
+/// as unless it is made, and move over what an install made as root alone left with root.
+/// Anyone else has an account already, and nothing is done.
+///
+/// The error says in one sentence why there can be no such account here, and what to do.
+pub fn ensure() -> Result<(), String> {
+    #[cfg(unix)]
+    if crate::os::is_elevated() && operator::sudo_user().is_none() {
+        return imp::ensure();
+    }
+    Ok(())
+}
+
+/// [`ensure`], for the CLI: a node service that names the directory the configuration was
+/// moved from is made to name the new one, and restarted if it runs, for a node that does
+/// not know of the move.
+pub fn ensure_for_cli() -> Result<(), Box<dyn std::error::Error>> {
+    ensure()?;
+    if let Some(own) = own_dir()
+        && super::service::node_service_names(&own)
+    {
+        let cli = super::install::ensure_self_installed()?;
+        super::service::renew_node_service(&cli, &moved(&own))?;
+    }
+    Ok(())
+}
+
+/// For `crossfyre uninstall`, after everything else: remove the account, and with `purge`
+/// everything in its home. What is kept becomes root's, and the account a later install
+/// makes takes it over. What was done, in one line, or None when there is no such account.
+pub fn remove(purge: bool) -> Option<Result<String, String>> {
+    #[cfg(target_os = "linux")]
+    return imp::remove(purge);
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = purge;
+        None
+    }
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+mod imp {
+    pub fn ensure() -> Result<(), String> {
+        Err(
+            "The engines and their database do not run as root: run crossfyre from your own \
+             account, which uses sudo where it needs root."
+                .to_string(),
+        )
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod imp {
+    use super::super::{ENGINES, config, linger, node_config, root_fs, service, sudo_user, ui};
+    use super::{MCP_DIR, own_dir};
+    use dguard::operator::{self, Account, SERVICE, SERVICE_HOME};
+    use std::io;
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    const OWN_ACCOUNT: &str =
+        "run crossfyre from your own account, which uses sudo where it needs root";
+
+    pub fn ensure() -> Result<(), String> {
+        let account = match operator::look_up(SERVICE) {
+            Some(found) => {
+                if let Some(why) = found.not_service() {
+                    return Err(format!(
+                        "The engines and their database do not run as root, and the account \
+                         {SERVICE} they would run as is not one crossfyre made ({why}): rename \
+                         or remove that account, or {OWN_ACCOUNT}."
+                    ));
+                }
+                found.account
+            }
+            None => {
+                let account = make_account(crate::os::system_program).map_err(cannot)?;
+                ui::ok(&format!(
+                    "Made the system account {SERVICE}, which the engines and their database \
+                     run as"
+                ));
+                account
+            }
+        };
+        own_home(&account).map_err(|e| cannot(format!("{SERVICE_HOME}: {e}")))?;
+        let Some(old) = own_dir() else {
+            return Ok(());
+        };
+        let new = config::default_toolchain_dir().unwrap_or_else(|| old.clone());
+        let moved = move_config(&old, &new).map_err(|e| {
+            format!(
+                "The configuration in {} could not be moved to {}, where the engines read it: {e}",
+                old.display(),
+                new.display()
+            )
+        })?;
+        if moved {
+            ui::ok(&format!(
+                "Moved the configuration in {} to {}, the home of the account {SERVICE}",
+                old.display(),
+                new.display()
+            ));
+        }
+        move_engines(&old, &new);
+        Ok(())
+    }
+
+    /// Why there can be no account for the engines here, as the sentence a command ends with.
+    fn cannot(why: String) -> String {
+        format!(
+            "The engines and their database do not run as root, and the account {SERVICE} they \
+             would run as could not be made ({why}): {OWN_ACCOUNT}."
+        )
+    }
+
+    /// Make the account, with no password, nothing to log in with and [`SERVICE_HOME`] for
+    /// its home, with whichever program of this system `find` finds.
+    fn make_account(find: impl Fn(&str) -> Option<PathBuf>) -> Result<Account, String> {
+        let shell = ["/usr/sbin/nologin", "/sbin/nologin"]
+            .into_iter()
+            .find(|p| Path::new(p).exists())
+            .unwrap_or("/bin/false");
+        let made = if let Some(useradd) = find("useradd") {
+            run(Command::new(useradd)
+                .args(["--system", "--user-group", "--no-create-home"])
+                .args(["--home-dir", SERVICE_HOME, "--shell", shell, SERVICE]))
+        } else if let (Some(addgroup), Some(adduser)) = (find("addgroup"), find("adduser")) {
+            // BusyBox's.
+            run(Command::new(addgroup).args(["-S", SERVICE])).and_then(|()| {
+                run(Command::new(adduser)
+                    .args(["-S", "-D", "-H", "-h", SERVICE_HOME, "-s", shell])
+                    .args(["-G", SERVICE, SERVICE]))
+            })
+        } else {
+            Err("this system has neither useradd nor adduser".to_string())
+        };
+        // Another crossfyre may have made it at the same moment.
+        match operator::look_up(SERVICE) {
+            Some(found) if found.not_service().is_none() => Ok(found.account),
+            _ => Err(made
+                .err()
+                .unwrap_or_else(|| "the system does not list it".to_string())),
+        }
+    }
+
+    /// Run `cmd`; what it said when it fails.
+    fn run(cmd: &mut Command) -> Result<(), String> {
+        let program = cmd.get_program().to_string_lossy().into_owned();
+        let out = cmd
+            .output()
+            .map_err(|e| format!("{program} could not be run: {e}"))?;
+        if out.status.success() {
+            return Ok(());
+        }
+        let said = String::from_utf8_lossy(&out.stderr);
+        Err(match said.lines().next().map(str::trim) {
+            Some(line) if !line.is_empty() => line.to_string(),
+            _ => format!("{program} exited with {}", out.status),
+        })
+    }
+
+    /// Give `account` its home. One that is there for another uid holds what an uninstall
+    /// kept, and becomes this account's.
+    fn own_home((uid, gid, home, _): &Account) -> io::Result<()> {
+        node_config::secure_state_dir(&node_config::root_state_dir())?;
+        // Only root changes the directory it is in, so what is there is not swapped.
+        let owner = match std::fs::symlink_metadata(home) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                std::fs::DirBuilder::new().mode(0o700).create(home)?;
+                0
+            }
+            Err(e) => return Err(e),
+            Ok(m) if !m.is_dir() => return Err(io::Error::other("it is not a directory")),
+            Ok(m) => m.uid(),
+        };
+        if owner != *uid {
+            root_fs::chown_tree(home, owner, *uid, *gid)?;
+        }
+        Ok(())
+    }
+
+    /// What of root's own toolchain directory is not moved: the MCP server's files stay
+    /// root's (see [`super::mcp_dir`]), and the other two are about engines that ran as root.
+    const NOT_MOVED: [&str; 3] = [MCP_DIR, dguard::secret::FILE, linger::RECORD];
+
+    /// Move root's own toolchain directory `from` to `to`, which is the service account's.
+    /// Whether there was anything to move.
+    fn move_config(from: &Path, to: &Path) -> io::Result<bool> {
+        let entries = match std::fs::read_dir(from) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            entries => entries?,
+        };
+        let mut moved = false;
+        for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name();
+            if !NOT_MOVED.iter().any(|n| name == *n) {
+                move_entry(&entry.path(), &to.join(name))?;
+                moved = true;
+            }
+        }
+        Ok(moved)
+    }
+
+    /// Move the file or the directory `from`, which is root's, to `to` in the service
+    /// account's home, file by file: each is written there before it is removed here, so a
+    /// move that was cut short goes on where it stopped.
+    fn move_entry(from: &Path, to: &Path) -> io::Result<()> {
+        let meta = match std::fs::metadata(from) {
+            // A link that leads nowhere, or a file another crossfyre moved meanwhile.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let _ = std::fs::remove_file(from);
+                return Ok(());
+            }
+            meta => meta?,
+        };
+        if meta.is_dir() {
+            sudo_user::create_dir_all_for_invoking_user(to)?;
+            for entry in std::fs::read_dir(from)? {
+                let entry = entry?;
+                move_entry(&entry.path(), &to.join(entry.file_name()))?;
+            }
+        } else if meta.is_file() {
+            let is_node = to
+                .parent()
+                .is_some_and(|d| d.ends_with(node_config::NODES_DIR))
+                && to.extension().is_some_and(|e| e == "toml");
+            // A node's config the node takes stays root's, or it would take it no more.
+            match node_config::read(from) {
+                Ok(config) if is_node => node_config::write(to, &config)?,
+                _ => {
+                    let mode = meta.permissions().mode() & 0o777;
+                    sudo_user::replace_for_invoking_user(to, &std::fs::read(from)?, mode)?;
+                }
+            }
+        }
+        if meta.is_dir() && !from.is_symlink() {
+            std::fs::remove_dir(from)
+        } else {
+            std::fs::remove_file(from)
+        }
+    }
+
+    /// Give the account's service manager the engines root's ran, or every one installed for
+    /// the nodes here where root had no such manager, and take them from root. `old` is
+    /// root's own toolchain directory and `new` the account's.
+    fn move_engines(old: &Path, new: &Path) {
+        let Some(root) = operator::look_up("root").map(|r| r.account) else {
+            return;
+        };
+        let units = root.2.join(".config/systemd/user");
+        let unit = |e: &str| units.join(dguard::unit_name(e));
+        let link = |e: &str| {
+            units
+                .join("default.target.wants")
+                .join(dguard::unit_name(e))
+        };
+        let of_root: Vec<&str> = ENGINES
+            .iter()
+            .map(|e| e.name)
+            .filter(|e| unit(e).exists())
+            .collect();
+        // Those to hand over, and of them those to start: an engine someone disabled stays so.
+        let (all, start): (Vec<&str>, Vec<&str>) = if !of_root.is_empty() {
+            let enabled = of_root.iter().copied().filter(|e| link(e).is_symlink());
+            (of_root.clone(), enabled.collect())
+        } else if has_nodes(new) && !ENGINES.iter().any(|e| service::has_service_file(e.name)) {
+            let all: Vec<&str> = ENGINES.iter().map(|e| e.name).collect();
+            (all.clone(), all)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let all: Vec<&str> = all
+            .into_iter()
+            .filter(|e| config::is_extension_installed(e))
+            .collect();
+        let as_root = |args: &[&str]| {
+            let mut cmd = Command::new("systemctl");
+            sudo_user::become_user(&mut cmd, &root);
+            let _ = cmd.arg("--user").args(args).output();
+        };
+        for e in &of_root {
+            as_root(&["stop", &dguard::unit_name(e)]);
+        }
+        if !all.is_empty() && service::user_manager_started() {
+            // Before the engines, the first of which would make it: one that `update` stops
+            // halfway through that leaves a database that does not start.
+            if let Err(why) = super::super::db::up() {
+                ui::warn(&format!("The database could not be started: {why}"));
+            }
+            for e in &all {
+                if let Err(why) = give_unit(e, &units, start.contains(e)) {
+                    ui::warn(&format!("{e} could not be handed to {SERVICE}: {why}"));
+                }
+            }
+        }
+        for e in &of_root {
+            as_root(&["disable", &dguard::unit_name(e)]);
+            let _ = std::fs::remove_file(link(e));
+            let _ = std::fs::remove_file(unit(e));
+        }
+        if !of_root.is_empty() {
+            as_root(&["daemon-reload"]);
+        }
+        if let Some(Err(why)) = linger::undo_for("root", &old.join(linger::RECORD)) {
+            ui::warn(&format!("could not turn lingering off for root: {why}"));
+        }
+        let _ = std::fs::remove_file(old.join(dguard::secret::FILE));
+        // Stays while something is in it.
+        let _ = std::fs::remove_dir(old);
+    }
+
+    /// Engine `ext`'s unit for the account, with the drop-ins beside root's in `units`.
+    fn give_unit(ext: &str, units: &Path, start: bool) -> Result<(), Box<dyn std::error::Error>> {
+        let drop_ins = format!("{}.d", dguard::unit_name(ext));
+        if let Some(dir) = service::user_unit_dir()
+            && units.join(&drop_ins).is_dir()
+        {
+            move_entry(&units.join(&drop_ins), &dir.join(&drop_ins))?;
+        }
+        if !service::has_service_file(ext) {
+            service::create_service_file(ext)?;
+        }
+        if start {
+            service::enable(ext)?;
+            service::start(ext)?;
+        }
+        Ok(())
+    }
+
+    fn has_nodes(dir: &Path) -> bool {
+        crate::discover_nodes(dir).is_ok_and(|nodes| !nodes.is_empty())
+    }
+
+    pub fn remove(purge: bool) -> Option<Result<String, String>> {
+        let (uid, _, home, name) = operator::service()?;
+        if let Some(own) = own_dir().filter(|_| purge) {
+            let _ = std::fs::remove_dir_all(own);
+        }
+        // Its service manager has to be gone, or the account counts as logged in.
+        if service::systemd_runs() {
+            let _ = run(Command::new("loginctl").args(["disable-linger", &name]));
+            let _ = run(Command::new("systemctl").args(["stop", &format!("user@{uid}.service")]));
+        }
+        let gone = match crate::os::system_program("userdel") {
+            Some(userdel) => run(Command::new(userdel).arg(&name)),
+            None => run(Command::new("deluser").arg(&name)),
+        };
+        // Its own group goes with it on most systems, and is left on some.
+        if gone.is_ok()
+            && let Some(groupdel) = crate::os::system_program("groupdel")
+        {
+            let _ = run(Command::new(groupdel).arg(&name));
+        }
+        if let Err(why) = gone {
+            return Some(Err(format!("Kept the system account {name}: {why}")));
+        }
+        let kept = if purge {
+            root_fs::remove_dir_all(&home)
+        } else {
+            root_fs::chown_tree(&home, uid, 0, 0)
+        };
+        Some(match kept {
+            Ok(()) => Ok(format!("Removed the system account {name}.")),
+            Err(e) => Err(format!(
+                "Removed the system account {name}, and not all of {}: {e}",
+                home.display()
+            )),
+        })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::super::super::sudo_user::act_as_root;
+        use super::*;
+        use std::fs;
+
+        #[test]
+        fn root_s_directory_is_moved_whole_but_for_what_stays_root_s() {
+            let t = tempfile::tempdir().expect("tempdir");
+            let (from, to) = (t.path().join("root"), t.path().join("home/crossfyre"));
+            fs::create_dir_all(from.join("nodes.d/n.network")).expect("nodes.d");
+            fs::create_dir_all(from.join("mcp")).expect("mcp");
+            for file in [
+                "config.toml",
+                "auth.toml",
+                "nodes.d/n.toml",
+                "nodes.d/n.network/wg0.conf",
+                "mcp/scope.toml",
+                "daemon.token",
+                "lingering",
+            ] {
+                fs::write(from.join(file), file).expect("file");
+            }
+            fs::set_permissions(from.join("auth.toml"), fs::Permissions::from_mode(0o600))
+                .expect("mode");
+            // One that leads nowhere does not hold the rest up.
+            std::os::unix::fs::symlink(t.path().join("gone"), from.join("dangling")).expect("link");
+            // What a move that was cut short left is written again.
+            fs::create_dir_all(&to).expect("to");
+            fs::write(to.join("config.toml"), "conf").expect("half a file");
+
+            let _root = act_as_root();
+            assert!(move_config(&from, &to).expect("move"));
+
+            for file in [
+                "config.toml",
+                "auth.toml",
+                "nodes.d/n.toml",
+                "nodes.d/n.network/wg0.conf",
+            ] {
+                assert_eq!(fs::read_to_string(to.join(file)).expect(file), file);
+                assert!(!from.join(file).exists(), "{file} was left");
+            }
+            let mode = fs::metadata(to.join("auth.toml")).unwrap().mode();
+            assert_eq!(mode & 0o777, 0o600);
+            for file in ["mcp/scope.toml", "daemon.token", "lingering"] {
+                assert_eq!(fs::read_to_string(from.join(file)).expect(file), file);
+                assert!(!to.join(file).exists(), "{file} was handed over");
+            }
+            assert!(!move_config(&from, &to).expect("again"), "moved it twice");
+        }
+
+        #[test]
+        fn a_move_goes_through_no_link_in_the_account_s_home() {
+            let t = tempfile::tempdir().expect("tempdir");
+            let (from, to) = (t.path().join("root"), t.path().join("home"));
+            let etc = t.path().join("etc");
+            for dir in [&from.join("nodes.d"), &to, &etc] {
+                fs::create_dir_all(dir).expect("dir");
+            }
+            fs::write(from.join("nodes.d/n.toml"), "a node").expect("config");
+            std::os::unix::fs::symlink(&etc, to.join("nodes.d")).expect("link");
+
+            let _root = act_as_root();
+            assert!(move_config(&from, &to).is_err(), "moved through a link");
+            assert!(!etc.join("n.toml").exists());
+            assert!(from.join("nodes.d/n.toml").exists(), "lost the config");
+        }
+
+        #[test]
+        fn a_system_with_nothing_to_make_an_account_with_is_told_what_to_do() {
+            let why = make_account(|_| None).expect_err("made an account");
+            let said = cannot(why);
+            assert!(said.contains("neither useradd nor adduser"), "{said}");
+            assert!(said.ends_with(&format!("{OWN_ACCOUNT}.")), "{said}");
+            assert_eq!(said.lines().count(), 1, "{said}");
+        }
+    }
+}

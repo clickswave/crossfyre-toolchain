@@ -107,8 +107,8 @@ impl NodeEngines {
     }
 }
 
-/// The account the engines run as: the one that ran the supervisor through sudo, or the
-/// supervisor's own when it is not root.
+/// The account the engines run as: the one a supervisor that runs as root acts for, or the
+/// supervisor's own.
 struct Account {
     /// The uid and gid to run them with, when the supervisor is root.
     ids: Option<(u32, u32)>,
@@ -118,7 +118,7 @@ struct Account {
 
 impl Account {
     fn operator() -> Result<Self, String> {
-        if let Some((uid, gid, home, name)) = sudo_user::sudo_user_info() {
+        if let Some((uid, gid, home, name)) = sudo_user::operator() {
             return Ok(Self {
                 ids: Some((uid, gid)),
                 home,
@@ -127,9 +127,9 @@ impl Account {
         }
         if is_root() {
             return Err(
-                "the engines do not run as root, and no other account ran this \
-                        through sudo, so none run. Run `crossfyre node up` from the account \
-                        the engines run as: it uses sudo where it needs root"
+                "the engines do not run as root, and there is no account here to run \
+                        them as, so none run. Run `crossfyre node up` from your own account: \
+                        it uses sudo where it needs root"
                     .to_string(),
             );
         }

@@ -826,12 +826,13 @@ pub fn default_nats_url() -> String {
 /// Resolve the data directory for this invocation: `--data-dir <PATH>` when given,
 /// otherwise the toolchain directory (see [`toolchain::config::default_toolchain_dir`]),
 /// which under sudo is the invoking user's, so their data stays theirs when they
-/// `sudo crossfyre node up`.
+/// `sudo crossfyre node up`. Root's own directory, given for an install made before the
+/// engines had an account there, is the one it was moved to.
 pub fn resolve_data_dir(
     cli_arg: Option<&std::path::Path>,
 ) -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
     if let Some(p) = cli_arg {
-        return Ok(p.to_path_buf());
+        return Ok(toolchain::service_account::moved(p));
     }
     Ok(toolchain::config::default_toolchain_dir().ok_or("Could not resolve config directory")?)
 }
@@ -855,19 +856,17 @@ pub fn chown_tree_to_sudo_user(dir: &std::path::Path) {
 /// up an isolated network namespace + VPN tunnel needs the kernel's
 /// CAP_NET_ADMIN. We solve that by accepting `sudo` invocations and
 /// dropping back to $SUDO_USER for anything user-state (configs, the
-/// toolchain database, extensions). Plain-root invocations get a soft
-/// warning - things still work, but on-disk artifacts end up owned by root.
+/// toolchain database, extensions). For root itself a system account takes
+/// that place (see [`toolchain::service_account`]), and where there can be none,
+/// as on macOS, the warning says so.
 ///
 /// Windows has no sudo: an elevated prompt runs as the person themselves, so there is
 /// no plain-root case to warn about, only a missing elevation.
 pub fn print_privilege_banner(needs_root: bool) {
     let elevated = os::is_elevated();
-    let sudo_user = std::env::var("SUDO_USER")
-        .ok()
-        .filter(|s| !s.is_empty() && s != "root");
-    if elevated && sudo_user.is_none() && cfg!(unix) {
+    if elevated && toolchain::sudo_user::operator().is_none() && cfg!(unix) {
         eprintln!(
-            "[security] WARNING: launched as plain root, so the config and the engines go to root's account. Run crossfyre from your own account: it uses sudo where it needs root."
+            "[security] WARNING: launched as plain root, as which the engines and their database do not run. Run crossfyre from your own account: it uses sudo where it needs root."
         );
     } else if !elevated && needs_root {
         if cfg!(windows) {

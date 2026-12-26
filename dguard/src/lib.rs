@@ -21,6 +21,7 @@ mod follow;
 mod idle;
 mod lines;
 pub mod listener;
+pub mod operator;
 pub mod ports;
 pub mod secret;
 mod start;
@@ -1599,16 +1600,27 @@ pub const TOOLCHAIN_DIR_ENV: &str = "CROSSFYRE_TOOLCHAIN_DIR";
 /// The toolchain directory: the one [`TOOLCHAIN_DIR_ENV`] names, else
 /// `~/.config/crossfyre` on Linux and `crossfyre` in the per-user config directory
 /// elsewhere (`~/Library/Application Support` on macOS, `%APPDATA%` on Windows), which
-/// is where the CLI writes it. None when there is no home directory to look in.
+/// is where the CLI writes it. For root itself it is in the home of the account the
+/// engines run as for it (see [`operator::service`]). None when there is no home
+/// directory to look in.
 pub fn toolchain_dir() -> Option<std::path::PathBuf> {
-    toolchain_dir_from(std::env::var_os(TOOLCHAIN_DIR_ENV))
+    toolchain_dir_from(
+        std::env::var_os(TOOLCHAIN_DIR_ENV),
+        operator::service().map(|(_, _, home, _)| home),
+    )
 }
 
-/// [`toolchain_dir`] given the variable's value, so it is tested without changing the
-/// environment. An empty value names nothing.
-fn toolchain_dir_from(named: Option<std::ffi::OsString>) -> Option<std::path::PathBuf> {
+/// [`toolchain_dir`] given the variable's value and the service account's home, so it is
+/// tested without changing the environment. An empty value names nothing.
+fn toolchain_dir_from(
+    named: Option<std::ffi::OsString>,
+    service: Option<std::path::PathBuf>,
+) -> Option<std::path::PathBuf> {
     if let Some(dir) = named.filter(|d| !d.is_empty()) {
         return Some(dir.into());
+    }
+    if let Some(home) = service {
+        return Some(home.join(".config").join("crossfyre"));
     }
     let root = if cfg!(target_os = "linux") {
         dirs::home_dir()?.join(".config")
@@ -1626,7 +1638,7 @@ mod toolchain_dir_tests {
     #[test]
     fn the_directory_the_variable_names_is_the_one_used() {
         assert_eq!(
-            toolchain_dir_from(Some("/srv/cfx".into())),
+            toolchain_dir_from(Some("/srv/cfx".into()), Some("/var/lib/s".into())),
             Some(PathBuf::from("/srv/cfx"))
         );
     }
@@ -1634,8 +1646,16 @@ mod toolchain_dir_tests {
     #[test]
     fn an_empty_variable_names_nothing() {
         assert_eq!(
-            toolchain_dir_from(Some("".into())),
-            toolchain_dir_from(None)
+            toolchain_dir_from(Some("".into()), None),
+            toolchain_dir_from(None, None)
+        );
+    }
+
+    #[test]
+    fn root_finds_the_directory_of_the_account_the_engines_run_as() {
+        assert_eq!(
+            toolchain_dir_from(None, Some("/var/lib/s".into())),
+            Some(PathBuf::from("/var/lib/s/.config/crossfyre"))
         );
     }
 
@@ -1644,7 +1664,7 @@ mod toolchain_dir_tests {
     #[test]
     fn without_the_variable_it_is_in_the_user_s_config_directory() {
         let home = dirs::home_dir().expect("a home directory");
-        let dir = toolchain_dir_from(None).expect("a toolchain directory");
+        let dir = toolchain_dir_from(None, None).expect("a toolchain directory");
         if cfg!(target_os = "linux") {
             assert_eq!(dir, home.join(".config").join("crossfyre"));
         } else {

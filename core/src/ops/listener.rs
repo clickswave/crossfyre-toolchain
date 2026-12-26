@@ -101,15 +101,14 @@ fn production_trusted() -> Vec<u32> {
     // SAFETY: geteuid has no preconditions and cannot fail.
     let euid = unsafe { libc::geteuid() };
     let mut uids = vec![0, euid];
-    let operator = crate::toolchain::sudo_user::sudo_user_info();
+    let operator = crate::toolchain::sudo_user::operator();
     if let Some((uid, ..)) = operator {
         uids.push(uid);
     }
-    // A name SUDO_USER gives that could not be looked up, as when a directory service
-    // does not answer for a moment, is looked up again next time rather than left out
-    // for good.
-    let named = euid == 0 && std::env::var("SUDO_USER").is_ok_and(|u| !u.is_empty() && u != "root");
-    if operator.is_some() || !named {
+    // Root with nobody to act for yet looks again next time rather than leave the account
+    // out for good: a directory service may not answer for a moment, and `node init` makes
+    // the service account after it starts.
+    if operator.is_some() || euid != 0 {
         let _ = KNOWN.set(uids.clone());
     }
     uids

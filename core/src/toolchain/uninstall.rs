@@ -248,6 +248,12 @@ pub fn run(scope: Scope, yes: bool) -> Result<(), Box<dyn std::error::Error>> {
         ));
     }
 
+    match super::service_account::remove(scope.purge) {
+        Some(Ok(line)) => ok(&line),
+        Some(Err(line)) => warn(&line),
+        None => {}
+    }
+
     done("Uninstalled");
     end();
     Ok(())

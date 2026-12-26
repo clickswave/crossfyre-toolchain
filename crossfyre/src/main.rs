@@ -594,6 +594,45 @@ fn main() -> std::process::ExitCode {
     }
 }
 
+/// What a command run by root itself, with no sudo user, needs of the account the engines
+/// and their database run as there (see `cfx_core::toolchain::service_account`).
+#[derive(Debug, PartialEq, Eq)]
+enum EnginesAccount {
+    /// It starts them, so without the account it does nothing.
+    Needed,
+    /// It starts or replaces the node or the programs too, which do without.
+    Wanted,
+    /// It only looks, stops or removes.
+    Unused,
+}
+
+fn engines_account(command: &Commands) -> EnginesAccount {
+    use cfx_core::DbCommands as Db;
+    match command {
+        Commands::Node {
+            action: NodeAction::Init { .. },
+        }
+        | Commands::Extension {
+            action:
+                ExtensionAction::Install { name: Some(_), .. }
+                | ExtensionAction::Start { .. }
+                | ExtensionAction::Restart { .. }
+                | ExtensionAction::Enable { .. },
+        }
+        | Commands::Db {
+            command: Db::Up | Db::Restart | Db::External { .. },
+        } => EnginesAccount::Needed,
+        Commands::Node {
+            action: NodeAction::Up { .. } | NodeAction::Restart | NodeAction::Enable,
+        }
+        | Commands::Extension {
+            action: ExtensionAction::Update { .. },
+        }
+        | Commands::Update { .. } => EnginesAccount::Wanted,
+        _ => EnginesAccount::Unused,
+    }
+}
+
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     // Run by a user, a command that needs root runs again through sudo.
@@ -626,6 +665,16 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             );
         }
         std::process::exit(1);
+    }
+    // Before the data directory is looked for, which this can move.
+    match engines_account(&cli.command) {
+        EnginesAccount::Needed => cfx_core::toolchain::service_account::ensure_for_cli()?,
+        EnginesAccount::Wanted => {
+            if let Err(e) = cfx_core::toolchain::service_account::ensure_for_cli() {
+                warn(&e.to_string());
+            }
+        }
+        EnginesAccount::Unused => {}
     }
     let base = cfx_core::resolve_data_dir(cli.data_dir.as_deref())?;
     // Make --data-dir mean what it says: config.toml lives under the same root
@@ -948,7 +997,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         Commands::Mcp {
             command: Some(McpCommand::Scope(ScopeCommand::Status { scope_file })),
             ..
-        } => match cfx_mcp::scope_status(scope_file.as_deref(), &base.join("mcp")) {
+        } => match cfx_mcp::scope_status(
+            scope_file.as_deref(),
+            &cfx_core::toolchain::service_account::mcp_dir(&base),
+        ) {
             Ok(lines) => {
                 for l in lines {
                     println!("{l}");
@@ -980,7 +1032,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .collect();
             let opts = cfx_mcp::Options {
                 scope_file,
-                default_dir: base.join("mcp"),
+                default_dir: cfx_core::toolchain::service_account::mcp_dir(&base),
                 engines,
                 // The port only, to say whether the database is up; never the password.
                 postgres_port: config::load_config().ok().map(|c| c.postgres.port),
@@ -1155,7 +1207,7 @@ fn read_mcp_key() -> std::io::Result<String> {
 /// server is serving, where stdout is the protocol.
 async fn mcp_cloud(base: &std::path::Path, cmd: CloudCommand) {
     let at = |cloud_file| cfx_mcp::CloudCommand {
-        default_dir: base.join("mcp"),
+        default_dir: cfx_core::toolchain::service_account::mcp_dir(base),
         cloud_file,
         version: env!("CARGO_PKG_VERSION").to_string(),
     };
@@ -1198,6 +1250,32 @@ mod tests {
         let cli = Cli::try_parse_from(std::iter::once("crossfyre").chain(args.iter().copied()))
             .expect("parses");
         needs_root(&cli.command, &|| binaries_writable)
+    }
+
+    /// What only looks, stops or removes makes no account, and what starts the node or
+    /// replaces the programs goes on where there can be none.
+    #[test]
+    fn the_engines_account_is_made_for_what_starts_them() {
+        use EnginesAccount::{Needed, Unused, Wanted};
+        for (args, wanted) in [
+            (&["node", "init", "--node-key", "k"][..], Needed),
+            (&["extension", "install", "voyage"], Needed),
+            (&["extension", "start", "voyage"], Needed),
+            (&["db", "up"], Needed),
+            (&["node", "up"], Wanted),
+            (&["update"], Wanted),
+            (&["extension", "install"], Unused),
+            (&["extension", "list"], Unused),
+            (&["extension", "stop", "voyage"], Unused),
+            (&["status"], Unused),
+            (&["doctor"], Unused),
+            (&["db", "stop"], Unused),
+            (&["uninstall", "--purge"], Unused),
+        ] {
+            let cli = Cli::try_parse_from(std::iter::once("crossfyre").chain(args.iter().copied()))
+                .expect("parses");
+            assert_eq!(engines_account(&cli.command), wanted, "{args:?}");
+        }
     }
 
     #[test]

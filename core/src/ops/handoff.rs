@@ -325,7 +325,7 @@ fn open_dir(path: &Path) -> io::Result<std::fs::File> {
 /// operator the same way, acts for. The engines run as that account.
 #[cfg(unix)]
 fn operator() -> Option<(u32, u32)> {
-    crate::toolchain::sudo_user::sudo_user_info().map(|(uid, gid, ..)| (uid, gid))
+    crate::toolchain::sudo_user::operator().map(|(uid, gid, ..)| (uid, gid))
 }
 
 #[cfg(all(test, unix))]

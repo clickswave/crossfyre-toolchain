@@ -28,6 +28,7 @@ pub mod release_sig;
 pub mod root_fs;
 mod scratch;
 pub mod service;
+pub mod service_account;
 pub mod status;
 pub mod sudo_user;
 pub mod trace;

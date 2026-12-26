@@ -59,6 +59,13 @@ pub fn not_running(engine: &str, port: u16) -> String {
 
 /// What a client run as root says when no daemon answers on `port`.
 fn not_for_root(engine: &str, port: u16) -> String {
+    if crate::operator::service().is_some() {
+        return format!(
+            "{} daemon is not running on port {port}.\nStart it with `crossfyre extension \
+             start {engine}`.",
+            capitalised(engine)
+        );
+    }
     format!(
         "{} daemon is not running on port {port}, and it is not started as root: the daemon \
          and its database belong to your user.\nRun this without sudo and it starts as you.",

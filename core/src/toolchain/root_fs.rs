@@ -382,18 +382,19 @@ pub fn set_mode(path: &Path, mode: u32) -> io::Result<()> {
     check(unsafe { libc::fchmod(f.as_raw_fd(), (mode & 0o7777) as libc::mode_t) }).map(|_| ())
 }
 
-/// Hands `path` and, if it is a directory, everything under it to `uid:gid`.
+/// Hands `path` and, if it is a directory, everything under it that is `from`'s to
+/// `uid:gid`.
 ///
 /// Links are neither followed nor changed. A file with more than one name is skipped,
 /// since the other name can be anywhere on the same filesystem, as is anything owned
-/// by an account other than root and `uid`. Each entry is opened without following
+/// by an account other than `from` and `uid`. Each entry is opened without following
 /// links and changed through its fd, so swapping an entry between the check and the
 /// change reaches nothing else. Returns the first error; the rest of the tree is still
 /// walked.
 ///
 /// Node configs (`nodes.d/*.toml`) are left alone: they stay root's, because the root
 /// node service runs what they say. See [`super::node_config`].
-pub fn chown_tree(path: &Path, uid: u32, gid: u32) -> io::Result<()> {
+pub fn chown_tree(path: &Path, from: u32, uid: u32, gid: u32) -> io::Result<()> {
     let (dirs, name) = split(path)?;
     let dir = open_dir(&dirs, false, None)?;
     let in_nodes_dir = dirs.last().is_some_and(|d| is_nodes_dir(d));
@@ -402,7 +403,7 @@ pub fn chown_tree(path: &Path, uid: u32, gid: u32) -> io::Result<()> {
     }
     // The start point is opened like any entry below it: in the operator's home, it
     // can be a link as easily as anything inside it.
-    chown_entry(dir.as_raw_fd(), &name, uid, gid, 0)
+    chown_entry(dir.as_raw_fd(), &name, from, (uid, gid), 0)
 }
 
 fn is_nodes_dir(name: &CStr) -> bool {
@@ -413,7 +414,13 @@ fn is_node_config(name: &CStr) -> bool {
     name.to_bytes().ends_with(b".toml")
 }
 
-fn chown_entry(dir: RawFd, name: &CStr, uid: u32, gid: u32, depth: usize) -> io::Result<()> {
+fn chown_entry(
+    dir: RawFd,
+    name: &CStr,
+    from: u32,
+    (uid, gid): (u32, u32),
+    depth: usize,
+) -> io::Result<()> {
     let fd = match openat(
         dir,
         name,
@@ -434,7 +441,7 @@ fn chown_entry(dir: RawFd, name: &CStr, uid: u32, gid: u32, depth: usize) -> io:
         Err(e) => return Err(e),
     };
     let st = fstat(fd.as_raw_fd())?;
-    if st.st_uid != 0 && st.st_uid != uid {
+    if st.st_uid != from && st.st_uid != uid {
         return Ok(());
     }
     let dir_entry = is_dir(&st);
@@ -451,7 +458,7 @@ fn chown_entry(dir: RawFd, name: &CStr, uid: u32, gid: u32, depth: usize) -> io:
             if nodes_dir && is_node_config(&child) {
                 continue;
             }
-            if let Err(e) = chown_entry(fd.as_raw_fd(), &child, uid, gid, depth + 1) {
+            if let Err(e) = chown_entry(fd.as_raw_fd(), &child, from, (uid, gid), depth + 1) {
                 first_err.get_or_insert(e);
             }
         }
