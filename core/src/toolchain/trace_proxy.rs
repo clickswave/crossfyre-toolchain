@@ -6,7 +6,7 @@
 //! the same redacted [`TraceEvent`] shape and streamed to the control plane. The only prerequisite
 //! is a browser - no external tools.
 //!
-//! The reduction + streaming pipeline (`redact_url` / `shape` / `Batcher` / `post_batch`) is shared
+//! The reduction + streaming pipeline (`redact_url` / `shape` / `trace_outbox`) is shared
 //! verbatim with Method 1; only the capture front-end differs. Forwarding to the origin uses the
 //! crate's existing `reqwest` (redirects disabled so the browser still sees them; no body rewriting).
 
@@ -25,7 +25,8 @@ use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tokio_rustls::TlsAcceptor;
 
-use super::trace::{Batcher, RawCapture, TraceConfig, TraceEvent, host_part, post_batch, shape};
+use super::trace::{RawCapture, TraceConfig, TraceEvent, host_part, shape};
+use super::trace_outbox::Outbox;
 
 type BoxErr = Box<dyn Error + Send + Sync>;
 type Body = BoxBody<Bytes, Infallible>;
@@ -46,10 +47,15 @@ fn empty() -> Body {
 /// keeps only the DESKTOP-specific persistence + browser-trust plumbing around it.
 use super::capture::{self, SessionCa};
 
-/// On-disk home for the persistent CA: `~/.config/crossfyre/web-tracer/` (honors SUDO_USER, same
-/// base as the node configs). Returns (cert path, key path).
+/// On-disk home for the persistent CA: `web-tracer` in the toolchain directory (honors SUDO_USER,
+/// same base as the node configs).
+fn ca_dir() -> std::path::PathBuf {
+    crate::toolchain::config::get_toolchain_dir().join("web-tracer")
+}
+
+/// The persistent CA in [`ca_dir`]: (cert path, key path).
 fn ca_paths() -> (std::path::PathBuf, std::path::PathBuf) {
-    let dir = crate::toolchain::config::get_toolchain_dir().join("web-tracer");
+    let dir = ca_dir();
     (dir.join("ca-cert.pem"), dir.join("ca-key.pem"))
 }
 
@@ -354,8 +360,18 @@ fn portal_response(path: &str, ca_pem: &str) -> Response<Body> {
         .status(200)
         .header("content-type", "text/html; charset=utf-8")
         .header("cache-control", "no-store")
-        .body(full(Bytes::from(PORTAL_HTML)))
+        .body(full(Bytes::from(portal_html(&ca_dir()))))
         .unwrap_or_else(|_| Response::new(empty()))
+}
+
+/// The install-instructions page, with `ca_dir` as the place the CA and its key are in.
+fn portal_html(ca_dir: &std::path::Path) -> String {
+    let dir = ca_dir
+        .to_string_lossy()
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    PORTAL_HTML.replace("{{CA_DIR}}", &dir)
 }
 
 /// Forward one request to its origin, relay the response back, and emit a shape. `base` is empty for
@@ -829,70 +845,55 @@ pub async fn run_proxy(cfg: TraceConfig) -> Result<(), BoxErr> {
     }
     println!("  browsing captures into the session; Ctrl-C (or close the browser) to end.");
 
-    // Batch + flush loop.
     let post_client = crate::api::client();
-    let mut batcher = Batcher::new(cfg.batch_size);
-    let mut total = 0usize;
-    let mut ticker = tokio::time::interval(std::time::Duration::from_secs(cfg.flush_secs.max(1)));
-    // Signature of the last-seeded credential set, so periodic seeding re-posts only when the
-    // observed session auth actually changed (a new host, or a rotated secret).
-    let mut last_seed_sig: Option<String> = None;
-
-    loop {
-        tokio::select! {
-            ev = rx.recv() => {
-                match ev {
-                    Some(ev) => {
-                        if let Some(batch) = batcher.push(ev) {
-                            match post_batch(&post_client, &cfg, &batch, false).await {
-                                Ok(n) => { total += n; print!("\r  captured {total} endpoints"); let _ = std::io::Write::flush(&mut std::io::stdout()); }
-                                Err(e) => eprintln!("\n  ingest error: {e}"),
-                            }
-                        }
-                    }
-                    None => break,
+    let mut outbox = Outbox::new(&cfg);
+    // Seed observed session credentials live, so they land in the arsenal while the operator
+    // is still browsing instead of only at Ctrl-C. Idempotent upsert on the server; the
+    // round-trip is skipped when nothing changed since the last seed (a new host, or a
+    // rotated secret).
+    let seeding = async {
+        let Some(store) = &seed_store else {
+            return std::future::pending().await;
+        };
+        let every = std::time::Duration::from_secs(cfg.flush_secs.max(1));
+        let mut last_seeded = Vec::new();
+        loop {
+            tokio::time::sleep(every).await;
+            let creds = build_seed_creds(store);
+            if creds != last_seeded {
+                match super::trace::post_seed_credentials(&post_client, &cfg, &creds).await {
+                    Ok(_) => last_seeded = creds,
+                    Err(e) => eprintln!("\n  credential seed error: {e}"),
                 }
             }
-            _ = ticker.tick() => {
-                if !batcher.is_empty() {
-                    let batch = batcher.drain();
-                    if let Ok(n) = post_batch(&post_client, &cfg, &batch, false).await { total += n; }
-                }
-                // Seed observed session credentials live, so they land in the arsenal while the
-                // operator is still browsing instead of only at Ctrl-C. Idempotent upsert on the
-                // server; skip the round-trip when nothing changed since the last seed.
-                if let Some(store) = &seed_store {
-                    let creds = build_seed_creds(store);
-                    if !creds.is_empty() {
-                        let sig = serde_json::to_string(&creds).unwrap_or_default();
-                        if last_seed_sig.as_deref() != Some(sig.as_str()) {
-                            match super::trace::post_seed_credentials(&post_client, &cfg, &creds).await {
-                                Ok(_) => last_seed_sig = Some(sig),
-                                Err(e) => eprintln!("\n  credential seed error: {e}"),
-                            }
-                        }
-                    }
-                }
-            }
-            _ = tokio::signal::ctrl_c() => { println!("\n  stopping…"); break; }
         }
+    };
+    tokio::select! {
+        _ = outbox.run(async || rx.recv().await, tokio::signal::ctrl_c()) => {}
+        () = seeding => {}
     }
 
     // Seed captured credentials while the session is still live (before the final `ended` flush).
     if let Some(store) = &seed_store {
         let creds = build_seed_creds(store);
         if !creds.is_empty() {
-            match super::trace::post_seed_credentials(&post_client, &cfg, &creds).await {
-                Ok(n) => println!("\n  seeded {n} session credential(s) to the arsenal"),
-                Err(e) => eprintln!("\n  credential seed error: {e}"),
+            tokio::select! {
+                seeded = super::trace::post_seed_credentials(&post_client, &cfg, &creds) => match seeded {
+                    Ok(n) => println!("\n  seeded {n} session credential(s) to the arsenal"),
+                    Err(e) => eprintln!("\n  credential seed error: {e}"),
+                },
+                _ = tokio::signal::ctrl_c() => {
+                    eprintln!("\n  the last session credentials were not seeded to the arsenal")
+                }
             }
         }
     }
 
-    let tail = batcher.drain();
-    if let Err(e) = post_batch(&post_client, &cfg, &tail, true).await {
-        eprintln!("  final flush error: {e}");
+    // What was captured last may still be in the channel.
+    while let Ok(ev) = rx.try_recv() {
+        outbox.push(ev);
     }
+    let total = outbox.finish().await;
     if let Some(mut b) = browser_child {
         let _ = b.start_kill();
     }
@@ -1024,7 +1025,7 @@ sudo update-ca-trust</pre>
     </div>
   </details>
 
-  <p class="note">Plain <b>HTTP</b> targets capture without any of this - the CA is only for decrypting HTTPS. The CA and its key stay in the <code>web-tracer</code> folder of Crossfyre's config directory (<code>~/.config/crossfyre</code> unless you moved it) after the capture ends. Remove the CA from your trust store when you are done tracing.</p>
+  <p class="note">Plain <b>HTTP</b> targets capture without any of this - the CA is only for decrypting HTTPS. The CA and its key stay in <code>{{CA_DIR}}</code> after the capture ends. Remove the CA from your trust store when you are done tracing.</p>
 </div>
 </body>
 </html>"#;
@@ -1317,5 +1318,23 @@ mod saved_ca_tests {
         assert!(!PORTAL_HTML.contains("minted for this capture only"));
         assert!(!PORTAL_HTML.contains("the CA is gone"));
         assert!(PORTAL_HTML.contains("up to 30 days"));
+    }
+
+    /// The page names the directory the key is in on this system, not the one it has on
+    /// another.
+    #[tokio::test]
+    async fn the_certificate_page_names_the_directory_the_key_is_in() {
+        let toolchain = crate::toolchain::config::TestToolchainDir::new();
+        let page = portal_response("/", "").into_body().collect().await;
+        let page = String::from_utf8(page.expect("a body").to_bytes().to_vec()).unwrap();
+        let (_, key) = ca_paths();
+        let dir = key.parent().unwrap();
+        assert!(dir.starts_with(toolchain.path()), "{}", dir.display());
+        assert!(page.contains(&format!("<code>{}</code>", dir.display())));
+        assert!(!page.contains("~/.config"));
+
+        let page = portal_html(std::path::Path::new("/home/a&b/<c>/web-tracer"));
+        assert!(page.contains("<code>/home/a&amp;b/&lt;c&gt;/web-tracer</code>"));
+        assert!(!page.contains("{{"), "a placeholder was left");
     }
 }

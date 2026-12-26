@@ -66,7 +66,7 @@ impl Ambulo {
             match rx.try_recv() {
                 Ok(event) => self.apply(event),
                 Err(TryRecvError::Disconnected) if !self.done => {
-                    self.fail("the daemon closed the connection before it was done".to_string());
+                    self.fail(dguard::BROKEN_OFF.to_string());
                 }
                 Err(_) => return came,
             }
@@ -250,10 +250,7 @@ mod tests {
                 Some(event("error", Some("no database"))),
                 Some("no database"),
             ),
-            (
-                None,
-                Some("the daemon closed the connection before it was done"),
-            ),
+            (None, Some(dguard::BROKEN_OFF)),
             (Some(event("done", None)), None),
         ] {
             let mut app = Ambulo::new("lab.test".to_string(), 3);

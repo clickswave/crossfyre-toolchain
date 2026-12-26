@@ -79,19 +79,17 @@ impl Prober {
 
         let mut headers_map = HeaderMap::new();
 
+        // An error here reaches whoever reads the scan, so it says no value, nor a header
+        // or a login that is miswritten, which can hold one.
         for header in &config.headers {
             if let Some((key, value)) = header.split_once(':') {
                 let header_name = HeaderName::from_bytes(key.trim().as_bytes())
-                    .map_err(|e| format!("Invalid header name '{key}': {e}"))?;
+                    .map_err(|e| format!("{e}. A header is written 'Name: value'"))?;
                 let header_value = HeaderValue::from_str(value.trim())
-                    // Without the value, which can be a credential's: this reaches whoever
-                    // reads the scan.
                     .map_err(|e| format!("Invalid value for header '{key}': {e}"))?;
                 headers_map.insert(header_name, header_value);
             } else {
-                return Err(format!(
-                    "Invalid header format '{header}'. Use 'Key: Value'"
-                ));
+                return Err("Invalid header. One is written 'Name: value'".to_string());
             }
         }
 
@@ -124,10 +122,7 @@ impl Prober {
                         .map_err(|e| format!("Invalid basic auth header: {e}"))?,
                 );
             } else {
-                return Err(format!(
-                    "Invalid basic_auth format '{}'. Use 'username:password'",
-                    config.basic_auth
-                ));
+                return Err("Invalid basic_auth. It is written 'username:password'".to_string());
             }
         }
 

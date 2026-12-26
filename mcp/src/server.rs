@@ -3,7 +3,7 @@
 
 use crate::core::{CallOutput, Mcp};
 use crate::guard::BoxFut;
-use crate::peer::{Answer, ClientPeer};
+use crate::peer::{Answer, ClientPeer, Question};
 use crate::tools::Backends;
 use crate::{confirm, untrusted};
 use rmcp::model::{
@@ -195,7 +195,7 @@ impl ClientPeer for RmcpPeer {
 
     fn confirm<'a>(
         &'a self,
-        message: String,
+        question: Question,
         field: &'static str,
         title: &'static str,
     ) -> BoxFut<'a, Answer> {
@@ -208,7 +208,7 @@ impl ClientPeer for RmcpPeer {
             };
             let params = ElicitRequestParams::FormElicitationParams {
                 meta: None,
-                message: untrusted::clean(&message, 4000),
+                message: question.into_text(),
                 requested_schema: schema,
             };
             match self
@@ -258,11 +258,11 @@ impl ClientPeer for RmcpPeer {
             .contains(&ElicitationMode::Url)
     }
 
-    fn open_url<'a>(&'a self, message: String, url: String, id: String) -> BoxFut<'a, Answer> {
+    fn open_url<'a>(&'a self, message: Question, url: String, id: String) -> BoxFut<'a, Answer> {
         Box::pin(async move {
             let params = ElicitRequestParams::UrlElicitationParams {
                 meta: None,
-                message: untrusted::clean(&message, 4000),
+                message: message.into_text(),
                 url,
                 elicitation_id: untrusted::clean(&id, 64),
             };

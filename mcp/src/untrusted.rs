@@ -25,8 +25,11 @@ pub(crate) const EVIDENCE_DEFAULT: usize = 4096;
 pub(crate) const EVIDENCE_MAX: usize = 32 * 1024;
 /// One engine note or error message.
 pub(crate) const NOTE_CAP: usize = 300;
-/// Engine notes kept per scan.
+/// Engine notes kept per scan: the first [`FIRST_NOTES_KEPT`] and the latest.
 pub(crate) const NOTES_KEPT: usize = 20;
+/// The first notes of a scan are never dropped for later ones: an engine says there what
+/// the whole scan leaves out.
+pub(crate) const FIRST_NOTES_KEPT: usize = 10;
 /// A whole result, in characters. About 20k tokens, under the per-result limits
 /// the common clients enforce.
 pub(crate) const RESULT_CAP: usize = 60_000;

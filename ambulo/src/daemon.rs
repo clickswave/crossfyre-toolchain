@@ -691,7 +691,7 @@ async fn run_kept(
     }
     // Once nothing more is sent, and before the scan can be taken up again, which adds
     // to the count its row has.
-    let _ = keeper.flush().await;
+    keeper.flush().await;
     // Stopped when the caller went away before every request was sent, so that the
     // same scan again takes it up where it was.
     let ended = db.end_scan(running, results.is_err()).await;
@@ -1350,42 +1350,63 @@ mod kept_tests {
     }
 
     /// A content discovery that cannot begin sends no `done`. It says why in place of one,
-    /// without the credential's header value, which is what was wrong with it.
+    /// without the credential, which is what was wrong with it, and keeps no more.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore = "needs PostgreSQL's programs"]
     async fn a_scan_that_breaks_off_says_why() {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         let scratch = cfx_db::testing::Scratch::new(&crate::libs::ambulo_db::ENGINE).await;
         let port = serving(&scratch.pool).await;
-        let stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
-            .await
-            .unwrap();
-        let (r, mut w) = stream.into_split();
-        let ask = serde_json::json!({
-            "operation": "scan", "response": "stream",
-            "endpoint": "http://127.0.0.1:9/::FUZZ::", "wordlist_follows": "words",
-            "auth": {"headers": {"X-Api-Key": "saved\nsecret"}},
-        });
-        for line in [
-            ask,
-            serde_json::json!({"words": ["admin"]}),
-            serde_json::json!({"words": []}),
+        for (auth, wrong) in [
+            (
+                serde_json::json!({"headers": {"X-Api-Key": "saved\nsecret"}}),
+                "X-Api-Key",
+            ),
+            (serde_json::json!({"basic_auth": "secret"}), "basic_auth"),
+            (
+                serde_json::json!({"headers": {"Authorization Bearer secret": "a"}}),
+                "header name",
+            ),
         ] {
-            w.write_all(format!("{line}\n").as_bytes()).await.unwrap();
+            let stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .unwrap();
+            let (r, mut w) = stream.into_split();
+            let ask = serde_json::json!({
+                "operation": "scan", "response": "stream", "save": true,
+                "endpoint": "http://127.0.0.1:9/::FUZZ::", "wordlist_follows": "words",
+                "auth": auth,
+            });
+            for line in [
+                ask,
+                serde_json::json!({"words": ["admin"]}),
+                serde_json::json!({"words": []}),
+            ] {
+                w.write_all(format!("{line}\n").as_bytes()).await.unwrap();
+            }
+            let mut lines = BufReader::new(r).lines();
+            let mut events: Vec<Value> = Vec::new();
+            while let Ok(Ok(Some(l))) =
+                tokio::time::timeout(std::time::Duration::from_secs(60), lines.next_line()).await
+            {
+                events.push(serde_json::from_str(&l).unwrap());
+            }
+            assert_eq!(events[0]["type"], "ack", "{events:?}");
+            let last = events.last().unwrap();
+            assert_eq!(last["type"], "error", "{events:?}");
+            let why = last["message"].as_str().unwrap();
+            assert!(why.contains(wrong), "{why}");
+            assert!(!why.contains("secret"), "{why}");
         }
-        let mut lines = BufReader::new(r).lines();
-        let mut events: Vec<Value> = Vec::new();
-        while let Ok(Ok(Some(l))) =
-            tokio::time::timeout(std::time::Duration::from_secs(60), lines.next_line()).await
-        {
-            events.push(serde_json::from_str(&l).unwrap());
-        }
-        assert_eq!(events[0]["type"], "ack", "{events:?}");
-        let last = events.last().unwrap();
-        assert_eq!(last["type"], "error", "{events:?}");
-        let why = last["message"].as_str().unwrap();
-        assert!(why.contains("X-Api-Key"), "{why}");
-        assert!(!why.contains("secret"), "{why}");
+        let kept: String = sqlx::query_scalar(
+            "SELECT string_agg(t, ' ') FROM (SELECT l::text t FROM logs l \
+             UNION ALL SELECT o::text FROM operations o UNION ALL SELECT s::text FROM scans s) k",
+        )
+        .fetch_one(&scratch.pool)
+        .await
+        .unwrap();
+        assert!(kept.contains("basic_auth"), "{kept}");
+        assert!(!kept.contains("secret"), "{kept}");
         scratch.done().await;
     }
 

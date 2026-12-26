@@ -11,10 +11,12 @@
 
 use super::data_manifest::{DataManifest, Entry, PATH};
 use super::release_http::{Purpose, http_client};
+use crate::ops::listener;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::time::Duration;
 
 /// The file in the toolchain directory that holds the sequence of what was last accepted.
 pub const RECORD: &str = "data.json";
@@ -25,7 +27,10 @@ pub const STALE_AFTER_DAYS: i64 = 14;
 /// The most of a data manifest or its signature read.
 const MAX_MANIFEST_BYTES: u64 = 1 << 20;
 
-/// The sequence of each piece of data last accepted here.
+/// How long an engine may take to read the data again and say so.
+const RELOAD_WITHIN: Duration = Duration::from_secs(60);
+
+/// The sequence of each piece of data last accepted here, and who is yet to read it.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Accepted {
@@ -33,6 +38,11 @@ struct Accepted {
     packs: BTreeMap<String, u64>,
     #[serde(default)]
     dataset: Option<u64>,
+    /// The engines whose running daemon has not said it read what was accepted last. Kept
+    /// here so that one that could not be told is asked again by a later run, which finds
+    /// the data itself up to date.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    unread: BTreeSet<String>,
 }
 
 /// What happened to one piece of data.
@@ -53,12 +63,6 @@ pub enum Outcome {
     Failed(String),
 }
 
-impl Outcome {
-    fn updated(&self) -> bool {
-        matches!(self, Outcome::Updated { .. })
-    }
-}
-
 /// What an update of the data did.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Report {
@@ -69,18 +73,6 @@ pub struct Report {
     pub stale_days: Option<i64>,
     pub pack: Option<Outcome>,
     pub dataset: Option<Outcome>,
-}
-
-impl Report {
-    /// Whether the pack changed, which both engines read.
-    pub fn pack_changed(&self) -> bool {
-        self.pack.as_ref().is_some_and(Outcome::updated)
-    }
-
-    /// Whether the dataset changed, which toolmark reads.
-    pub fn dataset_changed(&self) -> bool {
-        self.dataset.as_ref().is_some_and(Outcome::updated)
-    }
 }
 
 /// Check the manifest's signature, when this build demands one, against the data key.
@@ -116,6 +108,7 @@ pub async fn fetch(
     let manifest = DataManifest::parse(&body)?;
     let age = (now - manifest.made).div_euclid(86_400);
     let mut accepted = read_record(dir);
+    let mut changed = false;
     let mut report = Report {
         published: true,
         stale_days: (age > STALE_AFTER_DAYS).then_some(age),
@@ -126,6 +119,10 @@ pub async fn fetch(
         let outcome = take(base, entry, had, &cfx_pack::path_in(dir), check_pack).await;
         if let Outcome::Updated { to, .. } = outcome {
             accepted.packs.insert(cfx_pack::NAME.to_string(), to);
+            accepted
+                .unread
+                .extend(["toolmark", "plessor"].map(String::from));
+            changed = true;
         }
         report.pack = Some(outcome);
     }
@@ -140,10 +137,12 @@ pub async fn fetch(
         .await;
         if let Outcome::Updated { to, .. } = outcome {
             accepted.dataset = Some(to);
+            accepted.unread.insert("toolmark".to_string());
+            changed = true;
         }
         report.dataset = Some(outcome);
     }
-    if report.pack_changed() || report.dataset_changed() {
+    if changed {
         write_record(dir, &accepted)?;
     }
     Ok(report)
@@ -261,42 +260,61 @@ async fn get(url: &str, purpose: Purpose, cap: u64) -> Result<Option<Vec<u8>>, S
     Ok(Some(body))
 }
 
-/// Tell each engine that reads what changed, and whose daemon is running, to read it
-/// again: toolmark the pack and the dataset, plessor the pack. Each engine with what its
-/// daemon said, or none when it is not running and reads it as it starts.
-pub async fn reload_engines(
-    report: &Report,
-) -> Vec<(&'static str, Option<Result<String, String>>)> {
-    let mut asked = Vec::new();
-    if report.pack_changed() || report.dataset_changed() {
-        asked.push("toolmark");
-    }
-    if report.pack_changed() {
-        asked.push("plessor");
+/// What an engine said when told to read the data again: none when its daemon is not
+/// running and reads it as it starts, and otherwise whether it did. A daemon that is
+/// starting takes connections before it reads the data, so one that refuses them has not.
+pub type Reloaded = Option<Result<(), String>>;
+
+/// Tell each engine that has not read what is in the toolchain directory `dir`, and whose
+/// daemon is running, to read it again: toolmark after a new pack or dataset, plessor
+/// after a new pack. Each engine with what came of it. One that could not be told, or did
+/// not read it, is asked again by the next run.
+pub async fn reload_engines(dir: &Path) -> Vec<(String, Reloaded)> {
+    reload_installed(dir, super::config::is_extension_installed).await
+}
+
+async fn reload_installed(dir: &Path, installed: fn(&str) -> bool) -> Vec<(String, Reloaded)> {
+    let unread = read_record(dir).unread;
+    if unread.is_empty() {
+        return Vec::new();
     }
     let mut said = Vec::new();
-    for engine in asked {
-        if !super::config::is_extension_installed(engine) {
-            continue;
+    for engine in unread {
+        if installed(&engine) {
+            let answer = reload(&engine).await;
+            said.push((engine, answer));
         }
-        let port = super::config::engine_port(engine);
-        let running = tokio::net::TcpStream::connect(("127.0.0.1", port))
-            .await
-            .is_ok();
-        let answer = if running {
-            let daemon = dguard::Daemon::new(engine, port, false);
-            Some(
-                dguard::answer(&daemon, "reload")
-                    .await
-                    .map(|a| a["message"].as_str().unwrap_or_default().to_string())
-                    .map_err(|e| e.to_string()),
-            )
-        } else {
-            None
-        };
-        said.push((engine, answer));
     }
+    let mut record = read_record(dir);
+    record.unread = said
+        .iter()
+        .filter(|(_, answer)| matches!(answer, Some(Err(_))))
+        .map(|(engine, _)| engine.clone())
+        .collect();
+    // A record that cannot be written only has the engines asked once more.
+    let _ = write_record(dir, &record);
     said
+}
+
+/// Tell the daemon of `engine` to read the data again. It runs as the operator, whose
+/// token it takes, also when this process is root acting for them.
+async fn reload(engine: &str) -> Reloaded {
+    let asked = tokio::time::timeout(RELOAD_WITHIN, async {
+        let stream = match listener::connect(&super::config::engine_addr(engine)).await {
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => return None,
+            Err(e) => return Some(Err(e.to_string())),
+            Ok(stream) => stream,
+        };
+        let request = serde_json::json!({ "operation": "reload", "response": "instant" });
+        let answer = dguard::exchange(stream, listener::encode(&request)).await;
+        Some(answer.map(|_| ()).map_err(|e| e.to_string()))
+    });
+    asked.await.unwrap_or_else(|_| {
+        Some(Err(format!(
+            "no answer within {}s",
+            RELOAD_WITHIN.as_secs()
+        )))
+    })
 }
 
 /// What a node last did with the data, for its log and its status to Cloud: when it
@@ -325,6 +343,25 @@ impl Status {
         })
     }
 
+    /// Note what the engines `said` when told to read the data again, with a line for the
+    /// log for each: one that did not is a problem, as it scans on with what it had.
+    fn note_reloads(&mut self, said: &[(String, Reloaded)], lines: &mut Vec<String>) {
+        for (engine, answer) in said {
+            lines.push(match answer {
+                Some(Ok(())) => format!("{engine} read it again"),
+                Some(Err(why)) => {
+                    let line = format!("{engine} did not read it again: {why}");
+                    self.problem = Some(match self.problem.take() {
+                        Some(before) => format!("{before}; {line}"),
+                        None => line.clone(),
+                    });
+                    line
+                }
+                None => format!("{engine} is not running, and reads it when it starts"),
+            });
+        }
+    }
+
     /// This run's status after `before`, the one the run before it gave: a problem that
     /// was there then too has been there since it first was.
     pub fn after(mut self, before: Option<&Status>) -> Status {
@@ -349,10 +386,9 @@ pub async fn refresh(
     signed: bool,
     verify: Verify<'_>,
     now: i64,
-) -> (Status, Vec<String>, Option<Report>) {
+) -> (Status, Vec<String>) {
     let mut lines = Vec::new();
     let mut problems = Vec::new();
-    let mut done = None;
     match fetch(base, dir, signed, verify, now).await {
         Err(why) => problems.push(why),
         Ok(report) if !report.published => lines.push("no data is published yet".to_string()),
@@ -378,7 +414,6 @@ pub async fn refresh(
                     "the published data was made {days} days ago, and nothing newer is published"
                 ));
             }
-            done = Some(report);
         }
     }
     lines.extend(problems.iter().cloned());
@@ -390,34 +425,27 @@ pub async fn refresh(
         problem: (!problems.is_empty()).then(|| problems.join("; ")),
         problem_since: None,
     };
-    (status, lines, done)
+    (status, lines)
 }
 
 /// [`refresh`] from this build's bins origin into the toolchain directory, checked
-/// against this build's data key, now, and then the engines that read what changed told
-/// to read it again. Only the node calls this: no test does, as it reaches the bins
-/// origin, the toolchain directory and the engines on this host.
+/// against this build's data key, now, and then the engines that have not read what is
+/// there told to read it again. Only the node calls this: no test does, as it reaches the
+/// bins origin, the toolchain directory and the engines on this host.
 pub async fn refresh_here() -> (Status, Vec<String>) {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64);
-    let (status, mut lines, report) = refresh(
+    let dir = super::config::get_toolchain_dir();
+    let (mut status, mut lines) = refresh(
         super::install::bins_origin(),
-        &super::config::get_toolchain_dir(),
+        &dir,
         super::release_sig::data_required(),
         &super::release_sig::verify_data,
         now,
     )
     .await;
-    if let Some(report) = report {
-        for (engine, said) in reload_engines(&report).await {
-            lines.push(match said {
-                Some(Ok(_)) => format!("{engine} read it again"),
-                Some(Err(why)) => format!("{engine} did not read it again: {why}"),
-                None => format!("{engine} is not running, and reads it when it starts"),
-            });
-        }
-    }
+    status.note_reloads(&reload_engines(&dir).await, &mut lines);
     (status, lines)
 }
 
@@ -695,7 +723,7 @@ mod tests {
     async fn the_nodes_run_says_what_is_in_place_and_what_went_wrong() {
         let dir = tempfile::tempdir().unwrap();
         let (later, _) = origin(published(5, &pack(5, cfx_pack::NAME), 42, DATASET, MADE)).await;
-        let (status, lines, _) = refresh(&later, dir.path(), false, &unsigned, NOW).await;
+        let (status, lines) = refresh(&later, dir.path(), false, &unsigned, NOW).await;
         assert_eq!(
             status,
             Status {
@@ -708,7 +736,7 @@ mod tests {
         );
         assert_eq!(lines, ["templates 5", "dataset 42"]);
         let (earlier, _) = origin(published(4, &pack(4, cfx_pack::NAME), 42, DATASET, MADE)).await;
-        let (status, lines, _) = refresh(&earlier, dir.path(), false, &unsigned, NOW).await;
+        let (status, lines) = refresh(&earlier, dir.path(), false, &unsigned, NOW).await;
         assert_eq!((status.pack, status.dataset), (Some(5), Some(42)));
         let problem = status.problem.expect("the refusal is said");
         assert!(
@@ -729,7 +757,7 @@ mod tests {
                 "problem_since": null})
         );
         let (gone, _) = origin(BTreeMap::new()).await;
-        let (status, lines, _) = refresh(&gone, dir.path(), false, &unsigned, NOW).await;
+        let (status, lines) = refresh(&gone, dir.path(), false, &unsigned, NOW).await;
         assert_eq!((status.pack, status.problem), (Some(5), None));
         assert_eq!(lines, ["no data is published yet"]);
     }
@@ -784,5 +812,115 @@ mod tests {
         ))
         .await;
         assert_eq!(update(&fortnight, dir.path()).await.stale_days, None);
+    }
+
+    /// A daemon of `engine` on a port of its own, which config.toml in `dir` then names,
+    /// that answers each request with `answer`, and the requests it was sent.
+    async fn daemon(
+        dir: &Path,
+        engine: &str,
+        answer: &'static str,
+    ) -> Arc<Mutex<Vec<serde_json::Value>>> {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let path = dir.join("config.toml");
+        let mut config = super::super::config::load_config_at(&path).unwrap();
+        config.extensions.set(engine, port);
+        super::super::config::save_config_at(&path, &config).unwrap();
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let (reader, mut writer) = stream.into_split();
+                if let Ok(Some(line)) = BufReader::new(reader).lines().next_line().await {
+                    seen.lock()
+                        .unwrap()
+                        .push(serde_json::from_str(&line).unwrap());
+                    let _ = writer.write_all(format!("{answer}\n").as_bytes()).await;
+                }
+            }
+        });
+        asked
+    }
+
+    const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const DONE: &str = r#"{"status": "completed", "message": "read"}"#;
+
+    /// The node service runs as root and the engines as the operator: the token in the
+    /// operator's toolchain directory goes with the request, and a listener the operator's
+    /// account does not own is sent nothing.
+    #[tokio::test]
+    async fn an_engine_is_told_with_the_operators_token_and_only_when_it_is_the_operators() {
+        let tools = super::super::config::TestToolchainDir::new();
+        let dir = tools.path();
+        std::fs::write(dir.join(dguard::secret::FILE), TOKEN).unwrap();
+        let toolmark = daemon(dir, "toolmark", DONE).await;
+        let (base, _) = origin(published(5, &pack(5, cfx_pack::NAME), 42, DATASET, MADE)).await;
+        update(&base, dir).await;
+        #[cfg(target_os = "linux")]
+        {
+            // SAFETY: geteuid has no preconditions and cannot fail.
+            let others = vec![unsafe { libc::geteuid() }.wrapping_add(1)];
+            let said = listener::TRUSTED
+                .scope(others, reload_installed(dir, |e| e == "toolmark"))
+                .await;
+            assert!(
+                matches!(&said[..], [(e, Some(Err(why)))]
+                    if e == "toolmark" && why.contains("nothing was sent to it")),
+                "{said:?}"
+            );
+            assert!(toolmark.lock().unwrap().is_empty());
+        }
+        let said = reload_installed(dir, |e| e == "toolmark").await;
+        assert_eq!(said, [("toolmark".to_string(), Some(Ok(())))]);
+        assert_eq!(
+            *toolmark.lock().unwrap(),
+            [serde_json::json!({"operation": "reload", "response": "instant", "token": TOKEN})]
+        );
+    }
+
+    /// An engine that did not read the data again is a problem in the node's status, and is
+    /// asked again by the next run, which finds the data itself up to date. One that read it,
+    /// or that is not running, is not.
+    #[tokio::test]
+    async fn an_engine_that_did_not_read_it_is_a_problem_and_is_asked_again() {
+        let tools = super::super::config::TestToolchainDir::new();
+        let dir = tools.path();
+        let refused = daemon(dir, "toolmark", r#"{"status": "error", "message": "busy"}"#).await;
+        let (base, _) = origin(published(5, &pack(5, cfx_pack::NAME), 42, DATASET, MADE)).await;
+        let (mut status, mut lines) = refresh(&base, dir, false, &unsigned, NOW).await;
+        let said = reload_installed(dir, |_| true).await;
+        assert_eq!(
+            said,
+            [
+                ("plessor".to_string(), None),
+                ("toolmark".to_string(), Some(Err("busy".to_string())))
+            ]
+        );
+        status.note_reloads(&said, &mut lines);
+        assert_eq!(
+            status.problem.as_deref(),
+            Some("toolmark did not read it again: busy")
+        );
+        assert_eq!(
+            lines[2..],
+            [
+                "plessor is not running, and reads it when it starts",
+                "toolmark did not read it again: busy"
+            ]
+        );
+        assert_eq!(refused.lock().unwrap().len(), 1);
+
+        let reads = daemon(dir, "toolmark", DONE).await;
+        let report = update(&base, dir).await;
+        assert_eq!(report.pack, Some(Outcome::Current(5)));
+        assert_eq!(
+            reload_installed(dir, |_| true).await,
+            [("toolmark".to_string(), Some(Ok(())))]
+        );
+        assert_eq!(reads.lock().unwrap().len(), 1);
+        assert!(reload_installed(dir, |_| true).await.is_empty());
+        assert_eq!(reads.lock().unwrap().len(), 1, "it is not asked again");
     }
 }

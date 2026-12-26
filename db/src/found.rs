@@ -9,11 +9,13 @@
 //! most about once a second. A daemon that takes its events through [`Keeper::next`] has
 //! the count of a capped scan's requests written that often too, whatever the scan says,
 //! and the row of a scan with neither marked as changed about once a minute, so the row
-//! says when a scan that broke off last ran.
+//! says when a scan that broke off last ran. While the database cannot be reached the
+//! events are still relayed, and what they said is written once it answers again.
 
 use crate::scans::{safe_stream, safe_text};
 use serde_json::{Value, json};
 use sqlx::PgPool;
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -24,6 +26,13 @@ const PROGRESS_EVERY: Duration = Duration::from_secs(1);
 
 /// How often the row of a running scan with nothing to write is marked as changed.
 const MARKED_EVERY: Duration = Duration::from_secs(60);
+
+/// How long a write may hold up what the scan says next, as one does while the database
+/// cannot be reached.
+const WRITE_WITHIN: Duration = Duration::from_secs(2);
+
+/// The most findings and log lines held for a database that cannot be reached.
+const OWED_AT_MOST: usize = 10_000;
 
 /// The most findings one `findings` request is answered with.
 pub const FINDINGS_AT_MOST: i64 = 500;
@@ -43,11 +52,18 @@ pub struct Learned {
 pub struct Keeper {
     pool: PgPool,
     scan: Option<String>,
-    /// When progress was last written, and the progress said since and not written.
+    /// When the last write of progress ended, or the last write the database did not
+    /// answer, and the progress said and not written.
     written: Option<Instant>,
     pending: Option<Value>,
     /// When the row was last marked as changed with nothing to write on it.
     marked: Option<Instant>,
+    /// The findings and log lines not written yet, the oldest first, and how many more
+    /// than [`OWED_AT_MOST`] there were.
+    owed: VecDeque<Value>,
+    lost: usize,
+    /// Whether the database did not answer the last write.
+    away: bool,
     /// The sends the scan's cap let through, kept as `requests` in its progress.
     sends: Option<Arc<AtomicU64>>,
     /// The requests the scan's row already held when this run first wrote, from an
@@ -65,6 +81,9 @@ impl Keeper {
             written: None,
             pending: None,
             marked: None,
+            owed: VecDeque::new(),
+            lost: 0,
+            away: false,
             sends: None,
             before: None,
             learned: Learned {
@@ -91,30 +110,22 @@ impl Keeper {
     }
 
     /// Keep what `event` says. A failure is only said: a scan goes on whether or not what
-    /// it found could be kept.
+    /// it found could be kept. What the database does not answer for in [`WRITE_WITHIN`]
+    /// is held for a later write, and none is tried for the next [`PROGRESS_EVERY`], so
+    /// that a scan that finds a lot is not held up once for each.
     pub async fn event(&mut self, event: &Value) {
-        let Some(scan) = self.scan.clone() else {
+        if self.scan.is_none() {
             return;
-        };
-        let kept = match event["type"].as_str().unwrap_or_default() {
-            "finding" => self.found(&scan, &event["data"]).await,
-            "result" | "takeover" => {
-                let mut data = event.clone();
-                if let Some(o) = data.as_object_mut() {
-                    o.remove("operation_id");
+        }
+        let kind = event["type"].as_str().unwrap_or_default();
+        match kind {
+            "finding" | "result" | "takeover" | "log" | "error" => {
+                if self.owed.len() < OWED_AT_MOST {
+                    self.owed.push_back(event.clone());
+                } else {
+                    self.lost += 1;
                 }
-                self.found(&scan, &data).await
             }
-            "log" => match event["message"].as_str() {
-                Some(message) => {
-                    let level = event["level"]
-                        .as_str()
-                        .or(event["log_level"].as_str())
-                        .unwrap_or("info");
-                    crate::scans::log(&self.pool, Some(&scan), level, message).await
-                }
-                None => Ok(()),
-            },
             "progress" => {
                 let mut progress = event.clone();
                 if let Some(o) = progress.as_object_mut() {
@@ -123,44 +134,101 @@ impl Keeper {
                 }
                 without_nul(&mut progress);
                 self.pending = Some(progress);
-                if self.written.is_none_or(|at| at.elapsed() >= PROGRESS_EVERY) {
-                    self.flush().await
-                } else {
-                    Ok(())
-                }
             }
-            "done" => self.flush().await,
-            // What ended it is said with its notes.
-            "error" => {
-                let said = match event["message"].as_str() {
-                    Some(message) => {
-                        crate::scans::log(&self.pool, Some(&scan), "error", message).await
-                    }
-                    None => Ok(()),
-                };
-                said.and(self.flush().await)
-            }
-            _ => Ok(()),
-        };
-        if let Err(e) = kept {
-            eprintln!("[db] could not keep what scan {scan} said: {e}");
+            "done" => {}
+            _ => return,
         }
+        let recent = self.written.is_some_and(|at| at.elapsed() < PROGRESS_EVERY);
+        if recent && (self.away || kind == "progress") {
+            return;
+        }
+        if matches!(kind, "progress" | "done" | "error") {
+            self.flush().await;
+        } else {
+            self.write_owed().await;
+        }
+    }
+
+    /// Write `event`, a finding or a log line of scan `scan`.
+    async fn keep(&self, scan: &str, event: &Value) -> Result<(), sqlx::Error> {
+        let level = match event["type"].as_str().unwrap_or_default() {
+            "finding" => return self.found(scan, &event["data"]).await,
+            "result" | "takeover" => {
+                let mut data = event.clone();
+                if let Some(o) = data.as_object_mut() {
+                    o.remove("operation_id");
+                }
+                return self.found(scan, &data).await;
+            }
+            // What ended it is said with its notes.
+            "error" => "error",
+            _ => event["level"]
+                .as_str()
+                .or(event["log_level"].as_str())
+                .unwrap_or("info"),
+        };
+        match event["message"].as_str() {
+            Some(message) => crate::scans::log(&self.pool, Some(scan), level, message).await,
+            None => Ok(()),
+        }
+    }
+
+    /// Write the findings and log lines not written yet, in the order they were said, up
+    /// to the first the database does not answer for. Whether it answered for all. A log
+    /// line whose answer came too late is written again.
+    async fn write_owed(&mut self) -> bool {
+        let Some(scan) = self.scan.clone() else {
+            return true;
+        };
+        while let Some(event) = self.owed.front() {
+            let kept = tokio::time::timeout(WRITE_WITHIN, self.keep(&scan, event)).await;
+            if !self.answered(&scan, kept) {
+                return false;
+            }
+            self.owed.pop_front();
+        }
+        true
+    }
+
+    /// Whether the database answered a write that came to `kept`. What it refused is said
+    /// and not tried again.
+    fn answered(
+        &mut self,
+        scan: &str,
+        kept: Result<Result<(), sqlx::Error>, tokio::time::error::Elapsed>,
+    ) -> bool {
+        let why = match kept {
+            Err(_) => "no answer in time".to_string(),
+            Ok(Err(e @ (sqlx::Error::PoolTimedOut | sqlx::Error::Io(_)))) => e.to_string(),
+            Ok(kept) => {
+                if let Err(e) = kept {
+                    eprintln!("[db] could not keep what scan {scan} said: {e}");
+                }
+                self.away = false;
+                return true;
+            }
+        };
+        if !self.away {
+            eprintln!("[db] what scan {scan} says waits for the database: {why}");
+        }
+        self.away = true;
+        self.written = Some(Instant::now());
+        false
     }
 
     /// The next of the scan's `events`, or None when there are no more. While it waits,
     /// and between events that come faster, the count of a capped scan's requests is
     /// written about once a second, so a scan that says no progress has one on its row
     /// while it runs. The row of a scan with no cap that says none is marked as changed
-    /// about once a minute.
+    /// about once a minute. While the database cannot be reached the events still come,
+    /// between writes that are given up after [`WRITE_WITHIN`].
     pub async fn next<T>(&mut self, events: &mut UnboundedReceiver<T>) -> Option<T> {
         loop {
             let left = self.written.map_or(Duration::ZERO, |at| {
                 PROGRESS_EVERY.saturating_sub(at.elapsed())
             });
             if left.is_zero() {
-                if let Err(e) = self.flush().await {
-                    eprintln!("[db] could not keep how far a scan got: {e}");
-                }
+                self.flush().await;
                 continue;
             }
             if let Ok(next) = tokio::time::timeout(left, events.recv()).await {
@@ -169,10 +237,22 @@ impl Keeper {
         }
     }
 
-    /// Write the progress said and not yet written, as a scan's end does. With none, and
-    /// no count to keep, the row is marked as changed when it was not for a minute.
-    pub async fn flush(&mut self) -> Result<(), sqlx::Error> {
+    /// Write what was said and is not written yet, as a scan's end does, and the count of
+    /// its requests. With no progress and no count to keep, the row is marked as changed
+    /// when it was not for a minute.
+    pub async fn flush(&mut self) {
+        if self.write_owed().await {
+            let scan = self.scan.clone().unwrap_or_default();
+            let kept = tokio::time::timeout(WRITE_WITHIN, self.write_progress()).await;
+            if self.answered(&scan, kept) {
+                self.pending = None;
+            }
+        }
+        // From its end, so that one that took long is not followed at once by another.
         self.written = Some(Instant::now());
+    }
+
+    async fn write_progress(&mut self) -> Result<(), sqlx::Error> {
         let Some(scan) = self.scan.as_deref() else {
             return Ok(());
         };
@@ -198,7 +278,7 @@ impl Keeper {
                 Some(before.saturating_add(sends.load(Ordering::Relaxed)))
             }
         };
-        let Some(mut progress) = self.pending.take() else {
+        let Some(mut progress) = self.pending.clone() else {
             // Nothing new said, and still the count to keep, as at a scan's end.
             let Some(n) = requests else {
                 if self.marked.is_some_and(|at| at.elapsed() < MARKED_EVERY) {
@@ -305,6 +385,16 @@ fn without_nul(value: &mut Value) {
     }
 }
 
+impl Drop for Keeper {
+    fn drop(&mut self) {
+        let unkept = self.lost + self.owed.len();
+        if unkept > 0 {
+            let scan = self.scan.as_deref().unwrap_or_default();
+            eprintln!("[db] {unkept} findings and log lines of scan {scan} were not kept");
+        }
+    }
+}
+
 /// A kept finding: its id, scan, kind, check and what was kept of it.
 pub async fn finding(pool: &PgPool, id: i64) -> Result<Option<Value>, sqlx::Error> {
     let row: Option<FindingRow> = sqlx::query_as(&format!("{FINDING_COLUMNS} WHERE id = $1"))
@@ -384,8 +474,10 @@ pub async fn answer_scan(pool: &PgPool, id: &str) -> Value {
     }
 }
 
-/// The most of a scan's log lines a `scan_info` answer holds, the latest.
-const NOTES_AT_MOST: i64 = 50;
+/// How many of a scan's log lines a `scan_info` answer holds: its first, where an engine
+/// says what the whole scan leaves out, and its latest.
+const FIRST_NOTES: i64 = 10;
+const LATEST_NOTES: i64 = 40;
 
 async fn scan(pool: &PgPool, id: &str) -> Result<Option<Value>, sqlx::Error> {
     let row: Option<(String, String, String, String, String, Value, Value)> = sqlx::query_as(
@@ -400,14 +492,16 @@ async fn scan(pool: &PgPool, id: &str) -> Result<Option<Value>, sqlx::Error> {
     let Some((id, target, status, created_at, updated_at, settings, progress)) = row else {
         return Ok(None);
     };
-    let mut notes: Vec<(String, String)> = sqlx::query_as(
-        "SELECT level, message FROM logs WHERE scan_id = $1 ORDER BY id DESC LIMIT $2",
+    let notes: Vec<(String, String)> = sqlx::query_as(
+        "SELECT level, message FROM logs WHERE id IN ( \
+         (SELECT id FROM logs WHERE scan_id = $1 ORDER BY id LIMIT $2) UNION \
+         (SELECT id FROM logs WHERE scan_id = $1 ORDER BY id DESC LIMIT $3)) ORDER BY id",
     )
     .bind(&id)
-    .bind(NOTES_AT_MOST)
+    .bind(FIRST_NOTES)
+    .bind(LATEST_NOTES)
     .fetch_all(pool)
     .await?;
-    notes.reverse();
     let counts: Vec<(String, i64)> = sqlx::query_as(
         "SELECT coalesce(data->>'severity', ''), count(*) FROM findings WHERE scan_id = $1 \
          GROUP BY 1 ORDER BY 1",
@@ -450,6 +544,102 @@ mod tests {
         version: "0.0.1",
         migrations: &[],
     };
+
+    /// While the database refuses connections, which a pool tries again for half a minute,
+    /// all that a scan says still comes, and so does its end, whether or not it is capped.
+    #[tokio::test]
+    async fn a_scan_goes_on_being_heard_while_the_database_is_away() {
+        let (port, _held) = crate::testing::closed_port();
+        let away = sqlx::postgres::PgConnectOptions::new()
+            .host("127.0.0.1")
+            .port(port)
+            .username("none")
+            .database("none");
+        let pool = sqlx::postgres::PgPoolOptions::new().connect_lazy_with(away);
+        for capped in [true, false] {
+            let count = capped.then(|| Arc::new(AtomicU64::new(1)));
+            let mut keeper = Keeper::new(&pool, Some("s")).counting(count);
+            let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+            for port in 0..40 {
+                tx.send(json!({"type": "result", "status": "open", "port": port}))
+                    .unwrap();
+            }
+            for said in [
+                json!({"type": "log", "message": "m"}),
+                json!({"type": "progress", "processed": 40}),
+                json!({"type": "error", "message": "e"}),
+                json!({"type": "done"}),
+            ] {
+                tx.send(said).unwrap();
+            }
+            drop(tx);
+            let heard = async {
+                let mut heard = 0;
+                while let Some(event) = keeper.next(&mut events).await {
+                    keeper.event(&event).await;
+                    heard += 1;
+                }
+                keeper.flush().await;
+                heard
+            };
+            let heard = tokio::time::timeout(Duration::from_secs(12), heard)
+                .await
+                .expect("the events and the end of the scan in time");
+            assert_eq!(heard, 44);
+        }
+    }
+
+    /// What a scan said while the database could not be reached is on its record once it
+    /// can be, each once and in the order it was said.
+    #[tokio::test]
+    #[ignore = "needs PostgreSQL's programs"]
+    async fn what_was_said_while_the_database_was_away_is_kept_once_it_is_back() {
+        let scratch = crate::testing::Scratch::new(&ENGINE).await;
+        let running = started(&scratch.pool).await;
+        // A pool with its one connection taken gets none, as while the server is away.
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect_lazy_with((*scratch.pool.connect_options()).clone());
+        let taken = pool.acquire().await.unwrap();
+        let mut keeper = Keeper::new(&pool, Some(&running.id));
+        let from = Instant::now();
+        for port in [80, 443] {
+            keeper
+                .event(&json!({"type": "result", "status": "open", "port": port}))
+                .await;
+            keeper
+                .event(&json!({"type": "log", "message": format!("{port} is open")}))
+                .await;
+        }
+        keeper
+            .event(&json!({"type": "progress", "processed": 2}))
+            .await;
+        assert!(from.elapsed() < WRITE_WITHIN * 2, "{:?}", from.elapsed());
+        drop(taken);
+        keeper.flush().await;
+        let all = answer_findings(&scratch.pool, Some(&running.id), None, 100).await;
+        let ports: Vec<_> = all["findings"]
+            .as_array()
+            .expect("rows")
+            .iter()
+            .map(|f| f["data"]["port"].as_i64())
+            .collect();
+        assert_eq!(ports, [Some(80), Some(443)], "{all}");
+        let scan = answer_scan(&scratch.pool, &running.id).await;
+        assert_eq!(
+            scan["scan"]["notes"],
+            json!([
+                {"level": "info", "message": "80 is open"},
+                {"level": "info", "message": "443 is open"},
+            ])
+        );
+        assert_eq!(scan["scan"]["progress"], json!({"processed": 2}));
+        pool.close().await;
+        crate::scans::finish(running, Status::Completed)
+            .await
+            .unwrap();
+        scratch.done().await;
+    }
 
     async fn started(pool: &PgPool) -> crate::scans::Running {
         crate::scans::start(
@@ -592,6 +782,41 @@ mod tests {
         scratch.done().await;
     }
 
+    /// Of a scan that said more than an answer holds, the first lines and the latest are
+    /// given, in the order they were said.
+    #[tokio::test]
+    #[ignore = "needs PostgreSQL's programs"]
+    async fn the_first_notes_of_a_scan_are_given_with_its_latest() {
+        let scratch = crate::testing::Scratch::new(&ENGINE).await;
+        let pool = scratch.pool.clone();
+        let running = started(&pool).await;
+        let mut keeper = Keeper::new(&pool, Some(&running.id));
+        let mut said = 0;
+        for (upto, expected) in [
+            (45, (1..=45).collect::<Vec<i64>>()),
+            (60, (1..=10).chain(21..=60).collect()),
+        ] {
+            while said < upto {
+                said += 1;
+                keeper
+                    .event(&json!({"type": "log", "message": said.to_string()}))
+                    .await;
+            }
+            let scan = answer_scan(&pool, &running.id).await;
+            let given: Vec<i64> = scan["scan"]["notes"]
+                .as_array()
+                .expect("notes")
+                .iter()
+                .map(|n| n["message"].as_str().unwrap().parse().unwrap())
+                .collect();
+            assert_eq!(given, expected, "{scan}");
+        }
+        crate::scans::finish(running, Status::Completed)
+            .await
+            .unwrap();
+        scratch.done().await;
+    }
+
     /// A finding is kept once whatever was learned of it, with the last the one before it gives
     /// way to: one that comes without it takes nothing away.
     #[tokio::test]
@@ -673,7 +898,7 @@ mod tests {
             json!({"processed": 1}),
             "written at once, then held"
         );
-        keeper.flush().await.unwrap();
+        keeper.flush().await;
         assert_eq!(read().await, json!({"processed": 49}));
         crate::scans::finish(running, Status::Completed)
             .await
@@ -701,7 +926,7 @@ mod tests {
         keeper
             .event(&json!({"type": "progress", "processed": 1}))
             .await;
-        keeper.flush().await.unwrap();
+        keeper.flush().await;
         assert_eq!(read().await, json!({"processed": 1, "requests": 3}));
         let again = Arc::new(AtomicU64::new(0));
         let mut keeper = Keeper::new(&pool, Some(&running.id)).counting(Some(Arc::clone(&again)));
@@ -710,7 +935,7 @@ mod tests {
             .event(&json!({"type": "progress", "processed": 2}))
             .await;
         again.store(4, Ordering::Relaxed);
-        keeper.flush().await.unwrap();
+        keeper.flush().await;
         assert_eq!(read().await, json!({"processed": 2, "requests": 7}));
         // A count at the top of what the row holds stays there.
         sqlx::query("UPDATE scans SET progress = '{\"requests\": 1e30}'")
@@ -718,7 +943,7 @@ mod tests {
             .await
             .unwrap();
         let mut keeper = Keeper::new(&pool, Some(&running.id)).counting(Some(again));
-        keeper.flush().await.unwrap();
+        keeper.flush().await;
         assert_eq!(read().await, json!({"requests": i64::MAX}));
         crate::scans::finish(running, Status::Completed)
             .await

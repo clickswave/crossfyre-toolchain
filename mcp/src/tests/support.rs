@@ -5,7 +5,7 @@
 use crate::audit::Audit;
 use crate::core::{CallOutput, Mcp, Settings, ToolResult};
 use crate::guard::{BoxFut, Resolver};
-use crate::peer::{Answer, ClientPeer};
+use crate::peer::{Answer, ClientPeer, Question};
 use crate::scope_file;
 use crate::{EngineInfo, WorkbenchMode};
 use serde_json::{Value, json};
@@ -701,6 +701,8 @@ pub(crate) struct FakePeer {
     pub url: Elicit,
     /// Every URL a person was sent to.
     pub urls: Mutex<Vec<String>>,
+    /// What each was sent there with.
+    pub url_messages: Mutex<Vec<String>>,
     /// How long a person takes to answer a confirmation. None, unless a test sets it.
     pub answer_after: Duration,
 }
@@ -717,6 +719,7 @@ impl FakePeer {
             list_changed: AtomicUsize::new(0),
             url: Elicit::None,
             urls: Mutex::new(Vec::new()),
+            url_messages: Mutex::new(Vec::new()),
             answer_after: Duration::ZERO,
         }
     }
@@ -734,13 +737,13 @@ impl ClientPeer for FakePeer {
     }
     fn confirm<'a>(
         &'a self,
-        message: String,
+        question: Question,
         _: &'static str,
         _: &'static str,
     ) -> BoxFut<'a, Answer> {
         Box::pin(async move {
             self.asked.fetch_add(1, Ordering::SeqCst);
-            self.questions.lock().unwrap().push(message);
+            self.questions.lock().unwrap().push(question.into_text());
             if self.elicit == Elicit::Hang {
                 std::future::pending::<()>().await;
             }
@@ -766,9 +769,13 @@ impl ClientPeer for FakePeer {
     fn can_elicit_url(&self) -> bool {
         self.url != Elicit::None
     }
-    fn open_url<'a>(&'a self, _: String, url: String, _: String) -> BoxFut<'a, Answer> {
+    fn open_url<'a>(&'a self, message: Question, url: String, _: String) -> BoxFut<'a, Answer> {
         Box::pin(async move {
+            self.url_messages.lock().unwrap().push(message.into_text());
             self.urls.lock().unwrap().push(url);
+            if self.url == Elicit::Hang {
+                std::future::pending::<()>().await;
+            }
             match self.url {
                 Elicit::Accept => Answer::Yes,
                 Elicit::Decline => Answer::No,

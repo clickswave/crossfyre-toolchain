@@ -183,14 +183,10 @@ impl JobMeta {
     }
 
     pub(crate) fn note(&mut self, n: String) {
-        self.notes.push(n);
-        let excess = self
-            .notes
-            .len()
-            .saturating_sub(crate::untrusted::NOTES_KEPT);
-        if excess > 0 {
-            self.notes.drain(..excess);
+        if self.notes.len() == crate::untrusted::NOTES_KEPT {
+            self.notes.remove(crate::untrusted::FIRST_NOTES_KEPT);
         }
+        self.notes.push(n);
     }
 
     pub(crate) fn count(&mut self, severity: &str) {

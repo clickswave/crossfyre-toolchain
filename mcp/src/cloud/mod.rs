@@ -126,23 +126,30 @@ pub(crate) struct CloudNote {
     pub approval_id: Option<String>,
     /// The call also read local scans or findings.
     pub local: bool,
+    /// How the launch the call sent reaches past the scope file, each way once.
+    pub past_scope_file: Vec<String>,
 }
 
-/// The launch confirmation, asked once per process.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The launch confirmation, asked once per process, and again for a launch that reaches
+/// past the scope file in a way no question has named yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Asked {
     Unasked,
-    /// A person said yes in a form.
-    Form,
-    /// The client cannot show a form, so the key's own attestation stands.
+    /// A person said yes in a form, to launches that reach past the scope file in the
+    /// ways `past` lists too.
+    Form {
+        past: Vec<narrow::Past>,
+    },
+    /// The client cannot show a form, so the key's own attestation stands for a launch
+    /// the scope file holds whole.
     KeyAttestation,
     /// The person's answer for the scope file's list is written in it, and stands for
     /// every launch the file holds whole.
     Authorised,
-    /// As `Authorised`, and the question for a launch the file does not hold whole was
-    /// answered no: those are refused without asking, and the file's answer still stands
-    /// for the rest.
-    AuthorisedOnly {
+    /// The question for a launch the file does not hold whole was answered no: those are
+    /// refused without asking, and what the rest start on, `by`, still stands for them.
+    HeldWholeOnly {
+        by: &'static str,
         client_ms: Option<u128>,
     },
     /// Said no. Latched, as for local traffic. `client_ms` is how soon, when that was
@@ -451,35 +458,38 @@ impl Cloud {
     /// The scope file's own answer (`authorised_by`, in force for its list) stands in
     /// for the question when the file has entries and holds the whole launch: every
     /// destination the launch can reach was checked against the entries and exclusions
-    /// here, and the platform holds it to the key's attestation as well. The platform's
-    /// start cannot be told the exclusions, so a launch that reaches past them (`past`
-    /// says how) is asked about as if the file had no answer, and refused when the
-    /// client cannot show the question.
+    /// here, and the platform holds it to the key's attestation as well.
+    ///
+    /// The platform's start cannot be told the exclusions, so a launch that reaches past
+    /// the file (`past` says how, each way once) needs a yes to a question that names every
+    /// exclusion it reaches, whatever the rest start on, and is refused when the client
+    /// cannot show one.
     pub(crate) async fn confirm_launch(
         &self,
         mcp: &Mcp,
         peer: &dyn ClientPeer,
         ct: &CancellationToken,
         note: &mut CallNote,
-        past: Option<&str>,
+        past: &[narrow::Past],
     ) -> Result<&'static str, Refusal> {
+        let ways = launch::ways(past);
         let mut asked = self.asked.lock().await;
-        match *asked {
-            Asked::Form => return Ok("form"),
-            Asked::KeyAttestation => return Ok("key_attestation"),
-            Asked::Authorised | Asked::AuthorisedOnly { .. } if past.is_none() => {
-                return Ok("authorised_by");
+        match &*asked {
+            Asked::Form { past: named } if past.iter().all(|p| p.named_in(named)) => {
+                return Ok("form");
             }
-            Asked::AuthorisedOnly { client_ms } => {
+            Asked::KeyAttestation if past.is_empty() => return Ok("key_attestation"),
+            Asked::Authorised if past.is_empty() => return Ok("authorised_by"),
+            Asked::HeldWholeOnly { by, .. } if past.is_empty() => return Ok(by),
+            Asked::HeldWholeOnly { client_ms, .. } => {
                 return Err(Refusal::new(
                     Reason::Declined,
                     format!(
                         "A launch the scope file does not hold whole was declined in this \
-                         session, so nothing was sent, and this one is not held whole: {}. \
-                         Launches the file holds whole still start on its authorised_by. \
-                         Restart the MCP server to be asked again.{}",
-                        past.unwrap_or_default(),
-                        launch_answered_by_client(client_ms, true)
+                         session, so nothing was sent, and this one is not held whole: \
+                         {ways}. Launches the file holds whole still start. Restart the MCP \
+                         server to be asked again.{}",
+                        launch_answered_by_client(*client_ms, true)
                     ),
                 ));
             }
@@ -489,18 +499,18 @@ impl Cloud {
                     format!(
                         "Starting Cloud scans was declined in this session, so nothing was \
                          sent. Restart the MCP server to be asked again.{}",
-                        launch_answered_by_client(client_ms, false)
+                        launch_answered_by_client(*client_ms, !past.is_empty())
                     ),
                 ));
             }
-            Asked::Authorised | Asked::Unasked => {}
+            Asked::Form { .. } | Asked::KeyAttestation | Asked::Authorised | Asked::Unasked => {}
         }
         let answered = mcp.scope.has_entries()
             && matches!(
                 mcp.scope.statement,
                 crate::scope_file::Statement::InForce { .. }
             );
-        if answered && past.is_none() {
+        if answered && past.is_empty() {
             *asked = Asked::Authorised;
             return Ok("authorised_by");
         }
@@ -519,17 +529,20 @@ impl Cloud {
             ));
         }
         if !peer.can_elicit_form() {
-            if let (true, Some(past)) = (answered, past) {
+            if !past.is_empty() {
                 return Err(Refusal::new(
                     Reason::NotConfirmed,
                     format!(
-                        "Nothing was sent. The scope file's authorised_by answers for its \
-                         entries less its exclusions, and the platform's start cannot be told \
-                         the exclusions, so it does not answer for this launch: {past}. It \
-                         needs a yes to the launch question, which shows everything the key \
-                         may launch against, and this client cannot show it. A launch the \
-                         file holds whole starts on its authorised_by, such as a port scan \
-                         given a list of ports with none the file excludes."
+                        "Nothing was sent. The platform's start cannot be told what the scope \
+                         file keeps out, and this launch reaches past the file: {ways}. {} It \
+                         needs a yes to the launch question, which names that, and this \
+                         client cannot show it. A launch the file holds whole starts, such as \
+                         a port scan given a list of ports with none the file excludes.",
+                        if answered {
+                            "Its authorised_by does not answer for this launch."
+                        } else {
+                            "The confirmation made with the key does not answer for this launch."
+                        }
                     ),
                 ));
             }
@@ -552,36 +565,32 @@ impl Cloud {
             .iter()
             .filter_map(|e| shape::target(e))
             .collect();
-        let mut shown: Vec<String> = effective.iter().take(50).cloned().collect();
-        if effective.len() > 50 {
-            shown.push(format!("and {} more", effective.len() - 50));
-        }
         let workspace = self
             .whoami()
             .map(|w| untrusted::clean(&w.workspace.name, 200))
             .unwrap_or_else(|| "this workspace".into());
-        let mut message = format!(
-            "crossfyre mcp is about to start scans on the nodes of {workspace}. This key may \
-             launch against: {}. Confirm that you are authorised to test every destination on \
-             this list.",
-            if shown.is_empty() {
-                "nothing".to_string()
-            } else {
-                shown.join(", ")
-            }
-        );
+        let mut after = String::new();
         if mcp.scope.has_entries() {
-            message.push_str(" Launches are also held to the scope file's entries.");
+            after.push_str(" Launches are also held to the scope file's entries.");
         }
-        if let (true, Some(past)) = (answered, past) {
-            message.push_str(&format!(
-                " The scope file's authorised_by does not answer for this launch, since the \
-                 platform is not told the file's exclusions: {past}."
-            ));
+        if let Some(n) = mcp.scope.cloud_rate_note() {
+            after.push_str(&format!(" {n}"));
         }
+        if !past.is_empty() {
+            after.push_str(&format!(" {}", launch::past_note(past)));
+        }
+        let question = crate::peer::Question::listing(&effective, |list| {
+            format!(
+                "crossfyre mcp is about to start scans on the nodes of {workspace}. This key \
+                 may launch against: {}. Confirm that you are authorised to test every \
+                 destination on this list.{after}",
+                if list.is_empty() { "nothing" } else { list }
+            )
+        })
+        .ok_or_else(crate::confirm::too_long)?;
         let sent = std::time::Instant::now();
         let answer = tokio::select! {
-            a = peer.confirm(message, "authorized", "I am authorised to test everything on this list") => a,
+            a = peer.confirm(question, "authorized", "I am authorised to test everything on this list") => a,
             _ = ct.cancelled() => {
                 return Err(Refusal::new(
                     Reason::Cancelled,
@@ -593,14 +602,25 @@ impl Cloud {
         let client_ms = (took < crate::confirm::SOONER_THAN_A_PERSON).then_some(took.as_millis());
         match answer {
             crate::peer::Answer::Yes => {
-                *asked = Asked::Form;
+                let mut named = match &*asked {
+                    Asked::Form { past } => past.clone(),
+                    _ => Vec::new(),
+                };
+                named.extend_from_slice(past);
+                *asked = Asked::Form { past: named };
                 Ok("form")
             }
             crate::peer::Answer::No => {
-                *asked = if answered {
-                    Asked::AuthorisedOnly { client_ms }
-                } else {
-                    Asked::Declined { client_ms }
+                // What a launch the file holds whole starts on. Without that the question
+                // was about every launch, and the no is too.
+                let by = match &*asked {
+                    Asked::Form { .. } => Some("form"),
+                    _ if answered => Some("authorised_by"),
+                    _ => None,
+                };
+                *asked = match by {
+                    Some(by) => Asked::HeldWholeOnly { by, client_ms },
+                    None => Asked::Declined { client_ms },
                 };
                 Err(Refusal::new(
                     Reason::Declined,
@@ -613,16 +633,16 @@ impl Cloud {
                             "The person did not confirm they are authorised to test the \
                              destinations this key may launch against,"
                         },
-                        match past {
-                            Some(past) if answered => format!(
-                                "The scope file does not hold this launch whole: {past}. Later \
+                        if by.is_some() {
+                            format!(
+                                "The scope file does not hold this launch whole: {ways}. Later \
                                  launches it does not hold whole are refused without asking, \
-                                 and those it does still start on its authorised_by;"
-                            ),
-                            _ => "Later launches in this session are refused without asking;"
-                                .to_string(),
+                                 and those it does still start;"
+                            )
+                        } else {
+                            "Later launches in this session are refused without asking;".into()
                         },
-                        launch_answered_by_client(client_ms, answered)
+                        launch_answered_by_client(client_ms, !past.is_empty())
                     ),
                 ))
             }
@@ -630,8 +650,8 @@ impl Cloud {
                 Reason::NotConfirmed,
                 format!(
                     "The confirmation was dismissed or not answered in time, so nothing was \
-                     started. The next launch asks again.{}",
-                    launch_answered_by_client(client_ms, answered)
+                     started. The next such launch asks again.{}",
+                    launch_answered_by_client(client_ms, !past.is_empty())
                 ),
             )),
         }
@@ -659,17 +679,17 @@ impl Cloud {
 }
 
 /// Added to a launch refusal whose answer came back sooner than a person could have
-/// given it: that the client most likely gave it, and how a person answers instead. With
-/// the scope file's answer already `in_force`, the launch is one it does not answer for,
-/// so only a client that shows the question will do.
-fn launch_answered_by_client(client_ms: Option<u128>, in_force: bool) -> String {
+/// given it: that the client most likely gave it, and how a person answers instead. For a
+/// launch that reaches `past_file` no answer in the scope file stands, so only a client
+/// that shows the question will do.
+fn launch_answered_by_client(client_ms: Option<u128>, past_file: bool) -> String {
     let Some(ms) = client_ms else {
         return String::new();
     };
-    if in_force {
+    if past_file {
         return format!(
-            " {} The scope file's authorised_by is in force and does not answer for this \
-             launch, so it needs a client that shows the question.",
+            " {} An authorised_by in the scope file does not answer for a launch the file does \
+             not hold whole, so this one needs a client that shows the question.",
             crate::confirm::answered_by_client(ms)
         );
     }
@@ -1065,6 +1085,15 @@ pub(crate) fn audit_fields(mcp: &Mcp, note: &CallNote, line: &mut Value) {
             o.insert("cloud_call_ids".into(), json!(n.call_ids));
         }
         o.insert("approval_id".into(), json!(n.approval_id));
+        // Whatever the call came to: a launch that is still held, or whose answer never
+        // came, can run after the line is written.
+        if !n.past_scope_file.is_empty() {
+            let result = o.entry("result").or_insert(Value::Null);
+            if result.is_null() {
+                *result = json!({});
+            }
+            result["past_scope_file"] = json!(n.past_scope_file);
+        }
     }
 }
 

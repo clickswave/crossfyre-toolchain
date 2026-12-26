@@ -218,9 +218,7 @@ async fn handle_stream_scan(
             .map(|(params, running)| (params, Some(running))),
         _ => match serde_json::from_value::<ScanParams>(req.params.clone()) {
             Ok(params) => {
-                let scan = db
-                    .start_scan(&params.targets, &req.params, params.fresh_start)
-                    .await;
+                let scan = db.start_scan(&params.targets, &req.params).await;
                 Ok((params, scan))
             }
             Err(e) => Err(format!("Invalid scan params: {e}")),
@@ -286,7 +284,7 @@ async fn handle_stream_scan(
     };
     // Once nothing more is sent, and before the scan can be taken up again, which adds to
     // the count its row has.
-    let _ = keeper.flush().await;
+    keeper.flush().await;
     db.finish_scan(scan, ended).await;
     let _ = cfx_db::scans::finish_operation(&db.pool, &operation_id, ended, None).await;
     served
@@ -299,7 +297,7 @@ fn kept(ev: &StreamEvent) -> bool {
 
 /// The stopped scan a `resume` request names, taken up again with the settings it was kept
 /// with: or why it cannot be. A port scan keeps nothing to carry on from, so it runs again
-/// from the start, under its own record.
+/// from the start, under its own record, which loses what the earlier run found.
 async fn taken_up(
     req: &DaemonRequest,
     db: &DoorwardDb,
@@ -307,16 +305,23 @@ async fn taken_up(
     let id = req.params["scan"]
         .as_str()
         .ok_or("a resume names the scan to take up again")?;
-    let (running, settings) = cfx_db::scans::take_up(&db.pool, id, None)
+    let (mut running, settings) = cfx_db::scans::take_up(&db.pool, id, None)
         .await
         .map_err(|e| e.to_string())?;
-    match serde_json::from_value(settings) {
+    let ready = match serde_json::from_value(settings) {
+        Ok(params) => cfx_db::scans::start_over(&mut running)
+            .await
+            .map(|()| params)
+            .map_err(|e| format!("could not clear what scan {id} had found: {e}")),
+        Err(e) => Err(format!(
+            "scan {id} was kept with settings this doorward cannot read: {e}"
+        )),
+    };
+    match ready {
         Ok(params) => Ok((params, running)),
         Err(e) => {
             let _ = cfx_db::scans::finish(running, cfx_db::scans::Status::Stopped).await;
-            Err(format!(
-                "scan {id} was kept with settings this doorward cannot read: {e}"
-            ))
+            Err(e)
         }
     }
 }
@@ -337,9 +342,7 @@ async fn dispatch(req: DaemonRequest, db: Arc<DoorwardDb>) -> serde_json::Value 
                 }
             };
 
-            let scan = db
-                .start_scan(&scan_params.targets, &req.params, scan_params.fresh_start)
-                .await;
+            let scan = db.start_scan(&scan_params.targets, &req.params).await;
             if req.save {
                 let _ = cfx_db::scans::record_operation(
                     &db.pool,
@@ -444,7 +447,6 @@ async fn dispatch(req: DaemonRequest, db: Arc<DoorwardDb>) -> serde_json::Value 
                 adaptive: false, // one probe: nothing for the governor to tune
                 max_concurrency: None,
                 posture: None,
-                fresh_start: false,
                 resolve: Vec::new(),
                 block_internal: false,
                 rate_cap: None,
@@ -748,7 +750,7 @@ mod kept_tests {
         let stream = TcpStream::connect(("127.0.0.1", dport)).await.unwrap();
         let (r, mut w) = stream.into_split();
         let op = serde_json::json!({"operation": "scan", "response": "stream",
-            "targets": ["127.0.0.1"], "ports": ports, "timeout": 2000, "fresh_start": true,
+            "targets": ["127.0.0.1"], "ports": ports, "timeout": 2000,
             "rate_cap": {"per_second": 20, "parallel": 2, "hosts": ["127.0.0.1"]}});
         w.write_all(format!("{op}\n").as_bytes()).await.unwrap();
         let mut lines = BufReader::new(r).lines();
@@ -775,11 +777,6 @@ mod kept_tests {
         let sent = accepted.load(Ordering::SeqCst);
         assert!((3..80).contains(&sent), "{sent} connections, {scan}");
         assert_eq!(scan["progress"]["requests"], sent, "{scan}");
-
-        // Asked for the same way again, it is a scan of its own, as `fresh_start` says.
-        let again = ask(dport, &op).await;
-        assert!(again[0]["scan"].is_string(), "{again:?}");
-        assert_ne!(again[0]["scan"], id.as_str(), "{again:?}");
         scratch.done().await;
     }
 
@@ -799,6 +796,113 @@ mod kept_tests {
             let why = said["message"].as_str().unwrap_or_default();
             assert!(why.contains(bad), "{said}");
         }
+    }
+
+    /// A stopped scan asked for again is a new one, and one taken up by its id keeps only
+    /// what the new run finds, with the connections of both counted: a port closed since
+    /// is on neither, and one that answers otherwise than before is there once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs PostgreSQL's programs"]
+    async fn a_scan_run_again_holds_nothing_of_the_run_that_stopped() {
+        let scratch = cfx_db::testing::Scratch::new(&crate::libs::doorward_db::ENGINE).await;
+        let db = Arc::new(DoorwardDb::new(scratch.pool.clone()));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dport = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(handle_connection(
+                    stream,
+                    dguard::Gate::default(),
+                    Arc::clone(&db),
+                ));
+            }
+        });
+        // Each service says another thing to every connection it takes.
+        let mut services = std::collections::BTreeMap::new();
+        for _ in 0..12 {
+            let open = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = u64::from(open.local_addr().unwrap().port());
+            let serving = tokio::spawn(async move {
+                let mut n = 0;
+                while let Ok((mut s, _)) = open.accept().await {
+                    n += 1;
+                    let _ = s.write_all(format!("220 hello {n}\r\n").as_bytes()).await;
+                }
+            });
+            services.insert(port, serving);
+        }
+        let ports: Vec<u64> = services.keys().copied().collect();
+        let scan = serde_json::json!({"operation": "scan", "response": "stream",
+            "targets": ["127.0.0.1"], "ports": ports, "timeout": 2000,
+            "adaptive": false, "service_detection": true,
+            "rate_cap": {"per_second": 10, "parallel": 1, "hosts": ["127.0.0.1"]}});
+        let info = async |id: &str| {
+            let mut kept = serde_json::Value::Null;
+            for _ in 0..100 {
+                let ask_it = serde_json::json!({"operation": "scan_info", "id": id});
+                kept = ask(dport, &ask_it).await[0]["scan"].clone();
+                if kept["status"] != "running" {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            kept
+        };
+        let listed = async |id: &str| {
+            let ask_it = serde_json::json!({"operation": "findings", "scan": id});
+            let all = ask(dport, &ask_it).await[0]["findings"].clone();
+            let rows = all.as_array().expect("findings").iter();
+            let mut ports: Vec<u64> = rows.filter_map(|f| f["data"]["port"].as_u64()).collect();
+            ports.sort_unstable();
+            ports
+        };
+
+        // Left once two ports were found, one of which is closed after that.
+        let stream = TcpStream::connect(("127.0.0.1", dport)).await.unwrap();
+        let (r, mut w) = stream.into_split();
+        w.write_all(format!("{scan}\n").as_bytes()).await.unwrap();
+        let mut lines = BufReader::new(r).lines();
+        let (mut first, mut found) = (String::new(), Vec::new());
+        while found.len() < 2 {
+            let line = lines.next_line().await.unwrap().unwrap();
+            let ev: serde_json::Value = serde_json::from_str(&line).unwrap();
+            if let Some(id) = ev["scan"].as_str() {
+                first = id.to_string();
+            }
+            if ev["type"] == "result" && ev["status"] == "open" {
+                found.push(ev["port"].as_u64().unwrap());
+            }
+        }
+        drop((lines, w));
+        let stopped = info(&first).await;
+        assert_eq!(stopped["status"], "stopped", "{stopped}");
+        assert!(listed(&first).await.contains(&found[0]));
+        let gone = services.remove(&found[0]).unwrap();
+        gone.abort();
+        let _ = gone.await;
+        // Held, so that nothing else opens the port meanwhile.
+        let held = tokio::net::TcpSocket::new_v4().unwrap();
+        held.set_reuseaddr(true).unwrap();
+        held.bind(([127, 0, 0, 1], u16::try_from(found[0]).unwrap()).into())
+            .unwrap();
+        let open: Vec<u64> = services.keys().copied().collect();
+
+        let events = ask(dport, &scan).await;
+        let again = events[0]["scan"].as_str().expect("kept").to_string();
+        let whole = info(&again).await;
+        assert_eq!(whole["status"], "completed", "{whole}");
+        assert_eq!(listed(&again).await, open);
+        assert_ne!(again, first);
+
+        let resume = serde_json::json!({"operation": "resume", "response": "stream",
+            "scan": first});
+        ask(dport, &resume).await;
+        let resumed = info(&first).await;
+        assert_eq!(resumed["status"], "completed", "{resumed}");
+        assert_eq!(listed(&first).await, open);
+        let sent = |scan: &serde_json::Value| scan["progress"]["requests"].as_u64().unwrap();
+        assert_eq!(sent(&resumed), sent(&stopped) + sent(&whole), "{resumed}");
+        scratch.done().await;
     }
 
     /// Only an open port is a finding of a scan.
@@ -1142,7 +1246,6 @@ mod flag_tests {
             "--delay",
             "30",
             "--service-detection",
-            "--fresh-start",
         ])
         .unwrap();
         let Some(crate::libs::cli_args::Commands::Scan(args)) = cli.command else {
@@ -1157,6 +1260,5 @@ mod flag_tests {
         assert_eq!(params.timeout, 900);
         assert_eq!(params.delay, 30);
         assert!(params.service_detection);
-        assert!(params.fresh_start);
     }
 }

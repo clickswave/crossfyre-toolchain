@@ -3,7 +3,7 @@
 
 use crate::Config;
 use crate::poll::{Ctx, api_router};
-use crate::store::{Interaction, Store, now_unix};
+use crate::store::{Interaction, Store};
 use axum::{
     Router,
     body::{Body, Bytes},
@@ -95,14 +95,13 @@ async fn capture(
     if let Some(corr) = crate::store::corr_from_any(&full_host, &ctx.cfg.domains) {
         ctx.store.capture(
             &corr,
-            &Interaction {
-                protocol: ctx.scheme.to_string(),
+            &Interaction::new(
+                ctx.scheme,
                 full_host,
-                remote_addr: peer.ip().to_string(),
-                at_unix: now_unix(),
-                detail: format!("{method} {uri}"),
+                peer.ip(),
+                format!("{method} {uri}"),
                 raw,
-            },
+            ),
         );
     }
 

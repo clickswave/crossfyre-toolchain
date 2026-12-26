@@ -428,17 +428,28 @@ pub(crate) fn verify_artifact_bytes(artifact: &Artifact, bytes: &[u8]) -> Result
 
 /// Unpack a release archive into `extract_dir` with the system `tar`: a tar.gz on Linux
 /// and macOS, which the installer checks `tar` for, and a zip on Windows. Windows has had
-/// bsdtar, which reads zip archives, in System32 since Windows 10 1803; it is named by
-/// its full path so that another `tar` on PATH, which may not read zip at all, is not
-/// the one run.
+/// bsdtar, which reads zip archives, in System32 since Windows 10 1803. It is named by its
+/// full path, and GNU tar given the same directories to find gzip in, so that another one
+/// on PATH is not what root runs.
 fn extract_archive(archive: &Path, extract_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
     fs::create_dir_all(extract_dir)?;
     #[cfg(windows)]
-    let (tar, read) = (super::win::system_tar()?, "-xf");
+    let (tar, mut command) = {
+        let tar = super::win::system_tar()?;
+        let mut command = Command::new(&tar);
+        command.arg("-xf");
+        (tar, command)
+    };
     #[cfg(not(windows))]
-    let (tar, read) = (PathBuf::from("tar"), "-xzf");
-    let status = Command::new(&tar)
-        .arg(read)
+    let (tar, mut command) = {
+        let tar = crate::os::system_program("tar").ok_or("tar is not installed")?;
+        let mut command = Command::new(&tar);
+        command
+            .env("PATH", std::env::join_paths(crate::os::system_path())?)
+            .arg("-xzf");
+        (tar, command)
+    };
+    let status = command
         .arg(archive)
         .arg("-C")
         .arg(extract_dir)
@@ -1452,15 +1463,28 @@ async fn update_data(out: &mut Updated) {
             ))
         );
     }
-    for (engine, said) in super::data_update::reload_engines(&report).await {
-        let status = match said {
-            Some(Ok(_)) => dim("read it again"),
-            Some(Err(why)) => format!("{YELLOW}did not read it again{RESET} {}", dim(&why)),
-            None => dim("not running: reads it when it starts"),
-        };
-        println!("{}", row(&check(), engine, "", &status));
+    for (engine, said) in super::data_update::reload_engines(&dir).await {
+        println!("{}", reload_row(&engine, &said, out));
     }
     println!();
+}
+
+/// The row for an engine told to read the data again. One that did not scans on with the
+/// data it had, so it counts in `out` as a failure.
+fn reload_row(engine: &str, said: &super::data_update::Reloaded, out: &mut Updated) -> String {
+    use super::ui::*;
+    let (symbol, status) = match said {
+        Some(Ok(())) => (check(), dim("read it again")),
+        Some(Err(why)) => {
+            out.failed += 1;
+            (
+                bang(),
+                format!("{YELLOW}did not read it again{RESET} {}", dim(why)),
+            )
+        }
+        None => (check(), dim("not running: reads it when it starts")),
+    };
+    row(&symbol, engine, "", &status)
 }
 
 /// The lines `update` closes with: the summary, and the command that finishes what this
@@ -2365,6 +2389,56 @@ mod tests {
         assert_eq!(
             fs::read(out.join("python").join("lib").join("os.py")).unwrap(),
             b"its library"
+        );
+    }
+
+    /// A `tar`, or the `gzip` GNU tar starts, that comes first on the PATH root was handed
+    /// is not run. Run again in a child process, which has that PATH.
+    #[cfg(unix)]
+    #[test]
+    fn a_release_archive_is_not_unpacked_by_a_tar_or_gzip_planted_on_path() {
+        use std::os::unix::fs::PermissionsExt;
+        const NAME: &str = "toolchain::install::tests::a_release_archive_is_not_unpacked_by_a_tar_or_gzip_planted_on_path";
+        const CHILD: &str = "CFX_TEST_UNPACK_IN";
+        if let Some(dir) = std::env::var_os(CHILD).map(PathBuf::from) {
+            extract_archive(&dir.join("a.tar.gz"), &dir.join("out")).expect("it unpacks");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let planted = dir.path().join("planted");
+        fs::create_dir(&planted).unwrap();
+        for name in ["tar", "gzip"] {
+            let script = format!("#!/bin/sh\necho > '{}/ran-{name}'\n", dir.path().display());
+            fs::write(planted.join(name), script).unwrap();
+            fs::set_permissions(planted.join(name), fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        fs::write(dir.path().join("plessor"), b"the binary").unwrap();
+        let made = Command::new("tar")
+            .arg("-czf")
+            .arg(dir.path().join("a.tar.gz"))
+            .arg("-C")
+            .arg(dir.path())
+            .arg("plessor")
+            .status()
+            .unwrap();
+        assert!(made.success());
+
+        let inherited = std::env::var_os("PATH").unwrap_or_default();
+        let path = std::iter::once(planted).chain(std::env::split_paths(&inherited));
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--test-threads=1"])
+            .env(CHILD, dir.path())
+            .env("PATH", std::env::join_paths(path).unwrap())
+            .output()
+            .unwrap();
+        for name in ["tar", "gzip"] {
+            let ran = dir.path().join(format!("ran-{name}")).exists();
+            assert!(!ran, "the {name} first on PATH ran");
+        }
+        assert!(child.status.success(), "{child:?}");
+        assert_eq!(
+            fs::read(dir.path().join("out").join("plessor")).unwrap(),
+            b"the binary"
         );
     }
 
@@ -3719,6 +3793,20 @@ exit 127"#;
             parse_reported_version(r#"{"type":"log","job_id":""}"#, CFX_SCRIPT),
             None
         );
+    }
+
+    /// An engine that did not read the new data scans on with the old, so the update that
+    /// fetched it has not succeeded. One that is not running reads it as it starts.
+    #[test]
+    fn an_engine_that_did_not_read_the_data_again_is_a_failure() {
+        let mut out = Updated::default();
+        reload_row("toolmark", &Some(Ok(())), &mut out);
+        reload_row("plessor", &None, &mut out);
+        assert!(out.succeeded());
+        let row = reload_row("plessor", &Some(Err("unauthorized".into())), &mut out);
+        assert!(row.contains("did not read it again") && row.contains("unauthorized"));
+        assert_eq!(out.failed, 1);
+        assert!(!out.succeeded());
     }
 
     #[test]

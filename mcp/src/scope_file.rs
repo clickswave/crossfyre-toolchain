@@ -61,10 +61,10 @@ struct ScopeFile {
     max_concurrent_scans: u32,
     #[serde(default = "d_starts")]
     max_scan_starts_per_hour: u32,
-    #[serde(default = "d_rate")]
-    requests_per_second_per_host: u32,
-    #[serde(default = "d_parallel")]
-    max_parallel_per_host: u32,
+    #[serde(default)]
+    requests_per_second_per_host: Option<u32>,
+    #[serde(default)]
+    max_parallel_per_host: Option<u32>,
     #[serde(default)]
     max_requests_total: Option<u32>,
     #[serde(default)]
@@ -157,6 +157,8 @@ pub(crate) struct LoadedScope {
     pub max_scan_starts_per_hour: u32,
     pub requests_per_second_per_host: u32,
     pub max_parallel_per_host: u32,
+    /// The person wrote one of those two limits, rather than leaving both to the defaults.
+    pub rate_written: bool,
     /// Requests to the hosts the entries admit, ever and in any hour, after which every
     /// traffic tool refuses. None unless the person wrote one.
     pub max_requests_total: Option<u32>,
@@ -215,6 +217,16 @@ impl LoadedScope {
                 .map(|(k, v)| (k.clone(), serde_json::Value::from(v.as_str())))
                 .collect::<serde_json::Map<_, _>>(),
         })
+    }
+
+    /// What a Cloud launch leaves out of the rate limits a person wrote, for the questions
+    /// about one and its result: the platform's start takes none, so its nodes keep to
+    /// their own pace. None with no limit written, or no entries for one to hold.
+    pub(crate) fn cloud_rate_note(&self) -> Option<&'static str> {
+        (self.has_entries() && self.rate_written).then_some(
+            "The scope file's requests_per_second_per_host and max_parallel_per_host hold local \
+             scans only: a Cloud scan runs at the platform's own pace.",
+        )
     }
 
     pub(crate) fn short_sha(&self) -> String {
@@ -391,6 +403,7 @@ pub(crate) fn load(path: &Path) -> Result<LoadedScope, String> {
         max_scan_starts_per_hour: d_starts(),
         requests_per_second_per_host: d_rate(),
         max_parallel_per_host: d_parallel(),
+        rate_written: false,
         max_requests_total: None,
         max_requests_per_hour: None,
         request_headers: Vec::new(),
@@ -435,16 +448,18 @@ pub(crate) fn load(path: &Path) -> Result<LoadedScope, String> {
     ))?;
     out.requests_per_second_per_host = check(bounded(
         "requests_per_second_per_host",
-        file.requests_per_second_per_host,
+        file.requests_per_second_per_host.unwrap_or_else(d_rate),
         1,
         20,
     ))?;
     out.max_parallel_per_host = check(bounded(
         "max_parallel_per_host",
-        file.max_parallel_per_host,
+        file.max_parallel_per_host.unwrap_or_else(d_parallel),
         1,
         20,
     ))?;
+    out.rate_written =
+        file.requests_per_second_per_host.is_some() || file.max_parallel_per_host.is_some();
     out.max_requests_total = file
         .max_requests_total
         .map(|v| check(bounded("max_requests_total", v, 1, 10_000_000)))

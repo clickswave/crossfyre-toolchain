@@ -113,14 +113,13 @@ mod tests {
         assert!(store.register(corr, &pubkey, secret));
         store.capture(
             corr,
-            &crate::store::Interaction {
-                protocol: "dns".into(),
-                full_host: format!("{corr}x.oast.example"),
-                remote_addr: "192.0.2.1".into(),
-                at_unix: crate::store::now_unix(),
-                detail: String::new(),
-                raw: String::new(),
-            },
+            &crate::store::Interaction::new(
+                "dns",
+                format!("{corr}x.oast.example"),
+                [192, 0, 2, 1].into(),
+                String::new(),
+                String::new(),
+            ),
         );
         let ctx = Ctx {
             cfg: Config::new(vec!["oast.example".into()], [127, 0, 0, 1]),

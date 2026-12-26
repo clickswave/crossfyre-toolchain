@@ -77,6 +77,9 @@ so. `--test-writes` sends them too, for a target you are willing to change.
 Inside an SQL `IN (...)` an `AND` selects another row too, so a parameter that looks like
 a list of ids (`ids`, `id[]`, or a value such as `5,6`) is sent no `AND` condition or
 delay without that flag. One that goes into such a list without looking like it still is.
+The JSON body of a POST, which `plessor exec` and other callers can give, is not tested for
+NoSQL injection without `"test_writes": true` either: the operator it would send matches
+every record.
 
 ## Out-of-band confirmation
 

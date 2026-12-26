@@ -175,6 +175,24 @@ async fn a_masked_result_says_what_it_hid_and_how_to_see_it() {
     assert!(v.get("redacted").is_none(), "{v}");
 }
 
+/// An environment file left on a server quotes its values, and those are masked and
+/// counted like any other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_exposed_environment_file_loses_its_quoted_values() {
+    let body = "APP_ENV=\"live\"\nDB_PASSWORD=\"hunter2\"\nAPP_KEY='abc def'\n";
+    let target = listener(Reply::ok(body)).await;
+    let t = scope(&[format!("127.0.0.1:{}", target.port)], "").build();
+    let get = json!({"method": "GET", "url": format!("http://127.0.0.1:{}/.env", target.port)});
+    let peer = FakePeer::new(Elicit::None);
+    let r = t.call(&peer, "send_http_request", get).await;
+    let v = ok(&r);
+    for value in ["hunter2", "abc def"] {
+        assert!(!r.text.contains(value), "{value} was shown: {}", r.text);
+    }
+    assert!(v.to_string().contains("live"), "{v}");
+    assert_eq!(v["redacted"]["count"], 2, "{v}");
+}
+
 /// A target that writes mask labels itself is not said to have had those kinds hidden,
 /// and is not the reason a note points at `--no-redact`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

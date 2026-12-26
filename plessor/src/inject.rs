@@ -76,7 +76,8 @@ pub struct InjectParams {
     /// overwrite and a delete are not. Narrowing it to nothing would trade most
     /// of this engine's value for safety it does not need. What a POST is not sent
     /// is a payload that can make a DELETE or UPDATE behind it reach more rows than
-    /// the request names: see `reaches_more_rows` and `Site::holds_a_list`.
+    /// the request names: see `reaches_more_rows` and `Site::holds_a_list`. The NoSQL check
+    /// is left out of it whole, since the operator it sends matches every record.
     #[serde(default)]
     pub test_writes: bool,
     /// Which classes to run (sqli/xss/cmdi/lfi); empty/null = all.
@@ -901,16 +902,16 @@ pub async fn run(mut params: InjectParams, tx: mpsc::UnboundedSender<Value>) {
             )
         }));
     }
+    let narrowed = |ep: &InjEndpoint| {
+        reads_only(&ep.method) && !may_reach_more_rows(&body_method(ep), params.test_writes)
+    };
     // Said once a pass, since it is true of every POST in the list.
     if (classes.is_empty() || classes.iter().any(|c| c == "sqli" || c == "cmdi"))
-        && params.endpoints.iter().any(|ep| {
-            let method = ep.method_with_body();
-            reads_only(&method) && !may_reach_more_rows(&method, params.test_writes)
-        })
+        && params.endpoints.iter().any(narrowed)
     {
         let _ = tx.send(json!({
             "type": "log",
-            "message": "POST endpoints are tested without the payloads that can make a DELETE or \
+            "message": "POST requests are sent without the payloads that can make a DELETE or \
                         UPDATE reach more rows than the request names: an SQL OR, and anything \
                         that ends the statement early with a comment or a `;`. Errors, AND \
                         conditions and most delays are still tried, except on a parameter that \
@@ -921,6 +922,20 @@ pub async fn run(mut params: InjectParams, tx: mpsc::UnboundedSender<Value>) {
                         there, not absent. `plessor inject --test-writes` sends them, and so \
                         does test_injection of crossfyre mcp with test_writes, against a target \
                         you are willing to change."
+        }));
+    }
+    // On its own, and only where the check would have run: it needs a JSON body.
+    if (classes.is_empty() || classes.iter().any(|c| c == "nosql"))
+        && params.endpoints.iter().any(|ep| {
+            narrowed(ep) && ep.body_type.eq_ignore_ascii_case("json") && !ep.body.is_empty()
+        })
+    {
+        let _ = tx.send(json!({
+            "type": "log",
+            "message": "NoSQL injection is not tested in the JSON body of a POST: the operator it \
+                        sends matches every record, and a delete or an update behind the request \
+                        would reach them all. It is untested there, not absent. Re-run with \
+                        writes enabled against a target you are willing to change."
         }));
     }
     let mut tasks = params.tasks.clamp(1, 16);
@@ -1928,7 +1943,8 @@ async fn run_endpoint(mut ep: InjEndpoint, ctx: EndpointCtx) -> EndpointOutcome 
                 emit(f, &mut hits);
             }
         }
-        if want("nosql") {
+        // Its first request matches every record, so there is no narrower form to send.
+        if want("nosql") && more_rows {
             if let Some(f) =
                 crate::probe::spent("nosql", probe_nosql(&client, &site, &baseline)).await
             {
@@ -2094,7 +2110,8 @@ pub(crate) fn destroys_a_resource(method: &str) -> bool {
     !reads_only(method)
 }
 
-/// May a request of this method carry a payload that [`reaches_more_rows`]?
+/// May a request of this method carry a payload that [`reaches_more_rows`], or a NoSQL
+/// operator that matches every record?
 ///
 /// On a read the worst it does is return more. On a POST the statement may be a
 /// DELETE or an UPDATE, so it waits for `test_writes`.
@@ -2378,6 +2395,17 @@ fn changes_a_credential(names: &[String]) -> bool {
             .collect();
         seen.insert(bare, n.clone()).is_some_and(|first| first != n)
     })
+}
+
+/// The method the body of `ep` is sent with: an endpoint recorded as a GET sends its body
+/// as a POST.
+fn body_method(ep: &InjEndpoint) -> String {
+    let method = ep.method.to_uppercase();
+    if method == "GET" && !ep.body.is_empty() {
+        "POST".to_string()
+    } else {
+        method
+    }
 }
 
 fn sites_for(ep: &InjEndpoint, varying: &VaryingPaths) -> Vec<Site> {

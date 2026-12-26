@@ -22,6 +22,10 @@ getrandom = "0.3"
 toml = "1.0.3"
 tokio = { version = "1", features = ["time", "macros", "rt", "net", "io-util", "fs"] }
 
+[features]
+# A daemon that says what a test has it say, for the engines' tests of their commands.
+testing = []
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 

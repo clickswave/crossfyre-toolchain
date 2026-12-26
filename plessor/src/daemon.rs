@@ -118,6 +118,8 @@ pub async fn run(port: u16, role: Role) -> Result<(), Box<dyn std::error::Error>
     .await?;
     let addr = dguard::bind_addr(port);
     let gate = dguard::Gate::of_the_toolchain()?;
+    // Bound before the pack is read: `crossfyre update` takes a refused connection for a
+    // daemon that is yet to read it, and a reload sent meanwhile waits here to be answered.
     let listener = TcpListener::bind(addr).await?;
     let name = role.name();
     dguard::announce(
@@ -561,7 +563,7 @@ where
                     acked(&mut ev, id.as_deref());
                     if let Err(e) = write_line(writer, &ev).await {
                         op.abort();
-                        let _ = keeper.flush().await;
+                        keeper.flush().await;
                         db.finish(scan, Status::Stopped).await;
                         return Err(e);
                     }
@@ -571,7 +573,7 @@ where
                         Ok(()) => Status::Completed,
                         Err(_) => Status::Failed,
                     };
-                    let _ = keeper.flush().await;
+                    keeper.flush().await;
                     db.finish(scan, ended).await;
                     return Ok(());
                 }
@@ -581,7 +583,7 @@ where
                     if is_cancel(&l, gate) {
                         op.abort();
                         let _ = op.await;
-                        let _ = keeper.flush().await;
+                        keeper.flush().await;
                         db.finish(scan, Status::Stopped).await;
                         write_line(
                             writer,

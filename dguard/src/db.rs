@@ -93,9 +93,16 @@ pub async fn ask(
     daemon: &Daemon,
     request: &serde_json::Value,
 ) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
-    let stream = daemon.connect().await?;
+    exchange(daemon.connect().await?, crate::encode(request)).await
+}
+
+/// Send `line`, a request as a daemon takes it, on `stream`, whose listener was checked,
+/// and give the answer as [`ask`] does.
+pub async fn exchange(
+    stream: tokio::net::TcpStream,
+    mut line: String,
+) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
     let (reader, mut writer) = tokio::io::split(stream);
-    let mut line = crate::encode(request);
     line.push('\n');
     writer.write_all(line.as_bytes()).await?;
     let answer = BufReader::new(reader)

@@ -328,16 +328,13 @@ async fn stream_enum(
     // so the output stays parseable. The ack is part of that stream, so it goes
     // out too rather than being swallowed by the line that read it.
     println!("{ack_line}");
-    while let Some(line) = lines.next_line().await? {
-        if shown(&line, &least) {
+    let print = |line: &str| {
+        if shown(line, &least) {
             println!("{line}");
         }
-        if dguard::is_error(&line) {
-            std::process::exit(1);
-        }
-        if serde_json::from_str::<StreamEvent>(&line).is_ok_and(|ev| ev.kind == "done") {
-            break;
-        }
+    };
+    if !dguard::follow(&mut lines, print).await? {
+        std::process::exit(1);
     }
 
     Ok(())
@@ -462,14 +459,13 @@ async fn handle_enum_exec(
     writer.write_all(req_str.as_bytes()).await?;
 
     let mut lines = BufReader::new(reader).lines();
-    if let Some(line) = lines.next_line().await? {
-        println!("{line}");
-        // The reply already says what went wrong, so exit non-zero without
-        // printing a second time: stdout stays pure JSON for the caller, and a
-        // script can read `$?` instead of parsing it.
-        if dguard::is_error(&line) {
-            std::process::exit(1);
-        }
+    let line = lines.next_line().await?.ok_or(dguard::BROKEN_OFF)?;
+    println!("{line}");
+    // The reply already says what went wrong, so exit non-zero without
+    // printing a second time: stdout stays pure JSON for the caller, and a
+    // script can read `$?` instead of parsing it.
+    if dguard::is_error(&line) {
+        std::process::exit(1);
     }
 
     Ok(())
@@ -495,15 +491,13 @@ async fn handle_axfr(
 
     let json = !to_terminal();
     let mut lines = BufReader::new(reader).lines();
-    while let Some(line) = lines.next_line().await? {
-        match axfr_shown(&line, json) {
-            Some(Shown::Out(text)) => println!("{text}"),
-            Some(Shown::Err(text)) => eprintln!("{text}"),
-            None => {}
-        }
-        if serde_json::from_str::<serde_json::Value>(&line).is_ok_and(|v| v["type"] == "done") {
-            break;
-        }
+    let print = |line: &str| match axfr_shown(line, json) {
+        Some(Shown::Out(text)) => println!("{text}"),
+        Some(Shown::Err(text)) => eprintln!("{text}"),
+        None => {}
+    };
+    if !dguard::follow(&mut lines, print).await? {
+        std::process::exit(1);
     }
     Ok(())
 }
@@ -641,5 +635,46 @@ mod exec_tests {
         assert_eq!(req["operation_id"], "mine");
         assert_eq!(req["response"], "stream");
         assert!(exec_request("[1,2]").is_err());
+    }
+}
+
+#[cfg(test)]
+mod broken_off_tests {
+    use super::*;
+
+    /// A command whose daemon goes away before it says it is done fails with that, and not
+    /// one whose daemon goes away after.
+    #[tokio::test]
+    async fn a_command_whose_daemon_goes_away_fails() {
+        for (said, ended) in [
+            (
+                "{\"type\":\"ack\",\"total\":2}\n{\"type\":\"result\"}\n",
+                Err(dguard::BROKEN_OFF.to_string()),
+            ),
+            (
+                "{\"type\":\"ack\",\"total\":2}\n{\"type\":\"done\"}\n",
+                Ok(()),
+            ),
+        ] {
+            let daemon = dguard::testing::daemon_saying(said).await;
+            let request = serde_json::json!({"operation": "scan"});
+            let least = LogLevel::Info;
+            let ran = stream_enum(&daemon, &request, "t", None, false, 50, least).await;
+            assert_eq!(ran.map_err(|e| e.to_string()), ended.clone());
+            let axfr = libs::cli_args::AxfrArgs {
+                domain: "lab.test".to_string(),
+                dns_server: String::new(),
+                timeout: 50,
+            };
+            let ran = handle_axfr(axfr, &daemon).await;
+            assert_eq!(ran.map_err(|e| e.to_string()), ended);
+        }
+        // `exec` reads one line, and none is no answer.
+        let daemon = dguard::testing::daemon_saying("").await;
+        let args = ExecArgs {
+            json: "{}".to_string(),
+        };
+        let ran = handle_enum_exec(args, &daemon).await;
+        assert_eq!(ran.unwrap_err().to_string(), dguard::BROKEN_OFF);
     }
 }

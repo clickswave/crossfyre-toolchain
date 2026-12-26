@@ -15,7 +15,7 @@
 //! is refused rather than waved through.
 
 use crate::core::{Reason, Refusal};
-use crate::peer::{Answer, ClientPeer};
+use crate::peer::{Answer, ClientPeer, Question};
 use crate::scope_file::{LoadedScope, Statement};
 use crate::untrusted;
 use std::collections::HashSet;
@@ -130,26 +130,24 @@ impl Confirmations {
             *state = ScopeAnswer::File;
             return Ok("file");
         }
-        let mut shown: Vec<String> = scope
+        let entries: Vec<String> = scope
             .entries
             .iter()
-            .take(50)
             .map(|e| untrusted::clean(e, 200))
             .collect();
-        if scope.entries.len() > 50 {
-            shown.push(format!("+{} more", scope.entries.len() - 50));
-        }
-        let message = format!(
-            "crossfyre mcp is about to send traffic. The scope file {} (sha256 {}) lists: {}. \
-             Confirm that you are authorised to test every destination on this list.",
-            scope.path.display(),
-            scope.short_sha(),
-            shown.join(", ")
-        );
+        let question = Question::listing(&entries, |list| {
+            format!(
+                "crossfyre mcp is about to send traffic. The scope file {} (sha256 {}) lists: \
+                 {list}. Confirm that you are authorised to test every destination on this list.",
+                scope.path.display(),
+                scope.short_sha(),
+            )
+        })
+        .ok_or_else(|| ("not_answered", too_long()))?;
         let asked = Instant::now();
         let answer = peer
             .confirm(
-                message,
+                question,
                 "authorized",
                 "I am authorised to test everything on this list",
             )
@@ -210,8 +208,9 @@ impl Confirmations {
         if !peer.can_elicit_form() {
             return Err(Refusal::new(Reason::NotConfirmed, cannot));
         }
+        let question = Question::new(&ask.message).ok_or_else(too_long)?;
         let asked = Instant::now();
-        let answer = peer.confirm(ask.message, "allow", label).await;
+        let answer = peer.confirm(question, "allow", label).await;
         let took = asked.elapsed();
         // Nothing can be written in the file for this one: a write needs a person each time.
         let tail = if took < SOONER_THAN_A_PERSON {
@@ -237,6 +236,15 @@ impl Confirmations {
             }
         }
     }
+}
+
+/// Nobody is asked half a question.
+pub(crate) fn too_long() -> Refusal {
+    Refusal::new(
+        Reason::NotConfirmed,
+        "The question this needs a person's yes to is longer than a form shows whole, so \
+         nobody was asked and nothing was sent.",
+    )
 }
 
 /// What a refusal adds when the person may never have seen the question: that the

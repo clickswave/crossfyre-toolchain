@@ -15,9 +15,9 @@ use regex::Regex;
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::{BuildHasher, RandomState};
 use std::sync::LazyLock;
 use tokio::sync::mpsc;
-use transport::Client;
 
 // ---------------------------------------------------------------------------
 // Wire types
@@ -563,6 +563,35 @@ const MAX_HELD_VALUES: usize = 400;
 /// name millions. Every value of a parameter past these is a page of its own.
 const MAX_PARAMS: usize = 100_000;
 
+/// What the crawl fetches with: its client, and the seed as it was written when that has a
+/// user and password, which every request to the seed's origin signs in with.
+#[derive(Clone)]
+struct Client {
+    http: transport::Client,
+    login: Option<Url>,
+}
+
+impl Client {
+    fn get(&self, mut url: Url) -> transport::RequestBuilder {
+        if let Some(login) = &self.login
+            && login.origin() == url.origin()
+        {
+            let _ = url.set_username(login.username());
+            let _ = url.set_password(login.password());
+        }
+        self.http.get(url)
+    }
+}
+
+/// `seed` without its user and password, and as it was when it has either.
+fn without_login(mut seed: Url) -> (Url, Option<Url>) {
+    let written = seed.clone();
+    let _ = seed.set_username("");
+    let _ = seed.set_password(None);
+    let login = (seed != written).then_some(written);
+    (seed, login)
+}
+
 /// Ask for a path nothing could have registered, and see whether the error page
 /// is the application's own routing table.
 ///
@@ -571,7 +600,7 @@ const MAX_PARAMS: usize = 100_000;
 /// mistypes a URL, and that is worth saying even when the routes turn out to be
 /// dull.
 async fn harvest_routes(
-    client: &transport::Client,
+    client: &Client,
     seed: &Url,
     place: &mut (impl FnMut(&str, &Url) -> Option<Url> + Send),
     visited: &mut HashSet<String>,
@@ -582,7 +611,7 @@ async fn harvest_routes(
     let Ok(probe) = seed.join(crate::routetable::PROBE_PATH) else {
         return;
     };
-    let Ok(resp) = client.get(probe.as_str()).send().await else {
+    let Ok(resp) = client.get(probe).send().await else {
         return;
     };
     // A site that answers a made-up path with a 200 is answering everything
@@ -634,33 +663,24 @@ async fn harvest_routes(
 /// linked to it.
 type Queued = (Url, u32, Option<String>);
 
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
 enum ParamRole {
+    #[default]
     Unknown,
     Routing,
     Data,
 }
 
-/// What the crawl knows of one parameter of one endpoint.
+/// What the crawl knows of one parameter of one endpoint. Its values are held as hashes.
+#[derive(Default)]
 struct Param {
     role: ParamRole,
     /// value -> structural fingerprint of what that value served
-    prints: HashMap<String, u64>,
+    prints: HashMap<u64, u64>,
     /// distinct values already admitted to the frontier
-    admitted: HashSet<String>,
+    admitted: HashSet<u64>,
     /// URLs held back until the role is decided
     held: Vec<Queued>,
-}
-
-impl Param {
-    fn new(role: ParamRole) -> Self {
-        Self {
-            role,
-            prints: HashMap::new(),
-            admitted: HashSet::new(),
-            held: Vec::new(),
-        }
-    }
 }
 
 #[derive(Default)]
@@ -668,7 +688,7 @@ struct RouteSense {
     /// Under a hash of endpoint and name, as a link of hundreds of parameters would
     /// otherwise keep its path once for each.
     params: HashMap<u64, Param>,
-    hasher: std::hash::RandomState,
+    hasher: RandomState,
 }
 
 impl RouteSense {
@@ -681,13 +701,11 @@ impl RouteSense {
         if self.params.len() >= MAX_PARAMS && !self.params.contains_key(&key) {
             return None;
         }
-        let new = || Param::new(ParamRole::Unknown);
-        Some(self.params.entry(key).or_insert_with(new))
+        Some(self.params.entry(key).or_default())
     }
 
     /// The query parameters of `url`, each as its key in `params`, its name and its value.
     fn keyed(&self, url: &Url) -> Vec<(u64, String, String)> {
-        use std::hash::BuildHasher;
         let endpoint = self.hasher.hash_one((
             url.scheme(),
             url.host_str(),
@@ -738,6 +756,7 @@ impl RouteSense {
     /// third probe came back.
     fn admit(&mut self, url: &Url, depth: u32, parent: &Option<String>) -> bool {
         for (key, _, v) in self.keyed(url) {
+            let value = self.hasher.hash_one(v);
             let Some(param) = self.param(key) else {
                 continue;
             };
@@ -746,8 +765,8 @@ impl RouteSense {
                 ParamRole::Routing => MAX_ROUTE_VALUES,
                 ParamRole::Unknown => ROUTE_PROBE_VALUES,
             };
-            if param.admitted.contains(&v) || param.admitted.len() < most {
-                param.admitted.insert(v);
+            if param.admitted.contains(&value) || param.admitted.len() < most {
+                param.admitted.insert(value);
                 continue;
             }
             if param.role == ParamRole::Unknown && param.held.len() < MAX_HELD_VALUES {
@@ -763,6 +782,7 @@ impl RouteSense {
     /// for each parameter worth telling the operator about.
     fn observe(&mut self, url: &Url, structure: u64) -> (Vec<Queued>, Vec<String>) {
         let mut release: Vec<Queued> = Vec::new();
+        let hasher = self.hasher.clone();
         let mut notes = Vec::new();
         for (key, k, v) in self.keyed(url) {
             let Some(param) = self.param(key) else {
@@ -771,13 +791,16 @@ impl RouteSense {
             if param.role != ParamRole::Unknown {
                 continue;
             }
-            param.prints.insert(v, structure);
+            param.prints.insert(hasher.hash_one(v), structure);
             if param.prints.len() < ROUTE_PROBE_VALUES {
                 continue;
             }
             let distinct: HashSet<u64> = param.prints.values().copied().collect();
             if distinct.len() == 1 {
-                *param = Param::new(ParamRole::Data);
+                *param = Param {
+                    role: ParamRole::Data,
+                    ..Param::default()
+                };
                 continue;
             }
             param.role = ParamRole::Routing;
@@ -791,9 +814,9 @@ impl RouteSense {
                 let val = u
                     .query_pairs()
                     .find(|(kk, _)| *kk == k)
-                    .map(|(_, vv)| vv.into_owned())
+                    .map(|(_, vv)| vv)
                     .unwrap_or_default();
-                seen.len() < MAX_ROUTE_VALUES && seen.insert(val)
+                seen.len() < MAX_ROUTE_VALUES && seen.insert(hasher.hash_one(&*val))
             });
             notes.push(format!(
                 "`{k}` on {} routes content: {} more value(s) queued",
@@ -893,6 +916,7 @@ pub async fn run_stream(params: CrawlParams, tx: mpsc::Sender<CrawlEvent>) {
             return;
         }
     };
+    let (seed, login) = without_login(seed);
     let seed_host = seed.host_str().unwrap_or_default().to_lowercase();
 
     let mode = adaptive::identity::Mode::from_flags(params.evasive, params.identify.clone());
@@ -920,7 +944,7 @@ pub async fn run_stream(params: CrawlParams, tx: mpsc::Sender<CrawlEvent>) {
         },
         &params.egress,
     ) {
-        Ok(c) => c,
+        Ok(http) => Client { http, login },
         Err(e) => {
             let _ = tx
                 .send(CrawlEvent::error(format!("client build failed: {e}")))
@@ -1289,7 +1313,9 @@ pub async fn run_stream(params: CrawlParams, tx: mpsc::Sender<CrawlEvent>) {
 
     // The headless tier last, on the routes everything above discovered.
     if params.browser {
-        run_browser_tier(&seed, &seed_host, &params, &client_routes, &mut place, &tx).await;
+        // Its first page is the seed as written, which signs the browser in.
+        let seed = client.login.as_ref().unwrap_or(&seed);
+        run_browser_tier(seed, &seed_host, &params, &client_routes, &mut place, &tx).await;
     }
 
     // Last, as every tier above leaves such addresses out.
@@ -1458,7 +1484,7 @@ async fn run_browser_tier(
 #[derive(Default)]
 struct Seen {
     kept: HashSet<u64>,
-    hasher: std::hash::RandomState,
+    hasher: RandomState,
     /// Whether one was left out for being past [`MAX_VISITED`].
     cut: bool,
 }
@@ -1466,7 +1492,6 @@ struct Seen {
 impl Seen {
     /// Whether this one is to be reported: it was not yet, and there is room for it.
     fn is_new(&mut self, method: &str, url: &Url) -> bool {
-        use std::hash::BuildHasher;
         let hash = self.hasher.hash_one((method, url.as_str()));
         if self.kept.contains(&hash) {
             return false;
@@ -2617,6 +2642,63 @@ mod redirect_tests {
         assert_eq!(asked(&seen, "/docs/"), 1);
     }
 
+    /// A user and password written in the seed sign in every request to its origin: the
+    /// pages behind a redirect, a relative and a whole link, the routes its error page lists
+    /// and the places a spec is looked for. Another host in scope is not sent them, an
+    /// excluded address is left out as without them, and no event has them.
+    #[tokio::test]
+    async fn a_login_in_the_seed_signs_in_every_page_of_its_origin() {
+        let (other, other_seen) = listener("127.0.0.2", |_| html("other"));
+        let own = Arc::new(std::sync::OnceLock::<u16>::new());
+        let port_of = Arc::clone(&own);
+        let (port, seen) = listener("127.0.0.1", move |path| match path {
+            "/" => moved("/app/"),
+            "/app/" => html(&format!(
+                r#"<a href="b.html">b</a><a href="http://127.0.0.1:{}/whole">w</a>
+                   <a href="/private/x">p</a><a href="http://127.0.0.2:{other}/o">o</a>"#,
+                port_of.get().unwrap()
+            )),
+            "/app/b.html" => html(r#"<a href="deep">d</a>"#),
+            crate::routetable::PROBE_PATH => html(
+                "<tr class='route_row'><td data-route-name='x'></td><td>GET</td>\
+                 <td data-route-path='/listed(.:format)'></td></tr>",
+            )
+            .replace("200 OK", "404 Not Found"),
+            _ => html("here"),
+        });
+        own.set(port).unwrap();
+        let events = run(serde_json::json!({
+            "seed": format!("http://u:p@127.0.0.1:{port}/"),
+            "evasive": false,
+            "timeout_ms": 3000,
+            "same_host": false,
+            "follow_external": true,
+            "scope_hosts": ["127.0.0.2"],
+            "exclude": [format!("http://127.0.0.1:{port}/private")],
+        }))
+        .await;
+        for path in [
+            "/",
+            "/app/",
+            "/app/b.html",
+            "/app/deep",
+            "/whole",
+            "/listed",
+            "/openapi.json",
+        ] {
+            assert!(asked(&seen, path) > 0, "{path} was not asked for");
+        }
+        assert_eq!(asked(&seen, "/private/x"), 0);
+        // The base64 of u:p, in lower case as the listener keeps what it is sent.
+        let signed_in = |h: &String| h.contains("authorization: basic dtpw");
+        let seen = seen.lock().unwrap();
+        let signed_out: Vec<&String> = seen.iter().filter(|h| !signed_in(h)).collect();
+        assert!(signed_out.is_empty(), "{signed_out:?}");
+        let other_seen = other_seen.lock().unwrap();
+        assert!(!other_seen.is_empty() && !other_seen.iter().any(signed_in));
+        assert!(!urls(&events).iter().any(|u| u.contains("u:p")));
+    }
+
     #[tokio::test]
     async fn a_crawl_says_which_page_named_more_than_it_kept() {
         let calls: String = (0..=MAX_MINED)
@@ -3389,7 +3471,10 @@ mod body_cap_tests {
             s.write_all(head.as_bytes()).await.unwrap();
             s.write_all(script.as_bytes()).await.unwrap();
         });
-        let client = transport::Client::new();
+        let client = Client {
+            http: transport::Client::new(),
+            login: None,
+        };
         let fetch = fetch_page(&client, url, 0, None, true);
         tokio::pin!(fetch);
         let started = Instant::now();
@@ -3439,7 +3524,10 @@ mod body_cap_tests {
     #[tokio::test]
     async fn a_page_that_never_ends_is_read_only_so_far() {
         let url = endless().await;
-        let client = transport::Client::new();
+        let client = Client {
+            http: transport::Client::new(),
+            login: None,
+        };
         let page = tokio::time::timeout(
             std::time::Duration::from_secs(60),
             fetch_page(&client, url, 0, None, false),

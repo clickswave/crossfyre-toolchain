@@ -194,7 +194,6 @@ static PATTERNS: LazyLock<Vec<Pattern>> = LazyLock::new(|| {
     // Header field name characters (RFC 9110 `tchar`).
     let header = sensitive_names(r"!#$%&'*+.^_`|~0-9A-Za-z-");
     let member = sensitive_names(r#"^"\\"#);
-    let field = sensitive_names("A-Za-z0-9_.-");
     let mut v = vec![
         // A raw request or response pasted as evidence keeps its header names. Every
         // header `sensitive_name` would mask is masked here too: `X-Auth-Token:` and
@@ -256,60 +255,79 @@ static PATTERNS: LazyLock<Vec<Pattern>> = LazyLock::new(|| {
             shape: true,
             named: true,
         },
-        // `name=value` with one of those names, prefixed or not: `access_token=`,
-        // `client_secret=`, `api_key=`, `code=`. The character before the name is kept
-        // and is what makes `code` a whole name.
-        p(
-            &format!(r#"(?i)(?P<pre>^|[^A-Za-z0-9_.-])(?P<name>{field})=(?P<val>[^&\s#"']+)"#),
-            "${pre}${name}=",
-            None,
-            "",
-        ),
     ]);
     v
+});
+
+/// `name=value` with one of those names, prefixed or not: `access_token=`,
+/// `client_secret=`, `api_key=`, `code=`. The character before the name is kept and is what
+/// makes `code` a whole name. The backslashes before a quote belong to the quote, and a
+/// value in quotes is [`QUOTED_VALUE`], masked before this one reads the letter in `b'...'`
+/// as a value.
+static UNQUOTED_VALUE: LazyLock<Pattern> = LazyLock::new(|| {
+    let field = sensitive_names("A-Za-z0-9_.-");
+    Pattern {
+        re: Regex::new(&format!(
+            r#"(?i)(?P<pre>^|[^A-Za-z0-9_.-])(?P<name>{field})=(?P<val>(?:\\*[^&\s#"'\\])+)"#
+        ))
+        .expect("redaction pattern"),
+        pre: "${pre}${name}=",
+        post: "",
+        mask: None,
+        shape: true,
+        named: false,
+    }
 });
 
 /// Mask secrets recognised by name or format anywhere in free text.
 pub(crate) fn redact_text(s: &str) -> String {
     let mut out = s.to_string();
     for p in PATTERNS.iter() {
-        if !p.re.is_match(&out) {
+        out = mask_pattern(out, p);
+    }
+    out = mask_quoted(&out, &QUOTED_VALUE);
+    out = mask_pattern(out, &UNQUOTED_VALUE);
+    out = mask_quoted(&out, &ESCAPED_MEMBER);
+    mask_nested_members(&out)
+}
+
+/// Mask what `p` finds in `s`.
+fn mask_pattern(s: String, p: &Pattern) -> String {
+    if !p.re.is_match(&s) {
+        return s;
+    }
+    let mut to = String::with_capacity(s.len());
+    // How far `s` is written to `to`, and where the next match is looked for.
+    let (mut written, mut from) = (0, 0);
+    while let Some(c) = p.re.captures_at(&s, from) {
+        let whole = c.get_match();
+        let name = c.name("name").map_or("", |m| m.as_str());
+        if (p.named && !sensitive_name(name)) || named_by_mask(name) {
+            // A JSON value that does not close where it should runs up to the quote
+            // that opens the next name, so that name is looked for from this one on.
+            from = match c.name("name") {
+                Some(m) if !p.named => m.end(),
+                _ => whole.end(),
+            };
             continue;
         }
-        let mut to = String::with_capacity(out.len());
-        // How far `out` is written to `to`, and where the next match is looked for.
-        let (mut written, mut from) = (0, 0);
-        while let Some(c) = p.re.captures_at(&out, from) {
-            let whole = c.get_match();
-            let name = c.name("name").map_or("", |m| m.as_str());
-            if (p.named && !sensitive_name(name)) || named_by_mask(name) {
-                // A JSON value that does not close where it should runs up to the quote
-                // that opens the next name, so that name is looked for from this one on.
-                from = match c.name("name") {
-                    Some(m) if !p.named => m.end(),
-                    _ => whole.end(),
-                };
-                continue;
+        to.push_str(&s[written..whole.start()]);
+        c.expand(p.pre, &mut to);
+        let val = c.name("val").map_or("", |m| m.as_str());
+        match &p.mask {
+            Some(m) => {
+                made(m);
+                to.push_str(m)
             }
-            to.push_str(&out[written..whole.start()]);
-            c.expand(p.pre, &mut to);
-            let val = c.name("val").map_or("", |m| m.as_str());
-            match &p.mask {
-                Some(m) => {
-                    made(m);
-                    to.push_str(m)
-                }
-                None if p.shape => to.push_str(&hidden_under(name, val)),
-                None => to.push_str(&hidden_as(val, false, p.pre)),
-            }
-            c.expand(p.post, &mut to);
-            written = whole.end();
-            from = written;
+            None if p.shape => to.push_str(&hidden_under(name, val)),
+            None => to.push_str(&hidden_as(val, false, p.pre)),
         }
-        to.push_str(&out[written..]);
-        out = to;
+        c.expand(p.post, &mut to);
+        written = whole.end();
+        from = written;
     }
-    mask_nested_members(&out)
+    to.push_str(&s[written..]);
+    to
 }
 
 /// Whether `name` reads as a secret one only for the label of a mask an earlier pattern
@@ -325,37 +343,259 @@ fn named_by_mask(name: &str) -> bool {
     bare.len() < name.len() && !sensitive_name(&bare)
 }
 
-/// `"name":` with one of those names, followed by the start of an object or an array.
-static NESTED_MEMBER: LazyLock<Regex> = LazyLock::new(|| {
+/// Whitespace in JSON, or its escapes in JSON held inside a string.
+const JSON_SPACE: &str = r"(?:\s|\\+[nrt])*";
+
+/// A member with one of those names in JSON held inside a JSON string, once or more times
+/// over, with a string or a number for a value: `\"access_token\":\"...\"`. `level` is the
+/// backslashes before each of its quotes.
+static ESCAPED_MEMBER: LazyLock<Regex> = LazyLock::new(|| {
     let member = sensitive_names(r#"^"\\"#);
-    Regex::new(&format!(r#"(?i)"{member}"\s*:\s*[\[{{]"#)).expect("redaction pattern")
+    let sp = JSON_SPACE;
+    Regex::new(&format!(
+        r#"(?i)"(?P<name>{member})(?P<level>\\+)"{sp}:{sp}(?:(?P<open>\\+")|(?P<num>-?[0-9][0-9.eE+-]*))"#
+    ))
+    .expect("redaction pattern")
 });
 
-/// A JSON member with one of those names whose value is an object or an array, which
-/// the member pattern does not reach, loses the whole value: `"session":{"id":"..."}`
-/// becomes `"session":"[redacted]"`. A value a body cap cut off is masked to the end of
-/// what was captured. Brackets inside strings are stepped over, single-quoted and
-/// backquoted ones as well, since script text holds those, and a string that does not
-/// close is masked to the end.
-fn mask_nested_members(s: &str) -> String {
-    if !NESTED_MEMBER.is_match(s) {
-        return s.to_string();
+/// `name="value"` and `name='value'` with one of those names, as an environment or a config
+/// file writes a value, or an attribute, the quotes escaped when the file is held inside a
+/// string. `kind` is what some languages write before the quote, as in `b'...'` and
+/// `$'...'`.
+static QUOTED_VALUE: LazyLock<Regex> = LazyLock::new(|| {
+    let field = sensitive_names("A-Za-z0-9_.-");
+    Regex::new(&format!(
+        r#"(?i)(?:^|[^A-Za-z0-9_.-])(?P<name>{field})=(?P<kind>[$@]{{1,2}}|[bruf]{{1,2}})?(?P<open>\\*["'])"#
+    ))
+    .expect("redaction pattern")
+});
+
+/// `"name":` with one of those names, followed by the start of an object or an array,
+/// `level` being the backslashes before its quotes when it is held inside a string.
+static NESTED_MEMBER: LazyLock<Regex> = LazyLock::new(|| {
+    let member = sensitive_names(r#"^"\\"#);
+    let sp = JSON_SPACE;
+    Regex::new(&format!(
+        r#"(?i)"(?P<name>{member})(?P<level>\\*)"{sp}:{sp}[\[{{]"#
+    ))
+    .expect("redaction pattern")
+});
+
+/// An apostrophe a shell value in single quotes holds: the quotes close, the apostrophe is
+/// written by itself as `\'` or `"'"`, and they open again. The backslashes are doubled and
+/// the double quotes escaped when the text is held inside a string.
+static SHELL_APOSTROPHE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"^(?:\\+'|\\*"'\\*")'"#).expect("redaction pattern"));
+
+/// Whether `level` backslashes are what a quote is written with in text held inside a
+/// string some number of times: 0, 1, 3, 7.
+fn is_level(level: usize) -> bool {
+    (level + 1).is_power_of_two()
+}
+
+/// The characters of `s` from `at` as the text they are an escaped form of holds them, each
+/// with where it ends in `s`: a `quote` there is written with `level` backslashes before
+/// it, and a backslash as `level + 1`. An escape of the text around it, such as `\n`, is a
+/// space. It stops where the string that holds the text ends.
+fn unescaped(
+    s: &str,
+    mut at: usize,
+    level: usize,
+    quote: char,
+) -> impl Iterator<Item = (usize, char)> + '_ {
+    let step = level + 1;
+    // Backslashes read and not yet given.
+    let mut held = 0;
+    std::iter::from_fn(move || {
+        if held > 0 {
+            held -= 1;
+            at += step;
+            return Some((at, '\\'));
+        }
+        let run = s[at..].bytes().take_while(|b| *b == b'\\').count();
+        let c = s[at + run..].chars().next();
+        let (slashes, rest) = (run / step, run % step);
+        if c == Some(quote) && rest != level {
+            return None;
+        }
+        if slashes > 0 {
+            held = slashes - 1;
+            at += step;
+            return Some((at, '\\'));
+        }
+        let c = c?;
+        at += rest + c.len_utf8();
+        Some((at, if rest > 0 && c != quote { ' ' } else { c }))
+    })
+}
+
+/// Where a string opened just before `from` ends, its closing quote left out and taken in.
+/// The same place twice when it does not close, for a body cap cut it off or the string
+/// that holds it ended.
+fn string_end(s: &str, from: usize, level: usize, quote: char) -> (usize, usize) {
+    let (mut end, mut esc) = (from, false);
+    for (after, c) in unescaped(s, from, level, quote) {
+        match c {
+            _ if esc => esc = false,
+            '\\' => esc = true,
+            c if c == quote => return (end, after),
+            _ => {}
+        }
+        end = after;
     }
+    (end, end)
+}
+
+/// The strings open at a place in the text, outermost first, each as its quote and the
+/// level it is written at. A line closes what it opened.
+#[derive(Default)]
+struct Strings {
+    read: usize,
+    run: usize,
+    open: Vec<(u8, usize)>,
+}
+
+impl Strings {
+    /// Whether the `quote` at `at` closes a string opened before it on its line. Asked of
+    /// places in order, so the text is read once.
+    fn closes(&mut self, s: &str, at: usize, level: usize, quote: char) -> bool {
+        for (i, b) in s.bytes().enumerate().take(at).skip(self.read) {
+            // The backslashes before a quote are its own and, two by two, those the text
+            // before it ends in: one that `level` are written before has `level` of them
+            // past a multiple of twice `level + 1`, and only one level has.
+            let level = (1 << self.run.trailing_ones()) - 1;
+            match b {
+                b'\n' => self.open.clear(),
+                // A line break in the text a string holds, written as `\n`.
+                b'n' if self.run > 0 => {
+                    if let Some(i) = self
+                        .open
+                        .iter()
+                        .position(|(q, l)| *q == b'"' && 2 * l + 1 == level)
+                    {
+                        self.open.truncate(i + 1);
+                    }
+                }
+                b'"' | b'\'' => match self.open.iter().rposition(|o| *o == (b, level)) {
+                    Some(i) => self.open.truncate(i),
+                    None if b == b'\'' && in_word(s, i) => {}
+                    None => self.open.push((b, level)),
+                },
+                _ => {}
+            }
+            self.run = if b == b'\\' { self.run + 1 } else { 0 };
+        }
+        self.read = at;
+        self.open.contains(&(quote as u8, level))
+    }
+
+    /// Go on from `at`, past a whole string, with the ones open before it.
+    fn pass(&mut self, at: usize) {
+        (self.read, self.run) = (at, 0);
+    }
+}
+
+/// Whether the single quote at `at` is the apostrophe of a word, as in `don't`, and not the
+/// start of a string after `return` or the letters of `b'...'`.
+fn in_word(s: &str, at: usize) -> bool {
+    let before = s[..at].rsplit(|c: char| !c.is_alphanumeric()).next();
+    let word = before.unwrap_or_default();
+    let kind = word.len() <= 2 && word.bytes().all(|b| b"brufBRUF".contains(&b));
+    !kind && word != "return" && s[at + 1..].starts_with(char::is_alphanumeric)
+}
+
+/// Mask the values `re` finds, [`ESCAPED_MEMBER`] or [`QUOTED_VALUE`], up to the quote that
+/// closes each, or to the end of what was captured. What is written before the quote to say
+/// its kind goes with the value. The rest keeps its bytes, and the quotes stay escaped as
+/// they were, so JSON that held the value still parses.
+fn mask_quoted(s: &str, re: &Regex) -> String {
     let mut out = String::with_capacity(s.len());
-    let mut from = 0;
-    while let Some(m) = NESTED_MEMBER.find_at(s, from) {
-        if named_by_mask(m.as_str()[1..].split('"').next().unwrap_or_default()) {
-            out.push_str(&s[from..m.end()]);
-            from = m.end();
+    let (mut written, mut from) = (0, 0);
+    let mut strings = Strings::default();
+    while let Some(c) = re.captures_at(s, from) {
+        let name = c.name("name").expect("in the pattern");
+        from = name.end();
+        if named_by_mask(name.as_str()) {
             continue;
         }
-        let open = m.end() - 1;
+        let level = c.name("level").map(|l| l.len());
+        if let Some(n) = c.name("num") {
+            let quote = format!("{}\"", "\\".repeat(level.unwrap_or(0)));
+            out.push_str(&s[written..n.start()]);
+            out.push_str(&format!("{quote}{}{quote}", hidden(n.as_str())));
+            (written, from) = (n.end(), n.end());
+            continue;
+        }
+        let open = c.name("open").expect("the other form of a value");
+        let slashes = open.len() - 1;
+        if !is_level(slashes) || level.is_some_and(|l| l != slashes) {
+            continue;
+        }
+        let quote = if open.as_str().ends_with('"') {
+            '"'
+        } else {
+            '\''
+        };
+        // `"/cb?token=" + t`: the quote closes the string the name is in, and no value
+        // follows it. Read only before what can follow a string, so that text whose quotes
+        // do not pair up still loses a value that starts with a letter or a digit.
+        if level.is_none() && strings.closes(s, open.start() + slashes, slashes, quote) {
+            let rest = s[open.end()..].trim_start_matches('\\');
+            let escape = rest.len() < s.len() - open.end() && rest.starts_with(['n', 'r', 't']);
+            if escape
+                || rest
+                    .chars()
+                    .next()
+                    .is_none_or(|n| n.is_whitespace() || ",;:)]}>+&\"'./?|<!=".contains(n))
+            {
+                continue;
+            }
+        }
+        let (mut end, mut after) = string_end(s, open.end(), slashes, quote);
+        while level.is_none()
+            && after > end
+            && open.as_str() == "'"
+            && let Some(m) = SHELL_APOSTROPHE.find(&s[after..])
+        {
+            (end, after) = string_end(s, after + m.end(), slashes, quote);
+        }
+        if level.is_none() && end == open.end() {
+            continue;
+        }
+        out.push_str(&s[written..c.name("kind").map_or(open.start(), |k| k.start())]);
+        out.push_str(open.as_str());
+        out.push_str(&hidden_under(name.as_str(), &s[open.end()..end]));
+        out.push_str(open.as_str());
+        strings.pass(after);
+        (written, from) = (after, after);
+    }
+    out.push_str(&s[written..]);
+    out
+}
+
+/// A JSON member with one of those names whose value is an object or an array, which
+/// the member patterns do not reach, loses the whole value: `"session":{"id":"..."}`
+/// becomes `"session":"[redacted]"`, and the same inside a string. A value a body cap cut
+/// off is masked to the end of what was captured. Brackets inside strings are stepped
+/// over, single-quoted and backquoted ones as well, since script text holds those, and a
+/// string that does not close is masked to the end.
+fn mask_nested_members(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let (mut written, mut from) = (0, 0);
+    while let Some(m) = NESTED_MEMBER.captures_at(s, from) {
+        let level = m["level"].len();
+        from = m.get_match().end();
+        if named_by_mask(&m["name"]) || !is_level(level) {
+            continue;
+        }
+        let open = from - 1;
         let (mut depth, mut in_str, mut esc, mut dollar) = (0usize, None, false, false);
         // For each template literal the scan is inside a `${` of, the depth at which that
         // `${` opened: its `}` goes back into the literal.
         let mut held: Vec<usize> = Vec::new();
-        let mut end = s.len();
-        for (i, c) in s[open..].char_indices() {
+        let mut end = open;
+        for (after, c) in unescaped(s, open, level, '"') {
+            end = after;
             if let Some(q) = in_str {
                 let after_dollar = std::mem::take(&mut dollar);
                 match (esc, c) {
@@ -381,21 +621,19 @@ fn mask_nested_members(s: &str) -> String {
                         held.pop();
                         in_str = Some('`');
                     } else if depth == 0 {
-                        end = open + i + 1;
                         break;
                     }
                 }
                 _ => {}
             }
         }
-        out.push_str(&s[from..open]);
-        out.push('"');
-        out.push_str(MASK);
-        out.push('"');
+        let quote = format!("{}\"", &m["level"]);
+        out.push_str(&s[written..open]);
+        out.push_str(&format!("{quote}{MASK}{quote}"));
         made(MASK);
-        from = end;
+        (written, from) = (end, end);
     }
-    out.push_str(&s[from..]);
+    out.push_str(&s[written..]);
     out
 }
 
@@ -1659,6 +1897,192 @@ mod unit {
         // A whole value is still masked only up to its own closing quote.
         let r = redact_text(r#"{"token":"T1","q":"keep"}"#);
         assert_eq!(r, r#"{"token":"[redacted]","q":"keep"}"#);
+    }
+
+    /// An environment or config file quotes its values, and one quoted is as much a secret
+    /// as one that is not.
+    #[test]
+    fn quoted_values_with_secret_names_are_masked() {
+        for (sent, shown) in [
+            (
+                "DB_PASSWORD=\"hunter2\"\nPORT=\"80\"",
+                "DB_PASSWORD=\"[redacted]\"\nPORT=\"80\"",
+            ),
+            (
+                "APP_KEY='abc def'\nX='keep'",
+                "APP_KEY='[redacted]'\nX='keep'",
+            ),
+            (
+                r#"API_KEY="a\"QV1\\" q="keep""#,
+                r#"API_KEY="[redacted]" q="keep""#,
+            ),
+            (
+                r#"API_KEY=",QV2" DB_PASSWORD=")QV3""#,
+                r#"API_KEY="[redacted]" DB_PASSWORD="[redacted]""#,
+            ),
+            (
+                r#"<a href="/x" data-token="QV4">"#,
+                r#"<a href="/x" data-token="[redacted]">"#,
+            ),
+            ("export API_KEY=\"cut off", "export API_KEY=\"[redacted]\""),
+            // The file held in a JSON string, which still parses.
+            (
+                r#"{"env":"DB_PASSWORD=\"hunter2\"\nKEY='x y'\n","n":"keep"}"#,
+                r#"{"env":"DB_PASSWORD=\"[redacted]\"\nKEY='[redacted]'\n","n":"keep"}"#,
+            ),
+            // Nothing is hidden where nothing is: an empty value, and a quote that closes
+            // the string the name is in.
+            ("PASSWORD=\"\" A='b'", "PASSWORD=\"\" A='b'"),
+            (
+                r#"{"u":"/cb?token=","q":"keep"}"#,
+                r#"{"u":"/cb?token=","q":"keep"}"#,
+            ),
+            (
+                r#"{"b":"{\"u\":\"/?token=\",\"q\":\"keep\"}"}"#,
+                r#"{"b":"{\"u\":\"/?token=\",\"q\":\"keep\"}"}"#,
+            ),
+            (
+                "go('/cb?code=' + c + '&s=1')",
+                "go('/cb?code=' + c + '&s=1')",
+            ),
+            (
+                r#""/cb?token=".concat(e,"&state=").concat(r)"#,
+                r#""/cb?token=".concat(e,"&state=").concat(r)"#,
+            ),
+            (
+                "u=\"/s?key=\".concat(n)},f=function(){g()}\nh()",
+                "u=\"/s?key=\".concat(n)},f=function(){g()}\nh()",
+            ),
+            ("'/cb?code='.$c.'&s=1'", "'/cb?code='.$c.'&s=1'"),
+            ("return'cb?token='+c+'&s=1'", "return'cb?token='+c+'&s=1'"),
+            (
+                r#"k=e==="token="?1:"key="==e||"sid="!=e||"code="|e"#,
+                r#"k=e==="token="?1:"key="==e||"sid="!=e||"code="|e"#,
+            ),
+            (
+                r#"<input value="?token="/><i>"key="</i>"#,
+                r#"<input value="?token="/><i>"key="</i>"#,
+            ),
+            (
+                r#"{"js":"go(\"/cb?token=\"\n+ c)","q":"keep"}"#,
+                r#"{"js":"go(\"/cb?token=\"\n+ c)","q":"keep"}"#,
+            ),
+            // A string that ends in a backslash closes where it does.
+            (
+                r#"{"p":"C:\\dir\\","u":"/cb?token=","q":"keep"}"#,
+                r#"{"p":"C:\\dir\\","u":"/cb?token=","q":"keep"}"#,
+            ),
+            (
+                r#"{"b":"{\"p\":\"C:\\\\\",\"u\":\"/?token=\",\"q\":1}"}"#,
+                r#"{"b":"{\"p\":\"C:\\\\\",\"u\":\"/?token=\",\"q\":1}"}"#,
+            ),
+            // An apostrophe opens no string: in another string, in a word, on another line.
+            (
+                r#"{"m":"the users' own","env":"PASSWORD='+s3cret'"}"#,
+                r#"{"m":"the users' own","env":"PASSWORD='[redacted]'"}"#,
+            ),
+            (
+                "I don't know, PASSWORD='+s3cret'",
+                "I don't know, PASSWORD='[redacted]'",
+            ),
+            (
+                r#"{"env":"A=1 # users' own\nPASSWORD='+s3cret'\n"}"#,
+                r#"{"env":"A=1 # users' own\nPASSWORD='[redacted]'\n"}"#,
+            ),
+            ("a=b'x' PASSWORD='+s3cret'", "a=b'x' PASSWORD='[redacted]'"),
+            // The letters or signs that say what kind of string it is go with the value.
+            (
+                "secret_key=b's3cret', debug=True",
+                "secret_key='[redacted]', debug=True",
+            ),
+            (
+                r#"API_KEY=$'s3cret' token=Rb"s3cret" Password=@"s3cret";"#,
+                r#"API_KEY='[redacted]' token="[redacted]" Password="[redacted]";"#,
+            ),
+            (
+                r#"{"e":"secret_key=b's3cret'","u":"/cb?code=b","q":"keep"}"#,
+                r#"{"e":"secret_key='[redacted]'","u":"/cb?code=[redacted]","q":"keep"}"#,
+            ),
+            // An apostrophe in a shell's single quotes, both ways of writing it.
+            (
+                r"DB_PASSWORD='it'\''s3cret'\'' x' PORT='80'",
+                "DB_PASSWORD='[redacted]' PORT='80'",
+            ),
+            (
+                r#"DB_PASSWORD=''"'"'s3cret' PORT='80'"#,
+                "DB_PASSWORD='[redacted]' PORT='80'",
+            ),
+            (
+                r#"{"env":"KEY='it'\\''s3cret'\nAPI_KEY=''\"'\"'s3cret'","q":"keep"}"#,
+                r#"{"env":"KEY='[redacted]'\nAPI_KEY='[redacted]'","q":"keep"}"#,
+            ),
+            // An unquoted value that ends a string held in another keeps its escape.
+            (
+                r#"{"b":"{\"u\":\"/?token=QV5\"}"}"#,
+                r#"{"b":"{\"u\":\"/?token=[redacted]\"}"}"#,
+            ),
+        ] {
+            assert_eq!(redact_text(sent), shown, "{sent}");
+        }
+        assert!(!redact_text("SECRET=\"line one\nQV6").contains("QV6"));
+    }
+
+    /// JSON carried inside a JSON string, as a proxied or a logged answer is, loses the
+    /// same members as the JSON around it, and what is shown still parses.
+    #[test]
+    fn json_held_inside_a_json_string_is_masked() {
+        use serde_json::{Value, json};
+        let inner = json!({
+            "access_token": "SE\"K\\", "session_id": 123456, "q": "ke\"ep",
+            "session": {"id": "NE\"}ST", "n": [1, "}"]}, "after": "a\\",
+            "env": "DB_PASSWORD=\"hun\\\"ter2\"\nPORT=\"80\"",
+        });
+        let mut text = inner.to_string();
+        for depth in 1..=3 {
+            text = json!({"body": text, "tail": "t"}).to_string();
+            let shown = redact_text(&text);
+            for secret in ["SE", "123456", "NE", "ST", "hun", "ter2"] {
+                assert!(
+                    !shown.contains(secret),
+                    "{depth}: {secret} survived: {shown}"
+                );
+            }
+            let mut v: Value = serde_json::from_str(&shown).expect("it still parses");
+            for _ in 0..depth {
+                assert_eq!(v["tail"], "t", "{shown}");
+                v = serde_json::from_str(v["body"].as_str().unwrap()).expect("it still parses");
+            }
+            assert_eq!(
+                v,
+                json!({
+                    "access_token": MASK, "session_id": MASK, "q": "ke\"ep",
+                    "session": MASK, "after": "a\\",
+                    "env": "DB_PASSWORD=\"[redacted]\"\nPORT=\"80\"",
+                }),
+                "{shown}"
+            );
+        }
+        // Written over lines, and cut off by the body cap inside each kind of value.
+        assert_eq!(
+            redact_text(r#"{"b":"{\n  \"token\": \"SE1\",\n  \"n\": 1\n}"}"#),
+            r#"{"b":"{\n  \"token\": \"[redacted]\",\n  \"n\": 1\n}"}"#
+        );
+        for cut in [
+            r#"{"b":"{\"token\":\"SE1 a\\\"#,
+            r#"{"b":"{\"session\":{\"id\":\"SE1"#,
+            r#"{"b":"PASSWORD=\"SE1 a"#,
+        ] {
+            let r = redact_text(cut);
+            assert!(!r.contains("SE1") && r.contains(MASK), "{r}");
+        }
+        // A value the string around it ended is masked up to there.
+        let r = redact_text(r#"{"b":"{\"token\":\"SE1","q":"keep"}"#);
+        assert_eq!(r, r#"{"b":"{\"token\":\"[redacted]\"","q":"keep"}"#);
+        in_call(|| {
+            let shown = redact_text(&json!({"b": inner.to_string()}).to_string());
+            let n = note(&json!({"target_data": shown}), true).expect("a note");
+            assert_eq!(n["count"], 4, "{n}");
+        });
     }
 
     #[test]

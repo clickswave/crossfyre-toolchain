@@ -399,3 +399,41 @@ async fn a_write_declined_sooner_than_a_person_says_the_client_gave_it() {
     assert!(!r.text.contains("sooner than a person"), "{}", r.text);
     assert_eq!(target.conns(), 0);
 }
+
+/// Long entries leave the question whole: fewer of them are shown, the rest are counted,
+/// and what the person is asked to confirm still ends it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_long_scope_list_does_not_cut_the_question_short() {
+    let target = listener(Reply::ok("x")).await;
+    let mut entries = vec![format!("127.0.0.1:{}", target.port)];
+    let label = "h".repeat(60);
+    entries.extend((10..59).map(|n| format!("{label}.{label}.w{n}.test")));
+    let t = scope(&entries, "").build();
+    let peer = FakePeer::new(Elicit::Accept);
+    ok(&get(&t, &peer, target.port).await);
+    let q = peer.questions.lock().unwrap()[0].clone();
+    assert!(q.ends_with("every destination on this list."), "{q}");
+    let shown = entries.iter().filter(|e| q.contains(e.as_str())).count();
+    assert!((20..50).contains(&shown), "{shown}: {q}");
+    assert!(q.contains(&format!("and {} more.", 50 - shown)), "{q}");
+}
+
+/// A write is never asked about in part: past what a form shows, it is refused and
+/// nobody is asked.
+#[tokio::test]
+async fn a_write_question_too_long_to_show_is_refused() {
+    use crate::confirm::{AskKind, Confirmations, WriteAsk};
+    let ask = |n: usize| WriteAsk {
+        remember: None,
+        message: "a".repeat(n),
+        kind: AskKind::Write,
+    };
+    let peer = FakePeer::new(Elicit::Accept);
+    let c = Confirmations::new();
+    let r = c.write(&peer, ask(4001)).await.unwrap_err();
+    assert_eq!(r.reason.as_str(), "not_confirmed");
+    assert!(r.message.contains("nobody was asked"), "{}", r.message);
+    assert_eq!(peer.asked(), 0);
+    c.write(&peer, ask(4000)).await.unwrap();
+    assert_eq!(peer.asked(), 1);
+}

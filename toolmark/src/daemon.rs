@@ -35,16 +35,20 @@ fn parse_request(line: &str) -> Result<DaemonRequest, String> {
 
 pub async fn run(
     port: u16,
+    gate: dguard::Gate,
     db: ToolmarkDb,
-    knowledge: std::sync::Arc<Knowledge>,
+    dir: Option<&std::path::Path>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let addr = dguard::bind_addr(port);
-    let gate = dguard::Gate::of_the_toolchain()?;
+    // Bound before the data is read: `crossfyre update` takes a refused connection for a
+    // daemon that is yet to read it, and a reload sent meanwhile waits here to be answered.
     let listener = TcpListener::bind(addr).await?;
     dguard::announce("Toolmark", addr);
     dguard::exit_when_idle("toolmark");
     eprintln!("[toolmark] {}", cfx_pacing::load().say());
 
+    // What `crossfyre update` put in the toolchain directory, or what is compiled in.
+    let knowledge = std::sync::Arc::new(Knowledge::load(dir));
     eprintln!("[toolmark] {}", knowledge.now().said());
 
     loop {
@@ -402,7 +406,7 @@ async fn forward(
             Err(_) if asked.load(std::sync::atomic::Ordering::SeqCst) => Status::Stopped,
             Err(_) => Status::Failed,
         };
-        let _ = keeper.flush().await;
+        keeper.flush().await;
         keeping.finish(scan, ended).await;
     });
     let Client {
@@ -517,6 +521,55 @@ mod tests {
             Knowledge::load(None).now().said(),
             "{answer}"
         );
+    }
+
+    /// A reload sent while the daemon still reads the data it starts with is not refused,
+    /// and is answered once that is done. The pack is a pipe here, which holds the daemon
+    /// at reading it.
+    #[cfg(unix)]
+    #[test]
+    fn a_reload_waits_for_a_daemon_that_is_still_starting() {
+        use std::io::{BufRead, Write};
+        let dir = tempfile::tempdir().expect("a directory");
+        let pack = cfx_pack::path_in(dir.path());
+        std::fs::create_dir_all(pack.parent().unwrap()).expect("its folder");
+        let made = std::process::Command::new("mkfifo").arg(&pack).status();
+        assert!(made.expect("mkfifo").success());
+        let free = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = free.local_addr().expect("addr").port();
+        drop(free);
+        let of_the_daemon = dir.path().to_path_buf();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Runtime::new().expect("a runtime");
+            let _ = runtime.block_on(async {
+                let db = ToolmarkDb::unconnected();
+                super::run(port, dguard::Gate::default(), db, Some(&of_the_daemon))
+                    .await
+                    .map_err(|e| eprintln!("{e}"))
+            });
+        });
+
+        // Opens when the daemon has the other end open.
+        let held = std::fs::File::options()
+            .write(true)
+            .open(&pack)
+            .expect("the pipe");
+        let mut asked = std::net::TcpStream::connect(("127.0.0.1", port))
+            .expect("a daemon that reads its data takes connections");
+        asked
+            .set_read_timeout(Some(Duration::from_secs(60)))
+            .expect("a time limit");
+        asked
+            .write_all(b"{\"operation\":\"reload\"}\n")
+            .expect("send");
+        std::fs::remove_file(&pack).expect("the pack goes");
+        drop(held);
+        let mut line = String::new();
+        std::io::BufReader::new(asked)
+            .read_line(&mut line)
+            .expect("an answer");
+        let answer: Value = serde_json::from_str(&line).expect("json");
+        assert_eq!(answer["status"], "completed", "{answer}");
     }
 
     /// An answer that is not one of the three is refused before anything is written, so

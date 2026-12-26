@@ -236,7 +236,8 @@ pub(crate) async fn fetch(
     Ok((path, got))
 }
 
-/// The text at `url`, of at most `max` bytes. The link is signed, so no error names it.
+/// The text at `url`, of at most `max` bytes, without the byte order mark a list saved on
+/// Windows can start with, which says whether it is UTF-16. The link is signed, so no error names it.
 async fn download(url: &str, max: usize) -> Result<String, String> {
     let said = |e: reqwest::Error| match e.is_timeout() {
         true => "the storage did not answer in time".to_string(),

@@ -8,17 +8,21 @@
 //!   call waits and says which phone it is waiting on;
 //! - with no phone, and a workspace that allows the fallback, the person is asked in
 //!   the agent's own client: sent to the approval page when the client can open a
-//!   URL, or else shown what would launch in a form whose answer is sent as the
-//!   decision;
+//!   URL, or else shown what would launch, when a form holds all of it, in one whose
+//!   answer is sent as the decision;
 //! - otherwise the answer is the `ap_` handle and the page where it can be decided.
+//!
+//! The platform stores what it was sent, and it is not told what the scope file keeps out,
+//! so the phone and the page cannot show what a launch reaches past the file. The text the
+//! client is given on each of these ways says it instead.
 //!
 //! A form answered in the agent's client stops a model's mistake, not a stolen key; the
 //! platform records which way each approval was decided.
 
 use super::route::approval_result;
-use super::{Cloud, CloudNote, shape};
+use super::{Cloud, CloudNote, narrow, shape};
 use crate::core::{CallNote, Done, Mcp, Reason, Refusal};
-use crate::peer::{Answer, ClientPeer};
+use crate::peer::{Answer, ClientPeer, Question};
 use crate::untrusted;
 use cfx_cloud_wire::{self as wire, ApprovalStatus, IdKind, LaunchState};
 use serde_json::json;
@@ -54,15 +58,18 @@ fn confirmation(a: &wire::Approval) -> Option<&'static str> {
     }
 }
 
-/// What the form shows: what the platform stored, options included, so the person
-/// approves what would actually launch.
-fn summary(cloud: &Cloud, a: &wire::Approval) -> Option<String> {
+/// What the form shows: what the platform stored, options and every target included, so
+/// the person approves what would actually launch. None when that does not fit in a form,
+/// which leaves the launch to the approval page. `past` says what the launch reaches past
+/// the scope file, or nothing.
+fn summary(mcp: &Mcp, cloud: &Cloud, a: &wire::Approval, past: &str) -> Option<Question> {
     let act = a.action.as_ref()?;
     let targets: Vec<String> = act
         .targets
         .iter()
-        .take(20)
-        .map(|t| shape::target(t).unwrap_or_else(|| "(a target that does not parse)".into()))
+        .map(|t| {
+            shape::target_in_brief(t).unwrap_or_else(|| "(a target that does not parse)".into())
+        })
         .collect();
     let workspace = cloud
         .whoami()
@@ -74,12 +81,18 @@ fn summary(cloud: &Cloud, a: &wire::Approval) -> Option<String> {
     } else {
         options
     };
-    Some(format!(
-        "An agent asks to start a {} scan on {} node(s) of {workspace}, against: {}, with \
-         {options}. The platform runs the request as it stored it, so nothing the agent sends \
-         later changes it. Approve it?",
+    let rate = mcp
+        .scope
+        .cloud_rate_note()
+        .map(|n| format!(" {n}"))
+        .unwrap_or_default();
+    Question::new(&format!(
+        "An agent asks to start a {} scan on {} node(s) of {workspace}, with {options}, against \
+         {} target(s): {}. The platform runs the request as it stored it, so nothing the agent \
+         sends later changes it.{rate}{past} Approve it?",
         act.kind.as_str(),
         act.nodes,
+        targets.len(),
         targets.join(", ")
     ))
 }
@@ -136,11 +149,13 @@ async fn decide(
 }
 
 /// After `scans/start` answered 202.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn wait(
     mcp: &Mcp,
     cloud: &Cloud,
     tool: &str,
     first: &wire::Approval,
+    past: &[narrow::Past],
     peer: &dyn ClientPeer,
     ct: &CancellationToken,
     note: &mut CallNote,
@@ -182,6 +197,11 @@ pub(super) async fn wait(
     let until = deadline(cloud, first);
     let page = shape::approve_url(first, &cloud.config.api_url);
     let mut a = first.clone();
+    let past = if past.is_empty() {
+        String::new()
+    } else {
+        format!(" {}", super::launch::past_note(past))
+    };
 
     // Who can decide, and whether this client can ask them.
     let phones: Vec<String> = a
@@ -191,30 +211,30 @@ pub(super) async fn wait(
         .map(|d| untrusted::clean(&d.name, 64))
         .collect();
     let waiting_on = if !phones.is_empty() {
-        format!("Waiting for approval on {}", phones.join(", "))
+        format!("Waiting for approval on {}{past}", phones.join(", "))
     } else if a.fallback && peer.can_elicit_url() && page.is_some() {
         let url = page.clone().unwrap_or_default();
+        let Some(message) = Question::new(&format!(
+            "Approve this scan in the browser: the page shows what would start, and on which \
+             nodes.{past}"
+        )) else {
+            return approval_result(mcp, cloud, peer, tool, &a, note).await;
+        };
         let asked = tokio::select! {
-            r = peer.open_url(
-                "Approve this scan in the browser: the page shows what would start, and on \
-                 which nodes."
-                    .into(),
-                url,
-                ap.clone(),
-            ) => r,
-            _ = ct.cancelled() => return Err(still_pending(&ap)),
+            r = peer.open_url(message, url, ap.clone()) => r,
+            _ = ct.cancelled() => return Err(still_pending(&ap, &past)),
         };
         if asked != Answer::Yes {
             return approval_result(mcp, cloud, peer, tool, &a, note).await;
         }
         "Waiting for the decision in the browser".to_string()
     } else if a.fallback && peer.can_elicit_form() {
-        let Some(message) = summary(cloud, &a) else {
+        let Some(question) = summary(mcp, cloud, &a, &past) else {
             return approval_result(mcp, cloud, peer, tool, &a, note).await;
         };
         let asked = tokio::select! {
-            r = peer.confirm(message, "approve", "Approve this launch") => r,
-            _ = ct.cancelled() => return Err(still_pending(&ap)),
+            r = peer.confirm(question, "approve", "Approve this launch") => r,
+            _ = ct.cancelled() => return Err(still_pending(&ap, &past)),
         };
         let yes = match asked {
             Answer::Yes => true,
@@ -259,7 +279,7 @@ pub(super) async fn wait(
         );
         let got = tokio::select! {
             r = asked => r,
-            _ = ct.cancelled() => return Err(still_pending(&ap)),
+            _ = ct.cancelled() => return Err(still_pending(&ap, &past)),
         };
         let got = match got {
             Ok(got) => got,
@@ -285,7 +305,7 @@ pub(super) async fn wait(
                 .min(until.saturating_duration_since(Instant::now()));
             tokio::select! {
                 _ = tokio::time::sleep(pause) => {}
-                _ = ct.cancelled() => return Err(still_pending(&ap)),
+                _ = ct.cancelled() => return Err(still_pending(&ap, &past)),
             }
         }
     }
@@ -312,12 +332,12 @@ async fn lost(
     Ok(super::made_but(d, step, r))
 }
 
-fn still_pending(ap: &str) -> Refusal {
+fn still_pending(ap: &str, past: &str) -> Refusal {
     Refusal::new(
         Reason::Cancelled,
         format!(
             "The call was cancelled while it waited. Launch {ap} still waits for a person; \
-             get_scan shows what became of it, and cancel_scan withdraws it."
+             get_scan shows what became of it, and cancel_scan withdraws it.{past}"
         ),
     )
 }

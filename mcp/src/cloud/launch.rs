@@ -7,12 +7,12 @@
 
 use super::read::decode;
 use super::route::{scan_done, scan_now};
-use super::{Cloud, narrow, shape};
+use super::{Cloud, CloudNote, narrow, shape};
 use crate::core::{CallNote, Done, Mcp, Reason, Refusal, RefusedDest};
 use crate::peer::ClientPeer;
 use crate::tools::{in_range, parse_args};
 use crate::untrusted;
-use cfx_cloud_wire::{self as wire, IdKind, LaunchType, ReconMode, StartOptions};
+use cfx_cloud_wire::{self as wire, IdKind, LaunchType, ReconMode, StartOptions, TargetKind};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -239,15 +239,16 @@ fn ask(tool: &str, args: &Value) -> Result<Ask, Refusal> {
     })
 }
 
-/// Every target read as its type reads it, and, when the scope file has entries,
+/// Every target read as its type reads it, a host or a domain replaced by the form it was
+/// read in, so that what is sent is what was judged, and, when the scope file has entries,
 /// admitted by it. Nothing is sent when any is not: the refusal names each one. When all
-/// are, what the launch can reach past the file's exclusions, if anything, since the
-/// platform is not told them.
-fn narrow_locally(mcp: &Mcp, a: &Ask) -> Result<Option<String>, Refusal> {
+/// are, each way the launch can reach past the file, once, since the platform is not told
+/// what the file keeps out.
+fn narrow_locally(mcp: &Mcp, a: &mut Ask) -> Result<Vec<narrow::Past>, Refusal> {
     let active = a.options.mode == Some(ReconMode::Active);
     let mut refused = Vec::new();
     let mut past = Vec::new();
-    for t in &a.targets {
+    for t in &mut a.targets {
         let kind = narrow::launch_kind(a.kind, t);
         let v = narrow::judge(&mcp.scope.scope, kind, t, active);
         if let Some(e) = &v.error {
@@ -256,6 +257,9 @@ fn narrow_locally(mcp: &Mcp, a: &Ask) -> Result<Option<String>, Refusal> {
                 untrusted::clean(t, 200),
                 untrusted::clean(e, 200)
             )));
+        }
+        if let (TargetKind::Host | TargetKind::Zone, Some(read)) = (kind, &v.host) {
+            t.clone_from(read);
         }
         if !mcp.scope.has_entries() {
             continue;
@@ -266,18 +270,17 @@ fn narrow_locally(mcp: &Mcp, a: &Ask) -> Result<Option<String>, Refusal> {
                 port: v.port.unwrap_or(0),
                 at: "local_scope",
             });
-        } else if let Some(why) = narrow::reaches_past(
-            &mcp.scope.scope,
-            a.kind,
-            &v,
-            active,
-            a.options.ports.as_deref(),
-        ) {
-            past.push(why);
+            continue;
+        }
+        let ports = a.options.ports.as_deref();
+        for way in narrow::reaches_past(&mcp.scope.scope, a.kind, &v, active, ports) {
+            if !past.contains(&way) {
+                past.push(way);
+            }
         }
     }
     if refused.is_empty() {
-        return Ok((!past.is_empty()).then(|| past.join("; ")));
+        return Ok(past);
     }
     let list: Vec<String> = refused
         .iter()
@@ -313,6 +316,46 @@ fn narrow_locally(mcp: &Mcp, a: &Ask) -> Result<Option<String>, Refusal> {
     .with_refused(refused))
 }
 
+/// Why no Cloud launch starts while the scope file is as it is, whatever its target, or
+/// None: the file asks something of the traffic to its hosts that a Cloud scan cannot give.
+pub(super) fn never_started(mcp: &Mcp) -> Option<Refusal> {
+    if !mcp.scope.has_entries() {
+        return None;
+    }
+    // The platform does not say how many requests a scan sent, so what a launch sends to
+    // the file's hosts could never be counted against its budget.
+    if mcp.budget.is_set() {
+        return Some(Refusal::new(
+            Reason::BudgetUnavailable,
+            "The scope file sets a request budget (max_requests_total or \
+             max_requests_per_hour), and the requests a Cloud scan sends cannot be counted \
+             against it, so no Cloud launch starts. A scan by the local engines is counted. \
+             Only the person who wrote the scope file can take the budget out, and the server \
+             reads it only when it starts.",
+        ));
+    }
+    // Nor does it take headers, and a program that asks for one asks for it on every request.
+    if !mcp.scope.request_headers.is_empty() {
+        let names: Vec<&str> = mcp
+            .scope
+            .request_headers
+            .iter()
+            .map(|(k, _)| k.as_str())
+            .collect();
+        return Some(Refusal::new(
+            Reason::HeadersUnavailable,
+            format!(
+                "The scope file's request_headers ({}) go on every request to its hosts, and a \
+                 Cloud scan cannot be given them, so no Cloud launch starts. A scan by the \
+                 local engines carries them. Only the person who wrote the scope file can take \
+                 them out, and the server reads it only when it starts.",
+                untrusted::clean(&names.join(", "), 200)
+            ),
+        ));
+    }
+    None
+}
+
 pub(super) async fn run(
     mcp: &Mcp,
     cloud: &Cloud,
@@ -329,19 +372,10 @@ pub(super) async fn run(
              made in Settings, Agent access.",
         ));
     }
-    let a = ask(tool, args)?;
-    let past = narrow_locally(mcp, &a)?;
-    // The platform does not say how many requests a scan sent, so what a launch sends to
-    // the file's hosts could never be counted against its budget.
-    if mcp.budget.is_set() && mcp.scope.has_entries() {
-        return Err(Refusal::new(
-            Reason::BudgetUnavailable,
-            "The scope file sets a request budget (max_requests_total or \
-             max_requests_per_hour), and the requests a Cloud scan sends cannot be counted \
-             against it, so nothing was sent to the Cloud. A scan by the local engines is \
-             counted. Only the person who wrote the scope file can take the budget out, and \
-             the server reads it only when it starts.",
-        ));
+    let mut a = ask(tool, args)?;
+    let past = narrow_locally(mcp, &mut a)?;
+    if let Some(r) = never_started(mcp) {
+        return Err(r);
     }
     if !mcp.audit.healthy() {
         return Err(Refusal::new(
@@ -357,11 +391,7 @@ pub(super) async fn run(
         .whoami()
         .is_some_and(|w| w.approval.policy == wire::ApprovalMode::Always);
     if !always {
-        note.confirmation = Some(
-            cloud
-                .confirm_launch(mcp, peer, ct, note, past.as_deref())
-                .await?,
-        );
+        note.confirmation = Some(cloud.confirm_launch(mcp, peer, ct, note, &past).await?);
     }
     if ct.is_cancelled() {
         return Err(Refusal::new(
@@ -377,6 +407,9 @@ pub(super) async fn run(
         request_id: crate::jobs::new_id("r"),
         hold_for_approval: always,
     };
+    note.cloud
+        .get_or_insert_with(CloudNote::default)
+        .past_scope_file = past.iter().map(ToString::to_string).collect();
     let (status, data): (u16, Value) = cloud
         .request(
             mcp,
@@ -390,15 +423,14 @@ pub(super) async fn run(
         .await?;
     if status == 202 {
         let w: wire::AwaitingApproval = serde_json::from_value(data).map_err(|_| shape_error())?;
-        let d = super::approval::wait(mcp, cloud, tool, &w.approval, peer, ct, note).await?;
+        let d = super::approval::wait(mcp, cloud, tool, &w.approval, &past, peer, ct, note).await?;
         record(note, &d);
-        return Ok(with_poll(d));
+        return Ok(finished(mcp, d, &past));
     }
     let started: wire::Started = serde_json::from_value(data).map_err(|_| shape_error())?;
     let mut d = started_now(cloud, &started.scan, mcp.settings.redact);
-    let id = d.value["scan_id"].as_str().unwrap_or("").to_string();
-    note.set_scan(id.clone());
-    note.result = Some(json!({"status": d.value["status"], "scan_id": id}));
+    note.set_scan(d.value["scan_id"].as_str().unwrap_or("").to_string());
+    record(note, &d);
     if a.wait > 0 {
         let uuid = started.scan.id.clone().unwrap_or_default();
         d = follow(mcp, cloud, peer, tool, &uuid, a.wait, ct, note, d).await?;
@@ -406,7 +438,7 @@ pub(super) async fn run(
             record(note, &d);
         }
     }
-    Ok(with_poll(d))
+    Ok(finished(mcp, d, &past))
 }
 
 /// What the audit line says the launch came to.
@@ -418,12 +450,34 @@ fn record(note: &mut CallNote, d: &Done) {
     note.result = Some(r);
 }
 
-/// A launch always says when to look again: 0 once there is nothing left to wait for.
-fn with_poll(mut d: Done) -> Done {
+/// A launch always says when to look again, 0 once there is nothing left to wait for, and
+/// which of the scope file's limits and exclusions it runs without.
+fn finished(mcp: &Mcp, mut d: Done, past: &[narrow::Past]) -> Done {
+    if !past.is_empty() {
+        d.value["scope_note"] = json!(past_note(past));
+    }
+    if let Some(n) = mcp.scope.cloud_rate_note() {
+        d.value["rate_note"] = json!(n);
+    }
     if d.value.get("poll_after_seconds").is_none() {
         d.value["poll_after_seconds"] = json!(0);
     }
     d
+}
+
+/// The ways a launch reaches past the scope file, in one line.
+pub(super) fn ways(past: &[narrow::Past]) -> String {
+    let ways: Vec<String> = past.iter().map(ToString::to_string).collect();
+    ways.join("; ")
+}
+
+/// What a launch that reaches past the scope file says of it.
+pub(super) fn past_note(past: &[narrow::Past]) -> String {
+    format!(
+        "This launch reaches past the scope file, since the platform is not told what the file \
+         keeps out: {}.",
+        ways(past)
+    )
 }
 
 fn shape_error() -> Refusal {

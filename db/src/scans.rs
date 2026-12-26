@@ -594,6 +594,23 @@ pub async fn take_up(
     }
 }
 
+/// Clear what an earlier run of `scan`, taken up again, found, said and got to, for an
+/// engine that runs it again from the start. The count of what it sent stays, as its
+/// target was sent that too.
+pub async fn start_over(scan: &mut Running) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "WITH found AS (DELETE FROM findings WHERE scan_id = $1), \
+         said AS (DELETE FROM logs WHERE scan_id = $1) \
+         UPDATE scans SET progress = CASE WHEN progress ? 'requests' \
+         THEN jsonb_build_object('requests', progress->'requests') ELSE '{}' END \
+         WHERE id = $1",
+    )
+    .bind(&scan.id)
+    .execute(&mut scan.lock)
+    .await
+    .map(|_| ())
+}
+
 /// Why scan `id`, with `status` and the `settings` it was kept with, cannot be taken up
 /// again by a request that gave its settings again (`given`) or none, or None when it can.
 fn refusal(
