@@ -862,16 +862,26 @@ pub(crate) async fn list(pool: &PgPool, limit: i64) -> Result<Vec<Listed>, sqlx:
         .collect())
 }
 
-/// Say where scan `running` ended, and let it go.
+/// How long [`finish`] waits for the database.
+const FINISH_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Say where scan `running` ended, and let it go. The answer to a cancel waits for this, so a
+/// database that does not answer in [`FINISH_WITHIN`] is not waited for: the scan's
+/// connection is dropped, and the lock goes with it.
 pub async fn finish(running: Running, status: Status) -> Result<(), sqlx::Error> {
     let Running { id, mut lock, .. } = running;
-    let done = sqlx::query("UPDATE scans SET status = $2, updated_at = now() WHERE id = $1")
-        .bind(&id)
-        .bind(status.as_str())
-        .execute(&mut lock)
-        .await;
-    let released = let_go(lock, Some(&id)).await;
-    done.map(|_| ()).and(released)
+    let ended = async move {
+        let done = sqlx::query("UPDATE scans SET status = $2, updated_at = now() WHERE id = $1")
+            .bind(&id)
+            .bind(status.as_str())
+            .execute(&mut lock)
+            .await;
+        let released = let_go(lock, Some(&id)).await;
+        done.map(|_| ()).and(released)
+    };
+    tokio::time::timeout(FINISH_WITHIN, ended)
+        .await
+        .unwrap_or_else(|_| Err(sqlx::Error::Io(std::io::ErrorKind::TimedOut.into())))
 }
 
 /// Close `lock`, first letting go of scan `held`'s lock when it holds it. On a closed
