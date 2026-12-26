@@ -160,6 +160,21 @@ pub(crate) fn sensitive_name(name: &str) -> bool {
     NAMES.contains(&n.as_str()) || NAME_WORDS.iter().any(|k| n.contains(k))
 }
 
+/// Words that hold one of [`NAME_WORDS`] and name no secret: the keyboard and its events
+/// in a handler (`onkeyup`, `@keydown.enter`, `event.keyCode`), what SVG animates by, and
+/// an author, which `authorization` does not start with.
+static ORDINARY_WORDS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)key(?:board|up|down|press|times|splines|points)|\.keycode|author([^i]|$)")
+        .expect("redaction pattern")
+});
+
+/// Whether an attribute or a variable named `name` is a secret by [`sensitive_name`] only
+/// for a word that names none: `onkeyup` and `data-author` are, `author_token` is not.
+fn ordinary_name(name: &str) -> bool {
+    let rest = ORDINARY_WORDS.replace_all(name, " $1");
+    rest != name && !sensitive_name(&rest)
+}
+
 /// A regex alternative matching the names [`sensitive_name`] passes, where a name is a
 /// run of `chars` (a character class body), ignoring case.
 fn sensitive_names(chars: &str) -> String {
@@ -180,6 +195,8 @@ struct Pattern {
     shape: bool,
     /// Replace only when the `name` group passes [`sensitive_name`].
     named: bool,
+    /// Leave an [`ordinary_name`] alone.
+    ordinary: bool,
 }
 
 static PATTERNS: LazyLock<Vec<Pattern>> = LazyLock::new(|| {
@@ -190,6 +207,7 @@ static PATTERNS: LazyLock<Vec<Pattern>> = LazyLock::new(|| {
         mask: mask.map(str::to_string),
         shape: true,
         named: false,
+        ordinary: false,
     };
     // Header field name characters (RFC 9110 `tchar`).
     let header = sensitive_names(r"!#$%&'*+.^_`|~0-9A-Za-z-");
@@ -254,6 +272,7 @@ static PATTERNS: LazyLock<Vec<Pattern>> = LazyLock::new(|| {
             mask: None,
             shape: true,
             named: true,
+            ordinary: false,
         },
     ]);
     v
@@ -276,6 +295,7 @@ static UNQUOTED_VALUE: LazyLock<Pattern> = LazyLock::new(|| {
         mask: None,
         shape: true,
         named: false,
+        ordinary: true,
     }
 });
 
@@ -302,7 +322,10 @@ fn mask_pattern(s: String, p: &Pattern) -> String {
     while let Some(c) = p.re.captures_at(&s, from) {
         let whole = c.get_match();
         let name = c.name("name").map_or("", |m| m.as_str());
-        if (p.named && !sensitive_name(name)) || named_by_mask(name) {
+        if (p.named && !sensitive_name(name))
+            || (p.ordinary && ordinary_name(name))
+            || named_by_mask(name)
+        {
             // A JSON value that does not close where it should runs up to the quote
             // that opens the next name, so that name is looked for from this one on.
             from = match c.name("name") {
@@ -553,6 +576,17 @@ fn mask_quoted(s: &str, re: &Regex) -> String {
             continue;
         }
         let open = c.name("open").expect("the other form of a value");
+        // The one key an `accesskey` names is no secret, and an access key is longer.
+        let one_key = || {
+            let mut rest = s[open.end()..].chars();
+            rest.next().is_some() && rest.as_str().starts_with(open.as_str())
+        };
+        if level.is_none()
+            && (ordinary_name(name.as_str())
+                || name.as_str().eq_ignore_ascii_case("accesskey") && one_key())
+        {
+            continue;
+        }
         let slashes = open.len() - 1;
         if !is_level(slashes) || level.is_some_and(|l| l != slashes) {
             continue;
@@ -1965,6 +1999,32 @@ mod unit {
             (
                 r#"<a href="/x" data-token="QV4">"#,
                 r#"<a href="/x" data-token="[redacted]">"#,
+            ),
+            // An attribute named for a key of the keyboard, a frame of an animation or an
+            // author hides nothing. A secret in its value does, and so does one beside it.
+            (
+                r#"<input onkeyup="f(this.value)" data-key="QV5" data-keyboard="false">"#,
+                r#"<input onkeyup="f(this.value)" data-key="[redacted]" data-keyboard="false">"#,
+            ),
+            (
+                "<form onkeydown='if(event.keyCode==13)location=q.value' onKeyPress=go(event)>",
+                "<form onkeydown='if(event.keyCode==13)location=q.value' onKeyPress=go(event)>",
+            ),
+            (
+                r#"<a accesskey="s" data-author="Jane Doe" data-auth-token="QV6">"#,
+                r#"<a accesskey="s" data-author="Jane Doe" data-auth-token="[redacted]">"#,
+            ),
+            (
+                r#"<animate keyTimes="0;1" keySplines="0 0 1 1" keyPoints="0;1"/>"#,
+                r#"<animate keyTimes="0;1" keySplines="0 0 1 1" keyPoints="0;1"/>"#,
+            ),
+            (
+                r#"{"h":"<b accesskey=\"s\" onkeyup=\"g('?token=QV7')\">"}"#,
+                r#"{"h":"<b accesskey=\"s\" onkeyup=\"g('?token=[redacted]')\">"}"#,
+            ),
+            (
+                r#"accessKey="QV8" author_key="QV9" authorization="QV10" x-authorisation="QV11""#,
+                r#"accessKey="[redacted]" author_key="[redacted]" authorization="[redacted]" x-authorisation="[redacted]""#,
             ),
             ("export API_KEY=\"cut off", "export API_KEY=\"[redacted]\""),
             // The file held in a JSON string, which still parses.
