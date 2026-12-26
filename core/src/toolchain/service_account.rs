@@ -57,10 +57,27 @@ pub fn mcp_dir(base: &Path) -> PathBuf {
 /// The error says in one sentence why there can be no such account here, and what to do.
 pub fn ensure() -> Result<(), String> {
     #[cfg(unix)]
-    if crate::os::is_elevated() && operator::sudo_user().is_none() {
-        return imp::ensure();
+    if crate::os::is_elevated() {
+        return match operator::sudo_user() {
+            None => imp::ensure(),
+            Some(name) => has_account(&name),
+        };
     }
     Ok(())
+}
+
+/// An error unless this system has an account for `name`, the user root acts for.
+#[cfg(unix)]
+fn has_account(name: &str) -> Result<(), String> {
+    if operator::look_up(name).is_some() {
+        return Ok(());
+    }
+    Err(format!(
+        "The engines and their database run as {name}, the user named by SUDO_USER or in {}, \
+         and this system lists no account {name}: if it was removed, run `crossfyre uninstall` \
+         and install again, and otherwise try again once the system lists it.",
+        operator::NODE_UNIT
+    ))
 }
 
 /// [`ensure`], for the CLI: a node service that names the directory the configuration was
@@ -656,5 +673,20 @@ mod imp {
             assert!(said.ends_with(&format!("{OWN_ACCOUNT}.")), "{said}");
             assert_eq!(said.lines().count(), 1, "{said}");
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_user_who_is_gone_is_named_with_what_to_do() {
+        assert_eq!(has_account("root"), Ok(()));
+        let said = has_account("no-such-account-here").expect_err("took it");
+        for part in ["no-such-account-here", operator::NODE_UNIT, "uninstall"] {
+            assert!(said.contains(part), "{said}");
+        }
+        assert_eq!(said.lines().count(), 1, "{said}");
     }
 }
