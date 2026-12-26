@@ -609,6 +609,11 @@ mod imp {
             }
             fs::set_permissions(from.join("auth.toml"), fs::Permissions::from_mode(0o600))
                 .expect("mode");
+            fs::set_permissions(
+                from.join("nodes.d/n.toml"),
+                fs::Permissions::from_mode(0o644),
+            )
+            .expect("mode");
             // One that leads nowhere does not hold the rest up.
             std::os::unix::fs::symlink(t.path().join("gone"), from.join("dangling")).expect("link");
             // What a move that was cut short left is written again.
@@ -616,6 +621,7 @@ mod imp {
             fs::write(to.join("config.toml"), "conf").expect("half a file");
 
             let _root = act_as_root();
+            let _trusted = node_config::trust_self();
             assert!(move_config(&from, &to).expect("move"));
 
             for file in [
@@ -627,8 +633,11 @@ mod imp {
                 assert_eq!(fs::read_to_string(to.join(file)).expect(file), file);
                 assert!(!from.join(file).exists(), "{file} was left");
             }
-            let mode = fs::metadata(to.join("auth.toml")).unwrap().mode();
-            assert_eq!(mode & 0o777, 0o600);
+            // Written as a node's config is, which root alone may change, whatever mode it had.
+            for file in ["auth.toml", "nodes.d/n.toml"] {
+                let mode = fs::metadata(to.join(file)).unwrap().mode();
+                assert_eq!(mode & 0o777, 0o600, "{file}");
+            }
             for file in ["mcp/scope.toml", "daemon.token", "lingering"] {
                 assert_eq!(fs::read_to_string(from.join(file)).expect(file), file);
                 assert!(!to.join(file).exists(), "{file} was handed over");
