@@ -3675,6 +3675,17 @@ pub(crate) fn is_anti_forgery(name: &str) -> bool {
         || n.ends_with("[_token]")
 }
 
+/// Is `name`, a field of a form that asks for a password, the form's own token under a name that
+/// [`is_anti_forgery`] cannot tell from another token's: `logintoken`, `user_token`, `form_key`?
+/// A bare `token` is one there, and an `otp_token` is a code.
+fn is_token_beside_a_password(name: &str) -> bool {
+    let words = path_words(name);
+    let ends_so = |w: &String| w.ends_with("token") || w.ends_with("nonce");
+    (words.last().is_some_and(ends_so) || words == ["form", "key"])
+        && (words.len() == 1 || !is_code_field(name))
+        && !is_credential_field(name)
+}
+
 /// Is this field a code someone was sent, as `otp`, `pin2` and `reset_token` are? A bare
 /// `code` or `token` counts, and not one of another kind: a `csrf_token`, a `country_code`.
 fn is_code_field(name: &str) -> bool {
@@ -3826,13 +3837,20 @@ async fn probe_ratelimit(
     let complete = all_filled("", &asked.body)
         .or_else(|| all_filled(&burst_url, &asked.body))
         .unwrap_or(false);
+    let has_password = fields_asked(&burst_url, &asked.body)
+        .iter()
+        .any(|(n, _)| is_credential_field(n));
+    let is_form = !asked.body_type.eq_ignore_ascii_case("json");
+    let is_own_token = |name: &str| {
+        is_anti_forgery(name) || (is_form && has_password && is_token_beside_a_password(name))
+    };
     // A crawl and a capture know the fields of a form and not their values, so its password or
     // code is made up. Only beside an account that is nobody's: a form with none takes the
     // account from the session, and twenty wrong passwords can lock that one.
     if names_nobody {
         for f in &mut asked.body {
             let tried = is_credential_field(&f.name) || is_code_field(&f.name);
-            if tried && f.value.is_empty() && !is_anti_forgery(&f.name) {
+            if tried && f.value.is_empty() && !is_own_token(&f.name) {
                 f.value = typed_default(f.ty.as_deref()).to_string();
             }
         }
@@ -3861,7 +3879,7 @@ async fn probe_ratelimit(
     let mut alike = 0usize;
     // Whether the form has a token of its own, and whether that is blank.
     let mut tokens = every_field(&burst_url, &asked.body);
-    tokens.retain(|(n, _)| is_anti_forgery(n));
+    tokens.retain(|(n, _)| is_own_token(n));
     let has_token = !tokens.is_empty();
     let blank_token = tokens.iter().any(|(_, v)| v.is_empty());
     for _ in 0..BURST {
@@ -3870,24 +3888,22 @@ async fn probe_ratelimit(
             last = None;
             continue;
         };
+        // An OAuth endpoint says by name when it is the password it refuses.
+        let of_the_password = r.status == 401 || r.body.contains("invalid_grant");
         // Told to wait, locked out, or never taken as an attempt at all (no such page, wrong
         // method or encoding, a server error). None of these is an attempt let through.
         if r.header("retry-after").is_some()
             || matches!(r.status, 403 | 404 | 405 | 410 | 415 | 423 | 429 | 500..)
             // Turned away for what is missing from it. With a form filled in, a 400 can be
-            // the answer to a wrong password, and an OAuth endpoint says by name when it is.
-            || (!complete
-                && matches!(r.status, 400 | 411 | 422)
-                && !r.body.contains("invalid_grant"))
+            // the answer to a wrong password.
+            || (!complete && matches!(r.status, 400 | 411 | 422) && !of_the_password)
         {
             return None;
         }
         // An application turns a form away for its token before it looks at the password: with a
         // 419 or a 400, and one sent with a blank token with a redirect or its own page as well.
-        // Only a 401 to that one is about the password.
-        let of_the_form =
-            r.status == 419 || (has_token && r.status == 400) || (blank_token && r.status != 401);
-        if first.is_none() && of_the_form {
+        let of_the_form = r.status == 419 || (has_token && r.status == 400) || blank_token;
+        if first.is_none() && of_the_form && !of_the_password {
             let _ = tx.send(json!({"type":"log","message": format!(
                 "rate limit check on {host}: stopped on {method} {}, because its HTTP {} can be \
                  a refusal of the form for its anti-forgery token, which says nothing about a \

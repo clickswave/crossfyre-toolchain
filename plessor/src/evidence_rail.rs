@@ -866,6 +866,12 @@ async fn a_form_refused_for_its_token_is_not_an_attempt() {
         form("BASE/login", "form[_token]", ""),
         form("BASE/login", "authenticity_token", ""),
         form("BASE/login?_csrf=", "", ""),
+        // Names that say so only beside a password.
+        form("BASE/login", "logintoken", ""),
+        form("BASE/login", "user_token", ""),
+        form("BASE/login", "token", ""),
+        form("BASE/login", "_wpnonce", ""),
+        form("BASE/login", "form_key", ""),
     ];
     // Recorded with a token that is no good by now, or known not to have one.
     let filled = form("BASE/login", "__RequestVerificationToken", "a1");
@@ -889,6 +895,13 @@ async fn a_form_refused_for_its_token_is_not_an_attempt() {
     for (form, status) in [(&blank[0], 401), (&filled, 200), (&filled, 422)] {
         let wrong = move |_: &Asked, _: usize| said(status, "wrong password");
         assert_eq!(unlimited(form.clone(), wrong).await.0, 1, "{status}");
+    }
+    // A code beside a password is made up as the password is, and an API has no form.
+    let mut api = form("BASE/login", "device_token", "");
+    api["body_type"] = json!("json");
+    for taken in [form("BASE/login", "otp_token", ""), api] {
+        let wrong = |_: &Asked, _: usize| said(200, "wrong password");
+        assert_eq!(unlimited(taken.clone(), wrong).await.0, 1, "{taken}");
     }
 }
 
@@ -919,6 +932,9 @@ async fn a_request_turned_away_for_what_it_lacks_is_not_an_attempt() {
         json!({"method": "POST", "url": "BASE/oauth/token", "body": [
             {"name": "username", "value": "ann"}, {"name": "password", "value": "x"},
             {"name": "client_secret", "value": ""}, {"name": "scope", "value": ""}]}),
+        json!({"method": "POST", "url": "BASE/oauth/token", "body": [
+            {"name": "username", "value": "ann"}, {"name": "password", "value": "x"},
+            {"name": "refresh_token", "value": ""}]}),
         json!({"method": "POST",
                "url": "BASE/oauth/token?grant_type=password&username=ann&password=x"}),
     ];
