@@ -297,6 +297,30 @@ async fn reachable(params: &FpParams, host: &str, port: u16) -> Result<(), (&'st
     }
 }
 
+/// Which of a name's addresses a hop is pinned to: `first`, or the next of `others` that
+/// takes a connection when it does not. A pin is one address, so a name with an IPv6
+/// address that does not answer from here would be missed on its IPv4 one.
+async fn answering_of(
+    params: &FpParams,
+    name: &str,
+    port: u16,
+    first: std::net::SocketAddr,
+    others: &[std::net::SocketAddr],
+) -> std::net::SocketAddr {
+    if others.is_empty() {
+        return first;
+    }
+    let wait = std::time::Duration::from_millis(params.connect_timeout_ms.clamp(100, 30_000));
+    for addr in std::iter::once(&first).chain(others) {
+        let _place = transport::limit::admit(name, Some(port)).await;
+        let took = transport::dial(&params.egress, name, port, false, wait, Some(*addr)).await;
+        if took.is_ok() {
+            return *addr;
+        }
+    }
+    first
+}
+
 /// Where `name` is dialled on `port` when it is pinned, and whether that is its pin for
 /// that port, which whoever pinned it cleared, or the address of its first pin moved to
 /// the port. A list pins a name once for each port it is asked on, http and https say.
@@ -407,7 +431,7 @@ async fn next_hop(
         return Err("unresolvable");
     }
     let (mut excluded, mut metadata) = (false, false);
-    let kept = found.into_iter().find(|a| {
+    let mut kept = found.into_iter().filter(|a| {
         let ip = a.ip();
         if transport::guard::excluding(fence, &ip, Some(port)).is_some() {
             excluded = true;
@@ -422,8 +446,13 @@ async fn next_hop(
         }
         params.allow_private || !transport::guard::is_internal(&ip)
     });
-    match kept {
-        Some(addr) => Ok((next, Some((bare, addr)))),
+    let first = kept.next();
+    let others: Vec<_> = kept.collect();
+    match first {
+        Some(first) => {
+            let addr = answering_of(params, &bare, port, first, &others).await;
+            Ok((next, Some((bare, addr))))
+        }
         None if excluded => Err("out_of_scope"),
         None if metadata => Err("metadata_address"),
         None => Err("private_address"),
@@ -1367,7 +1396,8 @@ mod redirect_tests {
         // With allow_private the file allows it, and the hop is followed.
         let events = fenced_private(format!("http://127.0.0.1:{a}/"), fence, false, true).await;
         let s = service(&events);
-        assert_eq!(asked(&b_asked), 1, "{s}");
+        // Where localhost is ::1 as well, it is connected to once more to see which answers.
+        assert!(asked(&b_asked) >= 1, "{s}");
         assert_eq!(s["title"], "Inside", "{s}");
         assert_eq!(s["redirect_stopped"], Value::Null, "{s}");
     }
@@ -1468,6 +1498,24 @@ mod redirect_tests {
         let s = service(&events);
         assert_eq!(asked(&b_asked), 1, "{s}");
         assert_eq!(s["title"], "Inside", "{s}");
+    }
+
+    /// A name whose first address takes no connection is dialled on the next that does, and
+    /// one where none does keeps its first, which the error then names.
+    #[tokio::test]
+    async fn a_hop_is_pinned_to_the_address_that_answers() {
+        let (b, _) = serve(|_, _| (200, String::new(), String::new()));
+        let params: FpParams =
+            serde_json::from_value(json!({"target": "http://127.0.0.1/"})).unwrap();
+        let v4: std::net::SocketAddr = ([127, 0, 0, 1], b).into();
+        let silent: std::net::SocketAddr = (std::net::Ipv6Addr::LOCALHOST, b).into();
+        assert_eq!(answering_of(&params, "a.test", b, silent, &[v4]).await, v4);
+        assert_eq!(answering_of(&params, "a.test", b, v4, &[silent]).await, v4);
+        let shut = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let shut: std::net::SocketAddr = shut.local_addr().unwrap();
+        let other = std::net::SocketAddr::new(silent.ip(), shut.port());
+        let kept = answering_of(&params, "a.test", shut.port(), shut, &[other]).await;
+        assert_eq!(kept, shut);
     }
 
     /// A hop to a name the fence admits is not sent to an address the fence excludes, when
