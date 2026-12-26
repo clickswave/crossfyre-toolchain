@@ -199,7 +199,7 @@ impl Keeper {
     ) -> bool {
         let why = match kept {
             Err(_) => "no answer in time".to_string(),
-            Ok(Err(e @ (sqlx::Error::PoolTimedOut | sqlx::Error::Io(_)))) => e.to_string(),
+            Ok(Err(e)) if unanswered(&e) => e.to_string(),
             Ok(kept) => {
                 if let Err(e) = kept {
                     eprintln!("[db] could not keep what scan {scan} said: {e}");
@@ -284,13 +284,16 @@ impl Keeper {
                 if self.marked.is_some_and(|at| at.elapsed() < MARKED_EVERY) {
                     return Ok(());
                 }
-                sqlx::query("UPDATE scans SET updated_at = now() WHERE id = $1")
+                let made = sqlx::query("UPDATE scans SET updated_at = now() WHERE id = $1")
                     .bind(scan)
                     .execute(&self.pool)
-                    .await?;
-                // Not before the database answered: one it did not get is made again.
-                self.marked = Some(Instant::now());
-                return Ok(());
+                    .await;
+                // One the database did not answer is made again once it does, and one it
+                // refused a minute later.
+                if !made.as_ref().is_err_and(unanswered) {
+                    self.marked = Some(Instant::now());
+                }
+                return made.map(|_| ());
             };
             return sqlx::query(
                 "UPDATE scans SET progress = (CASE WHEN jsonb_typeof(progress) = 'object' \
@@ -365,6 +368,11 @@ impl Keeper {
             .await
             .map(|_| ())
     }
+}
+
+/// Whether `e` says that the database did not answer, and not that it refused.
+fn unanswered(e: &sqlx::Error) -> bool {
+    matches!(e, sqlx::Error::PoolTimedOut | sqlx::Error::Io(_))
 }
 
 /// `value` with U+FFFD in place of each U+0000 in its text, as PostgreSQL keeps no text that
@@ -1031,6 +1039,18 @@ mod tests {
         assert!(keeper.away);
         drop(taken);
         assert!(marks(&mut keeper).await, "marked once the database is back");
+        // One the database refuses is not made again each second.
+        sqlx::query("ALTER TABLE scans RENAME TO moved")
+            .execute(&pool)
+            .await
+            .unwrap();
+        keeper.marked = None;
+        keeper.flush().await;
+        assert!(!keeper.away && keeper.marked.is_some(), "refused");
+        sqlx::query("ALTER TABLE moved RENAME TO scans")
+            .execute(&pool)
+            .await
+            .unwrap();
         one.close().await;
         let progress: Value = sqlx::query_scalar("SELECT progress FROM scans")
             .fetch_one(&pool)
