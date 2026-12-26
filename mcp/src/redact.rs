@@ -162,16 +162,20 @@ pub(crate) fn sensitive_name(name: &str) -> bool {
 
 /// Words that hold one of [`NAME_WORDS`] and name no secret: the keyboard and its events
 /// in a handler (`onkeyup`, `@keydown.enter`, `event.keyCode`), what SVG animates by, and
-/// an author, which `authorization` does not start with.
+/// an author. Only as whole words: `apiKeyUpstream` holds `KeyUp`, and `authorization` an
+/// author.
 static ORDINARY_WORDS: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)key(?:board|up|down|press|times|splines|points)|\.keycode|author([^i]|$)")
-        .expect("redaction pattern")
+    Regex::new(concat!(
+        r"(?i)(?:(?:^|[^a-z])(?:(?:on)?key(?:board|up|down|press|times|splines|points)|author)",
+        r"|\.keycode)(?:[^a-z]|$)"
+    ))
+    .expect("redaction pattern")
 });
 
 /// Whether an attribute or a variable named `name` is a secret by [`sensitive_name`] only
 /// for a word that names none: `onkeyup` and `data-author` are, `author_token` is not.
 fn ordinary_name(name: &str) -> bool {
-    let rest = ORDINARY_WORDS.replace_all(name, " $1");
+    let rest = ORDINARY_WORDS.replace_all(name, " ");
     rest != name && !sensitive_name(&rest)
 }
 
@@ -2038,6 +2042,19 @@ mod unit {
             (
                 r#"accessKey="QV8" author_key="QV9" authorization="QV10" x-authorisation="QV11""#,
                 r#"accessKey="[redacted]" author_key="[redacted]" authorization="[redacted]" x-authorisation="[redacted]""#,
+            ),
+            (
+                r#"<b @keydown.enter="go()" post_author="Jane Doe" onkeyup=f(1)>"#,
+                r#"<b @keydown.enter="go()" post_author="Jane Doe" onkeyup=f(1)>"#,
+            ),
+            // One of those words with letters around it is part of another name.
+            (
+                r#"apiKeyUpstream="QV12" sshKeyDown='QV14' oauthOrg="QV15" keyupgrade="QV16""#,
+                r#"apiKeyUpstream="[redacted]" sshKeyDown='[redacted]' oauthOrg="[redacted]" keyupgrade="[redacted]""#,
+            ),
+            (
+                "licenseKeyUpgrade=QV13&masterKeyDownload=QV17",
+                "licenseKeyUpgrade=[redacted]&masterKeyDownload=[redacted]",
             ),
             ("export API_KEY=\"cut off", "export API_KEY=\"[redacted]\""),
             // The file held in a JSON string, which still parses.
