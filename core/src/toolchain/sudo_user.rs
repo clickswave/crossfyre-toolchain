@@ -162,7 +162,8 @@ pub fn create_dir_all_for_invoking_user(dir: &std::path::Path) -> std::io::Resul
 /// edit them later without sudo.
 ///
 /// Links in the tree are left alone, as are files with a second name elsewhere: see
-/// [`super::root_fs::chown_tree`].
+/// [`super::root_fs::chown_tree`]. What of a data directory the service account may not have
+/// stays root's: see [`super::service_account::not_handed_over`].
 #[cfg(unix)]
 pub fn chown_to_invoking_user(path: &std::path::Path) {
     let Some((uid, gid, _, _)) = operator() else {
@@ -175,7 +176,8 @@ pub fn chown_to_invoking_user(_path: &std::path::Path) {}
 
 #[cfg(unix)]
 fn chown_recursive(path: &std::path::Path, uid: u32, gid: u32) {
-    if let Err(e) = super::root_fs::chown_tree(path, 0, uid, gid)
+    let kept = super::service_account::not_handed_over();
+    if let Err(e) = super::root_fs::chown_tree(path, 0, uid, gid, kept)
         && e.kind() != std::io::ErrorKind::NotFound
     {
         eprintln!("[!] chown {} failed: {e}", path.display());
@@ -569,6 +571,48 @@ mod root_link_tests {
             // Where a node without root keeps its tunnel config. A node run as root keeps
             // it in a directory of root's outside this tree.
             assert_eq!(fs::metadata(&tunnel).unwrap().gid(), gid);
+        }
+    }
+
+    /// A data directory `--data-dir` names can hold the scope and the key of root's MCP server,
+    /// and the CA of a trace from before the engines had an account. Handing the directory to
+    /// that account leaves them out; a user root acts for through sudo is given them.
+    #[test]
+    fn the_tree_chown_leaves_what_the_service_account_may_not_have_with_root() {
+        let Some(gid) = other_gid() else {
+            eprintln!("skipped: this account is in only one group");
+            return;
+        };
+        let uid = unsafe { libc::geteuid() };
+        for service in [true, false] {
+            let t = tempfile::tempdir().expect("tempdir");
+            let tree = t.path().join("nodes");
+            let kept = [
+                "mcp",
+                "mcp/cloud.toml",
+                "web-tracer",
+                "web-tracer/ca-key.pem",
+            ];
+            let given = ["config.toml", "nodes.d/n.pid", "logs/mcp"];
+            for file in [kept[1], kept[3], given[0], given[1], given[2]] {
+                let file = tree.join(file);
+                fs::create_dir_all(file.parent().expect("parent")).expect("dir");
+                fs::write(file, "x").expect("file");
+            }
+            let group = |name: &str| fs::metadata(tree.join(name)).expect(name).gid();
+            let before = kept.map(group);
+
+            let hand_over = || chown_recursive(&tree, uid, gid);
+            if service {
+                let own = std::path::Path::new("/root/.config/crossfyre");
+                super::super::service_account::with_own_dir(own, hand_over);
+            } else {
+                hand_over();
+            }
+
+            let after = if service { before } else { [gid; 4] };
+            assert_eq!(kept.map(group), after, "service account: {service}");
+            assert_eq!(given.map(group), [gid; 3], "service account: {service}");
         }
     }
 

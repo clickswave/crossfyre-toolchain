@@ -67,7 +67,8 @@ pub fn moved(named: &Path) -> PathBuf {
 
 /// Where `crossfyre mcp` keeps its files for the data directory `base`. Where that is the
 /// service account's, they stay in root's own: the scope file says what root may contact,
-/// and one in the account's home could be changed by that account.
+/// and one in the account's home could be changed by that account. In any other directory
+/// they are root's as well (see [`not_handed_over`]).
 pub fn mcp_dir(base: &Path) -> PathBuf {
     own_dir()
         .filter(|_| super::config::default_toolchain_dir().as_deref() == Some(base))
@@ -90,6 +91,18 @@ pub fn web_tracer_dir(base: &Path) -> PathBuf {
 #[cfg(unix)]
 pub(super) fn stays_root_s(path: &Path) -> bool {
     own_dir().is_some_and(|own| path.starts_with(own))
+}
+
+/// What in a data directory is not given to the service account when the directory is: the
+/// scope file and the keys of the MCP server, and the Web Tracer's CA, which root can have
+/// written there before there was an account.
+#[cfg(unix)]
+pub(super) fn not_handed_over() -> &'static [&'static str] {
+    if own_dir().is_some() {
+        &[MCP_DIR, WEB_TRACER_DIR]
+    } else {
+        &[]
+    }
 }
 
 /// For root itself, with no sudo user: make the account the engines and their database run
@@ -286,7 +299,7 @@ mod imp {
             Ok(m) => m.uid(),
         };
         if owner != *uid {
-            root_fs::chown_tree(home, owner, *uid, *gid)?;
+            root_fs::chown_tree(home, owner, *uid, *gid, &[])?;
         }
         Ok(())
     }
@@ -566,7 +579,7 @@ mod imp {
         let kept = if purge {
             purge_home(&home).map(|_| ())
         } else {
-            root_fs::chown_tree(&home, uid, 0, 0)
+            root_fs::chown_tree(&home, uid, 0, 0, &[])
                 .map_err(|e| format!("{} could not all be made root's: {e}", home.display()))
         };
         Some(match kept {

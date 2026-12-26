@@ -393,8 +393,9 @@ pub fn set_mode(path: &Path, mode: u32) -> io::Result<()> {
 /// walked.
 ///
 /// Node configs (`nodes.d/*.toml`) are left alone: they stay root's, because the root
-/// node service runs what they say. See [`super::node_config`].
-pub fn chown_tree(path: &Path, from: u32, uid: u32, gid: u32) -> io::Result<()> {
+/// node service runs what they say. See [`super::node_config`]. So is what is in the
+/// directory `path` itself under a name of `kept`.
+pub fn chown_tree(path: &Path, from: u32, uid: u32, gid: u32, kept: &[&str]) -> io::Result<()> {
     let (dirs, name) = split(path)?;
     let dir = open_dir(&dirs, false, None)?;
     let in_nodes_dir = dirs.last().is_some_and(|d| is_nodes_dir(d));
@@ -403,7 +404,7 @@ pub fn chown_tree(path: &Path, from: u32, uid: u32, gid: u32) -> io::Result<()> 
     }
     // The start point is opened like any entry below it: in the operator's home, it
     // can be a link as easily as anything inside it.
-    chown_entry(dir.as_raw_fd(), &name, from, (uid, gid), 0)
+    chown_entry(dir.as_raw_fd(), &name, from, (uid, gid), kept, 0)
 }
 
 fn is_nodes_dir(name: &CStr) -> bool {
@@ -419,6 +420,7 @@ fn chown_entry(
     name: &CStr,
     from: u32,
     (uid, gid): (u32, u32),
+    kept: &[&str],
     depth: usize,
 ) -> io::Result<()> {
     let fd = match openat(
@@ -455,10 +457,11 @@ fn chown_entry(
     if dir_entry && depth < MAX_DEPTH {
         let nodes_dir = is_nodes_dir(name);
         for child in list(fd.as_raw_fd())? {
-            if nodes_dir && is_node_config(&child) {
+            let is_kept = kept.iter().any(|k| k.as_bytes() == child.to_bytes());
+            if is_kept || nodes_dir && is_node_config(&child) {
                 continue;
             }
-            if let Err(e) = chown_entry(fd.as_raw_fd(), &child, from, (uid, gid), depth + 1) {
+            if let Err(e) = chown_entry(fd.as_raw_fd(), &child, from, (uid, gid), &[], depth + 1) {
                 first_err.get_or_insert(e);
             }
         }
