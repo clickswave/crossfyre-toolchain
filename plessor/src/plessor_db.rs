@@ -558,8 +558,8 @@ mod tests {
     }
 
     /// A plan the database did not answer for is kept once it is back, with the states said
-    /// since: of a new scan, and of one taken up again under other templates, which keeps what
-    /// this run found.
+    /// since: of a new scan, of one taken up again under other templates, which keeps what
+    /// this run found, and of one taken up under the same, which keeps the earlier states too.
     #[tokio::test]
     #[ignore = "needs PostgreSQL's programs"]
     async fn a_plan_made_while_the_database_was_away_is_kept_once_it_is_back() {
@@ -578,27 +578,31 @@ mod tests {
             };
             ids.iter().map(queued).collect()
         };
-        for (pack, templates) in [
-            ("pack", planned(&["a", "b"])),
-            ("new", planned(&["b", "c"])),
+        for (pack, templates, said, done) in [
+            ("pack", planned(&["a", "b"]), "b", vec!["b"]),
+            ("new", planned(&["b", "c", "d"]), "b", vec!["b"]),
+            ("new", planned(&["b", "c", "d"]), "c", vec!["b", "c"]),
         ] {
             let ledger = db.ledger(Some(scan.id.clone()));
             let taken = pool.acquire().await.unwrap();
             assert_eq!(ledger.plan(pack, &templates).await, Planning::default());
-            ledger.state("b", State::Confirmed).await;
+            ledger.state(said, State::Confirmed).await;
             assert!(!ledger.flush().await);
             drop(taken);
             cfx_db::found::Keeper::new(db.pool(), Some(&scan.id))
                 .event(&serde_json::json!({"type": "finding", "data": {
-                    "name": pack, "template": "b", "matched_at": "http://app.test/b",
+                    "name": pack, "template": said,
+                    "matched_at": format!("http://app.test/{said}"),
                 }}))
                 .await;
             ledger.end().await;
 
             let again = db.ledger(Some(scan.id.clone()));
             let planning = again.plan(pack, &templates).await;
-            assert_eq!(planning.done, ["b".to_string()].into(), "{pack}");
-            assert!(planning.found.iter().any(|f| f["name"] == pack), "{pack}");
+            let done = done.into_iter().map(String::from).collect();
+            assert_eq!(planning.done, done, "{pack}, {said}");
+            let found = |f: &Value| f["name"] == pack && f["template"] == said;
+            assert!(planning.found.iter().any(found), "{pack}, {said}");
             let kept: Vec<String> =
                 sqlx::query_scalar("SELECT template_id FROM template_states ORDER BY position")
                     .fetch_all(&pool)
