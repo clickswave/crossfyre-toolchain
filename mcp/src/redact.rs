@@ -360,12 +360,12 @@ static ESCAPED_MEMBER: LazyLock<Regex> = LazyLock::new(|| {
 
 /// `name="value"` and `name='value'` with one of those names, as an environment or a config
 /// file writes a value, or an attribute, the quotes escaped when the file is held inside a
-/// string. `kind` is what some languages write before the quote, as in `b'...'` and
-/// `$'...'`.
+/// string. `kind` is what some languages write before the quote, as in `b'...'`, `$'...'` and
+/// the `N'...'` of SQL Server.
 static QUOTED_VALUE: LazyLock<Regex> = LazyLock::new(|| {
     let field = sensitive_names("A-Za-z0-9_.-");
     Regex::new(&format!(
-        r#"(?i)(?:^|[^A-Za-z0-9_.-])(?P<name>{field})=(?P<kind>[$@]{{1,2}}|[bruf]{{1,2}})?(?P<open>\\*["'])"#
+        r#"(?i)(?:^|[^A-Za-z0-9_.-])(?P<name>{field})=(?P<kind>[$@]{{1,2}}|[brufnexl]{{1,2}})?(?P<open>\\*["'])"#
     ))
     .expect("redaction pattern")
 });
@@ -466,12 +466,15 @@ impl Strings {
             let level = (1 << self.run.trailing_ones()) - 1;
             match b {
                 b'\n' => self.open.clear(),
-                // A line break in the text a string holds, written as `\n`.
+                // A line break in the text a string holds, written as `\n`: one backslash
+                // more than the string's quotes have, past the doubled ones of a line that
+                // ends in a backslash.
                 b'n' if self.run > 0 => {
+                    let run = self.run;
                     if let Some(i) = self
                         .open
                         .iter()
-                        .position(|(q, l)| *q == b'"' && 2 * l + 1 == level)
+                        .position(|(q, l)| *q == b'"' && run % (2 * (l + 1)) == l + 1)
                     {
                         self.open.truncate(i + 1);
                     }
@@ -495,13 +498,36 @@ impl Strings {
     }
 }
 
-/// Whether the single quote at `at` is the apostrophe of a word, as in `don't`, and not the
-/// start of a string after `return` or the letters of `b'...'`.
+/// Whether the single quote at `at`, which closes no string, is the apostrophe of a word, as in
+/// `don't` and `the users' own`, and not the start of a string. Only a keyword or the letters
+/// of `b'...'` stand right before a string, and `N'...'` and the like count as such where a
+/// value goes, for `l'` and `n'` are words in French.
 fn in_word(s: &str, at: usize) -> bool {
-    let before = s[..at].rsplit(|c: char| !c.is_alphanumeric()).next();
-    let word = before.unwrap_or_default();
-    let kind = word.len() <= 2 && word.bytes().all(|b| b"brufBRUF".contains(&b));
-    !kind && word != "return" && s[at + 1..].starts_with(char::is_alphanumeric)
+    const KEYWORDS: &[&str] = &[
+        "return", "case", "throw", "typeof", "in", "of", "yield", "await", "echo", "print",
+    ];
+    let rest = s[..at].trim_end_matches(char::is_alphanumeric);
+    let word = &s[rest.len()..at];
+    let of = |letters: &[u8]| {
+        let mut bytes = word.bytes();
+        word.len() <= 2 && bytes.all(|b| letters.contains(&b.to_ascii_lowercase()))
+    };
+    let kind = of(b"bruf") || (of(b"brufnexl") && rest.trim_end().ends_with(['=', '(']));
+    !kind && !KEYWORDS.contains(&word)
+}
+
+/// The value of an assignment in a command that is itself in single quotes, given where the
+/// assignment's quote ends: `sh -c 'KEY='\''value'\'' run'`, where each quote of the command
+/// is written as [`SHELL_APOSTROPHE`] has it. Where the value starts and ends, and where the
+/// command goes on after its closing quote. `inside` says that the command's quotes are known
+/// to be open, and then a value cut off before its closing quote is one too.
+fn value_in_a_command(s: &str, from: usize, inside: bool) -> Option<(usize, usize, usize)> {
+    let start = from + SHELL_APOSTROPHE.find(&s[from..])?.end();
+    let (end, after) = string_end(s, start, 0, '\'');
+    match SHELL_APOSTROPHE.find(&s[after..]) {
+        Some(m) if after > end => Some((start, end, after + m.end())),
+        _ => inside.then_some((start, end, end)),
+    }
 }
 
 /// Mask the values `re` finds, [`ESCAPED_MEMBER`] or [`QUOTED_VALUE`], up to the quote that
@@ -536,10 +562,25 @@ fn mask_quoted(s: &str, re: &Regex) -> String {
         } else {
             '\''
         };
+        let closes = level.is_none() && strings.closes(s, open.start() + slashes, slashes, quote);
+        if level.is_none()
+            && open.as_str() == "'"
+            && let Some((start, end, after)) = value_in_a_command(s, open.end(), closes)
+        {
+            if end > start {
+                out.push_str(&s[written..c.name("kind").map_or(open.start(), |k| k.start())]);
+                out.push_str(&s[open.start()..start]);
+                out.push_str(&hidden_under(name.as_str(), &s[start..end]));
+                written = end;
+            }
+            strings.pass(after);
+            from = after;
+            continue;
+        }
         // `"/cb?token=" + t`: the quote closes the string the name is in, and no value
         // follows it. Read only before what can follow a string, so that text whose quotes
         // do not pair up still loses a value that starts with a letter or a digit.
-        if level.is_none() && strings.closes(s, open.start() + slashes, slashes, quote) {
+        if closes {
             let rest = s[open.end()..].trim_start_matches('\\');
             let escape = rest.len() < s.len() - open.end() && rest.starts_with(['n', 'r', 't']);
             if escape
@@ -1903,6 +1944,7 @@ mod unit {
     /// as one that is not.
     #[test]
     fn quoted_values_with_secret_names_are_masked() {
+        let mut wrong = Vec::new();
         for (sent, shown) in [
             (
                 "DB_PASSWORD=\"hunter2\"\nPORT=\"80\"",
@@ -1990,6 +2032,30 @@ mod unit {
                 r#"{"env":"A=1 # users' own\nPASSWORD='[redacted]'\n"}"#,
             ),
             ("a=b'x' PASSWORD='+s3cret'", "a=b'x' PASSWORD='[redacted]'"),
+            (
+                r#"{"b":"{\"env\":\"A=1 # users' own\\nPASSWORD='+s3cret'\\n\"}"}"#,
+                r#"{"b":"{\"env\":\"A=1 # users' own\\nPASSWORD='[redacted]'\\n\"}"}"#,
+            ),
+            (
+                r#"{"env":"A=users' \\\nPASSWORD='+s3cret'"}"#,
+                r#"{"env":"A=users' \\\nPASSWORD='[redacted]'"}"#,
+            ),
+            (
+                "the admins' vault: SECRET_KEY='/s3cret'",
+                "the admins' vault: SECRET_KEY='[redacted]'",
+            ),
+            (
+                "d'apr\u{e8}s l'\u{e9}quipe, PASSWORD='/s3cret'",
+                "d'apr\u{e8}s l'\u{e9}quipe, PASSWORD='[redacted]'",
+            ),
+            (
+                "@a = N'keep!', @PASSWORD=N'/s3cret'",
+                "@a = N'keep!', @PASSWORD='[redacted]'",
+            ),
+            // A keyword is no word an apostrophe follows.
+            ("throw'token='+e+' is bad'", "throw'token='+e+' is bad'"),
+            ("case'token='+e:f(' x ')", "case'token='+e:f(' x ')"),
+            ("echo'token='.$t.'&s=1'", "echo'token='.$t.'&s=1'"),
             // The letters or signs that say what kind of string it is go with the value.
             (
                 "secret_key=b's3cret', debug=True",
@@ -1998,6 +2064,10 @@ mod unit {
             (
                 r#"API_KEY=$'s3cret' token=Rb"s3cret" Password=@"s3cret";"#,
                 r#"API_KEY='[redacted]' token="[redacted]" Password="[redacted]";"#,
+            ),
+            (
+                "CREATE LOGIN x WITH PASSWORD=N's3cret', CHECK_POLICY=OFF",
+                "CREATE LOGIN x WITH PASSWORD='[redacted]', CHECK_POLICY=OFF",
             ),
             (
                 r#"{"e":"secret_key=b's3cret'","u":"/cb?code=b","q":"keep"}"#,
@@ -2016,14 +2086,39 @@ mod unit {
                 r#"{"env":"KEY='it'\\''s3cret'\nAPI_KEY=''\"'\"'s3cret'","q":"keep"}"#,
                 r#"{"env":"KEY='[redacted]'\nAPI_KEY='[redacted]'","q":"keep"}"#,
             ),
+            // The same in a command that is itself in single quotes, on one line and on more.
+            (
+                r"sh -c 'export DB_PASSWORD='\''s3cret'\'' && run' 'keep'",
+                r"sh -c 'export DB_PASSWORD='\''[redacted]'\'' && run' 'keep'",
+            ),
+            (
+                r#"sh -c 'DB_PASSWORD='"'"'s3cret'"'"' API_KEY='"'"'QV7'"'"' run'"#,
+                r#"sh -c 'DB_PASSWORD='"'"'[redacted]'"'"' API_KEY='"'"'[redacted]'"'"' run'"#,
+            ),
+            (
+                "sh -c '\nexport DB_PASSWORD='\\''s3cret'\\''\nrun'",
+                "sh -c '\nexport DB_PASSWORD='\\''[redacted]'\\''\nrun'",
+            ),
+            (
+                r#"{"c":"sh -c 'KEY='\\''s3cret'\\'' API_KEY='\"'\"'QV8'\"'\"' x'","q":"keep"}"#,
+                r#"{"c":"sh -c 'KEY='\\''[redacted]'\\'' API_KEY='\"'\"'[redacted]'\"'\"' x'","q":"keep"}"#,
+            ),
+            (
+                r"sh -c 'KEY='\'''\'' DB_PASSWORD='\''cut off",
+                r"sh -c 'KEY='\'''\'' DB_PASSWORD='\''[redacted]",
+            ),
             // An unquoted value that ends a string held in another keeps its escape.
             (
                 r#"{"b":"{\"u\":\"/?token=QV5\"}"}"#,
                 r#"{"b":"{\"u\":\"/?token=[redacted]\"}"}"#,
             ),
         ] {
-            assert_eq!(redact_text(sent), shown, "{sent}");
+            let got = redact_text(sent);
+            if got != shown {
+                wrong.push((sent, got));
+            }
         }
+        assert!(wrong.is_empty(), "{wrong:#?}");
         assert!(!redact_text("SECRET=\"line one\nQV6").contains("QV6"));
     }
 
