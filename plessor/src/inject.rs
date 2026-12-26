@@ -3819,8 +3819,11 @@ async fn probe_ratelimit(
     if !seen_once(seen, format!("{method} {host}{}", path_only(&ep.url))) {
         return None;
     }
-    // Whether the request has everything it was recorded with a field for.
-    let complete = all_filled(&burst_url, &asked.body).unwrap_or(false);
+    // Whether the request has everything it was recorded with a field for. The form is its body
+    // where that has fields: a `returnUrl=` in the address of one is most often left blank.
+    let complete = all_filled("", &asked.body)
+        .or_else(|| all_filled(&burst_url, &asked.body))
+        .unwrap_or(false);
     // The body in the endpoint's own encoding: a form handler that is sent JSON sees no
     // fields, and never counts an attempt.
     let body_owned = crate::race::baseline_body(&asked);

@@ -789,10 +789,17 @@ async fn a_request_turned_away_for_what_it_lacks_is_not_an_attempt() {
         let (reported, _) = unlimited(grant.clone(), invalid).await;
         assert_eq!(reported, 1, "{grant}");
     }
-    // Wherever the fields are, all of them filled in is a try.
-    let in_the_query = json!({"method": "POST", "url": "BASE/login?username=ann&password=x"});
-    let wrong = |_: &Asked, _: usize| said(400, "wrong password");
-    assert_eq!(unlimited(in_the_query, wrong).await.0, 1);
+    // Wherever the fields are, all of them filled in is a try. What is blank in the address of a
+    // form is not one of its fields.
+    let filled_in = [
+        json!({"method": "POST", "url": "BASE/login?username=ann&password=x"}),
+        json!({"method": "POST", "url": "BASE/login?returnUrl=", "body": [
+            {"name": "username", "value": "ann"}, {"name": "password", "value": "x"}]}),
+    ];
+    for login in filled_in {
+        let wrong = |_: &Asked, _: usize| said(400, "wrong password");
+        assert_eq!(unlimited(login.clone(), wrong).await.0, 1, "{login}");
+    }
     let resend = json!({"method": "POST", "url": "BASE/resend-otp"});
     assert_eq!(unlimited(resend, |_, _| said(200, "sent")).await.0, 1);
 }
