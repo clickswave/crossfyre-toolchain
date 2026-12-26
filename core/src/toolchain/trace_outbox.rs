@@ -433,12 +433,16 @@ impl Outbox {
             }
             if self.queue.is_empty() || left == 0 {
                 match self.post(&[], true).await {
-                    Ok(_) => return,
-                    Err(_) if left > 0 => {}
-                    Err(Refusal::Ended(why) | Refusal::Denied(why) | Refusal::Failed(why)) => {
-                        eprintln!("\n  could not tell Crossfyre that the session ended: {why}")
+                    Err(Refusal::Failed(_)) if left > 0 => {}
+                    Err(Refusal::Ended(why)) => {
+                        self.session.refused(&why);
+                        return;
                     }
-                    Err(Refusal::TooLarge) => {}
+                    Err(Refusal::Denied(why) | Refusal::Failed(why)) => {
+                        eprintln!("\n  could not tell Crossfyre that the session ended: {why}");
+                        return;
+                    }
+                    Ok(_) | Err(Refusal::TooLarge) => return,
                 }
             }
             if left > 0 {
@@ -752,6 +756,26 @@ pub(super) mod tests {
         assert_eq!(private.lost, 60);
         assert_eq!(private.finish().await, 0);
         assert_eq!(seen.lock().unwrap().uploads.len(), 1);
+    }
+
+    /// The message that closes a session is made once when the server refuses it, and again
+    /// only after a failure. A session refused then is over for its credentials too.
+    #[tokio::test]
+    async fn a_refused_end_of_a_trace_is_not_told_again() {
+        for (status, uploads, over) in [
+            (401, 1, true),
+            (403, 1, true),
+            (400, 1, false),
+            (413, 1, false),
+            (502, LAST_TRIES, false),
+        ] {
+            let (url, seen) = ingest(move |_, _| status).await;
+            let outbox = outbox(url);
+            let session = outbox.session();
+            assert_eq!(outbox.finish().await, 0);
+            assert_eq!(seen.lock().unwrap().uploads.len(), uploads, "{status}");
+            assert_eq!(session.is_over(), over, "{status}");
+        }
     }
 
     /// The machine's policy is read before each upload. Once it sends nothing about targets,
