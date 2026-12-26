@@ -903,7 +903,7 @@ pub async fn run(mut params: InjectParams, tx: mpsc::UnboundedSender<Value>) {
         }));
     }
     let narrowed = |ep: &InjEndpoint| {
-        reads_only(&ep.method) && !may_reach_more_rows(&body_method(ep), params.test_writes)
+        reads_only(&ep.method) && !may_reach_more_rows(&ep.method_with_body(), params.test_writes)
     };
     // Said once a pass, since it is true of every POST in the list.
     if (classes.is_empty() || classes.iter().any(|c| c == "sqli" || c == "cmdi"))
@@ -2395,17 +2395,6 @@ fn changes_a_credential(names: &[String]) -> bool {
             .collect();
         seen.insert(bare, n.clone()).is_some_and(|first| first != n)
     })
-}
-
-/// The method the body of `ep` is sent with: an endpoint recorded as a GET sends its body
-/// as a POST.
-fn body_method(ep: &InjEndpoint) -> String {
-    let method = ep.method.to_uppercase();
-    if method == "GET" && !ep.body.is_empty() {
-        "POST".to_string()
-    } else {
-        method
-    }
 }
 
 fn sites_for(ep: &InjEndpoint, varying: &VaryingPaths) -> Vec<Site> {
