@@ -1,3 +1,7 @@
 # Saved HTTP responses the toolmark tests replay. The tests read them with LF line
 # endings, so a checkout must not turn those into CRLF, which Windows does by default.
 toolmark/tests/responses/** -text
+
+# Some tests read the source itself and look for whole lines in it, so it keeps its LF
+# line endings on Windows as well.
+*.rs text eol=lf
