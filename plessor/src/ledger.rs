@@ -38,6 +38,7 @@ impl State {
 }
 
 /// A template of a scan's plan, with where it starts and why, when it is not run.
+#[derive(Clone)]
 pub struct Planned {
     pub id: String,
     pub state: State,
