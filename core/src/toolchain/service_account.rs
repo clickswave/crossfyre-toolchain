@@ -11,6 +11,7 @@
 //! An install root made before there was such an account kept its configuration in root's
 //! home and gave the engines units of root's. [`ensure`] moves both over.
 
+#[cfg(unix)]
 use dguard::operator;
 use std::path::{Path, PathBuf};
 
