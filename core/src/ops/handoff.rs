@@ -208,8 +208,9 @@ pub(crate) struct Wordlist<'a> {
     /// What the op calls it, in the reason an op without it fails with.
     pub what: &'a str,
     pub url: &'a str,
-    /// The words it was sent as having, where the op says. One that comes with fewer is
-    /// not the list, or not all of it.
+    /// The words it was sent as having, where the op says, which are lines of its bytes
+    /// as [`lines_sent`] counts them. One that comes with fewer is not the list, or not
+    /// all of it.
     pub words: usize,
 }
 
@@ -224,21 +225,31 @@ pub(crate) async fn fetch(
     ext: &str,
 ) -> Result<(String, usize), String> {
     let Wordlist { what, url, words } = list;
-    let body = download(url, MAX_WORDLIST)
+    let (body, sent) = download(url, MAX_WORDLIST)
         .await
         .map_err(|e| format!("the {what} could not be downloaded: {e}"))?;
-    let got = body.lines().filter(|l| !l.trim().is_empty()).count();
-    if got < words {
-        return Err(format!("the {what} came with {got} of its {words} words"));
+    if sent < words {
+        return Err(format!("the {what} came with {sent} of its {words} words"));
     }
+    let got = body.lines().filter(|l| !l.trim().is_empty()).count();
     let path = put(slot, name, body.as_bytes())
         .map_err(|e| format!("the {what} could not be written for {ext}: {e}"))?;
     Ok((path, got))
 }
 
+/// How many lines of `body` hold more than space, whatever text the bytes are. In UTF-16
+/// the other half of a line's end is on the line after it, so a list that ends with one has
+/// a line more here than it has words, and an empty line counts.
+fn lines_sent(body: &[u8]) -> usize {
+    body.split(|b| *b == b'\n')
+        .filter(|line| !line.trim_ascii().is_empty())
+        .count()
+}
+
 /// The text at `url`, of at most `max` bytes, without the byte order mark a list saved on
-/// Windows can start with, which says whether it is UTF-16. The link is signed, so no error names it.
-async fn download(url: &str, max: usize) -> Result<String, String> {
+/// Windows can start with, which says whether it is UTF-16, and the [`lines_sent`] of its
+/// bytes. The link is signed, so no error names it.
+async fn download(url: &str, max: usize) -> Result<(String, usize), String> {
     let said = |e: reqwest::Error| match e.is_timeout() {
         true => "the storage did not answer in time".to_string(),
         false => e.without_url().to_string(),
@@ -263,7 +274,9 @@ async fn download(url: &str, max: usize) -> Result<String, String> {
         }
         body.extend_from_slice(&chunk);
     }
-    crate::body_text(headers, body).await.map_err(said)
+    let sent = lines_sent(&body);
+    let text = crate::body_text(headers, body).await.map_err(said)?;
+    Ok((text, sent))
 }
 
 /// `name` with anything but letters, digits, `-`, `_` and `.` replaced by `_`, and a
@@ -405,7 +418,7 @@ mod tests {
         })
         .await;
         let url = format!("{}/wl?X-Amz-Signature=abc", platform.url);
-        assert_eq!(download(&url, 12).await.unwrap(), "\"0123456789\"");
+        assert_eq!(download(&url, 12).await.unwrap().0, "\"0123456789\"");
         let why = download(&url, 11).await.unwrap_err();
         assert!(why.starts_with("it is larger than"), "{why}");
 
@@ -416,7 +429,8 @@ mod tests {
     }
 
     // A list saved on Windows starts with a byte order mark and is often UTF-16. The engine
-    // is given its words, and not the mark or the bytes between the letters.
+    // is given its words, and not the mark or the bytes between the letters. It is sent as
+    // having the lines of its bytes, or its words, and with more than either it is cut short.
     #[tokio::test]
     async fn a_list_is_written_as_the_words_its_encoding_spells() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -424,35 +438,44 @@ mod tests {
         let marked = format!("\u{feff}{words}");
         let utf16 = |bytes: fn(u16) -> [u8; 2]| marked.encode_utf16().flat_map(bytes).collect();
         let latin1 = words.chars().map(|c| c as u8).collect();
-        let lists: [(&str, &str, Vec<u8>); 5] = [
-            ("UTF-16LE", "text/plain", utf16(u16::to_le_bytes)),
-            ("UTF-16BE", "text/plain", utf16(u16::to_be_bytes)),
-            ("UTF-8 with a mark", "text/plain", marked.clone().into()),
-            ("UTF-8", "text/plain", words.into()),
-            ("Latin-1", "text/plain; charset=iso-8859-1", latin1),
+        let lists: [(&str, &str, Vec<u8>, usize); 5] = [
+            ("UTF-16LE", "text/plain", utf16(u16::to_le_bytes), 5),
+            ("UTF-16BE", "text/plain", utf16(u16::to_be_bytes), 4),
+            ("UTF-8 with a mark", "text/plain", marked.clone().into(), 3),
+            ("UTF-8", "text/plain", words.into(), 3),
+            ("Latin-1", "text/plain; charset=iso-8859-1", latin1, 3),
         ];
-        for (encoding, content_type, body) in lists {
+        for (encoding, content_type, body, lines) in lists {
             let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = format!("http://{}/wl", l.local_addr().unwrap());
             tokio::spawn(async move {
-                let (mut s, _) = l.accept().await.unwrap();
-                let _ = s.read(&mut [0u8; 4096]).await;
-                let len = body.len();
-                let head = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {len}\r\n\r\n"
-                );
-                let _ = s.write_all(&[head.as_bytes(), &body].concat()).await;
+                while let Ok((mut s, _)) = l.accept().await {
+                    let _ = s.read(&mut [0u8; 4096]).await;
+                    let len = body.len();
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {len}\r\n\r\n"
+                    );
+                    let _ = s.write_all(&[head.as_bytes(), &body].concat()).await;
+                }
             });
-            let list = Wordlist {
+            let list = |words| Wordlist {
                 what: "wordlist",
                 url: &url,
-                words: 3,
+                words,
             };
-            let mut slot = None;
-            let (path, got) = fetch(&mut slot, list, "wl.txt", "ambulo").await.unwrap();
-            let written = String::from_utf8(std::fs::read(&path).unwrap());
-            assert_eq!(written.as_deref(), Ok(words), "{encoding}");
-            assert_eq!(got, 3, "{encoding}");
+            for sent_as in [3, lines] {
+                let mut slot = None;
+                let (path, got) = fetch(&mut slot, list(sent_as), "wl.txt", "ambulo")
+                    .await
+                    .unwrap_or_else(|why| panic!("{encoding}: {why}"));
+                let written = String::from_utf8(std::fs::read(&path).unwrap());
+                assert_eq!(written.as_deref(), Ok(words), "{encoding}");
+                assert_eq!(got, 3, "{encoding}");
+            }
+            let short = fetch(&mut None, list(lines + 1), "wl.txt", "ambulo").await;
+            let more = lines + 1;
+            let why = format!("the wordlist came with {lines} of its {more} words");
+            assert_eq!(short, Err(why), "{encoding}");
         }
     }
 
