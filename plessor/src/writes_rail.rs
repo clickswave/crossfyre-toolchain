@@ -389,6 +389,12 @@ async fn a_post_is_not_sent_an_operator_that_matches_every_record_by_default() {
             said.contains("NoSQL injection is not tested"),
             "{method} {classes:?}: {said}"
         );
+        if classes == ["nosql"] {
+            // It names the way there is, within what an MCP client is shown of a note.
+            let note = said.split("NoSQL injection").nth(1).unwrap();
+            let shown: String = note.chars().take(300 - "NoSQL injection".len()).collect();
+            assert!(shown.contains(crate::inject::WITH_WRITES), "{shown}");
+        }
     }
 
     // Asked for, or on a method that only reads, the check runs and nothing is missing.

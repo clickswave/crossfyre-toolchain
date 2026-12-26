@@ -932,10 +932,11 @@ pub async fn run(mut params: InjectParams, tx: mpsc::UnboundedSender<Value>) {
     {
         let _ = tx.send(json!({
             "type": "log",
-            "message": "NoSQL injection is not tested in the JSON body of a POST: the operator it \
-                        sends matches every record, and a delete or an update behind the request \
-                        would reach them all. It is untested there, not absent. Re-run with \
-                        writes enabled against a target you are willing to change."
+            "message": format!(
+                "NoSQL injection is not tested in the JSON body of a POST, so it is untested \
+                 there, not absent: its operator matches every record, and a delete behind it \
+                 would reach them all. {WITH_WRITES}"
+            )
         }));
     }
     let mut tasks = params.tasks.clamp(1, 16);
