@@ -612,8 +612,10 @@ async fn a_launch_approved_elsewhere_says_here_what_it_reaches_past_the_file() {
     let said = peer.progress_messages.lock().unwrap().clone();
     assert!(!said.is_empty());
     assert!(
-        said.iter()
-            .all(|m| m.starts_with("Waiting for approval on Pixel 8") && m.contains(KEPT_OUT)),
+        said.iter().all(
+            |m| m.starts_with("Waiting for approval on Pixel 8. This launch")
+                && m.contains(KEPT_OUT)
+        ),
         "{said:?}"
     );
 }

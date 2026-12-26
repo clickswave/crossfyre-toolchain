@@ -211,7 +211,8 @@ pub(super) async fn wait(
         .map(|d| untrusted::clean(&d.name, 64))
         .collect();
     let waiting_on = if !phones.is_empty() {
-        format!("Waiting for approval on {}{past}", phones.join(", "))
+        let stop = if past.is_empty() { "" } else { "." };
+        format!("Waiting for approval on {}{stop}{past}", phones.join(", "))
     } else if a.fallback && peer.can_elicit_url() && page.is_some() {
         let url = page.clone().unwrap_or_default();
         let Some(message) = Question::new(&format!(
