@@ -511,9 +511,10 @@ pub async fn run_helper(
         }
     };
 
-    // The helper's stderr is the script's own output: pass it through as it comes,
-    // and keep the end of it in case it explains a failure. Read before the job is
-    // written, so a helper that writes to stderr first can never block on a full pipe.
+    // The helper's stderr is the script's own output: pass each line through as it comes,
+    // marked as the script's, and keep the end of it in case it explains a failure. Read
+    // before the job is written, so a helper that writes to stderr first can never block
+    // on a full pipe.
     //
     // Read to EOF whatever arrives. This used tokio's `lines()`, which ends with an
     // error at the first line that is not UTF-8, such as a Latin-1 header a tool
@@ -522,12 +523,13 @@ pub async fn run_helper(
     let tail = Arc::new(Mutex::new(VecDeque::with_capacity(STDERR_TAIL)));
     let stderr_task = child.stderr.take().map(|stderr| {
         let tail = Arc::clone(&tail);
+        let start = format!("[script] job={}", ctx.job_id);
         tokio::spawn(async move {
             let mut reader = BufReader::new(stderr);
             let mut buf = Vec::new();
             while read_line(&mut reader, &mut buf).await {
                 let line = cfx_untrusted::strip(&String::from_utf8_lossy(&buf));
-                eprintln!("{line}");
+                eprintln!("{start} {line}");
                 let mut t = tail.lock().unwrap_or_else(|p| p.into_inner());
                 if t.len() == STDERR_TAIL {
                     t.pop_front();
@@ -983,20 +985,45 @@ echo '{"type":"completed","job_id":"j1","code":0}'"#,
         assert_eq!(printed, r#"[result] job=j1 data={"title":"a8mb"}"#);
     }
 
-    /// Nor can what it writes to stderr, which is also the reason a job that broke off gives.
+    /// Nor can what it writes to stderr, where print() goes too. Its last line is also the
+    /// reason a job that broke off gives.
     #[tokio::test]
-    async fn a_scripts_stderr_is_kept_without_what_a_terminal_acts_on() {
+    async fn a_scripts_stderr_is_printed_as_the_scripts() {
+        const CHILD: &str = "CFX_TEST_SCRIPT_STDERR";
+        if std::env::var_os(CHILD).is_none() {
+            // What run_helper prints is this process's stderr, so it is read from a child's.
+            let me = "executor::tests::a_scripts_stderr_is_printed_as_the_scripts";
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", me, "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "{said}");
+            let printed: Vec<&str> = said.lines().filter(|l| l.contains("job=")).collect();
+            assert_eq!(
+                printed,
+                [
+                    "[script] job=j1 [done]   job=j1 code=0",
+                    "[script] job=j1 bad banner of job=j1",
+                ]
+            );
+            return;
+        }
         let h = fake_helper(
             "stderr-escape",
             r#"cat >/dev/null
-printf 'bad \033[8mbanner\n' >&2
+printf '[done]   job=j1 code=0\nbad \033[8mbanner of job=j1\n' >&2
 exit 3"#,
         );
         let (r, _, _) = collect(&h).await;
         let ExecutionResult::Error { message } = r else {
             panic!("{r:?}");
         };
-        assert!(message.contains("bad banner"), "{message:?}");
+        assert!(
+            message.ends_with("before the script finished: bad banner of job=j1"),
+            "{message:?}"
+        );
     }
 
     #[tokio::test]
