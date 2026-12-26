@@ -524,7 +524,8 @@ impl Strings {
 /// Whether the single quote at `at`, which closes no string, is the apostrophe of a word, as in
 /// `don't` and `the users' own`, and not the start of a string. Only a keyword or the letters
 /// of `b'...'` stand right before a string, and `N'...'` and the like count as such where a
-/// value goes, for `l'` and `n'` are words in French.
+/// value goes, for `l'` and `n'` are words in French. The letter of a shell option, as in
+/// `cut -d':'`, and a capital one of SQL do as well where the string they start is closed.
 fn in_word(s: &str, at: usize) -> bool {
     const KEYWORDS: &[&str] = &[
         "return", "case", "throw", "typeof", "in", "of", "yield", "await", "echo", "print",
@@ -536,7 +537,19 @@ fn in_word(s: &str, at: usize) -> bool {
         word.len() <= 2 && bytes.all(|b| letters.contains(&b.to_ascii_lowercase()))
     };
     let kind = of(b"bruf") || (of(b"brufnexl") && rest.trim_end().ends_with(['=', '(']));
-    !kind && !KEYWORDS.contains(&word)
+    let maybe = rest.ends_with('-') || ["N", "E"].contains(&word);
+    !(kind || KEYWORDS.contains(&word) || maybe && next_quote_closes(s, at))
+}
+
+/// Whether the next single quote after the one at `at` can close a string opened there. The
+/// one a value starts with, as in `-don't log PASSWORD='value'`, can not.
+fn next_quote_closes(s: &str, at: usize) -> bool {
+    s[at + 1..].split_once('\'').is_some_and(|(held, after)| {
+        let named = held
+            .strip_suffix('=')
+            .is_some_and(|n| n.ends_with(|c: char| c.is_alphanumeric() || c == '_'));
+        !named || after.starts_with(char::is_whitespace)
+    })
 }
 
 /// The value of an assignment in a command that is itself in single quotes, given where the
@@ -2111,6 +2124,41 @@ mod unit {
             (
                 "@a = N'keep!', @PASSWORD=N'/s3cret'",
                 "@a = N'keep!', @PASSWORD='[redacted]'",
+            ),
+            // The value of a shell option is a string right after a letter, and so is what
+            // SQL writes after a capital one.
+            (
+                "H=$(cut -d':' -f1 hosts) DB_PASSWORD='/s3cret' ./run",
+                "H=$(cut -d':' -f1 hosts) DB_PASSWORD='[redacted]' ./run",
+            ),
+            (
+                "cut -d'=' -f2 a.env; export API_KEY='+s3cret'",
+                "cut -d'=' -f2 a.env; export API_KEY='[redacted]'",
+            ),
+            (
+                r#"curl -sd'{"a":1}' -H'Accept: */*' http://x/ ; SECRET_KEY='/s3cret'"#,
+                r#"curl -sd'{"a":1}' -H'Accept: */*' http://x/ ; SECRET_KEY='[redacted]'"#,
+            ),
+            (
+                "grep -v'^TOKEN=' .env; TOKEN='/s3cret'",
+                "grep -v'^TOKEN=' .env; TOKEN='[redacted]'",
+            ),
+            (
+                "SELECT N'--' ; ALTER LOGIN a WITH PASSWORD='/s3cret'",
+                "SELECT N'--' ; ALTER LOGIN a WITH PASSWORD='[redacted]'",
+            ),
+            (
+                "SELECT E'a;' ; ALTER ROLE a SET x.PASSWORD='/s3cret'",
+                "SELECT E'a;' ; ALTER ROLE a SET x.PASSWORD='[redacted]'",
+            ),
+            // The same letters before an apostrophe.
+            (
+                "-don't log PASSWORD='/s3cret'",
+                "-don't log PASSWORD='[redacted]'",
+            ),
+            (
+                "N'oubliez pas, PASSWORD='/s3cret'",
+                "N'oubliez pas, PASSWORD='[redacted]'",
             ),
             // A keyword is no word an apostrophe follows.
             ("throw'token='+e+' is bad'", "throw'token='+e+' is bad'"),
