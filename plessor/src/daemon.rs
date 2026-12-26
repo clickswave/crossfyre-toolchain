@@ -1,10 +1,11 @@
-use crate::plessor_db::PlessorDb;
+use crate::plessor_db::{PlessorDb, ScanLedger};
 use crate::template::Packs;
 use cfx_db::scans::Status;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::future::Future;
+use std::sync::Arc;
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
@@ -215,8 +216,7 @@ async fn handle_connection(
         }
         let (params, egress) = (req.params, req.egress);
         // The template scan keeps its plan; every operation keeps its record and findings.
-        let scan =
-            |p, tx, id| crate::engine::run(p, tx, std::sync::Arc::new(db.ledger(id)), packs.now());
+        let scan = |p, tx, ledger| crate::engine::run(p, tx, ledger, packs.now());
         // Every operation from here on sends: say which pacing it runs with.
         let says = |what: &str| eprintln!("[{}] {what}: {}", role.name(), cfx_pacing::load().say());
         macro_rules! op {
@@ -507,7 +507,7 @@ async fn run_op<P, F, Fut>(
 ) -> Result<(), BoxError>
 where
     P: DeserializeOwned + Routed + Send + 'static,
-    F: FnOnce(P, mpsc::UnboundedSender<Value>, Option<String>) -> Fut,
+    F: FnOnce(P, mpsc::UnboundedSender<Value>, Arc<ScanLedger>) -> Fut,
     Fut: Future<Output = ()> + Send + 'static,
 {
     let asked = params.clone();
@@ -553,7 +553,9 @@ where
     let mut keeper = cfx_db::found::Keeper::new(db.pool(), id.as_deref())
         .counting(held.as_ref().map(transport::limit::Held::sends));
     let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
-    let op = dguard::spawn_busy(run(p, tx, id.clone()));
+    // Kept here as well, so that what it holds is written when the operation is stopped.
+    let ledger = Arc::new(db.ledger(id.clone()));
+    let op = dguard::spawn_busy(run(p, tx, Arc::clone(&ledger)));
     let mut reading = true;
     loop {
         tokio::select! {
@@ -563,7 +565,7 @@ where
                     acked(&mut ev, id.as_deref());
                     if let Err(e) = write_line(writer, &ev).await {
                         op.abort();
-                        keeper.end().await;
+                        tokio::join!(keeper.end(), ledger.end());
                         db.finish(scan, Status::Stopped).await;
                         return Err(e);
                     }
@@ -573,7 +575,7 @@ where
                         Ok(()) => Status::Completed,
                         Err(_) => Status::Failed,
                     };
-                    keeper.end().await;
+                    tokio::join!(keeper.end(), ledger.end());
                     db.finish(scan, ended).await;
                     return Ok(());
                 }
@@ -586,12 +588,13 @@ where
                         let cancelled = serde_json::json!({"type": "done", "cancelled": true});
                         // Answered once the scan can be taken up again, but without waiting
                         // for a database that is away or slow.
-                        if keeper.flush().await {
+                        let kept = tokio::join!(keeper.flush(), ledger.flush());
+                        if kept == (true, true) {
                             db.finish(scan, Status::Stopped).await;
                             return write_line(writer, &cancelled).await;
                         }
                         let told = write_line(writer, &cancelled).await;
-                        keeper.end().await;
+                        tokio::join!(keeper.end(), ledger.end());
                         db.finish(scan, Status::Stopped).await;
                         return told;
                     }
@@ -621,7 +624,7 @@ fn acked(ev: &mut Value, scan: Option<&str>) {
 }
 
 /// An operation that keeps nothing of its own between runs, as [`run_op`] takes one.
-fn plain<P, F, Fut>(run: F) -> impl FnOnce(P, mpsc::UnboundedSender<Value>, Option<String>) -> Fut
+fn plain<P, F, Fut>(run: F) -> impl FnOnce(P, mpsc::UnboundedSender<Value>, Arc<ScanLedger>) -> Fut
 where
     F: FnOnce(P, mpsc::UnboundedSender<Value>) -> Fut,
 {
@@ -641,7 +644,6 @@ async fn write_line(writer: &mut OwnedWriteHalf, v: &Value) -> Result<(), BoxErr
 mod tests {
     //! Cancellation, counted at the target's socket.
     use super::*;
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, Lines};
@@ -1678,11 +1680,12 @@ mod tests {
         scratch.done().await;
     }
 
-    /// A cancel is answered while the database is away, and what the scan found is on its
-    /// record once the database is back.
+    /// A cancel is answered while the database is away, and what the scan found and which
+    /// template it ran are on its record once the database is back.
     #[tokio::test]
     #[ignore = "needs PostgreSQL's programs"]
     async fn a_cancel_does_not_wait_for_the_database() {
+        use crate::ledger::{Ledger, Planned, State};
         #[derive(Deserialize)]
         struct Nothing {}
         impl Routed for Nothing {
@@ -1692,6 +1695,13 @@ mod tests {
         let params = serde_json::json!({"target": "http://app.test/"});
         let kept = PlessorDb::new(scratch.pool.clone());
         let taken = kept.start("scan", &params).await;
+        let template = Planned {
+            id: "t".into(),
+            state: State::Queued,
+            reason: None,
+        };
+        let id = taken.as_ref().map(|scan| scan.id.clone());
+        kept.ledger(id).plan("pack", &[template]).await;
         // A pool with its one connection taken gets none, as while the server is away.
         let pool = sqlx::postgres::PgPoolOptions::new()
             .max_connections(1)
@@ -1705,7 +1715,8 @@ mod tests {
         let serving = tokio::spawn(async move {
             let (reader, mut writer) = served.unwrap().0.into_split();
             let mut lines = dguard::Lines::new(BufReader::new(reader));
-            let run = |_: Nothing, tx: mpsc::UnboundedSender<Value>, _| async move {
+            let run = |_: Nothing, tx: mpsc::UnboundedSender<Value>, ledger: Arc<ScanLedger>| async move {
+                ledger.state("t", State::Sent).await;
                 let found = serde_json::json!({"type": "finding", "data": {"type": "x"}});
                 tx.send(found).unwrap();
                 std::future::pending::<()>().await;
@@ -1746,6 +1757,11 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!((status.as_str(), findings), ("stopped", 1));
+        let ran: Vec<String> = sqlx::query_scalar("SELECT state FROM template_states")
+            .fetch_all(&scratch.pool)
+            .await
+            .unwrap();
+        assert_eq!(ran, ["sent"]);
         scratch.done().await;
     }
 

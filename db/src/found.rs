@@ -31,10 +31,10 @@ const MARKED_EVERY: Duration = Duration::from_secs(60);
 
 /// How long a write may hold up what the scan says next, as one does while the database
 /// cannot be reached.
-const WRITE_WITHIN: Duration = Duration::from_secs(2);
+pub const WRITE_WITHIN: Duration = Duration::from_secs(2);
 
 /// How long the end of a scan waits for a database that does not answer.
-const END_WITHIN: Duration = Duration::from_secs(30);
+pub const END_WITHIN: Duration = Duration::from_secs(30);
 
 /// The most findings and log lines held for a database that cannot be reached.
 const OWED_AT_MOST: usize = 10_000;
@@ -436,7 +436,7 @@ impl Keeper {
 /// Whether `e` says that the database did not answer, and not that it refused. A server that
 /// is stopping, or that another of its processes brought down, ends what it was running with
 /// an error of its own.
-fn unanswered(e: &sqlx::Error) -> bool {
+pub fn unanswered(e: &sqlx::Error) -> bool {
     match e {
         sqlx::Error::PoolTimedOut | sqlx::Error::Io(_) => true,
         // admin_shutdown, crash_shutdown and cannot_connect_now.

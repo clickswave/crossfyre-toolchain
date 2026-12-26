@@ -3,8 +3,11 @@
 //! findings table every engine has (see [`cfx_db::found`]).
 
 use crate::ledger::{Ledger, Planned, Planning, State};
+use cfx_db::found::{END_WITHIN, WRITE_WITHIN, unanswered};
 use cfx_db::scans::{Key, Running, Status};
 use serde_json::Value;
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
 
 /// Why a scan other than a template scan is not taken up again.
 const NOT_A_TEMPLATE_SCAN: &str =
@@ -12,7 +15,13 @@ const NOT_A_TEMPLATE_SCAN: &str =
 
 /// How long after a template scan last changed the same request still takes it up again.
 /// Later, what it had found is old news, and the request is a new scan.
-const TAKEN_UP_WITHIN: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+const TAKEN_UP_WITHIN: Duration = Duration::from_secs(24 * 3600);
+
+/// How long a scan waits for its plan to be kept, or read when it is taken up again.
+const PLAN_WITHIN: Duration = Duration::from_secs(10);
+
+/// How long a database that did not answer is not asked again.
+const ASKED_AGAIN_AFTER: Duration = Duration::from_secs(1);
 
 /// plessor's part of the database: its schema, and the files that make its tables.
 pub const ENGINE: cfx_db::Engine = cfx_db::Engine {
@@ -51,7 +60,7 @@ impl PlessorDb {
             .database("none");
         Self {
             pool: sqlx::postgres::PgPoolOptions::new()
-                .acquire_timeout(std::time::Duration::from_millis(100))
+                .acquire_timeout(Duration::from_millis(100))
                 .connect_lazy_with(opts),
         }
     }
@@ -173,17 +182,86 @@ impl PlessorDb {
         ScanLedger {
             db: self.clone(),
             scan,
+            owed: Default::default(),
         }
     }
 }
 
-/// One template scan's [`Ledger`], kept in plessor's tables.
+/// One template scan's [`Ledger`], kept in plessor's tables. A state the database does not
+/// answer for is held for a later write, as a [`cfx_db::found::Keeper`] holds what the scan
+/// found, so that the scan goes on meanwhile.
 pub struct ScanLedger {
     db: PlessorDb,
     scan: Option<String>,
+    owed: tokio::sync::Mutex<Owed>,
+}
+
+/// What a [`ScanLedger`] has not written yet.
+#[derive(Default)]
+struct Owed {
+    /// The last state of each template it is not written of.
+    states: BTreeMap<String, State>,
+    /// When the database did not answer the last write.
+    away: Option<Instant>,
 }
 
 impl ScanLedger {
+    /// Write the states not written yet. Whether none is left: a database that does not
+    /// answer in [`WRITE_WITHIN`] is not waited for. What it refuses is said and not tried
+    /// again.
+    pub async fn flush(&self) -> bool {
+        self.write(&mut *self.owed.lock().await).await
+    }
+
+    /// Write the states not written yet, at the end of the scan. A database that does not
+    /// answer is asked again each second, for [`END_WITHIN`].
+    pub async fn end(&self) {
+        let from = Instant::now();
+        while !self.flush().await {
+            if from.elapsed() >= END_WITHIN {
+                let left = self.owed.lock().await.states.len();
+                eprintln!("[plessor] the states of {left} templates were not kept");
+                return;
+            }
+            tokio::time::sleep(ASKED_AGAIN_AFTER).await;
+        }
+    }
+
+    async fn write(&self, owed: &mut Owed) -> bool {
+        let Some(scan) = &self.scan else {
+            return true;
+        };
+        if owed.states.is_empty() {
+            return true;
+        }
+        let (ids, states): (Vec<&str>, Vec<&str>) = (owed.states.iter())
+            .map(|(id, state)| (id.as_str(), state.as_str()))
+            .unzip();
+        let write = sqlx::query(
+            "UPDATE template_states t SET state = s.state, updated_at = now() \
+             FROM unnest($2::text[], $3::text[]) AS s (id, state) \
+             WHERE t.scan_id = $1 AND t.template_id = s.id",
+        )
+        .bind(scan)
+        .bind(ids)
+        .bind(states)
+        .execute(&self.db.pool);
+        match tokio::time::timeout(WRITE_WITHIN, write).await {
+            Err(_) => {
+                owed.away = Some(Instant::now());
+                return false;
+            }
+            Ok(Err(e)) if unanswered(&e) => {
+                owed.away = Some(Instant::now());
+                return false;
+            }
+            Ok(Err(e)) => eprintln!("[plessor] could not keep where its templates are: {e}"),
+            Ok(Ok(_)) => {}
+        }
+        *owed = Owed::default();
+        true
+    }
+
     async fn make_plan(
         &self,
         scan: &str,
@@ -273,28 +351,25 @@ impl Ledger for ScanLedger {
         let Some(scan) = &self.scan else {
             return Planning::default();
         };
-        match self.make_plan(scan, pack, templates).await {
-            Ok(planning) => planning,
-            Err(e) => {
-                eprintln!("[plessor] could not keep the scan's plan: {e}");
-                Planning::default()
-            }
-        }
+        let made = tokio::time::timeout(PLAN_WITHIN, self.make_plan(scan, pack, templates)).await;
+        let why = match made {
+            Ok(Ok(planning)) => return planning,
+            Ok(Err(e)) => e.to_string(),
+            Err(_) => "no answer in time".to_string(),
+        };
+        eprintln!("[plessor] could not keep the scan's plan: {why}");
+        Planning::default()
     }
 
     async fn state(&self, id: &str, state: State) {
-        let Some(scan) = &self.scan else {
+        if self.scan.is_none() {
             return;
-        };
-        let _ = sqlx::query(
-            "UPDATE template_states SET state = $3, updated_at = now() \
-             WHERE scan_id = $1 AND template_id = $2",
-        )
-        .bind(scan)
-        .bind(id)
-        .bind(state.as_str())
-        .execute(&self.db.pool)
-        .await;
+        }
+        let mut owed = self.owed.lock().await;
+        owed.states.insert(id.to_string(), state);
+        if owed.away.is_none_or(|at| at.elapsed() >= ASKED_AGAIN_AFTER) {
+            self.write(&mut owed).await;
+        }
     }
 }
 
@@ -367,6 +442,72 @@ mod tests {
         let taken = db.start("scan", &by_id).await.expect("taken up by its id");
         assert_eq!(taken.id, id);
         db.finish(Some(taken), Status::Stopped).await;
+        scratch.done().await;
+    }
+
+    /// A template scan is not held up at each of its templates by a database that is away.
+    #[tokio::test]
+    async fn a_scan_goes_on_while_the_database_is_away() {
+        let (port, _held) = cfx_db::testing::closed_port();
+        let away = sqlx::postgres::PgConnectOptions::new()
+            .host("127.0.0.1")
+            .port(port)
+            .username("none")
+            .database("none");
+        let db = PlessorDb::new(sqlx::PgPool::connect_lazy_with(away));
+        let ledger = db.ledger(Some("s".into()));
+        let ran = async {
+            for i in 0..40 {
+                ledger.state(&format!("t{i}"), State::Sent).await;
+            }
+            ledger.flush().await
+        };
+        let ran = tokio::time::timeout(Duration::from_secs(12), ran).await;
+        assert!(
+            !ran.expect("forty templates in time"),
+            "nothing was written"
+        );
+        let planned = tokio::time::timeout(PLAN_WITHIN * 2, ledger.plan("pack", &[])).await;
+        assert_eq!(planned.expect("a plan in time"), Planning::default());
+    }
+
+    /// The last state of each template that ran while the database was away is kept once it
+    /// is back, so that the scan taken up again does not run those again.
+    #[tokio::test]
+    #[ignore = "needs PostgreSQL's programs"]
+    async fn the_states_said_while_the_database_was_away_are_kept_once_it_is_back() {
+        let scratch = cfx_db::testing::Scratch::new(&ENGINE).await;
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect_lazy_with((*scratch.pool.connect_options()).clone());
+        let db = PlessorDb::new(pool.clone());
+        let asked = serde_json::json!({"target": "http://app.test/"});
+        let scan = db.start("scan", &asked).await.expect("kept");
+        let templates = ["a", "b", "c", "d"].map(|id| Planned {
+            id: id.into(),
+            state: State::Queued,
+            reason: None,
+        });
+        let ledger = db.ledger(Some(scan.id.clone()));
+        ledger.plan("pack", &templates).await;
+        ledger.state("a", State::Sent).await;
+
+        let taken = pool.acquire().await.unwrap();
+        ledger.state("b", State::Matched).await;
+        ledger.state("b", State::Confirmed).await;
+        ledger.state("c", State::Sent).await;
+        assert!(!ledger.flush().await);
+        let back = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            drop(taken);
+        };
+        tokio::join!(ledger.end(), back);
+        assert!(ledger.owed.lock().await.states.is_empty());
+
+        let done = ledger.plan("pack", &templates).await.done;
+        assert_eq!(done, ["a", "b", "c"].map(String::from).into());
+        db.finish(Some(scan), Status::Stopped).await;
+        pool.close().await;
         scratch.done().await;
     }
 
