@@ -6,6 +6,7 @@
 //! that has to know the account asks here.
 
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 /// An account: uid, gid, home and name.
 pub type Account = (u32, u32, PathBuf, String);
@@ -34,16 +35,28 @@ pub fn operator() -> Option<Account> {
 }
 
 /// The user a process that runs as root acts for through sudo: the one `SUDO_USER` names,
-/// or for root itself the one who set up the node on this machine.
+/// or for root itself the one who set up the node on this machine. The process goes on
+/// acting for that one when it removes the node, as an uninstall does.
 pub fn sudo_user() -> Option<String> {
+    static OF_THE_NODE: OnceLock<String> = OnceLock::new();
     if !crate::start::is_root() {
         return None;
     }
     let named = |name: &String| !name.is_empty() && name != "root";
     std::env::var("SUDO_USER").ok().filter(named).or_else(|| {
-        let unit = std::fs::read_to_string(NODE_UNIT).ok()?;
-        unit_user(&unit).filter(named)
+        kept(&OF_THE_NODE, || {
+            let unit = std::fs::read_to_string(NODE_UNIT).ok()?;
+            unit_user(&unit).filter(named)
+        })
     })
+}
+
+/// What `find` found the first time it found anything.
+fn kept(found: &OnceLock<String>, find: impl FnOnce() -> Option<String>) -> Option<String> {
+    if found.get().is_none() {
+        let _ = found.set(find()?);
+    }
+    found.get().cloned()
 }
 
 /// The user the node unit `unit` runs the node for.
@@ -227,6 +240,14 @@ mod tests {
         assert_eq!(unit_user("[Service]\nRestart=on-failure\n"), None);
     }
 
+    #[test]
+    fn who_the_node_runs_for_stands_once_the_node_is_removed() {
+        let found = OnceLock::new();
+        assert_eq!(kept(&found, || None), None);
+        assert_eq!(kept(&found, || Some("op".into())).as_deref(), Some("op"));
+        assert_eq!(kept(&found, || None).as_deref(), Some("op"));
+    }
+
     #[cfg(unix)]
     #[test]
     fn root_follows_no_link_to_a_file_in_the_service_account_s_home() {
@@ -263,6 +284,19 @@ mod tests {
     #[test]
     fn a_process_that_is_not_root_acts_for_nobody_else() {
         if crate::start::is_root() {
+            return;
+        }
+        // Run again with a sudo user named, which must change nothing.
+        if std::env::var("SUDO_USER").as_deref() != Ok("daemon") {
+            let name = "operator::tests::a_process_that_is_not_root_acts_for_nobody_else";
+            let again = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name])
+                .env("SUDO_USER", "daemon")
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&again.stdout);
+            assert!(again.status.success(), "{said}");
+            assert!(said.contains("1 passed"), "{said}");
             return;
         }
         assert_eq!(operator(), None);
