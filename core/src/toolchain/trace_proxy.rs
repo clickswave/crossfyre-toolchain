@@ -1432,6 +1432,22 @@ mod saved_ca_tests {
         assert!(PORTAL_HTML.contains("up to 30 days"));
     }
 
+    /// The CA and its key are in root's own directory where the engines have an account, and
+    /// not in the toolchain directory, which is that account's or one `--data-dir` names.
+    #[cfg(unix)]
+    #[test]
+    fn the_ca_is_in_root_s_own_directory_where_the_engines_have_an_account() {
+        use crate::toolchain::service_account::with_own_dir;
+        let toolchain = crate::toolchain::config::TestToolchainDir::new();
+        let in_dir = |dir: &std::path::Path| {
+            let dir = dir.join("web-tracer");
+            (dir.join("ca-cert.pem"), dir.join("ca-key.pem"))
+        };
+        let own = std::path::Path::new("/root/.config/crossfyre");
+        assert_eq!(with_own_dir(own, ca_paths), in_dir(own));
+        assert_eq!(ca_paths(), in_dir(toolchain.path()));
+    }
+
     /// The page names the directory the key is in on this system, not the one it has on
     /// another.
     #[tokio::test]
