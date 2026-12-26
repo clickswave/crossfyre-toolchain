@@ -17,6 +17,7 @@ use crate::scans::{safe_stream, safe_text};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use std::collections::VecDeque;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -52,6 +53,12 @@ pub struct Learned {
     pub gives_way: fn(&Value, &Value) -> bool,
 }
 
+/// An engine's own write of an event, in tables only it has. It can come again for an event
+/// the database did not answer for.
+pub type Own = Box<
+    dyn Fn(&Value) -> Pin<Box<dyn Future<Output = Result<(), sqlx::Error>> + Send>> + Send + Sync,
+>;
+
 /// Keeps what one scan's events say, as its daemon relays them.
 pub struct Keeper {
     pool: PgPool,
@@ -76,6 +83,7 @@ pub struct Keeper {
     /// earlier run of a scan taken up again, which this run's count adds to.
     before: Option<u64>,
     learned: Learned,
+    own: Option<Own>,
 }
 
 impl Keeper {
@@ -97,6 +105,7 @@ impl Keeper {
                 fields: &[],
                 gives_way: |_, _| false,
             },
+            own: None,
         }
     }
 
@@ -104,6 +113,12 @@ impl Keeper {
     /// last learned in them.
     pub fn learning(mut self, learned: Learned) -> Self {
         self.learned = learned;
+        self
+    }
+
+    /// Have the engine keep each event in tables of its own as well, a `service` included.
+    pub fn with_own(mut self, own: Own) -> Self {
+        self.own = Some(own);
         self
     }
 
@@ -126,7 +141,8 @@ impl Keeper {
         }
         let kind = event["type"].as_str().unwrap_or_default();
         match kind {
-            "finding" | "result" | "takeover" | "log" | "error" => {
+            "service" if self.own.is_none() => return,
+            "finding" | "result" | "takeover" | "log" | "error" | "service" => {
                 if self.owed.len() < OWED_AT_MOST {
                     self.owed.push_back(event.clone());
                 } else {
@@ -158,7 +174,16 @@ impl Keeper {
 
     /// Write `event`, a finding or a log line of scan `scan`.
     async fn keep(&self, scan: &str, event: &Value) -> Result<(), sqlx::Error> {
+        if let Some(own) = &self.own
+            && let Err(e) = own(event).await
+        {
+            if unanswered(&e) {
+                return Err(e);
+            }
+            eprintln!("[db] could not keep what scan {scan} said in the engine's own tables: {e}");
+        }
         let level = match event["type"].as_str().unwrap_or_default() {
+            "service" => return Ok(()),
             "finding" => return self.found(scan, &event["data"]).await,
             "result" | "takeover" => {
                 let mut data = event.clone();

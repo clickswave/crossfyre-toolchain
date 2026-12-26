@@ -235,7 +235,7 @@ mod tests {
         run(db, &crate::knowledge::compiled_for_tests(), tx).await;
         let mut found = Vec::new();
         while let Ok(event) = rx.try_recv() {
-            db.event(scan.as_ref().map(|s| s.id.as_str()), &event).await;
+            db.event(&event).await.expect("kept");
             if event.pointer("/data/type") == Some(&json!("technology")) {
                 found.push((
                     event["data"]["name"].as_str().unwrap().to_string(),
@@ -254,7 +254,7 @@ mod tests {
         run(db, cves, tx).await;
         let mut leads = Vec::new();
         while let Ok(event) = rx.try_recv() {
-            db.event(scan.as_ref().map(|s| s.id.as_str()), &event).await;
+            db.event(&event).await.expect("kept");
             if event.pointer("/data/type") == Some(&json!("vulnerability")) {
                 leads.push(event["data"].clone());
             }
@@ -308,21 +308,16 @@ mod tests {
         let scan = db
             .start("fingerprint", "http://127.0.0.1/", &json!({}))
             .await;
-        let id = scan.as_ref().map(|s| s.id.as_str());
-        db.event(
-            id,
-            &at(json!({"type": "technology", "name": "Apache HTTP Server",
-            "version": "2.4.49", "distro": "Ubuntu", "confidence": 50, "evidence": [],
-            "cpe": "cpe:2.3:a:apache:http_server:2.4.49:*:*:*:*:*:*:*",
-            "cpe_names": ["a:apache:http_server"]})),
-        )
-        .await;
-        db.event(
-            id,
-            &at(json!({"type": "vulnerability", "source": "toolmark-cve",
-            "product": "Apache HTTP Server", "cve": "CVE-2099-0001"})),
-        )
-        .await;
+        for found in [
+            json!({"type": "technology", "name": "Apache HTTP Server",
+                "version": "2.4.49", "distro": "Ubuntu", "confidence": 50, "evidence": [],
+                "cpe": "cpe:2.3:a:apache:http_server:2.4.49:*:*:*:*:*:*:*",
+                "cpe_names": ["a:apache:http_server"]}),
+            json!({"type": "vulnerability", "source": "toolmark-cve",
+                "product": "Apache HTTP Server", "cve": "CVE-2099-0001"}),
+        ] {
+            db.event(&at(found)).await.expect("kept");
+        }
         db.finish(scan, Status::Completed).await;
 
         let folder = tempfile::tempdir().unwrap();

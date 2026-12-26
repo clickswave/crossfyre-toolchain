@@ -388,9 +388,14 @@ async fn forward(
         let id = scan.as_ref().map(|s| s.id.clone());
         // What the scan found, said and how far it got, as every engine keeps it, beside
         // the inventory toolmark keeps of its own.
-        let mut keeper = cfx_db::found::Keeper::new(keeping.pool(), id.as_deref()).counting(sends);
+        let inventory = keeping.clone();
+        let mut keeper = cfx_db::found::Keeper::new(keeping.pool(), id.as_deref())
+            .counting(sends)
+            .with_own(Box::new(move |ev| {
+                let (inventory, ev) = (inventory.clone(), ev.clone());
+                Box::pin(async move { inventory.event(&ev).await })
+            }));
         while let Some(mut ev) = rx.recv().await {
-            keeping.event(id.as_deref(), &ev).await;
             keeper.event(&ev).await;
             // The ack names the scan it is kept as, for a client to read it back by.
             if ev["type"] == "ack" {
@@ -406,7 +411,10 @@ async fn forward(
             Err(_) if asked.load(std::sync::atomic::Ordering::SeqCst) => Status::Stopped,
             Err(_) => Status::Failed,
         };
-        keeper.flush().await;
+        // The client's answer ends with `out`, once the scan is let go, but does not wait for
+        // a database that is away or slow.
+        let _out = keeper.flush().await.then_some(out);
+        keeper.end().await;
         keeping.finish(scan, ended).await;
     });
     let Client {
@@ -1167,6 +1175,99 @@ mod tests {
         .await
         .unwrap();
         assert!(bodies > 0, "no page's body was kept to be matched again");
+        scratch.done().await;
+    }
+
+    /// What a scan finds is passed on while the database is away, and a cancel is answered,
+    /// and once the database is back the products are in the inventory, whether the scan
+    /// ended or was cancelled.
+    #[tokio::test]
+    #[ignore = "needs PostgreSQL's programs"]
+    async fn the_inventory_is_written_once_the_database_is_back() {
+        let scratch = cfx_db::testing::Scratch::new(&crate::libs::toolmark_db::ENGINE).await;
+        let kept = ToolmarkDb::new(scratch.pool.clone());
+        for (host, cancelled) in [("ended.test", false), ("cancelled.test", true)] {
+            let params = serde_json::json!({"target": host});
+            let scan = kept.start("fingerprint", host, &params).await;
+            let id = scan.as_ref().expect("kept").id.clone();
+            // A pool with its one connection taken gets none, as while the server is away.
+            let pool = sqlx::postgres::PgPoolOptions::new()
+                .max_connections(1)
+                .connect_lazy_with((*scratch.pool.connect_options()).clone());
+            let held = pool.acquire().await.unwrap();
+            let db = ToolmarkDb::new(pool);
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let to = listener.local_addr().unwrap();
+            let (client, served) = tokio::join!(TcpStream::connect(to), listener.accept());
+            tokio::spawn(async move {
+                let (reader, mut writer) = served.unwrap().0.into_split();
+                let mut lines = dguard::Lines::new(BufReader::new(reader));
+                let (tx, rx) = mpsc::unbounded_channel();
+                let op = tokio::spawn(async move {
+                    for n in 0..10 {
+                        let found = serde_json::json!({"type": "finding", "data": {
+                            "type": "technology", "host": host, "port": 443, "scheme": "https",
+                            "name": format!("Product {n}"), "version": "1", "evidence": []}});
+                        tx.send(found).unwrap();
+                    }
+                    if cancelled {
+                        std::future::pending::<()>().await;
+                    }
+                    tx.send(serde_json::json!({"type": "done"})).unwrap();
+                });
+                let gate = dguard::Gate::default();
+                let to = Client {
+                    writer: &mut writer,
+                    lines: &mut lines,
+                    gate: &gate,
+                };
+                let _ = forward(op, rx, to, &db, scan, None).await;
+            });
+            let (reader, mut writer) = client.unwrap().into_split();
+            let mut said = BufReader::new(reader).lines();
+            let all = async {
+                for _ in 0..10 {
+                    let line = said.next_line().await.unwrap().unwrap();
+                    assert!(line.contains("Product"), "{line}");
+                }
+                if cancelled {
+                    let ask = b"{\"operation\":\"cancel\"}\n";
+                    writer.write_all(ask).await.unwrap();
+                }
+                said.next_line().await.unwrap().unwrap()
+            };
+            let last = tokio::time::timeout(Duration::from_secs(12), all)
+                .await
+                .expect("all of it while the database is away");
+            assert!(last.contains("done"), "{last}");
+            assert_eq!(last.contains("cancelled"), cancelled, "{last}");
+            drop(held);
+            let mut status = String::new();
+            for _ in 0..100 {
+                status = sqlx::query_scalar("SELECT status FROM scans WHERE id = $1")
+                    .bind(&id)
+                    .fetch_one(&scratch.pool)
+                    .await
+                    .unwrap();
+                if status != "running" {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            assert_eq!(status, if cancelled { "stopped" } else { "completed" });
+            for (table, of) in [
+                ("findings WHERE scan_id = $1", id.as_str()),
+                ("inventory WHERE host = $1", host),
+            ] {
+                let rows: i64 = sqlx::query_scalar(&format!("SELECT count(*) FROM {table}"))
+                    .bind(of)
+                    .fetch_one(&scratch.pool)
+                    .await
+                    .unwrap();
+                assert_eq!(rows, 10, "{host}: {table}");
+            }
+        }
         scratch.done().await;
     }
 
