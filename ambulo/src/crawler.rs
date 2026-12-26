@@ -4133,10 +4133,12 @@ mod body_cap_tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     /// Run `read` on a thread of its own, and fail when it takes longer than a page may.
+    /// A read whose time grows with the square of the page takes many minutes. One that does
+    /// not has taken up to twenty seconds, in a debug build on CI's Intel Mac.
     fn in_time<T: Send + 'static>(read: impl FnOnce() -> T + Send + 'static) -> T {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || tx.send(read()));
-        rx.recv_timeout(Duration::from_secs(20))
+        rx.recv_timeout(Duration::from_secs(60))
             .expect("reading the page takes longer the more it names")
     }
 
