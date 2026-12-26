@@ -2008,12 +2008,14 @@ fn in_scope(raw: &str, base: &Url, params: &CrawlParams, seed_host: &str) -> Opt
         return None;
     }
 
-    let full = url.as_str();
-    if params
-        .exclude
-        .iter()
-        .any(|p| !p.is_empty() && full.contains(p.as_str()))
-    {
+    // An exclusion holds for a page whether or not the link to it has a user and password.
+    let bare = without_login(url.clone()).0;
+    if params.exclude.iter().any(|p| {
+        !p.is_empty()
+            && [&url, &bare]
+                .iter()
+                .any(|u| u.as_str().contains(p.as_str()))
+    }) {
         return None;
     }
 
@@ -2671,9 +2673,10 @@ mod redirect_tests {
         let (port, seen) = listener("127.0.0.1", move |path| match path {
             "/" => moved("/app/"),
             "/app/" => html(&format!(
-                r#"<a href="b.html">b</a><a href="http://127.0.0.1:{}/whole">w</a>
-                   <a href="/private/x">p</a><a href="http://127.0.0.2:{other}/o">o</a>"#,
-                port_of.get().unwrap()
+                r#"<a href="b.html">b</a><a href="http://127.0.0.1:{own}/whole">w</a>
+                   <a href="/private/x">p</a><a href="http://x@127.0.0.1:{own}/private/y">y</a>
+                   <a href="http://127.0.0.2:{other}/o">o</a>"#,
+                own = port_of.get().unwrap()
             )),
             "/app/b.html" => html(r#"<a href="deep">d</a>"#),
             crate::routetable::PROBE_PATH => html(
@@ -2706,6 +2709,7 @@ mod redirect_tests {
             assert!(asked(&seen, path) > 0, "{path} was not asked for");
         }
         assert_eq!(asked(&seen, "/private/x"), 0);
+        assert_eq!(asked(&seen, "/private/y"), 0);
         // The base64 of u:p, in lower case as the listener keeps what it is sent.
         let signed_in = |h: &String| h.contains("authorization: basic dtpw");
         let seen = seen.lock().unwrap();
