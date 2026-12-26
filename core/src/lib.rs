@@ -5577,6 +5577,34 @@ mod egress_tests {
         assert_eq!(reported, vec![json!(80)], "{:?}", nats.types());
     }
 
+    /// Every port scan comes with a delay, set by the user or not. doorward paces one that
+    /// asks for the governor by name with it all the same, so what the op says is passed on.
+    #[tokio::test]
+    async fn a_port_scan_asks_doorward_for_the_governor_by_name() {
+        let doorward = FakeEngine::start(|_| async { vec![json!({"type": "done"})] }).await;
+        let nats = FakeNats::start().await;
+        let platform = FakePlatform::start(|_, _| (500, json!({}))).await;
+        let st = EgressState::new(resolver(&[]));
+        st.apply_authorize(&direct_settings(1));
+        for adaptive in [true, false] {
+            let data = json!({"targets": ["127.0.0.1"], "ports": [80], "tasks": 2,
+                "delay": 10, "timeout": 2000, "adaptive": adaptive});
+            run(
+                op(&format!("op-pace-{adaptive}"), "network-scan-ds", data),
+                ctx(&nats, &platform, &st).await,
+                &[("doorward", doorward.port)],
+                &nats,
+            )
+            .await;
+        }
+        let asked: Vec<Value> = doorward
+            .seen()
+            .iter()
+            .map(|r| json!([r["tasks"], r["delay"], r["adaptive"]]))
+            .collect();
+        assert_eq!(asked, [json!([2, 10, true]), json!([2, 10, false])]);
+    }
+
     async fn bench_lease(rec: &Recorder) -> egress::gateway::Lease {
         let st = proxied_state(rec);
         let platform = FakePlatform::start(|_, _| (500, json!({}))).await;
