@@ -1679,8 +1679,9 @@ mod toolchain_dir_tests {
 // ---------------------------------------------------------------------------
 
 /// How [`wait_for`] begins each line that says what a daemon waits for. A client that
-/// started the daemon reads it in the daemon's log, and stops waiting itself.
-pub(crate) const WAITING: &str = "[dguard] waiting for ";
+/// started the daemon reads it in the daemon's log, and stops waiting itself; crossfyre
+/// reads it there to say why an engine that runs does not work.
+pub const WAITING: &str = "[dguard] waiting for ";
 
 /// Wait for a dependency the daemon cannot start without, instead of dying.
 ///

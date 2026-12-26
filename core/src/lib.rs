@@ -2204,13 +2204,25 @@ pub async fn run_init(
     chown_tree_to_sudo_user(&config_dir);
 
     // The true state, last: what runs, and how to start what does not.
-    let mut parts: Vec<init_summary::Part> =
-        selected_extensions.iter().map(|e| engine_part(e)).collect();
+    let engines: Vec<&str> = selected_extensions.iter().map(String::as_str).collect();
+    // Where no service manager runs, `crossfyre node up` starts them, later.
+    let wait = if toolchain::service::user_manager_runs() {
+        toolchain::engine_health::START_WAIT
+    } else {
+        std::time::Duration::ZERO
+    };
+    let health = toolchain::engine_health::settled(&engines, wait).await;
+    let mut parts: Vec<init_summary::Part> = engines
+        .iter()
+        .zip(health)
+        .map(|(e, h)| engine_part(e, h))
+        .collect();
     if let Some(running) = database {
         parts.push(init_summary::Part {
             name: "database".to_string(),
             running,
             start: "crossfyre db up".to_string(),
+            why: None,
         });
     }
     end();
@@ -2222,12 +2234,17 @@ pub async fn run_init(
     Ok(())
 }
 
-/// How `node init` left engine `ext`, with the command that starts it when it is not
-/// running (see [`init_summary::engine_start`]).
-fn engine_part(ext: &str) -> init_summary::Part {
+/// How `node init` left engine `ext`, which is `health`, with the command that starts it
+/// when it is not running (see [`init_summary::engine_start`]).
+fn engine_part(ext: &str, health: toolchain::engine_health::Health) -> init_summary::Part {
+    use toolchain::engine_health::Health;
     init_summary::Part {
         name: ext.to_string(),
-        running: toolchain::service::daemon_status(ext) == "running",
+        running: health == Health::Works,
+        why: match health {
+            Health::Waits(why) => Some(why),
+            _ => None,
+        },
         start: init_summary::engine_start(
             ext,
             toolchain::config::is_extension_installed(ext),

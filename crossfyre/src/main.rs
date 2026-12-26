@@ -818,12 +818,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         },
         Commands::Extension { action } => match action {
-            ExtensionAction::List => cfx_core::toolchain::status::extensions()?,
+            ExtensionAction::List => cfx_core::toolchain::status::extensions().await?,
             ExtensionAction::Install { name, force } => match name.as_deref() {
                 Some(ext) => {
                     let writer =
                         cfx_core::toolchain::install::Writer::cli(env!("CARGO_PKG_VERSION"));
-                    cfx_core::toolchain::install::install_and_start(ext, force, writer).await?;
+                    if cfx_core::toolchain::install::install_and_start(ext, force, writer).await? {
+                        cfx_core::toolchain::engine_health::say(ext).await?;
+                    }
                 }
                 None => cfx_core::toolchain::print_extension_usage("install"),
             },

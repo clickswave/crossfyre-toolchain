@@ -15,6 +15,7 @@ pub mod data_manifest;
 pub mod data_update;
 pub mod db;
 pub mod doctor;
+pub mod engine_health;
 pub mod install;
 #[cfg(target_os = "linux")]
 pub mod linger;

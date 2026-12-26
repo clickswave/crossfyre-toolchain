@@ -2,6 +2,7 @@
 // in the field: missing PostgreSQL or tar, dead daemons, unreachable control
 // plane.
 
+use super::engine_health::{self, Health};
 use super::packaging::Found;
 use super::ui::{dim, done, error, fail, ok, section, step, title};
 use super::{ENGINES, config};
@@ -38,14 +39,6 @@ fn can_unpack() -> bool {
     return super::win::system_tar().is_ok_and(|tar| tar.is_file());
     #[cfg(not(windows))]
     crate::os::system_program("tar").is_some()
-}
-
-fn port_open(port: u16) -> bool {
-    std::net::TcpStream::connect_timeout(
-        &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
-        std::time::Duration::from_millis(300),
-    )
-    .is_ok()
 }
 
 pub async fn run(base: &Path) -> Result<(), Box<dyn std::error::Error>> {
@@ -163,12 +156,17 @@ pub async fn run(base: &Path) -> Result<(), Box<dyn std::error::Error>> {
     section("Daemons");
     for e in ENGINES {
         if config::is_extension_installed(e.name) {
-            let label = format!("{} daemon listening on {}", e.name, e.port);
-            if !check(
-                &label,
-                port_open(e.port),
-                &format!("crossfyre extension start {}", e.name),
-            ) {
+            let label = format!(
+                "{} daemon answers on {}",
+                e.name,
+                config::engine_port(e.name)
+            );
+            let health = engine_health::check(e.name).await;
+            let fix = match &health {
+                Health::Waits(why) => why.clone(),
+                _ => format!("crossfyre extension start {}", e.name),
+            };
+            if !check(&label, health == Health::Works, &fix) {
                 failed += 1;
             }
         } else {
