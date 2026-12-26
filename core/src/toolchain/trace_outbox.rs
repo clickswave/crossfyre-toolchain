@@ -9,7 +9,10 @@ use super::trace::{TraceConfig, TraceEvent};
 use crate::api::SendApi;
 use std::collections::VecDeque;
 use std::future::Future;
+use std::path::PathBuf;
 use std::pin::{Pin, pin};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 /// Most bytes in one upload, unless a single request is larger, and most requests.
@@ -69,15 +72,75 @@ fn size_of(event: &TraceEvent) -> usize {
 }
 
 /// Why the server did not take an upload.
-enum Refusal {
+pub(super) enum Refusal {
     /// 413.
     TooLarge,
-    /// 401: the session has ended, or whoever started it may no longer capture.
+    /// 401: the session has ended, or whoever started it may no longer capture. Or the
+    /// account's policy is private, under which nothing more is to be sent.
     Ended(String),
     /// Refused in a way that sending it again cannot change.
     Denied(String),
     /// Not taken this time.
     Failed(String),
+}
+
+/// The `data` of the server's answer to something sent for the session.
+pub(super) async fn answer_of(
+    sent: Result<reqwest::Response, impl std::fmt::Display>,
+) -> Result<serde_json::Value, Refusal> {
+    let res = sent.map_err(|e| Refusal::Failed(e.to_string()))?;
+    let status = res.status();
+    let mut body: serde_json::Value = res.json().await.unwrap_or_default();
+    if status.is_success() {
+        return Ok(body["data"].take());
+    }
+    let why = match body["message"].as_str() {
+        Some(message) => message.to_string(),
+        None => format!("it answered {status}"),
+    };
+    Err(match status.as_u16() {
+        413 => Refusal::TooLarge,
+        401 => Refusal::Ended(why),
+        403 if body["data"]["policy"] == "private" => Refusal::Ended(why),
+        408 | 429 => Refusal::Failed(why),
+        400..=499 => Refusal::Denied(why),
+        _ => Refusal::Failed(why),
+    })
+}
+
+/// Whether anything more is sent for a session, which what sends its captures and what sends
+/// its credentials both ask.
+pub(super) struct Session {
+    data_dir: PathBuf,
+    over: AtomicBool,
+}
+
+impl Session {
+    fn is_over(&self) -> bool {
+        self.over.load(Ordering::Relaxed)
+    }
+
+    /// Whether something may be sent now. The first time this machine's policy says not,
+    /// that is said, and the session is over.
+    pub(super) fn may_send(&self) -> bool {
+        if !self.is_over()
+            && let Some(why) = crate::policy::turned_off(&self.data_dir, "crossfyre trace")
+        {
+            self.end(&why);
+        }
+        !self.is_over()
+    }
+
+    /// The server takes no more of it.
+    pub(super) fn refused(&self, why: &str) {
+        self.end(&format!("Crossfyre no longer takes this session: {why}."));
+    }
+
+    fn end(&self, why: &str) {
+        if !self.over.swap(true, Ordering::Relaxed) {
+            eprintln!("\n  {why} Nothing captured from here on is sent.");
+        }
+    }
 }
 
 /// One upload. `ended` on the last closes the session.
@@ -117,8 +180,7 @@ pub struct Outbox {
     most: usize,
     /// The last upload failed. Until one gets through, only the timer tries again.
     waiting: bool,
-    /// The server no longer takes this session. Nothing more is sent.
-    over: bool,
+    session: Arc<Session>,
     /// Requests the server took, those it never will, and those that went without bodies.
     sent: usize,
     lost: usize,
@@ -146,11 +208,19 @@ impl Outbox {
             sending: None,
             most: BATCH_EVENTS,
             waiting: false,
-            over: false,
+            session: Arc::new(Session {
+                data_dir: cfg.data_dir.clone(),
+                over: AtomicBool::new(false),
+            }),
             sent: 0,
             lost: 0,
             cut: 0,
         }
+    }
+
+    /// The session, for whatever else sends for it.
+    pub(super) fn session(&self) -> Arc<Session> {
+        self.session.clone()
     }
 
     /// Queue each request `next` gives, until it gives none or `stop` is done, and send them
@@ -195,7 +265,7 @@ impl Outbox {
 
     /// Queue a captured request.
     pub fn push(&mut self, event: TraceEvent) {
-        if self.over {
+        if self.session.is_over() {
             self.lost += 1;
             return;
         }
@@ -237,8 +307,13 @@ impl Outbox {
         }
     }
 
-    /// Begin the next upload, if anything waits.
+    /// Begin the next upload, if anything waits. Once the session is over, what waits goes.
     fn start(&mut self) {
+        if !self.session.may_send() {
+            self.lost += self.queue.len();
+            self.pop(self.queue.len());
+            return;
+        }
         let mut size = 0;
         let batch: Vec<&TraceEvent> = self
             .queue
@@ -289,10 +364,7 @@ impl Outbox {
                 self.lost += n;
             }
             Err(Refusal::Ended(why)) => {
-                eprintln!(
-                    "\n  Crossfyre no longer takes this session: {why}. Nothing captured from here on is sent."
-                );
-                self.over = true;
+                self.session.refused(&why);
                 self.lost += self.queue.len();
                 self.pop(self.queue.len());
             }
@@ -356,7 +428,7 @@ impl Outbox {
     async fn send_the_last(&mut self) {
         for left in (0..LAST_TRIES).rev() {
             self.flush().await;
-            if self.over {
+            if !self.session.may_send() {
                 return;
             }
             if self.queue.is_empty() || left == 0 {
@@ -389,26 +461,8 @@ impl Outbox {
             .timeout(if ended { CLOSE_WITHIN } else { UPLOAD_WITHIN })
             .json(&upload);
         Box::pin(async move {
-            let res = request
-                .send_api()
-                .await
-                .map_err(|e| Refusal::Failed(e.to_string()))?;
-            let status = res.status();
-            let body: serde_json::Value = res.json().await.unwrap_or_default();
-            if status.is_success() {
-                return Ok(body["data"]["accepted"].as_u64().unwrap_or(0) as usize);
-            }
-            let why = match body["message"].as_str() {
-                Some(message) => message.to_string(),
-                None => format!("it answered {status}"),
-            };
-            Err(match status.as_u16() {
-                413 => Refusal::TooLarge,
-                401 => Refusal::Ended(why),
-                408 | 429 => Refusal::Failed(why),
-                400..=499 => Refusal::Denied(why),
-                _ => Refusal::Failed(why),
-            })
+            let data = answer_of(request.send_api().await).await?;
+            Ok(data["accepted"].as_u64().unwrap_or(0) as usize)
         })
     }
 }
@@ -423,7 +477,7 @@ async fn answered(sending: &mut Option<Sending>) -> (usize, Result<usize, Refusa
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -431,15 +485,16 @@ mod tests {
     /// What an ingest was sent: the size of each upload it read, the events it took, and how
     /// often it was told that the session ended.
     #[derive(Default)]
-    struct Seen {
-        uploads: Vec<usize>,
+    pub struct Seen {
+        pub uploads: Vec<usize>,
         took: Vec<serde_json::Value>,
         ended: usize,
     }
 
     /// An ingest that answers each upload with the status `answer` gives for its number, from
-    /// 0, and its size, and takes the events of those it answers with 200.
-    async fn ingest(
+    /// 0, and its size, and takes the events of those it answers with 200. Its 403 is the one
+    /// for an account whose policy is private.
+    pub async fn ingest(
         answer: impl Fn(usize, usize) -> u16 + Send + 'static,
     ) -> (String, Arc<Mutex<Seen>>) {
         slow_ingest(Duration::ZERO, answer).await
@@ -487,12 +542,17 @@ mod tests {
                     let mut taken = 0;
                     if status == 200 {
                         let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
-                        let events = body["events"].as_array().unwrap();
-                        taken = events.len();
-                        log.took.extend(events.iter().cloned());
+                        let events = body["events"].as_array().into_iter().flatten();
+                        let before = log.took.len();
+                        log.took.extend(events.cloned());
+                        taken = log.took.len() - before;
                         log.ended += usize::from(body["ended"] == true);
                     }
-                    let body = format!(r#"{{"message":"said","data":{{"accepted":{taken}}}}}"#);
+                    let data = match status {
+                        403 => r#""policy":"private""#.to_string(),
+                        _ => format!(r#""accepted":{taken}"#),
+                    };
+                    let body = format!(r#"{{"message":"said","data":{{{data}}}}}"#);
                     format!(
                         "HTTP/1.1 {status} x\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
@@ -506,7 +566,13 @@ mod tests {
     }
 
     fn outbox(api_url: String) -> Outbox {
-        Outbox::new(&TraceConfig {
+        // A folder that is not there holds no policy, which is connected.
+        Outbox::new(&config(api_url, "no-such-folder".into()))
+    }
+
+    pub fn config(api_url: String, data_dir: PathBuf) -> TraceConfig {
+        TraceConfig {
+            data_dir,
             api_url,
             workflow_id: "wf-1".into(),
             token: "token-1".into(),
@@ -516,10 +582,16 @@ mod tests {
             browser: None,
             host_filter: None,
             batch_size: 25,
-            flush_secs: 5,
+            flush_secs: 1,
             seed_credentials: false,
-        })
+        }
     }
+
+    /// The policy.toml of a machine that sends nothing about targets, for each such policy.
+    pub const SENDS_NOTHING: [&str; 2] = [
+        "account = \"private\"\n",
+        "[offline]\nreason = \"chosen\"\nsince = \"2026-11-22T05:30:07Z\"\n",
+    ];
 
     /// Request `n`, captured in full with a response body of `size` bytes.
     fn event(n: usize, size: usize) -> TraceEvent {
@@ -668,6 +740,50 @@ mod tests {
         assert_eq!(ended.lost, 60);
         assert_eq!(ended.finish().await, 0);
         assert_eq!(seen.lock().unwrap().uploads.len(), 1);
+    }
+
+    /// An account that went private is told so with a 403, which ends the session as a 401
+    /// does: what is captured next is not sent only to be refused.
+    #[tokio::test]
+    async fn an_account_that_went_private_is_sent_nothing_more() {
+        let (url, seen) = ingest(|_, _| 403).await;
+        let mut private = outbox(url);
+        capture(&mut private, (0..60).map(|n| event(n, 10))).await;
+        assert_eq!(private.lost, 60);
+        assert_eq!(private.finish().await, 0);
+        assert_eq!(seen.lock().unwrap().uploads.len(), 1);
+    }
+
+    /// The machine's policy is read before each upload. Once it sends nothing about targets,
+    /// what waits is dropped, and the end of the trace is not told to the server either.
+    #[tokio::test]
+    async fn a_trace_sends_nothing_after_the_machine_goes_offline_or_private() {
+        for policy in SENDS_NOTHING {
+            let (url, seen) = ingest(|_, _| 200).await;
+            let data = tempfile::tempdir().unwrap();
+            let mut outbox = Outbox::new(&config(url, data.path().into()));
+            outbox.push(event(0, 10));
+            outbox.flush().await;
+            assert_eq!(urls(&seen), numbers(0..1));
+
+            outbox.push(event(1, 10));
+            std::fs::write(crate::policy::path(data.path()), policy).unwrap();
+            capture(&mut outbox, (2..60).map(|n| event(n, 10))).await;
+            assert_eq!((outbox.queue.len(), outbox.lost), (0, 59), "{policy}");
+            assert_eq!(outbox.finish().await, 1);
+            assert_eq!(seen.lock().unwrap().uploads.len(), 1, "{policy}");
+        }
+    }
+
+    /// With nothing waiting, the end is still not told to the server.
+    #[tokio::test]
+    async fn the_end_of_a_trace_is_not_told_from_a_machine_that_went_offline() {
+        let (url, seen) = ingest(|_, _| 200).await;
+        let data = tempfile::tempdir().unwrap();
+        let outbox = Outbox::new(&config(url, data.path().into()));
+        std::fs::write(crate::policy::path(data.path()), SENDS_NOTHING[1]).unwrap();
+        outbox.finish().await;
+        assert_eq!(seen.lock().unwrap().uploads.len(), 0);
     }
 
     /// What waits is bounded: the oldest requests lose their bodies first, and then go.

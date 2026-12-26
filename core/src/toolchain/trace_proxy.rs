@@ -26,7 +26,7 @@ use tokio::sync::mpsc;
 use tokio_rustls::TlsAcceptor;
 
 use super::trace::{RawCapture, TraceConfig, TraceEvent, host_part, shape};
-use super::trace_outbox::Outbox;
+use super::trace_outbox::{Outbox, Refusal, Session};
 
 type BoxErr = Box<dyn Error + Send + Sync>;
 type Body = BoxBody<Bytes, Infallible>;
@@ -319,6 +319,69 @@ fn build_seed_creds(store: &SeedStore) -> Vec<serde_json::Value> {
         }
     }
     out
+}
+
+/// Sends the session credentials the browse presents to the arsenal, live, so they are there
+/// while the operator is still browsing and not only at Ctrl-C. An idempotent upsert on the
+/// server.
+struct Seeding<'a> {
+    client: reqwest::Client,
+    cfg: &'a TraceConfig,
+    store: &'a SeedStore,
+    session: Arc<Session>,
+    /// The server refused them in a way that sending them again cannot change.
+    refused: bool,
+}
+
+impl<'a> Seeding<'a> {
+    fn new(cfg: &'a TraceConfig, store: &'a SeedStore, session: Arc<Session>) -> Self {
+        Self {
+            client: crate::api::client(),
+            cfg,
+            store,
+            session,
+            refused: false,
+        }
+    }
+
+    /// Send them every `flush_secs` in which they changed: a new host, or a rotated secret.
+    /// Never ends.
+    async fn run(&mut self) {
+        let every = std::time::Duration::from_secs(self.cfg.flush_secs.max(1));
+        let mut last_seeded = Vec::new();
+        loop {
+            tokio::time::sleep(every).await;
+            let creds = build_seed_creds(self.store);
+            if creds != last_seeded && self.post(creds.clone()).await.is_some() {
+                last_seeded = creds;
+            }
+        }
+    }
+
+    /// Send `creds`, if there are any and the server still takes them: how many it took.
+    async fn post(&mut self, creds: Vec<serde_json::Value>) -> Option<usize> {
+        if self.refused || creds.is_empty() || !self.session.may_send() {
+            return None;
+        }
+        let why = match super::trace::post_seed_credentials(&self.client, self.cfg, &creds).await {
+            Ok(n) => return Some(n),
+            Err(Refusal::Ended(why)) => {
+                self.session.refused(&why);
+                return None;
+            }
+            Err(Refusal::Failed(why)) => {
+                eprintln!("\n  credential seed error: {why}");
+                return None;
+            }
+            Err(Refusal::Denied(why)) => why,
+            Err(Refusal::TooLarge) => "they are too large for one upload".to_string(),
+        };
+        self.refused = true;
+        eprintln!(
+            "\n  Crossfyre refused the session credentials: {why}. None are sent from here on."
+        );
+        None
+    }
 }
 
 /// Whether `target` (host[:port]) is one of the magic hostnames the proxy answers
@@ -845,46 +908,28 @@ pub async fn run_proxy(cfg: TraceConfig) -> Result<(), BoxErr> {
     }
     println!("  browsing captures into the session; Ctrl-C (or close the browser) to end.");
 
-    let post_client = crate::api::client();
     let mut outbox = Outbox::new(&cfg);
-    // Seed observed session credentials live, so they land in the arsenal while the operator
-    // is still browsing instead of only at Ctrl-C. Idempotent upsert on the server; the
-    // round-trip is skipped when nothing changed since the last seed (a new host, or a
-    // rotated secret).
-    let seeding = async {
-        let Some(store) = &seed_store else {
-            return std::future::pending().await;
-        };
-        let every = std::time::Duration::from_secs(cfg.flush_secs.max(1));
-        let mut last_seeded = Vec::new();
-        loop {
-            tokio::time::sleep(every).await;
-            let creds = build_seed_creds(store);
-            if creds != last_seeded {
-                match super::trace::post_seed_credentials(&post_client, &cfg, &creds).await {
-                    Ok(_) => last_seeded = creds,
-                    Err(e) => eprintln!("\n  credential seed error: {e}"),
-                }
-            }
-        }
-    };
+    let mut seeding = seed_store
+        .as_ref()
+        .map(|store| Seeding::new(&cfg, store, outbox.session()));
     tokio::select! {
         _ = outbox.run(async || rx.recv().await, tokio::signal::ctrl_c()) => {}
-        () = seeding => {}
+        () = async {
+            match &mut seeding {
+                Some(seeding) => seeding.run().await,
+                None => std::future::pending().await,
+            }
+        } => {}
     }
 
     // Seed captured credentials while the session is still live (before the final `ended` flush).
-    if let Some(store) = &seed_store {
-        let creds = build_seed_creds(store);
-        if !creds.is_empty() {
-            tokio::select! {
-                seeded = super::trace::post_seed_credentials(&post_client, &cfg, &creds) => match seeded {
-                    Ok(n) => println!("\n  seeded {n} session credential(s) to the arsenal"),
-                    Err(e) => eprintln!("\n  credential seed error: {e}"),
-                },
-                _ = tokio::signal::ctrl_c() => {
-                    eprintln!("\n  the last session credentials were not seeded to the arsenal")
-                }
+    if let Some(seeding) = &mut seeding {
+        tokio::select! {
+            seeded = seeding.post(build_seed_creds(seeding.store)) => if let Some(n) = seeded {
+                println!("\n  seeded {n} session credential(s) to the arsenal");
+            },
+            _ = tokio::signal::ctrl_c() => {
+                eprintln!("\n  the last session credentials were not seeded to the arsenal")
             }
         }
     }
@@ -1061,6 +1106,7 @@ mod root_link_tests {
 #[cfg(test)]
 mod forward_tests {
     use super::*;
+    use crate::toolchain::trace_outbox::tests::{SENDS_NOTHING, config, ingest};
 
     /// A trace proxy on loopback, which accepts any certificate of the origins it reaches.
     struct Proxy {
@@ -1145,6 +1191,70 @@ mod forward_tests {
         for url in ["http://cfx:8080/ca.pem", "https://cfx:8443/ca.pem"] {
             let answer = browser(&proxy).get(url).send().await.unwrap();
             assert_eq!(answer.text().await.unwrap(), proxy.ca.pem, "{url}");
+        }
+    }
+
+    /// A store with the cookie of one host.
+    fn one_cookie() -> SeedStore {
+        let store = SeedStore::default();
+        let auth = HostAuth {
+            cookie: Some("session=1".into()),
+            ..Default::default()
+        };
+        store.lock().unwrap().insert("app.example".into(), auth);
+        store
+    }
+
+    /// How many times the credentials were sent to a server that answers `status`, over two
+    /// turns of the timer and the end of a trace. `before` acts on the outbox and the folder
+    /// of the machine's policy first.
+    async fn times_seeded(
+        status: u16,
+        before: impl AsyncFnOnce(&mut Outbox, &std::path::Path),
+    ) -> usize {
+        let (url, seen) = ingest(move |_, _| status).await;
+        let data = tempfile::tempdir().unwrap();
+        let cfg = config(url, data.path().into());
+        let mut outbox = Outbox::new(&cfg);
+        before(&mut outbox, data.path()).await;
+        let already = seen.lock().unwrap().uploads.len();
+        let store = one_cookie();
+        let mut seeding = Seeding::new(&cfg, &store, outbox.session());
+        let turns = std::time::Duration::from_millis(2700);
+        let _ = tokio::time::timeout(turns, seeding.run()).await;
+        seeding.post(build_seed_creds(&store)).await;
+        seen.lock().unwrap().uploads.len() - already
+    }
+
+    /// Credentials the server took are sent again only at the end, and those it could not
+    /// take for a moment on the next turn. Once it refuses them for good, or the session or
+    /// the account's part in it is over, they are not sent again, at the end either.
+    #[tokio::test]
+    async fn credentials_the_server_refused_are_not_sent_again() {
+        for (status, times) in [(200, 2), (502, 3), (401, 1), (403, 1), (400, 1), (413, 1)] {
+            let sent = times_seeded(status, async |_, _| {}).await;
+            assert_eq!(sent, times, "{status}");
+        }
+    }
+
+    /// Once the uploads have ended the session, or the machine's policy sends nothing about
+    /// targets, no credential is sent.
+    #[tokio::test]
+    async fn no_credential_is_sent_once_the_session_is_over() {
+        let ended = async |outbox: &mut Outbox, _: &std::path::Path| {
+            outbox.push(TraceEvent::default());
+            // The timer goes off as a run begins, and is told that the session is over.
+            let turn = tokio::time::sleep(std::time::Duration::from_millis(500));
+            outbox
+                .run(async || std::future::pending().await, turn)
+                .await;
+        };
+        assert_eq!(times_seeded(401, ended).await, 0);
+        for policy in SENDS_NOTHING {
+            let set = async |_: &mut Outbox, data: &std::path::Path| {
+                std::fs::write(crate::policy::path(data), policy).unwrap();
+            };
+            assert_eq!(times_seeded(200, set).await, 0, "{policy}");
         }
     }
 

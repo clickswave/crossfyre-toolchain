@@ -20,7 +20,7 @@
 //! against real tooling and is exercised manually. `crossfyre doctor` checks for `tshark` on PATH.
 
 use super::scratch::{ScratchDir, scratch_dir};
-use super::trace_outbox::Outbox;
+use super::trace_outbox::{Outbox, Refusal, answer_of};
 use crate::api::SendApi;
 use std::error::Error;
 
@@ -248,6 +248,8 @@ pub enum CaptureMethod {
 /// Setup/Deploy tab pre-fills).
 #[derive(Debug, Clone)]
 pub struct TraceConfig {
+    /// Where this machine keeps its policy, which is read before anything is sent.
+    pub data_dir: std::path::PathBuf,
     pub api_url: String,
     pub workflow_id: String,
     pub token: String,
@@ -273,12 +275,12 @@ pub struct TraceConfig {
 /// POST the session credentials the proxy observed to the token-gated seed endpoint. Each entry is
 /// `{host, auth_type, config?, secret}`; the server encrypts the secret and stores a host-scoped
 /// credential. Returns the number seeded. Only ever called when `--seed-credentials` is set.
-pub async fn post_seed_credentials(
+pub(super) async fn post_seed_credentials(
     client: &reqwest::Client,
     cfg: &TraceConfig,
     credentials: &[serde_json::Value],
-) -> Result<usize, BoxErr> {
-    let res = client
+) -> Result<usize, Refusal> {
+    let sent = client
         .post(format!(
             "{}/api/v1/web-trace/seed-credential",
             cfg.api_url.trim_end_matches('/')
@@ -289,17 +291,9 @@ pub async fn post_seed_credentials(
             "credentials": credentials,
         }))
         .send_api()
-        .await?;
-    let ok = res.status().is_success();
-    let body: serde_json::Value = res.json().await.unwrap_or(serde_json::json!({}));
-    if !ok {
-        let msg = body["message"]
-            .as_str()
-            .unwrap_or("seed rejected")
-            .to_string();
-        return Err(msg.into());
-    }
-    Ok(body["data"]["seeded"].as_u64().unwrap_or(0) as usize)
+        .await;
+    let data = answer_of(sent).await?;
+    Ok(data["seeded"].as_u64().unwrap_or(0) as usize)
 }
 
 /// The `tshark` argv for a decrypted-HTTP capture over the given keylog file. Split out so the

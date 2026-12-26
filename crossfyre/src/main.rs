@@ -880,6 +880,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 _ => cfx_core::toolchain::trace::CaptureMethod::Proxy,
             };
             cfx_core::toolchain::trace::run(cfx_core::toolchain::trace::TraceConfig {
+                data_dir: base,
                 api_url,
                 workflow_id,
                 token,
