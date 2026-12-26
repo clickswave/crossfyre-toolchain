@@ -420,7 +420,8 @@ async fn a_wildcard_origin_is_not_a_reflected_one() {
 
 /// What the authorization class reports of a GraphQL API whose queries give anyone the answers
 /// of `roots`, as (operation, severity), and what the pass said. Each root is a name, the type
-/// it is declared with and its answer. `Status` holds a yes or no and nothing else.
+/// it is declared with and its answer, a text being the message it is refused with. `Status`
+/// holds a yes or no and nothing else, and `UserConnection` no value of its own.
 async fn reachable(roots: &[(&str, &str, Value)]) -> (Vec<(String, String)>, String) {
     let scalar = |name: &str| json!({"kind": "SCALAR", "name": name});
     let field = |name: &str, of: Value| json!({"name": name, "args": [], "type": of});
@@ -433,7 +434,10 @@ async fn reachable(roots: &[(&str, &str, Value)]) -> (Vec<(String, String)>, Str
         {"name": "UserPage", "kind": "OBJECT", "fields": [
             field("items", json!({"kind": "LIST", "ofType": {"kind": "OBJECT", "name": "Item"}})),
             field("totalCount", scalar("Int")), field("page", scalar("Int")),
-            field("pageSize", scalar("Int"))]},
+            field("pageSize", scalar("Int")), field("resultsPerPage", scalar("Int")),
+            field("lastPage", scalar("Int")), field("take", scalar("Int"))]},
+        {"name": "UserConnection", "kind": "OBJECT", "fields": [
+            field("nodes", json!({"kind": "LIST", "ofType": {"kind": "OBJECT", "name": "Item"}}))]},
     ]);
     let declared = |of: &str| match of {
         "Boolean" | "String" => scalar(of),
@@ -442,7 +446,13 @@ async fn reachable(roots: &[(&str, &str, Value)]) -> (Vec<(String, String)>, Str
     };
     let queries: Vec<Value> = roots
         .iter()
-        .map(|(name, of, _)| field(name, declared(of)))
+        .map(|(name, of, _)| {
+            let mut root = field(name, declared(of));
+            if *of == "UserConnection" {
+                root["args"] = json!([{"name": "first", "type": scalar("Int")}]);
+            }
+            root
+        })
         .collect();
     let schema = json!({"data": {"__schema": {
         "queryType": {"name": "Query", "fields": queries}, "mutationType": null, "types": types}}});
@@ -457,6 +467,10 @@ async fn reachable(roots: &[(&str, &str, Value)]) -> (Vec<(String, String)>, Str
         let mut words = a.body.split(|c: char| !c.is_ascii_alphanumeric());
         let asked = words.find_map(|w| answers.iter().find(|(name, _)| name == w));
         match asked {
+            Some((name, Value::String(refusal))) => {
+                let errors = json!([{"message": refusal, "path": [name]}]);
+                said(200, &json!({"data": null, "errors": errors}).to_string())
+            }
             // Of an object, the fields asked for.
             Some((name, answer)) => {
                 let mut answer = answer.clone();
@@ -494,8 +508,17 @@ async fn a_privileged_query_that_tells_a_stranger_nothing_is_not_reported() {
         (
             "adminOrders",
             "UserPage",
-            json!({"totalCount": 0, "page": 1, "pageSize": 20}),
+            json!({"totalCount": 0, "page": 1, "pageSize": 20, "resultsPerPage": 20,
+                "lastPage": 1, "take": 20}),
         ),
+        // Nothing to ask either for but the name of its type, which only a refusal says
+        // something with.
+        (
+            "adminMembers",
+            "UserConnection",
+            json!({"__typename": "UserConnection"}),
+        ),
+        ("adminTeams", "UserConnection", json!("Not authorized")),
         ("adminUsers", "[Item]", json!([{"id": 1}])),
         (
             "adminAccounts",
@@ -512,11 +535,15 @@ async fn a_privileged_query_that_tells_a_stranger_nothing_is_not_reported() {
     );
     assert!(
         said.contains(
-            "could not be settled either way: adminLog, adminOrders, adminStatus, isAdmin."
+            "could not be settled either way: adminLog, adminMembers, adminOrders, adminStatus, \
+             isAdmin."
         ),
         "{said}"
     );
-    assert!(said.contains("a count of 0 or an empty text"), "{said}");
+    assert!(
+        said.contains("a count of 0, an empty text or the name of its type"),
+        "{said}"
+    );
 }
 
 /// A public query is one the home page asks for, whatever letters its name holds. One about

@@ -685,14 +685,8 @@ pub async fn run(params: GraphqlParams, tx: mpsc::UnboundedSender<Value>) {
             // `settings { id }` with a pathless INTERNAL_SERVER_ERROR and
             // `settings { project_name }` with the data.
             let mut probe = f.clone();
-            let mut candidates: Vec<Option<String>> = Vec::new();
-            if f.needs_selection {
-                // With none to ask for, no answer would hold anything of the data.
-                candidates.extend(f.selection.clone().map(Some));
-                candidates.extend(f.alt_selections.iter().cloned().map(Some));
-            } else {
-                candidates.push(None);
-            }
+            let others = f.alt_selections.iter().cloned().map(Some);
+            let candidates = std::iter::once(f.selection.clone()).chain(others);
 
             let mut settled = false;
             for cand in candidates {
@@ -773,9 +767,10 @@ pub async fn run(params: GraphqlParams, tx: mpsc::UnboundedSender<Value>) {
             inconclusive.dedup();
             let _ = tx.send(json!({"type":"log","message": format!(
                 "{} privileged operation(s) could not be settled either way: {}. Each answered 200 \
-                 with no data, or no more than an empty list, a yes or no, a count of 0 or an \
-                 empty text, and with no error or one this probe cannot read as a refusal, on \
-                 every field it knew how to ask for, those that only repeat the paging left out. \
+                 with no data, or no more than an empty list, a yes or no, a count of 0, an \
+                 empty text or the name of its type, and with no error or one this probe cannot \
+                 read as a refusal, on every field it knew how to ask for, those that only repeat \
+                 the paging left out. \
                  Whether they are protected is untested here, not clean.",
                 inconclusive.len(),
                 inconclusive.join(", ")
@@ -1365,8 +1360,11 @@ fn denied(body: &str) -> bool {
 /// The data has to hold something. An object whose every leaf is null is a refusal made per
 /// field, an empty list is what a resolver that shows a caller its own rows has for a
 /// stranger, and `isAdmin: false` is the right answer to one.
+///
+/// With no field to select, what was asked for is `__typename`, and that is of the schema.
 fn field_answered(body: &str, field: &Field) -> bool {
-    value_of(body, field).is_some_and(|v| holds_a_value(&v))
+    let of_the_data = !field.needs_selection || field.selection.is_some();
+    of_the_data && value_of(body, field).is_some_and(|v| holds_a_value(&v))
 }
 
 /// What `body` holds for the field.
@@ -1587,18 +1585,25 @@ fn telling_leaves(t: &Value) -> Vec<String> {
     leaves
 }
 
-/// Does the field `name` say which page of a list this is, as `pageSize`, `perPage` and
-/// `offset` do? An empty page answers it as a full one does. A `totalCount` is of the data.
+/// Does the field `name` say which page of a list this is, as `pageSize`, `rowsPerPage`,
+/// `lastPage` and `offset` do? An empty page answers it as a full one does. A `totalCount` is
+/// of the data.
 fn repeats_the_paging(name: &str) -> bool {
     const PAGING: &[&str] = &[
-        "page", "pages", "per", "size", "limit", "offset", "skip", "number", "index",
+        "page", "pages", "size", "limit", "offset", "skip", "take", "number", "index",
+    ];
+    // What stands beside one of those and says which, or how many.
+    const WHICH: &[&str] = &[
+        "current", "total", "count", "items", "first", "last", "next", "previous", "prev", "num",
+        "no",
     ];
     let words = crate::inject::path_words(name);
     let paging = |w: &String| PAGING.contains(&w.as_str());
-    words.iter().any(paging)
-        && words
-            .iter()
-            .all(|w| paging(w) || ["current", "total", "count", "items"].contains(&w.as_str()))
+    words.windows(2).any(|w| w[0] == "per" && w[1] == "page")
+        || (words.iter().any(paging)
+            && words
+                .iter()
+                .all(|w| paging(w) || WHICH.contains(&w.as_str())))
 }
 
 /// Every freely readable scalar or enum field of this type, in schema order.
