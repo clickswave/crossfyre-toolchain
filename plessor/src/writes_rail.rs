@@ -390,10 +390,16 @@ async fn a_post_is_not_sent_an_operator_that_matches_every_record_by_default() {
             "{method} {classes:?}: {said}"
         );
         if classes == ["nosql"] {
-            // It names the way there is, within what an MCP client is shown of a note.
+            // It names the ways there are, the tool that keeps to the scope file first,
+            // within what an MCP client is shown of a note.
             let note = said.split("NoSQL injection").nth(1).unwrap();
             let shown: String = note.chars().take(300 - "NoSQL injection".len()).collect();
             assert!(shown.contains(crate::inject::WITH_WRITES), "{shown}");
+            let tool = shown.find("test_writes: set it on the same crossfyre mcp tool");
+            assert!(
+                tool.is_some() && tool < shown.find("plessor exec"),
+                "{shown}"
+            );
         }
     }
 

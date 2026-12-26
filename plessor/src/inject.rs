@@ -197,10 +197,12 @@ impl InjEndpoint {
 }
 
 /// How what was held back is tested after all, for the end of the log line that says it was
-/// not. It names the way there is, since whoever reads the line may have started the scan
-/// where writes cannot be enabled, and tells nobody to re-run it with an option it lacks.
-pub(crate) const WITH_WRITES: &str = "Testing it takes \"test_writes\": true in a request sent \
-     with `plessor exec`, against a target you are willing to change.";
+/// not. It names the ways there are, since whoever reads the line may have started the scan
+/// where writes cannot be enabled, and tells nobody to re-run it with an option it lacks. The
+/// tool comes first: a request sent past `crossfyre mcp` is held to no scope file.
+pub(crate) const WITH_WRITES: &str = "Testing it takes test_writes: set it on the same \
+     crossfyre mcp tool, or send \"test_writes\": true with `plessor exec`, to a target you \
+     may change.";
 
 /// How many endpoints get a race burst in one scan. Small on purpose: see
 /// `race`, where every probe is a state change that cannot be undone.
@@ -934,9 +936,9 @@ pub async fn run(mut params: InjectParams, tx: mpsc::UnboundedSender<Value>) {
         let _ = tx.send(json!({
             "type": "log",
             "message": format!(
-                "NoSQL injection is not tested in the JSON body of a POST, so it is untested \
-                 there, not absent: its operator matches every record, and a delete behind it \
-                 would reach them all. {WITH_WRITES}"
+                "NoSQL injection is not tested in the JSON body of a POST, so it may still be \
+                 there: its operator matches every record, so a delete would reach them all. \
+                 {WITH_WRITES}"
             )
         }));
     }
