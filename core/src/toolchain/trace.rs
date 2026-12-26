@@ -196,42 +196,11 @@ pub fn body_param_keys(content_type: Option<&str>, body: &[u8]) -> Vec<String> {
             let key = pair.split('=').next().unwrap_or("").trim();
             if !key.is_empty() {
                 // percent-decode just the key so `user%5Bid%5D` reads as `user[id]`.
-                push(percent_decode_key(key));
+                push(cfx_capture::decode_field_name(key));
             }
         }
     }
     out
-}
-
-/// Minimal percent-decode for form KEYS (we never decode values). `+` -> space, `%XX` -> byte.
-fn percent_decode_key(k: &str) -> String {
-    let bytes = k.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'+' => {
-                out.push(b' ');
-                i += 1;
-            }
-            b'%' if i + 2 < bytes.len() => {
-                let hi = (bytes[i + 1] as char).to_digit(16);
-                let lo = (bytes[i + 2] as char).to_digit(16);
-                if let (Some(h), Some(l)) = (hi, lo) {
-                    out.push((h * 16 + l) as u8);
-                    i += 3;
-                } else {
-                    out.push(bytes[i]);
-                    i += 1;
-                }
-            }
-            b => {
-                out.push(b);
-                i += 1;
-            }
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Which capture backend a trace run uses.

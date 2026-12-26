@@ -2157,6 +2157,13 @@ pub(crate) fn keep_to_a_test(
     path_is_tested: impl Fn(&InjEndpoint) -> bool,
     tx: &mpsc::UnboundedSender<Value>,
 ) -> bool {
+    // A capture can hand in a form's name as it was sent, `user%5Bemail%5D`, and it is encoded
+    // again on its way out.
+    if !ep.body_type.eq_ignore_ascii_case("json") {
+        for f in ep.body.iter_mut().filter(|f| holds_an_encoding(&f.name)) {
+            f.name = pct_decode(&f.name);
+        }
+    }
     if is_an_action(&ep.method, &ep.url, &ep.body, test_writes, tx) {
         return false;
     }
@@ -6094,6 +6101,14 @@ fn decoded_names(url: &str, params: &[String]) -> Vec<String> {
         }
     }
     out
+}
+
+/// Whether `name` has a character written as a percent sign and two hex digits.
+fn holds_an_encoding(name: &str) -> bool {
+    let hex = |b: u8| b.is_ascii_hexdigit();
+    name.as_bytes()
+        .windows(3)
+        .any(|w| w[0] == b'%' && hex(w[1]) && hex(w[2]))
 }
 
 fn current_value(url: &str, param: &str) -> Option<String> {

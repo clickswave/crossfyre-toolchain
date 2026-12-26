@@ -226,8 +226,41 @@ fn strip_userinfo(base: &str) -> String {
     }
 }
 
-/// Extract request-body field NAMES from a JSON object or a form-urlencoded body. Values are never
-/// retained. Returns an empty vec for anything else (arrays, streams, opaque bodies).
+/// The name of a form field as the application reads it: `user%5Bid%5D` is `user[id]`. For names
+/// only, no value is decoded.
+pub fn decode_field_name(k: &str) -> String {
+    let bytes = k.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                let hi = (bytes[i + 1] as char).to_digit(16);
+                let lo = (bytes[i + 2] as char).to_digit(16);
+                if let (Some(h), Some(l)) = (hi, lo) {
+                    out.push((h * 16 + l) as u8);
+                    i += 3;
+                } else {
+                    out.push(bytes[i]);
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Extract request-body field NAMES from a JSON object or a form-urlencoded body, those of a form
+/// decoded and each once. Values are never retained. Returns an empty vec for anything else
+/// (arrays, streams, opaque bodies).
 pub fn body_field_names(content_type: Option<&str>, body: &[u8]) -> Vec<String> {
     let ct = content_type.unwrap_or("").to_ascii_lowercase();
     if ct.contains("application/json") {
@@ -238,18 +271,22 @@ pub fn body_field_names(content_type: Option<&str>, body: &[u8]) -> Vec<String> 
         }
     } else if ct.contains("application/x-www-form-urlencoded") {
         let s = String::from_utf8_lossy(body);
-        return s
-            .split('&')
-            .filter(|p| !p.is_empty())
-            .filter_map(|p| match p.split_once('=') {
-                Some((_, v)) if !v.is_empty() && v.bytes().all(|b| b == b'=') => None,
-                Some((k, _)) => Some(k.to_string()),
+        let mut names = Vec::new();
+        for p in s.split('&') {
+            let name = match p.split_once('=') {
+                Some((_, v)) if !v.is_empty() && v.bytes().all(|b| b == b'=') => continue,
+                Some((k, _)) => decode_field_name(k),
                 // Same reasoning as the query string: a form part with no `=` is not
                 // demonstrably a field name, and `["eyJ0b2tlbiI6InNlY3JldCJ9"]` was being
                 // reported as one.
-                None => looks_like_a_param_name(p).then(|| p.to_string()),
-            })
-            .collect();
+                None if looks_like_a_param_name(p) => p.to_string(),
+                None => continue,
+            };
+            if !name.is_empty() && !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        return names;
     }
     Vec::new()
 }
@@ -277,6 +314,16 @@ mod tests {
         );
         assert_eq!(f, vec!["user".to_string(), "pw".to_string()]);
         assert!(body_field_names(Some("text/plain"), b"whatever").is_empty());
+    }
+
+    /// A browser writes the brackets of a name percent-encoded, and the application reads them.
+    #[test]
+    fn the_names_of_a_form_are_those_the_application_reads() {
+        let got = body_field_names(
+            Some("application/x-www-form-urlencoded"),
+            b"user%5Bemail%5D=a%40b&user[email]=c&first+name=d&tag%5B%5D=1&tag%5B%5D=2&100%=e&=f",
+        );
+        assert_eq!(got, ["user[email]", "first name", "tag[]", "100%"]);
     }
 
     /// The leak this rule exists for, in the exact form it was measured.

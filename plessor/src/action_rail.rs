@@ -397,6 +397,25 @@ async fn a_parameter_named_as_it_stands_in_the_url_is_tested_in_its_place() {
     assert!(queries.iter().any(sorted), "{queries:?}");
 }
 
+/// A field of a form handed in under the name it was sent with is tested under the name the
+/// application reads, and one that is a button is known for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_form_field_named_as_it_was_sent_is_tested_under_its_own_name() {
+    let seen = run_pass(json!([
+        {"method": "POST", "url": "BASE/users", "body": [
+            {"name": "user%5Bemail%5D", "value": "a"}, {"name": "100%", "value": "b"},
+            {"name": "deleteUser%5B%5D", "value": ""}]},
+    ]))
+    .await;
+    let bodies: Vec<&String> = seen.iter().filter(|r| r.contains("100%25=")).collect();
+    assert!(!bodies.is_empty(), "{seen:?}");
+    for body in bodies {
+        assert!(body.contains("user%5Bemail%5D="), "{body}");
+        assert!(!body.contains("%255B"), "{body}");
+        assert!(!body.contains("deleteUser"), "{body}");
+    }
+}
+
 /// A JSON password change is fuzzed without the fields that would set the password, in the
 /// baseline and in every mutated body, and an endpoint whose query names an action is not
 /// requested at all.
