@@ -480,6 +480,10 @@ struct Strings {
     read: usize,
     run: usize,
     open: Vec<(u8, usize)>,
+    /// Whether a quote that is [`Quote::Unclear`] is read as an apostrophe.
+    as_apostrophe: bool,
+    /// Whether one was met.
+    unclear: bool,
 }
 
 impl Strings {
@@ -508,8 +512,20 @@ impl Strings {
                 }
                 b'"' | b'\'' => match self.open.iter().rposition(|o| *o == (b, level)) {
                     Some(i) => self.open.truncate(i),
-                    None if b == b'\'' && in_word(s, i) => {}
-                    None => self.open.push((b, level)),
+                    None => {
+                        let opens = b == b'"'
+                            || match single_quote(s, i) {
+                                Quote::Opens => true,
+                                Quote::Apostrophe => false,
+                                Quote::Unclear => {
+                                    self.unclear = true;
+                                    !self.as_apostrophe
+                                }
+                            };
+                        if opens {
+                            self.open.push((b, level));
+                        }
+                    }
                 },
                 _ => {}
             }
@@ -525,35 +541,84 @@ impl Strings {
     }
 }
 
-/// Whether the single quote at `at`, which closes no string, is the apostrophe of a word, as in
-/// `don't` and `the users' own`, and not the start of a string. Only a keyword or the letters
-/// of `b'...'` stand right before a string, and `N'...'` and the like count as such where a
-/// value goes, for `l'` and `n'` are words in French. The letter of a shell option, as in
-/// `cut -d':'`, and a capital one of SQL do as well where the string they start is closed.
-fn in_word(s: &str, at: usize) -> bool {
+/// What a single quote that closes no string is.
+enum Quote {
+    /// The start of a string.
+    Opens,
+    /// The apostrophe of a word, as in `don't` and `the users' own`.
+    Apostrophe,
+    /// Either: `-e's/a/b/'` and `-don't` start alike.
+    Unclear,
+}
+
+/// What the single quote at `at` is, which closes no string. Only a keyword or the letters of
+/// `b'...'` stand right before a string, and `N'...'` and the like count as such where a value
+/// goes, for `l'` and `n'` are words in French. Whether one after a shell option or a capital
+/// letter of SQL starts a string is told by the text after it, where it can be told.
+fn single_quote(s: &str, at: usize) -> Quote {
     const KEYWORDS: &[&str] = &[
         "return", "case", "throw", "typeof", "in", "of", "yield", "await", "echo", "print",
     ];
-    let rest = s[..at].trim_end_matches(char::is_alphanumeric);
-    let word = &s[rest.len()..at];
+    let (rest, word) = last_word(&s[..at]);
     let of = |letters: &[u8]| {
         let mut bytes = word.bytes();
         word.len() <= 2 && bytes.all(|b| letters.contains(&b.to_ascii_lowercase()))
     };
     let kind = of(b"bruf") || (of(b"brufnexl") && rest.trim_end().ends_with(['=', '(']));
-    let maybe = rest.ends_with('-') || ["N", "E"].contains(&word);
-    !(kind || KEYWORDS.contains(&word) || maybe && next_quote_closes(s, at))
+    if kind || KEYWORDS.contains(&word) {
+        Quote::Opens
+    } else if starts_option_or_sql(&s[..at]) {
+        option_quote(&s[at + 1..])
+    } else {
+        Quote::Apostrophe
+    }
 }
 
-/// Whether the next single quote after the one at `at` can close a string opened there. The
-/// one a value starts with, as in `-don't log PASSWORD='value'`, can not.
-fn next_quote_closes(s: &str, at: usize) -> bool {
-    s[at + 1..].split_once('\'').is_some_and(|(held, after)| {
-        let named = held
-            .strip_suffix('=')
-            .is_some_and(|n| n.ends_with(|c: char| c.is_alphanumeric() || c == '_'));
-        !named || after.starts_with(char::is_whitespace)
-    })
+/// The letters and digits `s` ends in, and what is before them.
+fn last_word(s: &str) -> (&str, &str) {
+    s.split_at(s.trim_end_matches(char::is_alphanumeric).len())
+}
+
+/// Whether `before` ends in the letters of a shell option, as `cut -d` does and `co-workers`
+/// does not, or in the capital one SQL writes before a string.
+fn starts_option_or_sql(before: &str) -> bool {
+    let (rest, word) = last_word(before);
+    let dash = rest.strip_suffix('-');
+    dash.is_some_and(|r| !r.ends_with(char::is_alphanumeric)) || ["N", "E"].contains(&word)
+}
+
+/// What the quote right after a shell option or a capital letter of SQL is, `s` being the text
+/// after it. The next quote tells when a name and `=` stand before it: that one ends a string,
+/// as in `grep -v'^USER='|sort`, or starts a value, as in `-don't log PASSWORD='value'`. It
+/// ends one before whitespace, and before a sign that ends a shell word if the quote after it
+/// stands where a string starts, for a value can start with such a sign too.
+fn option_quote(s: &str) -> Quote {
+    let Some((held, after)) = s.split_once('\'') else {
+        return Quote::Apostrophe;
+    };
+    let named = held
+        .strip_suffix('=')
+        .is_some_and(|n| n.ends_with(|c: char| c.is_alphanumeric() || c == '_'));
+    if !named {
+        return Quote::Unclear;
+    }
+    let string_next = || {
+        after.split_once('\'').is_some_and(|(before, _)| {
+            let value = before.rsplit_once('=').is_some_and(|(_, kind)| {
+                kind.len() <= 2 && kind.chars().all(|c| "$@brufnexlBRUFNEXL".contains(c))
+            });
+            value
+                || before.ends_with(|c: char| c.is_whitespace() || c == '(')
+                || starts_option_or_sql(before)
+        })
+    };
+    if after.starts_with(char::is_whitespace)
+        || after.starts_with([';', '|', ')', '&', '<', '>', '"', '`', '\\']) && string_next()
+    {
+        Quote::Opens
+    } else {
+        Quote::Apostrophe
+    }
 }
 
 /// The value of an assignment in a command that is itself in single quotes, given where the
@@ -570,14 +635,60 @@ fn value_in_a_command(s: &str, from: usize, inside: bool) -> Option<(usize, usiz
     }
 }
 
+/// A place [`quoted_values`] found to mask.
+struct Value<'a> {
+    /// The name it is under, or none for the letters before a quote, which are only left out.
+    name: Option<&'a str>,
+    start: usize,
+    end: usize,
+    /// What is written before and after its mask: the quotes a number gets, or the one a
+    /// string that was cut off lacks.
+    quote: (String, String),
+}
+
 /// Mask the values `re` finds, [`ESCAPED_MEMBER`] or [`QUOTED_VALUE`], up to the quote that
 /// closes each, or to the end of what was captured. What is written before the quote to say
 /// its kind goes with the value. The rest keeps its bytes, and the quotes stay escaped as
-/// they were, so JSON that held the value still parses.
+/// they were, so JSON that held the value still parses. Text with a quote that is
+/// [`Quote::Unclear`] is read both ways, and what is a value in either is masked.
 fn mask_quoted(s: &str, re: &Regex) -> String {
-    let mut out = String::with_capacity(s.len());
-    let (mut written, mut from) = (0, 0);
     let mut strings = Strings::default();
+    let mut values = quoted_values(s, re, &mut strings);
+    if strings.unclear {
+        let mut strings = Strings {
+            as_apostrophe: true,
+            ..Strings::default()
+        };
+        values.extend(quoted_values(s, re, &mut strings));
+        values.sort_by_key(|v| (v.start, v.end));
+        values.dedup_by(|next, v| {
+            let overlap = next.start < v.end;
+            if overlap && next.end > v.end {
+                v.name = v.name.or(next.name);
+                (v.end, v.quote.1) = (next.end, std::mem::take(&mut next.quote.1));
+            }
+            overlap
+        });
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut written = 0;
+    for v in values {
+        out.push_str(&s[written..v.start]);
+        out.push_str(&v.quote.0);
+        if let Some(name) = v.name {
+            out.push_str(&hidden_under(name, &s[v.start..v.end]));
+        }
+        out.push_str(&v.quote.1);
+        written = v.end;
+    }
+    out.push_str(&s[written..]);
+    out
+}
+
+/// The values [`mask_quoted`] masks in one reading of the quotes, in order.
+fn quoted_values<'a>(s: &'a str, re: &Regex, strings: &mut Strings) -> Vec<Value<'a>> {
+    let mut values = Vec::new();
+    let mut from = 0;
     while let Some(c) = re.captures_at(s, from) {
         let name = c.name("name").expect("in the pattern");
         from = name.end();
@@ -587,9 +698,13 @@ fn mask_quoted(s: &str, re: &Regex) -> String {
         let level = c.name("level").map(|l| l.len());
         if let Some(n) = c.name("num") {
             let quote = format!("{}\"", "\\".repeat(level.unwrap_or(0)));
-            out.push_str(&s[written..n.start()]);
-            out.push_str(&format!("{quote}{}{quote}", hidden(n.as_str())));
-            (written, from) = (n.end(), n.end());
+            values.push(Value {
+                name: Some(name.as_str()),
+                start: n.start(),
+                end: n.end(),
+                quote: (quote.clone(), quote),
+            });
+            from = n.end();
             continue;
         }
         let open = c.name("open").expect("the other form of a value");
@@ -614,15 +729,24 @@ fn mask_quoted(s: &str, re: &Regex) -> String {
             '\''
         };
         let closes = level.is_none() && strings.closes(s, open.start() + slashes, slashes, quote);
+        let kind = c.name("kind").map(|k| Value {
+            name: None,
+            start: k.start(),
+            end: k.end(),
+            quote: Default::default(),
+        });
         if level.is_none()
             && open.as_str() == "'"
             && let Some((start, end, after)) = value_in_a_command(s, open.end(), closes)
         {
             if end > start {
-                out.push_str(&s[written..c.name("kind").map_or(open.start(), |k| k.start())]);
-                out.push_str(&s[open.start()..start]);
-                out.push_str(&hidden_under(name.as_str(), &s[start..end]));
-                written = end;
+                values.extend(kind);
+                values.push(Value {
+                    name: Some(name.as_str()),
+                    start,
+                    end,
+                    quote: Default::default(),
+                });
             }
             strings.pass(after);
             from = after;
@@ -654,15 +778,18 @@ fn mask_quoted(s: &str, re: &Regex) -> String {
         if level.is_none() && end == open.end() {
             continue;
         }
-        out.push_str(&s[written..c.name("kind").map_or(open.start(), |k| k.start())]);
-        out.push_str(open.as_str());
-        out.push_str(&hidden_under(name.as_str(), &s[open.end()..end]));
-        out.push_str(open.as_str());
+        let cut_off = if after == end { open.as_str() } else { "" };
+        values.extend(kind);
+        values.push(Value {
+            name: Some(name.as_str()),
+            start: open.end(),
+            end,
+            quote: (String::new(), cut_off.to_string()),
+        });
         strings.pass(after);
-        (written, from) = (after, after);
+        from = after;
     }
-    out.push_str(&s[written..]);
-    out
+    values
 }
 
 /// A JSON member with one of those names whose value is an object or an array, which
@@ -2168,6 +2295,36 @@ mod unit {
                 "SELECT E'a;' ; ALTER ROLE a SET x.PASSWORD='/s3cret'",
                 "SELECT E'a;' ; ALTER ROLE a SET x.PASSWORD='[redacted]'",
             ),
+            // The string of an option can end in a name and `=`, with the end of the shell word
+            // right after its quote.
+            (
+                "env | grep -v'^USER='|sort; DB_PASSWORD='/s3cret' ./run",
+                "env | grep -v'^USER='|sort; DB_PASSWORD='[redacted]' ./run",
+            ),
+            (
+                "env | grep -v'^TOKEN='|sort; TOKEN='s3cret' ./run",
+                "env | grep -v'^TOKEN='|sort; TOKEN='[redacted]' ./run",
+            ),
+            (
+                "N=$(env | grep -c'^USER='); DB_PASSWORD='/s3cret' ./run",
+                "N=$(env | grep -c'^USER='); DB_PASSWORD='[redacted]' ./run",
+            ),
+            (
+                "env | grep '^A' | grep -v'^TOKEN='|cut -d'=' -f2; TOKEN=$'/s3cret'",
+                "env | grep '^A' | grep -v'^TOKEN='|cut -d'=' -f2; TOKEN='[redacted]'",
+            ),
+            (
+                "env | grep -v'^TOKEN='|grep 'a' ; TOKEN=$'/s3cret'",
+                "env | grep -v'^TOKEN='|grep 'a' ; TOKEN='[redacted]'",
+            ),
+            (
+                "grep -v'^TOKEN='<.env>b; TOKEN=$'/s3cret'",
+                "grep -v'^TOKEN='<.env>b; TOKEN='[redacted]'",
+            ),
+            (
+                r#"{"c":"grep -v'^TOKEN='\nTOKEN='/s3cret'","q":"keep"}"#,
+                r#"{"c":"grep -v'^TOKEN='\nTOKEN='[redacted]'","q":"keep"}"#,
+            ),
             // The same letters before an apostrophe.
             (
                 "-don't log PASSWORD='/s3cret'",
@@ -2176,6 +2333,36 @@ mod unit {
             (
                 "N'oubliez pas, PASSWORD='/s3cret'",
                 "N'oubliez pas, PASSWORD='[redacted]'",
+            ),
+            (
+                "-don't log PASSWORD=';s3cret' or 'x'",
+                "-don't log PASSWORD='[redacted]' or 'x'",
+            ),
+            (
+                "-don't use 'a.b.' and PASSWORD='/s3cret'",
+                "-don't use 'a.b.' and PASSWORD='[redacted]'",
+            ),
+            // Read both ways, and masked in both.
+            (
+                "-don't open '/cb?token=' with KEY='s3cret'",
+                "-don't open '/cb?token='[redacted]'[redacted]'",
+            ),
+            (
+                "-don't open '/cb?token=' with KEY=$'cut off",
+                "-don't open '/cb?token='[redacted]'[redacted]'",
+            ),
+            // A word with a hyphen in it is no option.
+            (
+                "The co-workers' login is 'a.b.' and PASSWORD='/s3cret'",
+                "The co-workers' login is 'a.b.' and PASSWORD='[redacted]'",
+            ),
+            (
+                "the co-workers' vault, PASSWORD=' s3cret'",
+                "the co-workers' vault, PASSWORD='[redacted]'",
+            ),
+            (
+                "the co-workers' link '/cb?token=' and 'x'",
+                "the co-workers' link '/cb?token=' and 'x'",
             ),
             // A keyword is no word an apostrophe follows.
             ("throw'token='+e+' is bad'", "throw'token='+e+' is bad'"),
