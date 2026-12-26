@@ -376,7 +376,7 @@ mod imp {
     }
 
     /// Remove root's unit of engine `ext` from `units`, and the link that starts it. With
-    /// `to_start`, when the account's could not be started, the link is there afterwards: it
+    /// `to_start`, while the account's is not started yet, the link is there afterwards: it
     /// runs nothing without the unit, and [`engines_of_root`] finds the engine by it.
     fn take_from_root(units: &Path, ext: &str, to_start: bool) -> io::Result<()> {
         let (unit, link) = (units.join(dguard::unit_name(ext)), wants_link(units, ext));
@@ -388,6 +388,41 @@ mod imp {
         }
         let _ = std::fs::remove_file(unit);
         Ok(())
+    }
+
+    /// Take the engines `of_root` from root, whose units are in `units`, and give each of
+    /// `all` to the account with `give`, which is told whether it is one of those to `start`.
+    ///
+    /// Root has the link of each engine to start before the first is given, and until that
+    /// one is started. So a run that ends anywhere in here, or an engine that could not be
+    /// started, leaves what is still to start for the next run to find.
+    fn hand_over(
+        units: &Path,
+        of_root: &[&str],
+        all: &[&str],
+        start: &[&str],
+        mut give: impl FnMut(&str, bool) -> Result<(), Box<dyn std::error::Error>>,
+    ) {
+        let take = |e: &str, to_start: bool| {
+            if let Err(why) = take_from_root(units, e, to_start) {
+                ui::warn(&format!("{e} could not be taken from root: {why}"));
+            }
+        };
+        for e in start {
+            take(e, true);
+        }
+        for e in all {
+            match give(e, start.contains(e)) {
+                Ok(()) => take(e, false),
+                Err(why) => ui::warn(&format!(
+                    "{e} could not be handed to {SERVICE}, which the next start of the \
+                     node tries again: {why}"
+                )),
+            }
+        }
+        for e in of_root.iter().filter(|e| !start.contains(e)) {
+            take(e, false);
+        }
     }
 
     /// Give the account's service manager the engines root's ran, or every one installed for
@@ -413,7 +448,7 @@ mod imp {
             (Vec::new(), Vec::new())
         };
         start.retain(|e| config::is_extension_installed(e));
-        let all: Vec<&str> = all
+        let mut all: Vec<&str> = all
             .into_iter()
             .filter(|e| config::is_extension_installed(e))
             .collect();
@@ -431,22 +466,12 @@ mod imp {
             if let Err(why) = super::super::db::up() {
                 ui::warn(&format!("The database could not be started: {why}"));
             }
-            for e in &all {
-                match give_unit(e, &units, &given, start.contains(e)) {
-                    Ok(()) => start.retain(|s| s != e),
-                    Err(why) => ui::warn(&format!(
-                        "{e} could not be handed to {SERVICE}, which the next start of the \
-                         node tries again: {why}"
-                    )),
-                }
-            }
+        } else {
+            all.clear();
         }
-        // Those left in `start` were not started.
-        for e in of_root.iter().chain(&start) {
-            if let Err(why) = take_from_root(&units, e, start.contains(e)) {
-                ui::warn(&format!("{e} could not be taken from root: {why}"));
-            }
-        }
+        hand_over(&units, &of_root, &all, &start, |e, start| {
+            give_unit(e, &units, &given, start)
+        });
         if !of_root.is_empty() {
             as_root(&["daemon-reload"]);
         }
@@ -595,29 +620,80 @@ mod imp {
         fn an_engine_that_could_not_be_started_is_found_again() {
             let t = tempfile::tempdir().expect("tempdir");
             let (units, given) = (t.path().join("root"), t.path().join("account"));
-            let [first, second] = [ENGINES[0].name, ENGINES[1].name];
-            fs::create_dir_all(&units).expect("units");
+            let [first, second, third] = [ENGINES[0].name, ENGINES[1].name, ENGINES[2].name];
+            for dir in [&units, &given] {
+                fs::create_dir_all(dir.join("default.target.wants")).expect("units");
+            }
             for e in [first, second] {
                 fs::write(units.join(dguard::unit_name(e)), e).expect("unit");
             }
 
-            take_from_root(&units, first, false).expect("take");
             for _ in 0..2 {
-                take_from_root(&units, second, true).expect("take");
+                let (of_root, start) = engines_of_root(&units, &given);
+                hand_over(&units, &of_root, &of_root, &start, |e, _| {
+                    // The account has a unit of each, and runs the first.
+                    fs::write(given.join(dguard::unit_name(e)), e)?;
+                    if e == second {
+                        return Err("it does not start".into());
+                    }
+                    std::os::unix::fs::symlink("unit", wants_link(&given, e))?;
+                    Ok(())
+                });
                 for e in [first, second] {
                     assert!(!units.join(dguard::unit_name(e)).exists(), "{e} was left");
                 }
-                // The account has a unit of each, and runs the first.
-                fs::create_dir_all(given.join("default.target.wants")).expect("given");
-                for e in [first, second] {
-                    fs::write(given.join(dguard::unit_name(e)), e).expect("unit");
-                }
-                let _ = std::os::unix::fs::symlink("unit", wants_link(&given, first));
                 let found = engines_of_root(&units, &given);
                 assert_eq!(found, (vec![second], vec![second]));
             }
-            take_from_root(&units, second, false).expect("take");
+            hand_over(&units, &[second], &[second], &[second], |_, _| Ok(()));
             assert_eq!(engines_of_root(&units, &given), (vec![], vec![]));
+
+            // One that somebody disabled is taken from root too, and leaves no link.
+            fs::write(units.join(dguard::unit_name(third)), third).expect("unit");
+            assert_eq!(engines_of_root(&units, &given), (vec![third], vec![]));
+            hand_over(&units, &[third], &[], &[], |_, _| Ok(()));
+            assert_eq!(engines_of_root(&units, &given), (vec![], vec![]));
+        }
+
+        /// A run that ends between two engines leaves the ones it did not come to for the next
+        /// to start, though nobody had enabled any and the account runs the first by then.
+        #[test]
+        fn a_handover_that_is_cut_short_goes_on_at_the_next_run() {
+            let t = tempfile::tempdir().expect("tempdir");
+            let (units, given) = (t.path().join("root"), t.path().join("account"));
+            let engines: Vec<_> = ENGINES.iter().map(|e| e.name).collect();
+            fs::create_dir_all(&units).expect("units");
+            fs::create_dir_all(given.join("default.target.wants")).expect("given");
+            for e in &engines {
+                fs::write(units.join(dguard::unit_name(e)), e).expect("unit");
+            }
+
+            // One engine is given in each run, which ends as the next one is to be.
+            for i in 0..engines.len() {
+                let (of_root, start) = engines_of_root(&units, &given);
+                let mut gave = false;
+                let run = std::panic::AssertUnwindSafe(|| {
+                    hand_over(&units, &of_root, &of_root, &start, |e, start| {
+                        if gave {
+                            std::panic::resume_unwind(Box::new("the run ends here"));
+                        }
+                        gave = true;
+                        assert!(start, "{e} is not started");
+                        fs::write(given.join(dguard::unit_name(e)), e)?;
+                        std::os::unix::fs::symlink("unit", wants_link(&given, e))?;
+                        Ok(())
+                    });
+                });
+                let left = engines[i + 1..].to_vec();
+                let ended = std::panic::catch_unwind(run).is_err();
+                assert_eq!(ended, !left.is_empty(), "run {i}");
+                let found = engines_of_root(&units, &given);
+                assert_eq!(found, (left.clone(), left), "run {i}");
+                // Nothing runs as root meanwhile.
+                for e in &engines {
+                    assert!(!units.join(dguard::unit_name(e)).exists(), "{e} was left");
+                }
+            }
         }
 
         #[test]
