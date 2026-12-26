@@ -176,10 +176,16 @@ pub async fn run(mut params: DiscoverParams, tx: mpsc::UnboundedSender<Value>) {
             let _ = tx.send(json!({"type":"progress","processed": done, "total": total}));
             continue;
         }
+        let mut ep = ep.clone();
+        // A form's name can be handed in as it was sent, and is encoded again on its way out.
+        if !ep.content_type.eq_ignore_ascii_case("json") {
+            for name in &mut ep.known_fields {
+                *name = crate::inject::decoded_field_name(name);
+            }
+        }
         // A password-change link carries the new password in its own query, which every
         // probe keeps, so it goes from the URL. It joins the known fields, which are held
         // back as they are rendered: see `sendable`.
-        let mut ep = ep.clone();
         let mut names = crate::inject::query_param_names(&ep.url);
         names.extend(ep.known_fields.iter().cloned());
         for name in crate::inject::credential_change(&names) {

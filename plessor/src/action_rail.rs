@@ -481,6 +481,34 @@ async fn structure_fuzzing_changes_no_password_and_requests_no_action() {
     }
 }
 
+/// A field discovery knows of a form is sent under the name the application reads, and once. A
+/// name in JSON is what it says.
+#[tokio::test(flavor = "multi_thread")]
+async fn discovery_sends_a_known_form_field_under_its_own_name() {
+    let (seen, _) = run_engine(
+        OK,
+        json!([
+            {"method": "POST", "url": "BASE/form", "content_type": "form",
+             "known_fields": ["user%5Bemail%5D", "user[email]", "100%"]},
+            {"method": "POST", "url": "BASE/api", "content_type": "json",
+             "known_fields": ["user%5Bemail%5D"]},
+        ]),
+        crate::discover::run,
+    )
+    .await;
+    let to = |path: &str| -> Vec<&String> { seen.iter().filter(|r| r.contains(path)).collect() };
+    let (forms, apis) = (to("POST /form "), to("POST /api "));
+    assert!(!forms.is_empty() && !apis.is_empty(), "{seen:?}");
+    for body in forms {
+        assert_eq!(body.matches("user%5Bemail%5D=1").count(), 1, "{body}");
+        assert!(body.contains("100%25=1"), "{body}");
+        assert!(!body.contains("%255B"), "{body}");
+    }
+    for body in apis {
+        assert!(body.contains(r#""user%5Bemail%5D":"1""#), "{body}");
+    }
+}
+
 /// Discovery sends a body or a query of every field it knows, so a password and its
 /// confirmation among them set the password. They are left out, whether the endpoint came
 /// with them as known fields, in its URL or one in each, and the log names them. An endpoint
