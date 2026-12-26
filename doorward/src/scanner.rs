@@ -192,16 +192,18 @@ pub struct ScanParams {
     /// Per-slot delay in milliseconds. Each concurrent slot waits this long
     /// after acquiring the semaphore before issuing its probe, so the
     /// effective rate is roughly `tasks / (delay + probe_time)`. A scan with a delay
-    /// keeps to it and to `tasks`: the governor does not run.
+    /// keeps to it and to `tasks`, unless `adaptive` is asked for by name: then it is the
+    /// governor that paces the scan, and the delay counts only where it does not run.
     #[serde(default)]
     pub delay: u64,
     #[serde(default)]
     pub service_detection: bool,
-    /// Adaptive rate governor (default on): treat `tasks`/`timeout` as seeds and
-    /// let the congestion-control loop tune concurrency/timeout/retries live.
-    /// Set false to pin the old fixed-rate behaviour.
-    #[serde(default = "default_adaptive")]
-    pub adaptive: bool,
+    /// Adaptive rate governor: treat `tasks`/`timeout` as seeds and let the
+    /// congestion-control loop tune concurrency/timeout/retries live. False pins the
+    /// fixed rate. Left out, the governor runs unless there is a `delay`. True runs it
+    /// beside one too: Crossfyre sends a delay with every scan, set by the user or not.
+    #[serde(default)]
+    pub adaptive: Option<bool>,
     /// Hard ceiling on the concurrency of an adaptive scan (defaults to the governor
     /// envelope), held to when a delay or a cap keeps the governor from running too.
     #[serde(default)]
@@ -306,9 +308,6 @@ fn default_tasks() -> u32 {
 }
 fn default_timeout() -> u64 {
     2000
-}
-fn default_adaptive() -> bool {
-    true
 }
 
 fn deserialize_ports<'de, D>(deserializer: D) -> Result<Vec<u16>, D::Error>
@@ -479,14 +478,15 @@ async fn addresses(params: &ScanParams, host: &str) -> Result<Vec<IpAddr>, Strin
 const ADAPTIVE_MIN: usize = 16;
 
 /// Run a TCP connect scan, streaming results to the channel. Uses the adaptive
-/// rate governor when the batch is large enough (and `params.adaptive`), else a
+/// rate governor when the batch is large enough (see `ScanParams::adaptive`), else a
 /// fixed-rate pass. Gives back whether it tried every port: it stops, with no further
 /// connection started, once nobody reads `tx`.
 pub async fn run_connect_scan(params: &ScanParams, tx: mpsc::UnboundedSender<StreamEvent>) -> bool {
-    // A capped scan or one with a delay runs the fixed pass: the governor's job is to
-    // find how fast a path will go, and either already says how fast it may.
-    let paced = params.rate_cap.is_some() || params.delay > 0;
-    let tally = if params.adaptive && !paced && params.probes() >= ADAPTIVE_MIN {
+    // A capped scan runs the fixed pass, as does one with a delay that did not ask for the
+    // governor: its job is to find how fast a path will go, and either already says how
+    // fast it may.
+    let adaptive = params.adaptive.unwrap_or(params.delay == 0);
+    let tally = if adaptive && params.rate_cap.is_none() && params.probes() >= ADAPTIVE_MIN {
         run_adaptive_scan(params, &tx).await
     } else {
         run_fixed_scan(params, &tx).await
@@ -663,7 +663,10 @@ struct ProbeReport {
 /// single-port probes, scans with a cap or a delay, and `adaptive = false`.
 async fn run_fixed_scan(params: &ScanParams, tx: &mpsc::UnboundedSender<StreamEvent>) -> Tally {
     let mut slots = params.tasks as usize;
-    if let Some(most) = params.max_concurrency.filter(|_| params.adaptive) {
+    if let Some(most) = params
+        .max_concurrency
+        .filter(|_| params.adaptive != Some(false))
+    {
         slots = slots.min(most);
     }
     if let Some(cap) = params.rate_cap {
@@ -1053,7 +1056,7 @@ mod tests {
                 });
             }
             let mut params = scan_of(ip, ports, None);
-            (params.adaptive, params.service_detection) = (adaptive, true);
+            (params.adaptive, params.service_detection) = (Some(adaptive), true);
             (params.tasks, params.max_concurrency) = (8, Some(8));
             let (tx, mut rx) = mpsc::unbounded_channel::<StreamEvent>();
             let scan = tokio::spawn(async move { run_connect_scan(&params, tx).await });
@@ -1075,11 +1078,67 @@ mod tests {
             let (ports, seen) = listening(ip).await;
             let mut params = scan_of(ip, ports, None);
             (params.tasks, params.max_concurrency, params.delay) = (tasks, most, 50);
-            assert!(params.adaptive);
+            assert_eq!(params.adaptive, None);
             run(params).await;
             let mut at = all_twenty(&seen).await;
             at.sort();
             spaced(&at, Duration::from_millis(50));
+        }
+    }
+
+    /// A scan asked for as Crossfyre asks, with the governor and the 10 ms delay its form
+    /// starts with, is paced by the governor: more probes are in flight than its two tasks.
+    /// The same scan that turns the governor off, or does not ask for it, keeps to them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_scan_that_asks_for_the_governor_gets_it_beside_a_delay() {
+        use std::sync::atomic::Ordering;
+        use tokio::io::AsyncReadExt;
+        for (ip, adaptive, two) in [
+            ("127.0.0.19", Some(true), false),
+            ("127.0.0.20", Some(false), true),
+            ("127.0.0.21", None, true),
+        ] {
+            // Each port keeps its connection and says nothing, so a probe waits for a banner
+            // and a connection the scan has open is a probe in flight.
+            let (open, most) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+            let mut ports = Vec::new();
+            for _ in 0..40 {
+                let l = tokio::net::TcpListener::bind((ip, 0)).await.unwrap();
+                ports.push(l.local_addr().unwrap().port());
+                let (open, most) = (Arc::clone(&open), Arc::clone(&most));
+                tokio::spawn(async move {
+                    while let Ok((mut sock, _)) = l.accept().await {
+                        most.fetch_max(open.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                        let open = Arc::clone(&open);
+                        tokio::spawn(async move {
+                            let mut sent = [0u8; 1024];
+                            while sock.read(&mut sent).await.is_ok_and(|n| n > 0) {}
+                            open.fetch_sub(1, Ordering::SeqCst);
+                        });
+                    }
+                });
+            }
+            let mut asked = serde_json::json!({
+                "targets": [ip], "ports": ports, "tasks": 2, "delay": 10, "timeout": 2000,
+                "service_detection": true, "posture": "balanced",
+            });
+            if let Some(adaptive) = adaptive {
+                asked["adaptive"] = adaptive.into();
+            }
+            let params: ScanParams = serde_json::from_value(asked).unwrap();
+            let (tx, mut rx) = mpsc::unbounded_channel::<StreamEvent>();
+            let scan = tokio::spawn(async move { run_connect_scan(&params, tx).await });
+            // Enough of them for the slots to have been filled many times over.
+            let mut found = 0;
+            while found < 12 {
+                found += usize::from(rx.recv().await.expect("an open port").kind == "result");
+            }
+            drop(rx);
+            let _ = scan.await;
+            let most = most.load(Ordering::SeqCst);
+            // One more can seem open for as long as its end takes to be read here. The
+            // governor starts at four.
+            assert_eq!(most <= 3, two, "{ip}: {most} probes in flight at most");
         }
     }
 
@@ -1136,7 +1195,7 @@ mod tests {
         };
         for (range, adaptive) in [("127.20.0.0/21", true), ("127.21.0.0/21", false)] {
             let mut params = scan_of(range, (40001..=40100).collect(), None);
-            (params.adaptive, params.tasks) = (adaptive, 8);
+            (params.adaptive, params.tasks) = (Some(adaptive), 8);
             params.max_concurrency = Some(8);
             assert_eq!(params.probes(), 204_600);
             let before = alive();
@@ -1185,7 +1244,7 @@ mod tests {
             timeout: 300,
             delay: 0,
             service_detection: false,
-            adaptive: true,
+            adaptive: None,
             max_concurrency: Some(128),
             posture: None,
             resolve: Vec::new(),

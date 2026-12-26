@@ -444,7 +444,7 @@ async fn dispatch(req: DaemonRequest, db: Arc<DoorwardDb>) -> serde_json::Value 
                 timeout: timeout_ms,
                 delay: 0, // single-port probe path - no pacing needed; daemon-level handles it
                 service_detection: req.params["service_detection"].as_bool().unwrap_or(true),
-                adaptive: false, // one probe: nothing for the governor to tune
+                adaptive: Some(false), // one probe: nothing for the governor to tune
                 max_concurrency: None,
                 posture: None,
                 resolve: Vec::new(),
