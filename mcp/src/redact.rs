@@ -473,6 +473,13 @@ fn string_end(s: &str, from: usize, level: usize, quote: char) -> (usize, usize)
     (end, end)
 }
 
+/// The level of a quote with `run` backslashes before it. They are its own and, two by two,
+/// those the text before it ends in: one that `level` are written before has `level` of them
+/// past a multiple of twice `level + 1`, and only one level has.
+fn quote_level(run: usize) -> usize {
+    (1 << run.trailing_ones()) - 1
+}
+
 /// The strings open at a place in the text, outermost first, each as its quote and the
 /// level it is written at. A line closes what it opened.
 #[derive(Default)]
@@ -480,10 +487,13 @@ struct Strings {
     read: usize,
     run: usize,
     open: Vec<(u8, usize)>,
-    /// Whether a quote that is [`Quote::Unclear`] is read as an apostrophe.
-    as_apostrophe: bool,
-    /// Whether one was met.
+    /// Whether a quote that is [`Quote::Unclear`] was met.
     unclear: bool,
+    /// The places right after a name and a quote that was read as the end of a string.
+    ended: Vec<usize>,
+    /// Those of the reading that took an unclear quote for the start of a string, in the one
+    /// that takes it for an apostrophe.
+    ended_before: Option<Vec<usize>>,
 }
 
 impl Strings {
@@ -491,22 +501,11 @@ impl Strings {
     /// places in order, so the text is read once.
     fn closes(&mut self, s: &str, at: usize, level: usize, quote: char) -> bool {
         for (i, b) in s.bytes().enumerate().take(at).skip(self.read) {
-            // The backslashes before a quote are its own and, two by two, those the text
-            // before it ends in: one that `level` are written before has `level` of them
-            // past a multiple of twice `level + 1`, and only one level has.
-            let level = (1 << self.run.trailing_ones()) - 1;
+            let level = quote_level(self.run);
             match b {
                 b'\n' => self.open.clear(),
-                // A line break in the text a string holds, written as `\n`: one backslash
-                // more than the string's quotes have, past the doubled ones of a line that
-                // ends in a backslash.
-                b'n' if self.run > 0 => {
-                    let run = self.run;
-                    if let Some(i) = self
-                        .open
-                        .iter()
-                        .position(|(q, l)| *q == b'"' && run % (2 * (l + 1)) == l + 1)
-                    {
+                b'n' => {
+                    if let Some(i) = self.broken_line(self.run) {
                         self.open.truncate(i + 1);
                     }
                 }
@@ -519,7 +518,7 @@ impl Strings {
                                 Quote::Apostrophe => false,
                                 Quote::Unclear => {
                                     self.unclear = true;
-                                    !self.as_apostrophe
+                                    self.ended_before.is_none()
                                 }
                             };
                         if opens {
@@ -533,6 +532,46 @@ impl Strings {
         }
         self.read = at;
         self.open.contains(&(quote as u8, level))
+    }
+
+    /// Which open string holds a line break written as `\n`, `run` being the backslashes
+    /// before its `n`: one more than the string's quotes have, past the doubled ones of a
+    /// line that ends in a backslash.
+    fn broken_line(&self, run: usize) -> Option<usize> {
+        self.open
+            .iter()
+            .position(|(q, l)| *q == b'"' && run % (2 * (l + 1)) == l + 1)
+    }
+
+    /// Where the value from `start` to `end` ends, and where the text goes on, `after` being
+    /// past its closing quote. `quote` is the place right after its opening one: when that one
+    /// ended a string in the reading before, the value may be none, so it goes no further than
+    /// its line and the double-quoted string it is in.
+    fn bounded(
+        &self,
+        s: &str,
+        quote: usize,
+        (start, end, after): (usize, usize, usize),
+    ) -> (usize, usize) {
+        let ended = |places: &Vec<usize>| places.binary_search(&quote).is_ok();
+        if !self.ended_before.as_ref().is_some_and(ended) {
+            return (end, after);
+        }
+        let mut run = 0;
+        for (i, b) in s.bytes().enumerate().take(end).skip(start) {
+            let level = quote_level(run);
+            let stop = match b {
+                b'\n' => Some(i),
+                b'n' => self.broken_line(run).map(|o| i - self.open[o].1 - 1),
+                b'"' if self.open.contains(&(b, level)) => Some(i - level),
+                _ => None,
+            };
+            if let Some(stop) = stop {
+                return (stop, stop);
+            }
+            run = if b == b'\\' { run + 1 } else { 0 };
+        }
+        (end, after)
     }
 
     /// Go on from `at`, past a whole string, with the ones open before it.
@@ -568,7 +607,7 @@ fn single_quote(s: &str, at: usize) -> Quote {
     if kind || KEYWORDS.contains(&word) {
         Quote::Opens
     } else if starts_option_or_sql(&s[..at]) {
-        option_quote(&s[at + 1..])
+        option_quote(word, &s[at + 1..])
     } else {
         Quote::Apostrophe
     }
@@ -587,12 +626,14 @@ fn starts_option_or_sql(before: &str) -> bool {
     dash.is_some_and(|r| !r.ends_with(char::is_alphanumeric)) || ["N", "E"].contains(&word)
 }
 
-/// What the quote right after a shell option or a capital letter of SQL is, `s` being the text
-/// after it. The next quote tells when a name and `=` stand before it: that one ends a string,
-/// as in `grep -v'^USER='|sort`, or starts a value, as in `-don't log PASSWORD='value'`. It
-/// ends one before whitespace, and before a sign that ends a shell word if the quote after it
-/// stands where a string starts, for a value can start with such a sign too.
-fn option_quote(s: &str) -> Quote {
+/// What the quote right after a shell option or a capital letter of SQL is, `word` being the
+/// letters before it and `s` the text after it. The next quote tells when a name and `=` stand
+/// before it: that one ends a string, as in `grep -v'^USER='|sort`, or starts a value, as in
+/// `-don't log PASSWORD='value'`. It ends one before whitespace, and before a sign that ends a
+/// shell word if the quote after it stands where a string starts, for a value can start with
+/// such a sign too. With no such name, a sign after one letter and a quote is no word: `-d':'`
+/// is an option.
+fn option_quote(word: &str, s: &str) -> Quote {
     let Some((held, after)) = s.split_once('\'') else {
         return Quote::Apostrophe;
     };
@@ -600,21 +641,29 @@ fn option_quote(s: &str) -> Quote {
         .strip_suffix('=')
         .is_some_and(|n| n.ends_with(|c: char| c.is_alphanumeric() || c == '_'));
     if !named {
-        return Quote::Unclear;
+        let sign = !s.starts_with(|c: char| c.is_alphabetic() || c.is_whitespace());
+        return if sign && word.chars().count() == 1 {
+            Quote::Opens
+        } else {
+            Quote::Unclear
+        };
     }
-    let string_next = || {
-        after.split_once('\'').is_some_and(|(before, _)| {
-            let value = before.rsplit_once('=').is_some_and(|(_, kind)| {
-                kind.len() <= 2 && kind.chars().all(|c| "$@brufnexlBRUFNEXL".contains(c))
-            });
-            value
-                || before.ends_with(|c: char| c.is_whitespace() || c == '(')
-                || starts_option_or_sql(before)
-        })
+    if after.starts_with(char::is_whitespace) {
+        return Quote::Opens;
+    }
+    if !after.starts_with([';', '|', ')', '&', '<', '>', '"', '`', '\\']) {
+        return Quote::Apostrophe;
+    }
+    let Some((before, _)) = after.split_once('\'') else {
+        return Quote::Apostrophe;
     };
-    if after.starts_with(char::is_whitespace)
-        || after.starts_with([';', '|', ')', '&', '<', '>', '"', '`', '\\']) && string_next()
-    {
+    let value = before.rsplit_once('=').is_some_and(|(_, kind)| {
+        kind.len() <= 2 && kind.chars().all(|c| "$@brufnexlBRUFNEXL".contains(c))
+    });
+    let string_next = value
+        || before.ends_with(|c: char| c.is_whitespace() || c == '(')
+        || starts_option_or_sql(before);
+    if string_next {
         Quote::Opens
     } else {
         Quote::Apostrophe
@@ -656,7 +705,7 @@ fn mask_quoted(s: &str, re: &Regex) -> String {
     let mut values = quoted_values(s, re, &mut strings);
     if strings.unclear {
         let mut strings = Strings {
-            as_apostrophe: true,
+            ended_before: Some(strings.ended),
             ..Strings::default()
         };
         values.extend(quoted_values(s, re, &mut strings));
@@ -739,6 +788,7 @@ fn quoted_values<'a>(s: &'a str, re: &Regex, strings: &mut Strings) -> Vec<Value
             && open.as_str() == "'"
             && let Some((start, end, after)) = value_in_a_command(s, open.end(), closes)
         {
+            let (end, after) = strings.bounded(s, open.end(), (start, end, after));
             if end > start {
                 values.extend(kind);
                 values.push(Value {
@@ -764,6 +814,7 @@ fn quoted_values<'a>(s: &'a str, re: &Regex, strings: &mut Strings) -> Vec<Value
                     .next()
                     .is_none_or(|n| n.is_whitespace() || ",;:)]}>+&\"'./?|<!=".contains(n))
             {
+                strings.ended.push(open.end());
                 continue;
             }
         }
@@ -775,6 +826,7 @@ fn quoted_values<'a>(s: &'a str, re: &Regex, strings: &mut Strings) -> Vec<Value
         {
             (end, after) = string_end(s, after + m.end(), slashes, quote);
         }
+        (end, after) = strings.bounded(s, open.end(), (open.end(), end, after));
         if level.is_none() && end == open.end() {
             continue;
         }
@@ -2350,6 +2402,45 @@ mod unit {
             (
                 "-don't open '/cb?token=' with KEY=$'cut off",
                 "-don't open '/cb?token='[redacted]'[redacted]'",
+            ),
+            // After an option's string, one that ends in a name and `=` hides nothing, or no
+            // more than the rest of its line and of the string that holds it.
+            (
+                r#"{"c":"cut -d':' -f1 h | grep 'token=' x","path":"/admin","status":200}"#,
+                r#"{"c":"cut -d':' -f1 h | grep 'token=' x","path":"/admin","status":200}"#,
+            ),
+            (
+                "U=$(cut -d':' -f1 /etc/passwd); grep 'TOKEN=' .env\nport 80\n/admin\n",
+                "U=$(cut -d':' -f1 /etc/passwd); grep 'TOKEN=' .env\nport 80\n/admin\n",
+            ),
+            (
+                "-it's fine, cut -d':' f; PASSWORD='/s3cret'",
+                "-it's fine, cut -d':' f; PASSWORD='[redacted]'",
+            ),
+            (
+                r#"{"c":"grep -E'a|b' x | grep 'token=' y","path":"/admin","q":"it's"}"#,
+                r#"{"c":"grep -E'a|b' x | grep 'token='[redacted]'","path":"/admin","q":"it's"}"#,
+            ),
+            (
+                r#"{"b":"{\"c\":\"grep -E'a|b' x | grep 'token=' y\",\"q\":1}"}"#,
+                r#"{"b":"{\"c\":\"grep -E'a|b' x | grep 'token='[redacted]'\",\"q\":1}"}"#,
+            ),
+            (
+                "grep -E'a|b' x | grep 'token=' y\nport 80\nPASSWORD='/s3cret'",
+                "grep -E'a|b' x | grep 'token='[redacted]'\nport 80\nPASSWORD='[redacted]'",
+            ),
+            (
+                r#"{"c":"grep -E'a|b' x | grep 'token=' y\\\nport 80\n","q":"keep"}"#,
+                r#"{"c":"grep -E'a|b' x | grep 'token='[redacted]'\nport 80\n","q":"keep"}"#,
+            ),
+            (
+                r#"{"b":"{\"c\":\"grep -E'a|b' x | grep 'token=' y\\nport 80\"}"}"#,
+                r#"{"b":"{\"c\":\"grep -E'a|b' x | grep 'token='[redacted]'\\nport 80\"}"}"#,
+            ),
+            // A value no reading takes for the text after a string is masked over its lines.
+            (
+                "-it's fine, grep 'token=' y; KEY='s\ncret' x",
+                "-it's fine, grep 'token='[redacted]'[redacted]' x",
             ),
             // A word with a hyphen in it is no option.
             (
