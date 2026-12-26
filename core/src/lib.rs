@@ -7039,6 +7039,8 @@ mod credential_scope_tests {
     /// rather than reading as a clean scan of what is behind the sign-in.
     #[tokio::test]
     async fn an_op_whose_credential_cannot_be_used_says_it_ran_signed_out() {
+        // A wordlist is handed over by its path on Windows, from a file made in there.
+        let _toolchain = toolchain::config::TestToolchainDir::new();
         let mut untold = Vec::new();
         for (op_type, ext, mut data) in [
             ("web-crawl-1", "ambulo", json!({"seed": TARGET})),
