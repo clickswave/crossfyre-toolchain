@@ -366,7 +366,8 @@ impl Matcher {
         }
         self.dsl.iter().find_map(|e| {
             let why = crate::dsl::unknown(e)?;
-            Some(format!("expression {e:?} cannot be evaluated: {why}"))
+            let begins: String = e.chars().take(200).collect();
+            Some(format!("expression {begins:?} cannot be evaluated: {why}"))
         })
     }
 }

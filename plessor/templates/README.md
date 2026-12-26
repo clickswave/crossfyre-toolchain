@@ -88,7 +88,8 @@ Templates may use:
 A template that would be sent or judged other than as written is not loaded: one with a
 matcher type or part not in the lists above, a matcher or a payload list that is empty, a
 method that is not one or is `CONNECT` without `unsafe: true`, a `dsl` expression with a
-name or function plessor does not have, `raw`, `fuzzing`, `flow`, `variables` or
+name or function plessor does not have, one of more than 2000 names, values and operators
+or nested more than 100 deep, `raw`, `fuzzing`, `flow`, `variables` or
 `pre-condition`, `encoding` or `case-insensitive` on a matcher, a value of nuclei's own such
 as `{{randstr}}`, one of those or `{{Hostname}}` in the value of a payload, or several
 documents in a file. An extractor is not run: a template that

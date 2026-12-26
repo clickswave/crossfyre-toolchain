@@ -34,11 +34,12 @@ pub fn eval_bool(expr: &str, ctx: &Ctx) -> bool {
     }
 }
 
-/// Why `expr` cannot be evaluated: it does not parse, or it uses a name, a function or a
-/// pattern plessor does not have. None when it can.
+/// Why `expr` cannot be evaluated: it does not parse, is past a limit on its size, or uses a
+/// name, a function or a pattern plessor does not have. None when it can.
 pub fn unknown(expr: &str) -> Option<String> {
-    let Some(node) = parse(expr) else {
-        return Some("it does not parse".to_string());
+    let node = match parse(expr) {
+        Ok(node) => node,
+        Err(why) => return Some(why),
     };
     let nothing = Ctx {
         status_code: 0,
@@ -78,17 +79,37 @@ pub fn eval_string(expr: &str, ctx: &Ctx) -> Option<String> {
 }
 
 fn eval_value(expr: &str, ctx: &Ctx) -> Option<Val> {
-    Some(eval(&parse(expr)?, ctx))
+    Some(eval(&parse(expr).ok()?, ctx))
 }
 
-fn parse(expr: &str) -> Option<Node> {
-    let toks = tokenize(expr)?;
-    let mut p = Parser { toks, pos: 0 };
-    let node = p.parse_or()?;
-    if p.pos != p.toks.len() {
-        return None; // trailing garbage
+/// The most names, values and operators in one expression. A chain of them is a tree as deep
+/// as it is long, which is walked by recursion.
+const TOKENS_AT_MOST: usize = 2000;
+
+/// The most brackets, calls, `!` and `-` inside one another, which are parsed by recursion.
+const NESTED_AT_MOST: usize = 100;
+
+/// `expr` as a tree, or why there is none. An expression comes from a template file, and one
+/// past these limits could take more stack than there is, which ends the process.
+fn parse(expr: &str) -> Result<Node, String> {
+    let no = || "it does not parse".to_string();
+    let toks = tokenize(expr).ok_or_else(no)?;
+    if toks.len() > TOKENS_AT_MOST {
+        return Err(format!(
+            "it has more than {TOKENS_AT_MOST} names, values and operators"
+        ));
     }
-    Some(node)
+    let mut p = Parser {
+        toks,
+        pos: 0,
+        nested: 0,
+    };
+    let node = p.parse_or();
+    if p.nested > NESTED_AT_MOST {
+        return Err(format!("it is nested more than {NESTED_AT_MOST} deep"));
+    }
+    // What is left over is no part of it.
+    node.filter(|_| p.pos == p.toks.len()).ok_or_else(no)
 }
 
 // ---------------------------------------------------------------------------
@@ -259,6 +280,8 @@ enum Node {
 struct Parser {
     toks: Vec<Tok>,
     pos: usize,
+    /// How deep in brackets, calls, `!` and `-` it is. Past [`NESTED_AT_MOST`] it stops.
+    nested: usize,
 }
 
 impl Parser {
@@ -279,6 +302,17 @@ impl Parser {
         } else {
             None
         }
+    }
+
+    /// What `parse` reads, one level deeper.
+    fn deeper(&mut self, parse: fn(&mut Self) -> Option<Node>) -> Option<Node> {
+        self.nested += 1;
+        if self.nested > NESTED_AT_MOST {
+            return None;
+        }
+        let node = parse(self)?;
+        self.nested -= 1;
+        Some(node)
     }
 
     fn parse_or(&mut self) -> Option<Node> {
@@ -302,7 +336,7 @@ impl Parser {
     fn parse_not(&mut self) -> Option<Node> {
         if self.peek() == Some(&Tok::Bang) {
             self.eat();
-            let inner = self.parse_not()?;
+            let inner = self.deeper(Self::parse_not)?;
             return Some(Node::Unary(Tok::Bang, Box::new(inner)));
         }
         self.parse_cmp()
@@ -350,7 +384,7 @@ impl Parser {
     fn parse_unary(&mut self) -> Option<Node> {
         if self.peek() == Some(&Tok::Minus) {
             self.eat();
-            let inner = self.parse_unary()?;
+            let inner = self.deeper(Self::parse_unary)?;
             return Some(Node::Unary(Tok::Minus, Box::new(inner)));
         }
         self.parse_primary()
@@ -360,7 +394,7 @@ impl Parser {
             Tok::Num(n) => Some(Node::Num(n)),
             Tok::Str(s) => Some(Node::Str(s)),
             Tok::LParen => {
-                let e = self.parse_or()?;
+                let e = self.deeper(Self::parse_or)?;
                 self.expect(&Tok::RParen)?;
                 Some(e)
             }
@@ -370,7 +404,7 @@ impl Parser {
                     let mut args = Vec::new();
                     if self.peek() != Some(&Tok::RParen) {
                         loop {
-                            args.push(self.parse_or()?);
+                            args.push(self.deeper(Self::parse_or)?);
                             match self.peek() {
                                 Some(&Tok::Comma) => {
                                     self.eat();
@@ -598,5 +632,48 @@ mod tests {
             let said = unknown(expr).unwrap_or_default();
             assert!(said.contains(why), "{expr}: {said}");
         }
+    }
+
+    /// An expression as deep as a file can make it is refused, and one at the limits is
+    /// parsed, looked through, evaluated and dropped on the stack a thread of the daemon has.
+    #[test]
+    fn an_expression_past_the_limits_is_refused_and_one_at_them_is_not() {
+        let nested =
+            |open: &str, close: &str, n: usize| format!("{}1{}", open.repeat(n), close.repeat(n));
+        let within = [
+            nested("!", "", NESTED_AT_MOST),
+            nested("-", "", NESTED_AT_MOST),
+            nested("(", ")", NESTED_AT_MOST),
+            nested("len(", ")", NESTED_AT_MOST),
+            format!("1{}", "+1".repeat(TOKENS_AT_MOST / 2 - 1)),
+            format!("1{}", "&&1".repeat(TOKENS_AT_MOST / 2 - 1)),
+        ];
+        const FAR: usize = 300_000;
+        let past = [
+            nested("!", "", FAR),
+            nested("(", ")", FAR),
+            format!("1{}", "||1".repeat(FAR)),
+            nested("!", "", NESTED_AT_MOST + 1),
+            nested("-", "", NESTED_AT_MOST + 1),
+            nested("(", ")", NESTED_AT_MOST + 1),
+            nested("len(", ")", NESTED_AT_MOST + 1),
+            format!("1{}", "+1".repeat(TOKENS_AT_MOST / 2)),
+        ];
+        let checked = std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(move || {
+                let c = ctx(200, "", "");
+                for expr in within {
+                    assert_eq!(unknown(&expr), None, "{expr}");
+                    eval_bool(&expr, &c);
+                }
+                for expr in past {
+                    let said = unknown(&expr).unwrap_or_default();
+                    assert!(said.contains("more than"), "{} long: {said}", expr.len());
+                    assert!(!eval_bool(&expr, &c));
+                }
+            })
+            .expect("a thread");
+        checked.join().expect("no failure");
     }
 }
