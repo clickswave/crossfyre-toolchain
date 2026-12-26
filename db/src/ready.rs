@@ -403,6 +403,7 @@ pub(crate) mod tests {
     }
 
     /// AuthenticationCleartextPassword: the password is asked for as it is.
+    #[cfg(unix)]
     fn asks_for_the_password() -> Vec<u8> {
         vec![b'R', 0, 0, 0, 8, 0, 0, 0, 3]
     }
@@ -416,6 +417,7 @@ pub(crate) mod tests {
     }
 
     /// Whether `sent` has the password every test's settings have.
+    #[cfg(unix)]
     fn has_password(sent: &Sent) -> bool {
         sent.lock().unwrap().windows(2).any(|w| w == b"pw")
     }
