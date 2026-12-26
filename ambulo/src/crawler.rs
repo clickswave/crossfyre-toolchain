@@ -1488,7 +1488,7 @@ async fn run_browser_tier(
         // page's links live. They are not in the HTML the server sent.
         if !v.dom.is_empty() {
             let mut links = Vec::new();
-            extract_html(&v.dom, &mut links);
+            extract_html(&v.dom, &scripts(&v.dom), &mut links);
             for raw in links {
                 let Some(child) = place(&raw) else {
                     continue;
@@ -1677,16 +1677,17 @@ impl Page {
     fn read(&mut self, body: &str, parse_js: bool) {
         // The page's own links before what its scripts quote: they are queued in this order,
         // and the page budget can end the crawl before the last of them.
-        if self.is_html() {
-            extract_html(body, &mut self.links);
+        let html_scripts = self.is_html().then(|| scripts(body));
+        if let Some(scripts) = &html_scripts {
+            extract_html(body, scripts, &mut self.links);
         }
         if parse_js {
             extract_js(body, &mut self.links);
             extract_js_calls(body, &mut self.api_calls);
         }
-        if self.is_html() {
-            extract_input_names(body, &mut self.params);
-            extract_forms(body, &mut self.forms);
+        if let Some(scripts) = &html_scripts {
+            extract_input_names(body, 0..body.len(), scripts, &mut self.params);
+            extract_forms(body, scripts, &mut self.forms);
         } else {
             // js / json / xml / text: hash the body so the asset graph can change-monitor it.
             self.content_hash = sha256_hex(body.as_bytes());
@@ -1795,11 +1796,10 @@ async fn probe_specs(
     }
 }
 
-fn extract_html(body: &str, out: &mut Vec<String>) {
-    let scripts = scripts(body);
+fn extract_html(body: &str, scripts: &[Range<usize>], out: &mut Vec<String>) {
     for c in RE_HTML_ATTR.captures_iter(body) {
         if let Some(m) = c.get(1) {
-            out.extend(attr_address(&scripts, m.start(), m.as_str()));
+            out.extend(attr_address(scripts, m.start(), m.as_str()));
         }
     }
 }
@@ -1813,12 +1813,17 @@ fn scripts(body: &str) -> Vec<Range<usize>> {
         .collect()
 }
 
+/// Whether what is at `at` of an HTML page is in one of its scripts.
+fn in_script(scripts: &[Range<usize>], at: usize) -> bool {
+    let next = scripts.partition_point(|s| s.end <= at);
+    scripts.get(next).is_some_and(|s| s.contains(&at))
+}
+
 /// The address the attribute at `at` of an HTML page holds. As written where the server
 /// wrote it, `${` and all; inside a script it is markup the script builds, as in
 /// `` `<a href="/orders/${id}">` ``.
 fn attr_address(scripts: &[Range<usize>], at: usize, raw: &str) -> Option<String> {
-    let next = scripts.partition_point(|s| s.end <= at);
-    if scripts.get(next).is_some_and(|s| s.contains(&at)) {
+    if in_script(scripts, at) {
         script_address(raw, true)
     } else {
         Some(raw.to_string())
@@ -1828,18 +1833,17 @@ fn attr_address(scripts: &[Range<usize>], at: usize, raw: &str) -> Option<String
 /// Each `<form>` on the page that has a field. Field names come from the inputs
 /// INSIDE that form, so a POST form's fields are attributed to the form's action + POST method rather
 /// than smeared across the page as query params. Empty action = submits to the page's own URL.
-fn extract_forms(body: &str, out: &mut Mined<Form>) {
-    let scripts = scripts(body);
+/// A method a script fills in is not known, and the form counts as one without.
+fn extract_forms(body: &str, scripts: &[Range<usize>], out: &mut Mined<Form>) {
     for f in RE_FORM.captures_iter(body) {
         let at = f.get(0).map(|m| m.start()).unwrap_or(0);
         let attrs = f.get(1).map(|m| m.as_str()).unwrap_or("");
-        let inner = f.get(2).map(|m| m.as_str()).unwrap_or("");
         let action = RE_ATTR_ACTION
             .captures(attrs)
             .and_then(|c| c.get(1))
             .map(|m| m.as_str().trim())
             .unwrap_or_default();
-        let Some(action) = attr_address(&scripts, at, action) else {
+        let Some(action) = attr_address(scripts, at, action) else {
             continue;
         };
         let method = RE_ATTR_METHOD
@@ -1847,12 +1851,11 @@ fn extract_forms(body: &str, out: &mut Mined<Form>) {
             .and_then(|c| c.get(1))
             .map(|m| m.as_str().trim().to_uppercase())
             .filter(|m| !m.is_empty())
+            .filter(|m| !(in_script(scripts, at) && unresolved(m)))
             .unwrap_or_else(|| "GET".into());
         let mut fields = Vec::new();
-        for c in RE_INPUT_NAME.captures_iter(inner) {
-            if let Some(m) = c.get(1) {
-                fields.push(m.as_str().to_string());
-            }
+        if let Some(inner) = f.get(2) {
+            extract_input_names(body, inner.range(), scripts, &mut fields);
         }
         dedup(&mut fields);
         if !fields.is_empty() && !out.add((action, method, fields)) {
@@ -1861,9 +1864,18 @@ fn extract_forms(body: &str, out: &mut Mined<Form>) {
     }
 }
 
-fn extract_input_names(body: &str, out: &mut Vec<String>) {
-    for c in RE_INPUT_NAME.captures_iter(body) {
-        if let Some(m) = c.get(1) {
+/// The names of the fields in `part` of an HTML page, without those a script fills in.
+fn extract_input_names(
+    body: &str,
+    part: Range<usize>,
+    scripts: &[Range<usize>],
+    out: &mut Vec<String>,
+) {
+    let start = part.start;
+    for c in RE_INPUT_NAME.captures_iter(&body[part]) {
+        if let Some(m) = c.get(1)
+            && !(unresolved(m.as_str()) && in_script(scripts, start + m.start()))
+        {
             out.push(m.as_str().to_string());
         }
     }
@@ -2559,7 +2571,7 @@ mod template_tests {
             <form action='/buy/${sku}'><input name='n'></form>\
             <script>r=`<a href=\"/last/${id}\">`";
         let mut links = Vec::new();
-        extract_html(page, &mut links);
+        extract_html(page, &scripts(page), &mut links);
         assert_eq!(
             links,
             [
@@ -2572,9 +2584,33 @@ mod template_tests {
             ]
         );
         let mut forms = Mined::default();
-        extract_forms(page, &mut forms);
+        extract_forms(page, &scripts(page), &mut forms);
         let actions: Vec<&str> = forms.iter().map(|f| f.0.as_str()).collect();
         assert_eq!(actions, ["/orders/1/pay", "/buy/${sku}"]);
+    }
+
+    #[test]
+    fn a_form_a_script_builds_keeps_only_the_names_written_in_it() {
+        let page = "<script>r=`<form method=\"${m}\" action=\"/orders/${o.id}\">\
+            <input name=\"${f.key}\"><input name=\"item_${n}\"><input name=\"note\"></form>\
+            <form method=\"post\" action=\"/pay\"><input name=\"${f.key}\"></form>`</script>\
+            <form method='post' action='/buy'><input name='${sku}'></form>";
+        let mut forms = Mined::default();
+        extract_forms(page, &scripts(page), &mut forms);
+        let forms: Vec<Form> = forms.iter().cloned().collect();
+        let form = |action: &str, method: &str, field: &str| {
+            (action.into(), method.into(), vec![field.into()])
+        };
+        assert_eq!(
+            forms,
+            [
+                form("/orders/1", "GET", "note"),
+                form("/buy", "POST", "${sku}"),
+            ]
+        );
+        let mut names = Vec::new();
+        extract_input_names(page, 0..page.len(), &scripts(page), &mut names);
+        assert_eq!(names, ["note", "${sku}"]);
     }
 
     #[test]
@@ -4046,7 +4082,7 @@ mod body_cap_tests {
         let page = format!("<form action=\"/save\">{inputs}{inputs}</form>");
         let forms = in_time(move || {
             let mut out = Mined::default();
-            extract_forms(&page, &mut out);
+            extract_forms(&page, &scripts(&page), &mut out);
             out
         });
         assert_eq!(forms[0].2.len(), 100_000);
