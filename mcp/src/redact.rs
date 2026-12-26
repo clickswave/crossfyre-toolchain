@@ -631,8 +631,9 @@ fn starts_option_or_sql(before: &str) -> bool {
 /// before it: that one ends a string, as in `grep -v'^USER='|sort`, or starts a value, as in
 /// `-don't log PASSWORD='value'`. It ends one before whitespace, and before a sign that ends a
 /// shell word if the quote after it stands where a string starts, for a value can start with
-/// such a sign too. With no such name, a sign after one letter and a quote is no word: `-d':'`
-/// is an option.
+/// such a sign too. A quote there with whitespace or nothing after it can be the end of that
+/// value, as in `PASSWORD=';value='`, or a string of its own. With no such name, a sign after
+/// one letter and a quote is no word: `-d':'` is an option.
 fn option_quote(word: &str, s: &str) -> Quote {
     let Some((held, after)) = s.split_once('\'') else {
         return Quote::Apostrophe;
@@ -654,7 +655,7 @@ fn option_quote(word: &str, s: &str) -> Quote {
     if !after.starts_with([';', '|', ')', '&', '<', '>', '"', '`', '\\']) {
         return Quote::Apostrophe;
     }
-    let Some((before, _)) = after.split_once('\'') else {
+    let Some((before, rest)) = after.split_once('\'') else {
         return Quote::Apostrophe;
     };
     let value = before.rsplit_once('=').is_some_and(|(_, kind)| {
@@ -663,10 +664,12 @@ fn option_quote(word: &str, s: &str) -> Quote {
     let string_next = value
         || before.ends_with(|c: char| c.is_whitespace() || c == '(')
         || starts_option_or_sql(before);
-    if string_next {
-        Quote::Opens
-    } else {
+    if !string_next {
         Quote::Apostrophe
+    } else if rest.chars().next().is_none_or(char::is_whitespace) {
+        Quote::Unclear
+    } else {
+        Quote::Opens
     }
 }
 
@@ -2402,6 +2405,23 @@ mod unit {
             (
                 "-don't open '/cb?token=' with KEY=$'cut off",
                 "-don't open '/cb?token='[redacted]'[redacted]'",
+            ),
+            (
+                "-don't log PASSWORD=';s3cret=' or",
+                "-don't log PASSWORD='[redacted]' or",
+            ),
+            (
+                "-don't log PASSWORD='&s3cret='",
+                "-don't log PASSWORD='[redacted]'",
+            ),
+            (
+                "-don't log PASSWORD='<s3 cret ' y",
+                "-don't log PASSWORD='[redacted]' y",
+            ),
+            // What ends there can be a string of its own, and a value after it is masked.
+            (
+                "grep -v'^TOKEN='|sort -t' ' ; TOKEN='/s3cret'",
+                "grep -v'^TOKEN='[redacted]' ' ; TOKEN='[redacted]'",
             ),
             // After an option's string, one that ends in a name and `=` hides nothing, or no
             // more than the rest of its line and of the string that holds it.
