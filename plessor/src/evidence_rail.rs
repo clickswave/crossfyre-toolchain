@@ -888,7 +888,9 @@ async fn a_form_refused_for_its_token_is_not_an_attempt() {
         };
         let (reported, seen) = unlimited(form.clone(), refuses).await;
         assert_eq!(reported, 0, "HTTP {status} to {form}");
-        let tries = seen.iter().filter(|a| a.body.contains("cfx-ratelimit-probe-"));
+        let tries = seen
+            .iter()
+            .filter(|a| a.body.contains("cfx-ratelimit-probe-"));
         assert_eq!(tries.count(), 1, "HTTP {status} to {form}");
     }
     // A refusal of the password, by one that checks no token or was sent a good one.
