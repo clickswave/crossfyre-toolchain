@@ -55,6 +55,9 @@ thread_local! {
     /// The origin a test serves itself, for the thread it runs on.
     static TEST_ORIGIN: std::cell::Cell<Option<&'static str>> =
         const { std::cell::Cell::new(None) };
+    /// What [`show_detail`] and [`warn`] printed on the thread of a test.
+    static TEST_PRINTED: std::cell::RefCell<Vec<String>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 // Terminal styling now lives in the shared `super::ui` module so every command
@@ -749,6 +752,13 @@ fn refused_note(why: &str) -> String {
     format!("{why}. Until then, .cfx scripts will not run as root; scans and everything else work.")
 }
 
+/// A warning in plain lines, for what goes on without what it is about.
+fn warn(text: &str) {
+    #[cfg(test)]
+    TEST_PRINTED.with_borrow_mut(|p| p.push(text.to_string()));
+    eprintln!("[!] {text}");
+}
+
 /// Say what became of the cfx-script helper, in the plain lines `node init` and the node's
 /// own update print.
 fn report_cfx_script(result: Result<HelperOutcome, Box<dyn std::error::Error>>) {
@@ -757,19 +767,19 @@ fn report_cfx_script(result: Result<HelperOutcome, Box<dyn std::error::Error>>) 
             "Installed cfx-script {version} to {} (runs .cfx scripts)",
             ext_bin_path(CFX_SCRIPT).display()
         )),
-        Ok(HelperOutcome::CannotStart { version, output }) => eprintln!(
-            "[!] cfx-script {version} cannot start here, so it was not installed and {}. {}",
+        Ok(HelperOutcome::CannotStart { version, output }) => warn(&format!(
+            "cfx-script {version} cannot start here, so it was not installed and {}. {}",
             without_new_helper(),
             cannot_start_note(&output)
-        ),
-        Ok(HelperOutcome::Refused(why)) => eprintln!("[!] {}", refused_note(&why)),
+        )),
+        Ok(HelperOutcome::Refused(why)) => warn(&refused_note(&why)),
         Ok(
             HelperOutcome::Current { .. } | HelperOutcome::NotInRelease | HelperOutcome::Owned(_),
         ) => {}
-        Err(e) => eprintln!(
-            "[!] could not install cfx-script: {e}. Until it installs, {}.",
+        Err(e) => warn(&format!(
+            "could not install cfx-script: {e}. Until it installs, {}.",
             without_new_helper()
-        ),
+        )),
     }
 }
 
@@ -1170,6 +1180,8 @@ fn show_result(line: &str) {
 
 /// A second line under a component's row, for what a short status cannot say.
 fn show_detail(text: &str) {
+    #[cfg(test)]
+    TEST_PRINTED.with_borrow_mut(|p| p.push(text.to_string()));
     println!("      {}", super::ui::dim(text));
 }
 
@@ -2168,12 +2180,12 @@ pub async fn ensure_node_installed() -> Result<(), Box<dyn std::error::Error>> {
                 "Installed cfx-script to {} (runs .cfx scripts)",
                 helper.display()
             )),
-            Ok(Some(output)) => eprintln!(
-                "[!] {} cannot start here, so it was not installed and {}. {}",
+            Ok(Some(output)) => warn(&format!(
+                "{} cannot start here, so it was not installed and {}. {}",
                 sib.display(),
                 without_new_helper(),
                 cannot_start_note(&output)
-            ),
+            )),
             Err(e) => report_cfx_script(Err(e)),
         }
         return Ok(());
@@ -3574,17 +3586,24 @@ exit 127"#;
         old_helper(&s.0);
         let manifest = release_origin(&s, "9.9.9", &[CFX_SCRIPT]).await;
         let refused = refuse_the_python(&s.join("Python"));
-        for force in [false, true] {
-            let outcome = install_cfx_script(&manifest, force).await;
-            let Ok(HelperOutcome::Refused(why)) = outcome else {
-                panic!("{outcome:?}");
+        // The cfx-script installed is refused as well, so it is not said to be of use.
+        let printed_the_refusal = || {
+            let printed = TEST_PRINTED.take();
+            let [note] = &printed[..] else {
+                panic!("{printed:?}");
             };
-            assert!(why.contains("python.org"), "{why}");
-            // The cfx-script installed is refused as well, so it is not said to be of use.
-            let note = refused_note(&why);
-            assert!(note.starts_with(&why), "{note}");
+            assert!(note.contains("python.org"), "{note}");
             assert!(note.contains(".cfx scripts will not run as root"), "{note}");
             assert!(!note.contains("stays in use"), "{note}");
+        };
+        for force in [false, true] {
+            let outcome = install_cfx_script(&manifest, force).await;
+            assert!(
+                matches!(&outcome, Ok(HelperOutcome::Refused(_))),
+                "{outcome:?}"
+            );
+            report_cfx_script(outcome);
+            printed_the_refusal();
         }
         let out = update_with(&manifest, Some("self"), "9.9.9", Rules::default(), false)
             .await
@@ -3597,6 +3616,7 @@ exit 127"#;
                 ..Updated::default()
             }
         );
+        printed_the_refusal();
         assert!(
             !cannot_start_file().exists(),
             "recorded against the release"
