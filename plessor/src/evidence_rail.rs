@@ -737,8 +737,8 @@ async fn a_request_that_tries_nothing_is_not_sent_in_a_burst() {
         get("/verify?csrf_token=a1&country_code=IN"),
         post("/login", &[]),
         post("/login?next=/home", &[]),
-        post("/login", &[("username", "ann"), ("password", "")]),
         post("/login", &[("password", ""), ("token", "a1")]),
+        post("/confirm-password", &[("password", "")]),
         post("/verify", &[("otp", ""), ("token", "a1")]),
         post("/send-otp", &[("phone", ""), ("csrf", "a1")]),
         post("/auth/google", &[("authenticity_token", "a1")]),
@@ -779,6 +779,40 @@ async fn a_request_that_tries_nothing_is_not_sent_in_a_burst() {
         let (reported, _) = unlimited(endpoint.clone(), |_, _| said(200, "ok")).await;
         assert_eq!(reported, 1, "{endpoint}");
     }
+}
+
+/// A form as a crawl or a capture knows it has no values. Its account is one that is nobody's,
+/// and a password or a code is tried on it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_form_known_by_its_fields_alone_is_tried_with_a_made_up_password() {
+    for (path, fields) in [
+        ("/login", ["username", "password", "csrf_token"]),
+        ("/signup", ["email", "password", "nickname"]),
+        ("/verify-otp", ["email", "otp", "_token"]),
+        ("/oauth/token", ["username", "password", "scope"]),
+    ] {
+        let body = fields.map(|name| json!({"name": name, "value": ""}));
+        let form = json!({"method": "POST", "url": format!("BASE{path}"), "body": body});
+        let wrong = |_: &Asked, _: usize| said(401, "wrong password");
+        let (reported, seen) = unlimited(form.clone(), wrong).await;
+        assert_eq!(reported, 1, "{form}");
+        let tried = |a: &&Asked| {
+            a.body.contains("=cfx-ratelimit-probe-")
+                && a.body.contains(&format!("&{}=test&", fields[1]))
+                && a.body.ends_with(&format!("&{}=", fields[2]))
+        };
+        assert_eq!(seen.iter().filter(tried).count(), 20, "{seen:?}");
+        // What it was recorded without may be what it is turned away for.
+        for status in [400, 411, 422] {
+            let refused = move |_: &Asked, _: usize| said(status, "invalid");
+            let (reported, _) = unlimited(form.clone(), refused).await;
+            assert_eq!(reported, 0, "HTTP {status} to {form}");
+        }
+    }
+    let bare = json!({"method": "POST", "url": "BASE/login", "body": [
+        {"name": "username", "value": ""}, {"name": "password", "value": ""}]});
+    let refused = |_: &Asked, _: usize| said(400, "invalid");
+    assert_eq!(unlimited(bare, refused).await.0, 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]

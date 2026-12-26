@@ -3800,19 +3800,37 @@ async fn probe_ratelimit(
     let acts = matches!(method.as_str(), "POST" | "PUT" | "PATCH");
     let mut asked = ep.clone();
     let ident = probe_identity();
+    let mut names_nobody = false;
     for f in &mut asked.body {
         if is_identity_field(&f.name, &f.value) {
             f.value = ident.clone();
+            names_nobody = true;
         }
     }
     if !acts {
         asked.body.clear();
     }
+    // Whether the request has everything it was recorded with a field for. The form is its body
+    // where that has fields: a `returnUrl=` in the address of one is most often left blank.
+    let complete = all_filled("", &asked.body)
+        .or_else(|| all_filled(&burst_url, &asked.body))
+        .unwrap_or(false);
+    // A crawl and a capture know the fields of a form and not their values, so its password or
+    // code is made up. Only beside an account that is nobody's: a form with none takes the
+    // account from the session, and twenty wrong passwords can lock that one.
+    if names_nobody {
+        for f in &mut asked.body {
+            let tried = is_credential_field(&f.name) || is_code_field(&f.name);
+            if tried && f.value.is_empty() && !is_anti_forgery(&f.name) {
+                f.value = typed_default(f.ty.as_deref()).to_string();
+            }
+        }
+    }
     if !tries_something(&burst_url, &asked.body, acts) {
         if seen_once(seen, format!("nothing to try {host}")) {
             let _ = tx.send(json!({"type":"log","message": format!(
                 "rate limit check on {host}: not run on {method} {}, nor on any other sign-in \
-                 address found without a password or a code filled in, because a request that \
+                 address where a request would try no password and no code, because one that \
                  tries nothing says nothing about a limit on tries", path_only(&ep.url)
             )}));
         }
@@ -3821,11 +3839,6 @@ async fn probe_ratelimit(
     if !seen_once(seen, format!("{method} {host}{}", path_only(&ep.url))) {
         return None;
     }
-    // Whether the request has everything it was recorded with a field for. The form is its body
-    // where that has fields: a `returnUrl=` in the address of one is most often left blank.
-    let complete = all_filled("", &asked.body)
-        .or_else(|| all_filled(&burst_url, &asked.body))
-        .unwrap_or(false);
     // The body in the endpoint's own encoding: a form handler that is sent JSON sees no
     // fields, and never counts an attempt.
     let body_owned = crate::race::baseline_body(&asked);
