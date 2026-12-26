@@ -12,6 +12,7 @@
 //! rather than papered over.
 
 use regex::Regex;
+use std::cell::LazyCell;
 use std::sync::LazyLock;
 
 pub(crate) const MASK: &str = "[redacted]";
@@ -473,221 +474,32 @@ fn string_end(s: &str, from: usize, level: usize, quote: char) -> (usize, usize)
     (end, end)
 }
 
-/// The level of a quote with `run` backslashes before it. They are its own and, two by two,
-/// those the text before it ends in: one that `level` are written before has `level` of them
-/// past a multiple of twice `level + 1`, and only one level has.
-fn quote_level(run: usize) -> usize {
-    (1 << run.trailing_ones()) - 1
-}
-
-/// The strings open at a place in the text, outermost first, each as its quote and the
-/// level it is written at. A line closes what it opened.
-#[derive(Default)]
-struct Strings {
-    read: usize,
-    run: usize,
-    open: Vec<(u8, usize)>,
-    /// Whether a quote that is [`Quote::Unclear`] was met.
-    unclear: bool,
-    /// The places right after a name and a quote that was read as the end of a string.
-    ended: Vec<usize>,
-    /// Those of the reading that took an unclear quote for the start of a string, in the one
-    /// that takes it for an apostrophe.
-    ended_before: Option<Vec<usize>>,
-}
-
-impl Strings {
-    /// Whether the `quote` at `at` closes a string opened before it on its line. Asked of
-    /// places in order, so the text is read once.
-    fn closes(&mut self, s: &str, at: usize, level: usize, quote: char) -> bool {
-        for (i, b) in s.bytes().enumerate().take(at).skip(self.read) {
-            let level = quote_level(self.run);
-            match b {
-                b'\n' => self.open.clear(),
-                b'n' => {
-                    if let Some(i) = self.broken_line(self.run) {
-                        self.open.truncate(i + 1);
-                    }
-                }
-                b'"' | b'\'' => match self.open.iter().rposition(|o| *o == (b, level)) {
-                    Some(i) => self.open.truncate(i),
-                    None => {
-                        let opens = b == b'"'
-                            || match single_quote(s, i) {
-                                Quote::Opens => true,
-                                Quote::Apostrophe => false,
-                                Quote::Unclear => {
-                                    self.unclear = true;
-                                    self.ended_before.is_none()
-                                }
-                            };
-                        if opens {
-                            self.open.push((b, level));
-                        }
-                    }
-                },
-                _ => {}
-            }
-            self.run = if b == b'\\' { self.run + 1 } else { 0 };
-        }
-        self.read = at;
-        self.open.contains(&(quote as u8, level))
+/// Where each string of `s` from `from` on ends when that is JSON, or JSON a body cap cut
+/// off, and each of JSON held in one of them, in order. None for any other text. `level` is
+/// the backslashes before each of its quotes.
+fn json_string_ends(s: &str, from: usize, level: usize, ends: &mut Vec<usize>) {
+    let text: String = unescaped(s, from, level, '"').map(|(_, c)| c).collect();
+    if serde_json::from_str::<serde::de::IgnoredAny>(&text).is_err_and(|e| !e.is_eof()) {
+        return;
     }
-
-    /// Which open string holds a line break written as `\n`, `run` being the backslashes
-    /// before its `n`: one more than the string's quotes have, past the doubled ones of a
-    /// line that ends in a backslash.
-    fn broken_line(&self, run: usize) -> Option<usize> {
-        self.open
-            .iter()
-            .position(|(q, l)| *q == b'"' && run % (2 * (l + 1)) == l + 1)
-    }
-
-    /// Where the value from `start` to `end` ends, and where the text goes on, `after` being
-    /// past its closing quote. `quote` is the place right after its opening one: when that one
-    /// ended a string in the reading before, the value may be none, so it goes no further than
-    /// its line and the double-quoted string it is in.
-    fn bounded(
-        &self,
-        s: &str,
-        quote: usize,
-        (start, end, after): (usize, usize, usize),
-    ) -> (usize, usize) {
-        let ended = |places: &Vec<usize>| places.binary_search(&quote).is_ok();
-        if !self.ended_before.as_ref().is_some_and(ended) {
-            return (end, after);
-        }
-        let mut run = 0;
-        for (i, b) in s.bytes().enumerate().take(end).skip(start) {
-            let level = quote_level(run);
-            let stop = match b {
-                b'\n' => Some(i),
-                b'n' => self.broken_line(run).map(|o| i - self.open[o].1 - 1),
-                b'"' if self.open.contains(&(b, level)) => Some(i - level),
-                _ => None,
-            };
-            if let Some(stop) = stop {
-                return (stop, stop);
-            }
-            run = if b == b'\\' { run + 1 } else { 0 };
-        }
-        (end, after)
-    }
-
-    /// Go on from `at`, past a whole string, with the ones open before it.
-    fn pass(&mut self, at: usize) {
-        (self.read, self.run) = (at, 0);
-    }
-}
-
-/// What a single quote that closes no string is.
-enum Quote {
-    /// The start of a string.
-    Opens,
-    /// The apostrophe of a word, as in `don't` and `the users' own`.
-    Apostrophe,
-    /// Either: `-e's/a/b/'` and `-don't` start alike.
-    Unclear,
-}
-
-/// What the single quote at `at` is, which closes no string. Only a keyword or the letters of
-/// `b'...'` stand right before a string, and `N'...'` and the like count as such where a value
-/// goes, for `l'` and `n'` are words in French. Whether one after a shell option or a capital
-/// letter of SQL starts a string is told by the text after it, where it can be told.
-fn single_quote(s: &str, at: usize) -> Quote {
-    const KEYWORDS: &[&str] = &[
-        "return", "case", "throw", "typeof", "in", "of", "yield", "await", "echo", "print",
-    ];
-    let (rest, word) = last_word(&s[..at]);
-    let of = |letters: &[u8]| {
-        let mut bytes = word.bytes();
-        word.len() <= 2 && bytes.all(|b| letters.contains(&b.to_ascii_lowercase()))
-    };
-    let kind = of(b"bruf") || (of(b"brufnexl") && rest.trim_end().ends_with(['=', '(']));
-    if kind || KEYWORDS.contains(&word) {
-        Quote::Opens
-    } else if starts_option_or_sql(&s[..at]) {
-        option_quote(word, &s[at + 1..])
-    } else {
-        Quote::Apostrophe
-    }
-}
-
-/// The letters and digits `s` ends in, and what is before them.
-fn last_word(s: &str) -> (&str, &str) {
-    s.split_at(s.trim_end_matches(char::is_alphanumeric).len())
-}
-
-/// Whether `before` ends in the letters of a shell option, as `cut -d` does and `co-workers`
-/// does not, or in the capital one SQL writes before a string.
-fn starts_option_or_sql(before: &str) -> bool {
-    let (rest, word) = last_word(before);
-    let dash = rest.strip_suffix('-');
-    dash.is_some_and(|r| !r.ends_with(char::is_alphanumeric)) || ["N", "E"].contains(&word)
-}
-
-/// What the quote right after a shell option or a capital letter of SQL is, `word` being the
-/// letters before it and `s` the text after it. The next quote tells when a name and `=` stand
-/// before it: that one ends a string, as in `grep -v'^USER='|sort`, or starts a value, as in
-/// `-don't log PASSWORD='value'`. It ends one before whitespace, and before a sign that ends a
-/// shell word if the quote after it stands where a string starts, for a value can start with
-/// such a sign too. A quote there with whitespace or nothing after it can be the end of that
-/// value, as in `PASSWORD=';value='`, or a string of its own. With no such name, a sign after
-/// one letter and a quote is no word: `-d':'` is an option.
-fn option_quote(word: &str, s: &str) -> Quote {
-    let Some((held, after)) = s.split_once('\'') else {
-        return Quote::Apostrophe;
-    };
-    let named = held
-        .strip_suffix('=')
-        .is_some_and(|n| n.ends_with(|c: char| c.is_alphanumeric() || c == '_'));
-    if !named {
-        let sign = !s.starts_with(|c: char| c.is_alphabetic() || c.is_whitespace());
-        return if sign && word.chars().count() == 1 {
-            Quote::Opens
-        } else {
-            Quote::Unclear
-        };
-    }
-    if after.starts_with(char::is_whitespace) {
-        return Quote::Opens;
-    }
-    if !after.starts_with([';', '|', ')', '&', '<', '>', '"', '`', '\\']) {
-        return Quote::Apostrophe;
-    }
-    let Some((before, rest)) = after.split_once('\'') else {
-        return Quote::Apostrophe;
-    };
-    let value = before.rsplit_once('=').is_some_and(|(_, kind)| {
-        kind.len() <= 2 && kind.chars().all(|c| "$@brufnexlBRUFNEXL".contains(c))
-    });
-    let string_next = value
-        || before.ends_with(|c: char| c.is_whitespace() || c == '(')
-        || starts_option_or_sql(before);
-    if !string_next {
-        Quote::Apostrophe
-    } else if rest.chars().next().is_none_or(char::is_whitespace) {
-        Quote::Unclear
-    } else {
-        Quote::Opens
+    let mut at = from;
+    while let Some((start, _)) = unescaped(s, at, level, '"').find(|(_, c)| *c == '"') {
+        let (end, after) = string_end(s, start, level, '"');
+        json_string_ends(s, start, 2 * level + 1, ends);
+        ends.push(end);
+        at = after;
     }
 }
 
 /// The value of an assignment in a command that is itself in single quotes, given where the
 /// assignment's quote ends: `sh -c 'KEY='\''value'\'' run'`, where each quote of the command
-/// is written as [`SHELL_APOSTROPHE`] has it. Where the value starts and ends, and where the
-/// command goes on after its closing quote. `inside` says that the command's quotes are known
-/// to be open, and then a value cut off before its closing quote is one too.
-fn value_in_a_command(s: &str, from: usize, inside: bool) -> Option<(usize, usize, usize)> {
+/// is written as [`SHELL_APOSTROPHE`] has it. Where the value starts and ends.
+fn value_in_a_command(s: &str, from: usize) -> Option<(usize, usize)> {
     let start = from + SHELL_APOSTROPHE.find(&s[from..])?.end();
-    let (end, after) = string_end(s, start, 0, '\'');
-    match SHELL_APOSTROPHE.find(&s[after..]) {
-        Some(m) if after > end => Some((start, end, after + m.end())),
-        _ => inside.then_some((start, end, end)),
-    }
+    Some((start, string_end(s, start, 0, '\'').0))
 }
 
-/// A place [`quoted_values`] found to mask.
+/// A place [`mask_quoted`] found to mask.
 struct Value<'a> {
     /// The name it is under, or none for the letters before a quote, which are only left out.
     name: Option<&'a str>,
@@ -701,44 +513,19 @@ struct Value<'a> {
 /// Mask the values `re` finds, [`ESCAPED_MEMBER`] or [`QUOTED_VALUE`], up to the quote that
 /// closes each, or to the end of what was captured. What is written before the quote to say
 /// its kind goes with the value. The rest keeps its bytes, and the quotes stay escaped as
-/// they were, so JSON that held the value still parses. Text with a quote that is
-/// [`Quote::Unclear`] is read both ways, and what is a value in either is masked.
+/// they were, so JSON that held the value still parses.
+///
+/// The quote after a name and `=` can also close a string the name is in, as in
+/// `"/cb?token=" + t`, and quotes in free text do not say which. So it always opens a value,
+/// in what another value covers too, and ordinary text up to the next quote is hidden with
+/// it. Only JSON says where its strings end: there such a quote opens nothing, and no value
+/// goes past the end of the string that holds it.
 fn mask_quoted(s: &str, re: &Regex) -> String {
-    let mut strings = Strings::default();
-    let mut values = quoted_values(s, re, &mut strings);
-    if strings.unclear {
-        let mut strings = Strings {
-            ended_before: Some(strings.ended),
-            ..Strings::default()
-        };
-        values.extend(quoted_values(s, re, &mut strings));
-        values.sort_by_key(|v| (v.start, v.end));
-        values.dedup_by(|next, v| {
-            let overlap = next.start < v.end;
-            if overlap && next.end > v.end {
-                v.name = v.name.or(next.name);
-                (v.end, v.quote.1) = (next.end, std::mem::take(&mut next.quote.1));
-            }
-            overlap
-        });
-    }
-    let mut out = String::with_capacity(s.len());
-    let mut written = 0;
-    for v in values {
-        out.push_str(&s[written..v.start]);
-        out.push_str(&v.quote.0);
-        if let Some(name) = v.name {
-            out.push_str(&hidden_under(name, &s[v.start..v.end]));
-        }
-        out.push_str(&v.quote.1);
-        written = v.end;
-    }
-    out.push_str(&s[written..]);
-    out
-}
-
-/// The values [`mask_quoted`] masks in one reading of the quotes, in order.
-fn quoted_values<'a>(s: &'a str, re: &Regex, strings: &mut Strings) -> Vec<Value<'a>> {
+    let ends = LazyCell::new(|| {
+        let mut ends = Vec::new();
+        json_string_ends(s, 0, 0, &mut ends);
+        ends
+    });
     let mut values = Vec::new();
     let mut from = 0;
     while let Some(c) = re.captures_at(s, from) {
@@ -756,7 +543,6 @@ fn quoted_values<'a>(s: &'a str, re: &Regex, strings: &mut Strings) -> Vec<Value
                 end: n.end(),
                 quote: (quote.clone(), quote),
             });
-            from = n.end();
             continue;
         }
         let open = c.name("open").expect("the other form of a value");
@@ -780,71 +566,63 @@ fn quoted_values<'a>(s: &'a str, re: &Regex, strings: &mut Strings) -> Vec<Value
         } else {
             '\''
         };
-        let closes = level.is_none() && strings.closes(s, open.start() + slashes, slashes, quote);
-        let kind = c.name("kind").map(|k| Value {
+        let mut start = open.end();
+        let (mut end, mut after) = string_end(s, start, slashes, quote);
+        let mut cut_off = if after == end { open.as_str() } else { "" };
+        if level.is_none() {
+            if open.as_str() == "'" {
+                if let Some(value) = value_in_a_command(s, start) {
+                    ((start, end), cut_off) = (value, "");
+                } else {
+                    while after > end
+                        && let Some(m) = SHELL_APOSTROPHE.find(&s[after..])
+                    {
+                        (end, after) = string_end(s, after + m.end(), slashes, quote);
+                    }
+                    cut_off = if after == end { "'" } else { "" };
+                }
+            }
+            let holder = ends.partition_point(|e| *e < open.start());
+            if let Some(holder) = ends.get(holder).filter(|h| **h < end) {
+                (end, cut_off) = (*holder, open.as_str());
+            }
+            if end <= start {
+                continue;
+            }
+        }
+        values.extend(c.name("kind").map(|k| Value {
             name: None,
             start: k.start(),
             end: k.end(),
             quote: Default::default(),
-        });
-        if level.is_none()
-            && open.as_str() == "'"
-            && let Some((start, end, after)) = value_in_a_command(s, open.end(), closes)
-        {
-            let (end, after) = strings.bounded(s, open.end(), (start, end, after));
-            if end > start {
-                values.extend(kind);
-                values.push(Value {
-                    name: Some(name.as_str()),
-                    start,
-                    end,
-                    quote: Default::default(),
-                });
-            }
-            strings.pass(after);
-            from = after;
-            continue;
-        }
-        // `"/cb?token=" + t`: the quote closes the string the name is in, and no value
-        // follows it. Read only before what can follow a string, so that text whose quotes
-        // do not pair up still loses a value that starts with a letter or a digit.
-        if closes {
-            let rest = s[open.end()..].trim_start_matches('\\');
-            let escape = rest.len() < s.len() - open.end() && rest.starts_with(['n', 'r', 't']);
-            if escape
-                || rest
-                    .chars()
-                    .next()
-                    .is_none_or(|n| n.is_whitespace() || ",;:)]}>+&\"'./?|<!=".contains(n))
-            {
-                strings.ended.push(open.end());
-                continue;
-            }
-        }
-        let (mut end, mut after) = string_end(s, open.end(), slashes, quote);
-        while level.is_none()
-            && after > end
-            && open.as_str() == "'"
-            && let Some(m) = SHELL_APOSTROPHE.find(&s[after..])
-        {
-            (end, after) = string_end(s, after + m.end(), slashes, quote);
-        }
-        (end, after) = strings.bounded(s, open.end(), (open.end(), end, after));
-        if level.is_none() && end == open.end() {
-            continue;
-        }
-        let cut_off = if after == end { open.as_str() } else { "" };
-        values.extend(kind);
+        }));
         values.push(Value {
             name: Some(name.as_str()),
-            start: open.end(),
+            start,
             end,
             quote: (String::new(), cut_off.to_string()),
         });
-        strings.pass(after);
-        from = after;
     }
-    values
+    values.dedup_by(|next, v| {
+        let overlap = next.start < v.end;
+        if overlap && next.end > v.end {
+            (v.end, v.quote.1) = (next.end, std::mem::take(&mut next.quote.1));
+        }
+        overlap
+    });
+    let mut out = String::with_capacity(s.len());
+    let mut written = 0;
+    for v in values {
+        out.push_str(&s[written..v.start]);
+        out.push_str(&v.quote.0);
+        if let Some(name) = v.name {
+            out.push_str(&hidden_under(name, &s[v.start..v.end]));
+        }
+        out.push_str(&v.quote.1);
+        written = v.end;
+    }
+    out.push_str(&s[written..]);
+    out
 }
 
 /// A JSON member with one of those names whose value is an object or an array, which
@@ -2244,8 +2022,8 @@ mod unit {
                 r#"{"env":"DB_PASSWORD=\"hunter2\"\nKEY='x y'\n","n":"keep"}"#,
                 r#"{"env":"DB_PASSWORD=\"[redacted]\"\nKEY='[redacted]'\n","n":"keep"}"#,
             ),
-            // Nothing is hidden where nothing is: an empty value, and a quote that closes
-            // the string the name is in.
+            // Nothing is hidden where nothing is: an empty value, and a quote that ends a
+            // string of JSON, whole or cut off by the body cap.
             ("PASSWORD=\"\" A='b'", "PASSWORD=\"\" A='b'"),
             (
                 r#"{"u":"/cb?token=","q":"keep"}"#,
@@ -2256,30 +2034,39 @@ mod unit {
                 r#"{"b":"{\"u\":\"/?token=\",\"q\":\"keep\"}"}"#,
             ),
             (
+                r#"[{"u":"/cb?token=","b":"{\"u\":\"/?key=\",\"q\":1}"},{"q":"ke"#,
+                r#"[{"u":"/cb?token=","b":"{\"u\":\"/?key=\",\"q\":1}"},{"q":"ke"#,
+            ),
+            // In any other text such a quote can open a value, so what follows it is hidden
+            // up to the next one.
+            (
                 "go('/cb?code=' + c + '&s=1')",
-                "go('/cb?code=' + c + '&s=1')",
+                "go('/cb?code='[redacted]'&s=1')",
             ),
             (
                 r#""/cb?token=".concat(e,"&state=").concat(r)"#,
-                r#""/cb?token=".concat(e,"&state=").concat(r)"#,
+                r#""/cb?token="[redacted]"&state=").concat(r)"#,
             ),
             (
                 "u=\"/s?key=\".concat(n)},f=function(){g()}\nh()",
-                "u=\"/s?key=\".concat(n)},f=function(){g()}\nh()",
+                r#"u="/s?key="[redacted]""#,
             ),
-            ("'/cb?code='.$c.'&s=1'", "'/cb?code='.$c.'&s=1'"),
-            ("return'cb?token='+c+'&s=1'", "return'cb?token='+c+'&s=1'"),
+            ("'/cb?code='.$c.'&s=1'", "'/cb?code='[redacted]'&s=1'"),
+            (
+                "return'cb?token='+c+'&s=1'",
+                "return'cb?token='[redacted]'&s=1'",
+            ),
             (
                 r#"k=e==="token="?1:"key="==e||"sid="!=e||"code="|e"#,
-                r#"k=e==="token="?1:"key="==e||"sid="!=e||"code="|e"#,
+                r#"k=e==="token="[redacted]"key="[redacted]"sid="[redacted]"code="[redacted]""#,
             ),
             (
                 r#"<input value="?token="/><i>"key="</i>"#,
-                r#"<input value="?token="/><i>"key="</i>"#,
+                r#"<input value="?token="[redacted]"key="[redacted]""#,
             ),
             (
                 r#"{"js":"go(\"/cb?token=\"\n+ c)","q":"keep"}"#,
-                r#"{"js":"go(\"/cb?token=\"\n+ c)","q":"keep"}"#,
+                r#"{"js":"go(\"/cb?token=\"[redacted]\"","q":"keep"}"#,
             ),
             // A string that ends in a backslash closes where it does.
             (
@@ -2290,7 +2077,7 @@ mod unit {
                 r#"{"b":"{\"p\":\"C:\\\\\",\"u\":\"/?token=\",\"q\":1}"}"#,
                 r#"{"b":"{\"p\":\"C:\\\\\",\"u\":\"/?token=\",\"q\":1}"}"#,
             ),
-            // An apostrophe opens no string: in another string, in a word, on another line.
+            // No quote earlier in the text shows a value that starts with a sign.
             (
                 r#"{"m":"the users' own","env":"PASSWORD='+s3cret'"}"#,
                 r#"{"m":"the users' own","env":"PASSWORD='[redacted]'"}"#,
@@ -2324,8 +2111,6 @@ mod unit {
                 "@a = N'keep!', @PASSWORD=N'/s3cret'",
                 "@a = N'keep!', @PASSWORD='[redacted]'",
             ),
-            // The value of a shell option is a string right after a letter, and so is what
-            // SQL writes after a capital one.
             (
                 "H=$(cut -d':' -f1 hosts) DB_PASSWORD='/s3cret' ./run",
                 "H=$(cut -d':' -f1 hosts) DB_PASSWORD='[redacted]' ./run",
@@ -2340,7 +2125,7 @@ mod unit {
             ),
             (
                 "grep -v'^TOKEN=' .env; TOKEN='/s3cret'",
-                "grep -v'^TOKEN=' .env; TOKEN='[redacted]'",
+                "grep -v'^TOKEN='[redacted]'[redacted]'",
             ),
             (
                 "SELECT N'--' ; ALTER LOGIN a WITH PASSWORD='/s3cret'",
@@ -2350,15 +2135,14 @@ mod unit {
                 "SELECT E'a;' ; ALTER ROLE a SET x.PASSWORD='/s3cret'",
                 "SELECT E'a;' ; ALTER ROLE a SET x.PASSWORD='[redacted]'",
             ),
-            // The string of an option can end in a name and `=`, with the end of the shell word
-            // right after its quote.
+            // A value opened in what another one covers is hidden to its own end.
             (
                 "env | grep -v'^USER='|sort; DB_PASSWORD='/s3cret' ./run",
                 "env | grep -v'^USER='|sort; DB_PASSWORD='[redacted]' ./run",
             ),
             (
                 "env | grep -v'^TOKEN='|sort; TOKEN='s3cret' ./run",
-                "env | grep -v'^TOKEN='|sort; TOKEN='[redacted]' ./run",
+                "env | grep -v'^TOKEN='[redacted]'[redacted]' ./run",
             ),
             (
                 "N=$(env | grep -c'^USER='); DB_PASSWORD='/s3cret' ./run",
@@ -2366,21 +2150,20 @@ mod unit {
             ),
             (
                 "env | grep '^A' | grep -v'^TOKEN='|cut -d'=' -f2; TOKEN=$'/s3cret'",
-                "env | grep '^A' | grep -v'^TOKEN='|cut -d'=' -f2; TOKEN='[redacted]'",
+                "env | grep '^A' | grep -v'^TOKEN='[redacted]'=' -f2; TOKEN='[redacted]'",
             ),
             (
                 "env | grep -v'^TOKEN='|grep 'a' ; TOKEN=$'/s3cret'",
-                "env | grep -v'^TOKEN='|grep 'a' ; TOKEN='[redacted]'",
+                "env | grep -v'^TOKEN='[redacted]'a' ; TOKEN='[redacted]'",
             ),
             (
                 "grep -v'^TOKEN='<.env>b; TOKEN=$'/s3cret'",
-                "grep -v'^TOKEN='<.env>b; TOKEN='[redacted]'",
+                "grep -v'^TOKEN='[redacted]'[redacted]'",
             ),
             (
                 r#"{"c":"grep -v'^TOKEN='\nTOKEN='/s3cret'","q":"keep"}"#,
-                r#"{"c":"grep -v'^TOKEN='\nTOKEN='[redacted]'","q":"keep"}"#,
+                r#"{"c":"grep -v'^TOKEN='[redacted]'[redacted]'","q":"keep"}"#,
             ),
-            // The same letters before an apostrophe.
             (
                 "-don't log PASSWORD='/s3cret'",
                 "-don't log PASSWORD='[redacted]'",
@@ -2397,7 +2180,6 @@ mod unit {
                 "-don't use 'a.b.' and PASSWORD='/s3cret'",
                 "-don't use 'a.b.' and PASSWORD='[redacted]'",
             ),
-            // Read both ways, and masked in both.
             (
                 "-don't open '/cb?token=' with KEY='s3cret'",
                 "-don't open '/cb?token='[redacted]'[redacted]'",
@@ -2418,20 +2200,18 @@ mod unit {
                 "-don't log PASSWORD='<s3 cret ' y",
                 "-don't log PASSWORD='[redacted]' y",
             ),
-            // What ends there can be a string of its own, and a value after it is masked.
             (
                 "grep -v'^TOKEN='|sort -t' ' ; TOKEN='/s3cret'",
                 "grep -v'^TOKEN='[redacted]' ' ; TOKEN='[redacted]'",
             ),
-            // After an option's string, one that ends in a name and `=` hides nothing, or no
-            // more than the rest of its line and of the string that holds it.
+            // A value goes no further than the end of the JSON string that holds it.
             (
                 r#"{"c":"cut -d':' -f1 h | grep 'token=' x","path":"/admin","status":200}"#,
-                r#"{"c":"cut -d':' -f1 h | grep 'token=' x","path":"/admin","status":200}"#,
+                r#"{"c":"cut -d':' -f1 h | grep 'token='[redacted]'","path":"/admin","status":200}"#,
             ),
             (
                 "U=$(cut -d':' -f1 /etc/passwd); grep 'TOKEN=' .env\nport 80\n/admin\n",
-                "U=$(cut -d':' -f1 /etc/passwd); grep 'TOKEN=' .env\nport 80\n/admin\n",
+                "U=$(cut -d':' -f1 /etc/passwd); grep 'TOKEN='[redacted]'",
             ),
             (
                 "-it's fine, cut -d':' f; PASSWORD='/s3cret'",
@@ -2447,22 +2227,21 @@ mod unit {
             ),
             (
                 "grep -E'a|b' x | grep 'token=' y\nport 80\nPASSWORD='/s3cret'",
-                "grep -E'a|b' x | grep 'token='[redacted]'\nport 80\nPASSWORD='[redacted]'",
+                "grep -E'a|b' x | grep 'token='[redacted]'[redacted]'",
             ),
             (
                 r#"{"c":"grep -E'a|b' x | grep 'token=' y\\\nport 80\n","q":"keep"}"#,
-                r#"{"c":"grep -E'a|b' x | grep 'token='[redacted]'\nport 80\n","q":"keep"}"#,
+                r#"{"c":"grep -E'a|b' x | grep 'token='[redacted]'","q":"keep"}"#,
             ),
             (
                 r#"{"b":"{\"c\":\"grep -E'a|b' x | grep 'token=' y\\nport 80\"}"}"#,
-                r#"{"b":"{\"c\":\"grep -E'a|b' x | grep 'token='[redacted]'\\nport 80\"}"}"#,
+                r#"{"b":"{\"c\":\"grep -E'a|b' x | grep 'token='[redacted]'\"}"}"#,
             ),
-            // A value no reading takes for the text after a string is masked over its lines.
+            // One in any other text is hidden over its lines.
             (
                 "-it's fine, grep 'token=' y; KEY='s\ncret' x",
                 "-it's fine, grep 'token='[redacted]'[redacted]' x",
             ),
-            // A word with a hyphen in it is no option.
             (
                 "The co-workers' login is 'a.b.' and PASSWORD='/s3cret'",
                 "The co-workers' login is 'a.b.' and PASSWORD='[redacted]'",
@@ -2473,12 +2252,14 @@ mod unit {
             ),
             (
                 "the co-workers' link '/cb?token=' and 'x'",
-                "the co-workers' link '/cb?token=' and 'x'",
+                "the co-workers' link '/cb?token='[redacted]'x'",
             ),
-            // A keyword is no word an apostrophe follows.
-            ("throw'token='+e+' is bad'", "throw'token='+e+' is bad'"),
-            ("case'token='+e:f(' x ')", "case'token='+e:f(' x ')"),
-            ("echo'token='.$t.'&s=1'", "echo'token='.$t.'&s=1'"),
+            (
+                "throw'token='+e+' is bad'",
+                "throw'token='[redacted]' is bad'",
+            ),
+            ("case'token='+e:f(' x ')", "case'token='[redacted]' x ')"),
+            ("echo'token='.$t.'&s=1'", "echo'token='[redacted]'&s=1'"),
             // The letters or signs that say what kind of string it is go with the value.
             (
                 "secret_key=b's3cret', debug=True",
@@ -2543,6 +2324,80 @@ mod unit {
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
         assert!(!redact_text("SECRET=\"line one\nQV6").contains("QV6"));
+    }
+
+    /// Each text one version of the masking or another showed a secret of.
+    #[test]
+    fn no_text_that_once_showed_its_secret_does() {
+        let mut shown = Vec::new();
+        for sent in [
+            // A credential's format in the name of a member.
+            r#"{"stripe_sk_live_key":"s3cret"}"#,
+            r#"{"slack_xoxb-token":"s3cret"}"#,
+            r#"{"stripe_sk_live_keys":{"eu":"s3cret"}}"#,
+            r#"{"sk_live_key":"s3cret"}"#,
+            r#"{"xoxb-token":"s3cret"}"#,
+            "{\"note\": \"ghp_a1B2a1B2a1B2a1B2a1B2a1B2a1B2a1B2a1B2\": \"x\r\n{\"password\":\"s3cret\"}",
+            // Words such as keyup and author in a name.
+            r#"apiKeyUpstream="s3cret""#,
+            r#"licenseKeyUpgrade="s3cret""#,
+            "licenseKeyUpgrade=s3cret",
+            r#"sshKeyUpload="s3cret""#,
+            "masterKeyDownload=s3cret",
+            // A quoted option of a shell, or a string of SQL, before the value.
+            "H=$(cut -d':' -f1 hosts) DB_PASSWORD='/s3cret' ./run",
+            "cut -d',' -f2 a.csv; export API_KEY='+s3cret'",
+            r#"curl -d'{"a":1}' http://x/ ; SECRET_KEY='/s3cret'"#,
+            "grep -v'^#' .env; TOKEN='/s3cret'",
+            "tr -s' ' <a; TOKEN='/s3cret'",
+            "SELECT N'--' ; ALTER LOGIN a WITH PASSWORD='/s3cret'",
+            "env | grep -v'^USER='|sort; DB_PASSWORD='/s3cret' ./run",
+            "N=$(env | grep -c'^USER='); DB_PASSWORD='/s3cret' ./run",
+            "env | grep -v'^TOKEN='|sort; TOKEN='s3cret' ./run",
+            "curl -d'user='$U http://x/ ; PASSWORD='/s3cret'",
+            r"sh -c'DB_PASSWORD='\''s3cret",
+            // An apostrophe before it.
+            "the admins' vault: SECRET_KEY='/s3cret'",
+            "d'apr\u{e8}s l'\u{e9}quipe, PASSWORD='/s3cret'",
+            "N'oubliez pas, PASSWORD='/s3cret'",
+            "The co-workers' login is 'a.b.' and PASSWORD='/s3cret'",
+            "The workers' login is 'a.b.' and PASSWORD='/s3cret'",
+            "the co-workers' vault, PASSWORD=' s3cret'",
+            "-don't log PASSWORD=' s3cret'",
+            "-don't log PASSWORD=';s3cret' or 'x'",
+            "-don't log PASSWORD=';s3cret=' or",
+            "-don't log PASSWORD='&s3cret='",
+            "-don't log PASSWORD='<s3cret ' y",
+            "-it's fine, cut -d':' f; PASSWORD='/s3cret'",
+            // The same with a sign and not a space after the value.
+            "-don't log PASSWORD=';s3cret=', or",
+            "-don't log PASSWORD=';s3cret='; or",
+            "-don't log PASSWORD=';s3cret='. or",
+            r#"{"log":"-don't log PASSWORD=';s3cret='"}"#,
+            // A command in quotes over more than one line, ending after an option.
+            "sh -c 'cd /srv &&\n ls -l'; grep 'token=' y; KEY='s3cret'",
+            "sh -c 'cd /srv &&\n ls -l'; echo 'done.'; PASSWORD='/s3cret'",
+            r#"{"c":"sh -c 'cd /srv &&\n ls -l'; grep 'token=' y; KEY='s3cret'"}"#,
+            r#"{"c":"sh -c 'cd /srv &&\n ls -l'; echo 'done.'; PASSWORD='/s3cret'"}"#,
+            // What the masking of the time was known to show still.
+            "-it's fine, grep -E'a|b' x; PASSWORD='/s3cret'",
+            "-don't use 'a.b.' and PASSWORD='/a\ns3cret'",
+            "abc'/def/' PASSWORD='/s3cret'",
+            r#"a 5" pipe; PASSWORD="/s3cret""#,
+        ] {
+            let got = redact_text(sent);
+            if got.contains("s3cret") || !got.contains("[redacted") {
+                shown.push((sent, got));
+            }
+        }
+        assert!(shown.is_empty(), "{shown:#?}");
+        // What one masked value ends in opens another, no further than its JSON string.
+        assert_eq!(
+            redact_text(
+                r#"{"c":"cut -d' ' -f1 h; AUTH_PATH='/login?token=' x","path":"/admin","status":200}"#
+            ),
+            r#"{"c":"cut -d' ' -f1 h; AUTH_PATH='[redacted]'[redacted]'","path":"/admin","status":200}"#
+        );
     }
 
     /// JSON carried inside a JSON string, as a proxied or a logged answer is, loses the
