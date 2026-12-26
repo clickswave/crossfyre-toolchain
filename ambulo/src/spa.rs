@@ -35,7 +35,7 @@
 //! does not pretend to cover those. It covers the part that is sitting in files
 //! the server is already serving.
 
-use crate::crawler::Mined;
+use crate::crawler::{Mined, unresolved};
 use regex::Regex;
 use std::sync::LazyLock;
 
@@ -62,9 +62,14 @@ static RE_ROUTE_PATH: LazyLock<Regex> = LazyLock::new(|| {
 /// Resolve a `sourceMappingURL` against the bundle it came from.
 ///
 /// Returns `None` for a data: URI, which carries the map inline and needs no
-/// fetch, and for anything that is not a same-looking relative or absolute path.
+/// fetch, and for anything that is not a same-looking relative or absolute path. A
+/// bundle that writes such comments itself has one with an interpolation for the name.
 pub fn source_map_url(bundle_url: &str, body: &str) -> Option<String> {
-    let m = RE_SOURCEMAP.captures(body)?.get(1)?.as_str().trim();
+    let m = RE_SOURCEMAP
+        .captures_iter(body)
+        .filter_map(|c| c.get(1))
+        .map(|m| m.as_str())
+        .find(|m| !unresolved(m))?;
     if m.is_empty() || m.starts_with("data:") {
         return None;
     }
@@ -182,6 +187,17 @@ mod tests {
     #[test]
     fn a_bundle_without_a_map_asks_for_nothing() {
         assert_eq!(source_map_url("https://app.test/a.js", "var x=1"), None);
+    }
+
+    #[test]
+    fn a_source_map_comment_a_bundle_writes_itself_is_not_its_own() {
+        let written = "let c=`\n//# sourceMappingURL=${name}.map\n`;\n";
+        assert_eq!(source_map_url("https://app.test/a.js", written), None);
+        let both = format!("{written}//# sourceMappingURL=a.js.map\n");
+        assert_eq!(
+            source_map_url("https://app.test/a.js", &both),
+            Some("https://app.test/a.js.map".to_string())
+        );
     }
 
     #[test]

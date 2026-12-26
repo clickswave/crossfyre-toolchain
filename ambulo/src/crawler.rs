@@ -16,6 +16,7 @@ use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasher, RandomState};
+use std::ops::Range;
 use std::sync::LazyLock;
 use tokio::sync::mpsc;
 
@@ -278,6 +279,9 @@ const SPA_CHUNK_LIMIT: usize = 40;
 
 static RE_HTML_ATTR: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"(?i)(?:href|src|action)\s*=\s*["']([^"'][^"']*)["']"#).unwrap());
+/// What a page's `<script>` elements hold, up to the end of the page for the last.
+static RE_SCRIPT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?is)<script\b[^>]*>(.*?)(?:</script|\z)").unwrap());
 /// `<input name="...">` for parameter collection.
 static RE_INPUT_NAME: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?i)<(?:input|select|textarea)[^>]*\bname\s*=\s*["']([^"']+)["']"#).unwrap()
@@ -304,6 +308,10 @@ static RE_JS_CALL: LazyLock<Regex> = LazyLock::new(|| {
 static RE_JS_TEMPLATE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"`((?:\$\{[^`{}]{0,80}\})?/[A-Za-z0-9_./$\{\}\-]{1,200})`"#).unwrap()
 });
+
+/// An interpolation nothing has filled in, as a script writes it or percent-encoded.
+static RE_UNRESOLVED: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)(?:\$|%24)(?:\{|%7b)").unwrap());
 
 /// Same call sites, but capturing the HTTP verb: `axios.post('/x')`, `http.put('/x')`, `.delete('/x')`.
 /// Group 1 or 2 is the verb; group 3 is the URL. `fetch(...)` has no verb here (stays GET).
@@ -465,7 +473,7 @@ fn extract_js_calls(body: &str, out: &mut Mined<ApiCall>) {
             .get(1)
             .or_else(|| c.get(2))
             .map(|m| m.as_str().to_uppercase());
-        let url = c.get(3).map(|m| m.as_str().to_string());
+        let url = c.get(3).and_then(|m| quoted_address(body, m));
         let at = c.get(0).map(|m| m.end()).unwrap_or(0);
         if let (Some(v), Some(u)) = (verb, url)
             && !keep(v, u, at)
@@ -475,7 +483,7 @@ fn extract_js_calls(body: &str, out: &mut Mined<ApiCall>) {
     }
     for c in RE_XHR_OPEN.captures_iter(body) {
         let verb = c.get(1).map(|m| m.as_str().to_uppercase());
-        let url = c.get(2).map(|m| m.as_str().to_string());
+        let url = c.get(2).and_then(|m| quoted_address(body, m));
         let at = c.get(0).map(|m| m.end()).unwrap_or(0);
         if let (Some(v), Some(u)) = (verb, url)
             && !keep(v, u, at)
@@ -1461,8 +1469,12 @@ async fn run_browser_tier(
             continue;
         };
         visited += 1;
+        // The application filled its templates in before it asked, so an interpolation
+        // left in an address here is a script's mistake. One the server itself wrote in
+        // a link is in the HTML the static tiers read, and they report it.
+        let mut place = |raw: &str| place(raw, &page).filter(|u| !unresolved(u.as_str()));
         for (method, raw) in v.requests {
-            let Some(child) = place(&raw, &page) else {
+            let Some(child) = place(&raw) else {
                 continue;
             };
             if !seen.is_new(&method, &child) {
@@ -1478,7 +1490,7 @@ async fn run_browser_tier(
             let mut links = Vec::new();
             extract_html(&v.dom, &mut links);
             for raw in links {
-                let Some(child) = place(&raw, &page) else {
+                let Some(child) = place(&raw) else {
                     continue;
                 };
                 if !seen.is_new("GET", &child) {
@@ -1784,10 +1796,32 @@ async fn probe_specs(
 }
 
 fn extract_html(body: &str, out: &mut Vec<String>) {
+    let scripts = scripts(body);
     for c in RE_HTML_ATTR.captures_iter(body) {
         if let Some(m) = c.get(1) {
-            out.push(m.as_str().to_string());
+            out.extend(attr_address(&scripts, m.start(), m.as_str()));
         }
+    }
+}
+
+/// Where in an HTML page its scripts are.
+fn scripts(body: &str) -> Vec<Range<usize>> {
+    RE_SCRIPT
+        .captures_iter(body)
+        .filter_map(|c| c.get(1))
+        .map(|m| m.range())
+        .collect()
+}
+
+/// The address the attribute at `at` of an HTML page holds. As written where the server
+/// wrote it, `${` and all; inside a script it is markup the script builds, as in
+/// `` `<a href="/orders/${id}">` ``.
+fn attr_address(scripts: &[Range<usize>], at: usize, raw: &str) -> Option<String> {
+    let next = scripts.partition_point(|s| s.end <= at);
+    if scripts.get(next).is_some_and(|s| s.contains(&at)) {
+        script_address(raw, true)
+    } else {
+        Some(raw.to_string())
     }
 }
 
@@ -1795,14 +1829,19 @@ fn extract_html(body: &str, out: &mut Vec<String>) {
 /// INSIDE that form, so a POST form's fields are attributed to the form's action + POST method rather
 /// than smeared across the page as query params. Empty action = submits to the page's own URL.
 fn extract_forms(body: &str, out: &mut Mined<Form>) {
+    let scripts = scripts(body);
     for f in RE_FORM.captures_iter(body) {
+        let at = f.get(0).map(|m| m.start()).unwrap_or(0);
         let attrs = f.get(1).map(|m| m.as_str()).unwrap_or("");
         let inner = f.get(2).map(|m| m.as_str()).unwrap_or("");
         let action = RE_ATTR_ACTION
             .captures(attrs)
             .and_then(|c| c.get(1))
-            .map(|m| m.as_str().trim().to_string())
+            .map(|m| m.as_str().trim())
             .unwrap_or_default();
+        let Some(action) = attr_address(&scripts, at, action) else {
+            continue;
+        };
         let method = RE_ATTR_METHOD
             .captures(attrs)
             .and_then(|c| c.get(1))
@@ -1831,15 +1870,11 @@ fn extract_input_names(body: &str, out: &mut Vec<String>) {
 }
 
 fn extract_js(body: &str, out: &mut Vec<String>) {
-    for c in RE_JS_PATH.captures_iter(body) {
-        if let Some(m) = c.get(1) {
-            out.push(m.as_str().to_string());
-        }
-    }
-    for c in RE_JS_CALL.captures_iter(body) {
-        if let Some(m) = c.get(1) {
-            out.push(m.as_str().to_string());
-        }
+    for c in RE_JS_PATH
+        .captures_iter(body)
+        .chain(RE_JS_CALL.captures_iter(body))
+    {
+        out.extend(c.get(1).and_then(|m| quoted_address(body, m)));
     }
     extract_js_templates(body, out);
 }
@@ -1868,32 +1903,79 @@ fn extract_js_templates(body: &str, out: &mut Vec<String>) {
     }
 }
 
-/// `${API}/users/${id}/orders` -> `/users/1/orders`. `None` when the result is
-/// not a path we could ask for.
+/// Whether an address still has an interpolation in it that nothing filled in.
+pub(crate) fn unresolved(address: &str) -> bool {
+    RE_UNRESOLVED.is_match(address)
+}
+
+/// The address between the quotes of a string at `quoted` in a script.
+fn quoted_address(body: &str, quoted: regex::Match) -> Option<String> {
+    script_address(quoted.as_str(), body[..quoted.start()].ends_with('`'))
+}
+
+/// An address as a script writes it, with the interpolations of a template filled in.
+/// `None` for a template that is not an address, and for any other string with an
+/// interpolation in it, which is not one the script would ever ask for as it stands.
+fn script_address(raw: &str, template: bool) -> Option<String> {
+    let address = if template && raw.contains("${") {
+        template_to_path(raw)?
+    } else {
+        raw.to_string()
+    };
+    (!unresolved(&address)).then_some(address)
+}
+
+/// `${API}/users/${id}/orders` -> `/users/1/orders`, and `${API}/search?q=${text}` ->
+/// `/search?q=1`. `None` when the result is not an address we could ask for.
 fn template_to_path(raw: &str) -> Option<String> {
     let mut s = raw.trim();
     // A leading interpolation is a base-URL constant, not a segment.
-    if s.starts_with("${") {
-        let close = s.find('}')?;
-        s = &s[close + 1..];
+    let based = s.starts_with("${");
+    if based {
+        s = &s[s.find('}')? + 1..];
+        if !s.starts_with('/') {
+            return None;
+        }
     }
-    if !s.starts_with('/') {
+    // A host is taken only when all of it is written there.
+    let host = s
+        .find("//")
+        .filter(|at| !s[..*at].contains(['/', '?', '$']))
+        .and_then(|at| s[at + 2..].split(['/', '?']).next());
+    if host.is_some_and(|h| h.contains("${")) {
         return None;
     }
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
-    while let Some(at) = rest.find("${") {
-        out.push_str(&rest[..at]);
-        let close = rest[at..].find('}')? + at;
-        out.push('1');
-        rest = &rest[close + 1..];
+    // Whether the path has a word of its own, and whether `out` has reached the query.
+    let (mut named, mut query) = (false, false);
+    loop {
+        let at = rest.find("${");
+        let text = &rest[..at.unwrap_or(rest.len())];
+        let path = text.split('?').next().unwrap_or_default();
+        named |= !query && path.contains(char::is_alphanumeric);
+        query |= path.len() < text.len();
+        out.push_str(text);
+        let Some(at) = at else { break };
+        rest = &rest[at + rest[at..].find('}')? + 1..];
+        if query && out.ends_with(['?', '&']) {
+            // A parameter whose name is not known here is left out whole.
+            rest = rest.find('&').map_or("", |end| &rest[end + 1..]);
+        } else {
+            out.push('1');
+        }
     }
-    out.push_str(rest);
-    // Anything still carrying JS syntax was not a URL to begin with.
-    if out.contains(['$', '{', '}', ' ', '`']) || out.len() < 2 {
+    // `${this.host}/${id}` says nothing of where it goes: the path is in the constant.
+    if based && !named {
         return None;
     }
-    Some(out)
+    // Neither a path nor a query, as in `key-${id}`, or still carrying JS syntax: not a
+    // URL to begin with.
+    if !out.contains(['/', '?']) || out.contains(['{', '}', ' ', '`']) {
+        return None;
+    }
+    out.truncate(out.trim_end_matches(['?', '&']).len());
+    (out.len() >= 2).then_some(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -2348,6 +2430,144 @@ mod template_tests {
         assert!(found("`users/${id}`").is_empty());
     }
 
+    fn mined(js: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        extract_js(js, &mut out);
+        dedup(&mut out);
+        out
+    }
+
+    #[test]
+    fn a_call_in_minified_angular_code_gives_the_address_its_template_makes() {
+        let js = "class t{hostServer=Z.hostServer;http=m(he);find(t){return \
+            this.http.get(`${this.hostServer}/rest/basket/${t}`)}applyCoupon(t,i){return \
+            this.http.put(`${this.hostServer}/rest/basket/${t}/coupon/${i}`,{}).pipe(W(e=>\
+            e.discount))}setup(e){return this.http.post(`${Z.hostServer}/rest/2fa/setup`,\
+            JSON.stringify({password:e}))}search(t){return \
+            this.http.get(`${this.hostServer}/rest/products/search?q=${t}`)}}";
+        assert_eq!(
+            mined(js),
+            [
+                "/rest/basket/1",
+                "/rest/basket/1/coupon/1",
+                "/rest/2fa/setup",
+                "/rest/products/search?q=1",
+            ]
+        );
+        let mut calls = Mined::default();
+        extract_js_calls(js, &mut calls);
+        let made: Vec<(&str, &str)> = calls
+            .iter()
+            .map(|c| (c.method.as_str(), c.url.as_str()))
+            .collect();
+        assert_eq!(
+            made,
+            [
+                ("PUT", "/rest/basket/1/coupon/1"),
+                ("POST", "/rest/2fa/setup"),
+            ]
+        );
+        assert_eq!(calls[1].body_type.as_deref(), Some("json"));
+        assert_eq!(calls[1].body_params, ["password"]);
+    }
+
+    #[test]
+    fn an_xhr_to_a_template_gives_the_address_it_makes() {
+        let mut calls = Mined::default();
+        extract_js_calls(
+            "x.open('DELETE',`${h}/api/items/${id}`);x.send()",
+            &mut calls,
+        );
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].url, "/api/items/1");
+    }
+
+    #[test]
+    fn a_template_keeps_what_is_written_of_its_address() {
+        for (template, address) in [
+            ("${h}/search?q=${t}&page=${p}", "/search?q=1&page=1"),
+            ("${h}/search?${rest}&page=${p}", "/search?page=1"),
+            ("${h}/search?${k}=${v}", "/search"),
+            ("${h}/odata/Users?$filter=${f}", "/odata/Users?$filter=1"),
+            ("api/users/${id}", "api/users/1"),
+            ("/${slug}", "/1"),
+            ("https://h.test/users/${id}", "https://h.test/users/1"),
+            ("//h.test/users/${id}", "//h.test/users/1"),
+            ("api/users", "api/users"),
+        ] {
+            assert_eq!(mined(&format!("fetch(`{template}`)")), [address]);
+        }
+    }
+
+    #[test]
+    fn a_template_that_does_not_say_where_it_goes_is_dropped() {
+        for template in [
+            "${this.config.prefix}${e}${this.config.suffix}${i}",
+            "${this.host}/${e}",
+            "${this.host}/${e}?d=${encodeURIComponent(new Date().toDateString())}",
+            "key-${id}",
+            "https://${host}/users",
+            "https://${region}.h.test/users",
+            "${scheme}//${host}/users",
+            "/users/${JSON.stringify({a:1})}",
+            "/users/${id",
+            "/$%7Bthis.host%7D/users/${id}",
+        ] {
+            for js in [
+                format!("this.http.get(`{template}`)"),
+                format!("this.http.put(`{template}`)"),
+                format!("x.open('PUT',`{template}`)"),
+            ] {
+                let mut calls = Mined::default();
+                extract_js_calls(&js, &mut calls);
+                assert!(calls.is_empty(), "{js}: {calls:?}");
+                assert!(mined(&js).is_empty(), "{js}: {:?}", mined(&js));
+            }
+        }
+    }
+
+    #[test]
+    fn an_interpolation_outside_a_template_is_no_address() {
+        // Between ordinary quotes nothing fills it in.
+        for address in [
+            "/a/${id}",
+            "http://h.test/a/${id}",
+            "/a/$%7Bid%7D",
+            "/a/%24%7bid%7d",
+        ] {
+            let js = format!("fetch('{address}');let u=\"{address}\"");
+            assert!(mined(&js).is_empty(), "{address}: {:?}", mined(&js));
+        }
+        assert_eq!(mined("fetch('/a/$count')"), ["/a/$count"]);
+        assert_eq!(mined("fetch('/a/{id}')"), ["/a/{id}"]);
+    }
+
+    #[test]
+    fn markup_a_script_builds_is_told_from_what_the_server_wrote() {
+        let page = "<a href='/price/${usd}'>p</a><script src='/${v}/app.js'></script>\
+            <SCRIPT>r=`<a href=\"/orders/${o.id}\">o</a><form action=\"/orders/${o.id}/pay\">\
+            <input name=\"card\"></form><form action=\"${u}\"><input name=\"x\"></form>`</SCRIPT>\
+            <form action='/buy/${sku}'><input name='n'></form>\
+            <script>r=`<a href=\"/last/${id}\">`";
+        let mut links = Vec::new();
+        extract_html(page, &mut links);
+        assert_eq!(
+            links,
+            [
+                "/price/${usd}",
+                "/${v}/app.js",
+                "/orders/1",
+                "/orders/1/pay",
+                "/buy/${sku}",
+                "/last/1",
+            ]
+        );
+        let mut forms = Mined::default();
+        extract_forms(page, &mut forms);
+        let actions: Vec<&str> = forms.iter().map(|f| f.0.as_str()).collect();
+        assert_eq!(actions, ["/orders/1/pay", "/buy/${sku}"]);
+    }
+
     #[test]
     fn the_old_patterns_still_do_their_job() {
         let mut out = Vec::new();
@@ -2606,6 +2826,46 @@ mod redirect_tests {
 
     fn script(body: &str) -> String {
         html(body).replace("text/html", "application/javascript")
+    }
+
+    /// An application that answers every path with its index page, as one built with
+    /// Angular does: the crawl asks for the addresses its code makes, and never for the
+    /// text of a template, while a link the server wrote with one in it is followed.
+    #[tokio::test]
+    async fn a_crawl_never_asks_for_the_text_of_a_template() {
+        let (port, seen) = listener("127.0.0.1", |path| match path {
+            "/main.js" => script(
+                "find(t){return this.http.get(`${this.hostServer}/rest/basket/${t}`)}\
+                 add(t){return this.http.post(`${this.hostServer}/rest/basket/${t}/items`)}\
+                 search(t){return this.http.get(`${this.hostServer}/rest/search?q=${t}`)}\
+                 get(t){return this.http.get(`${this.host}/${t}`)}\
+                 put(t){return this.http.put(`${this.host}/${t}`)}\
+                 raw(){return fetch('/old/${id}')}\n//# sourceMappingURL=${file}.map\n",
+            ),
+            _ if path.starts_with("/rest/") => script(""),
+            _ => html(
+                r#"<a href="/sale/$%7Busd%7D">s</a><a href="/set/{a}/$b">b</a>
+                   <script src="/main.js"></script>
+                   <script>t=`<a href="${u}/more/${id}">m</a>`</script>"#,
+            ),
+        });
+        let urls = paths_from(port, "/", serde_json::json!({})).await;
+        for want in [
+            got("GET", "/rest/basket/1", Some(200)),
+            got("POST", "/rest/basket/1/items", None),
+            got("GET", "/rest/search?q=1", Some(200)),
+            got("GET", "/more/1", Some(200)),
+            got("GET", "/sale/$%7Busd%7D", Some(200)),
+            got("GET", "/set/%7Ba%7D/$b", Some(200)),
+        ] {
+            assert!(urls.contains(&want), "{want:?} is not in {urls:?}");
+        }
+        let left = |p: &str| unresolved(p) && p != "/sale/$%7Busd%7D";
+        assert!(!urls.iter().any(|(_, p, _)| left(p)), "{urls:?}");
+        for head in seen.lock().unwrap().iter() {
+            let path = head.split_whitespace().nth(1).unwrap();
+            assert!(!unresolved(path) || path == "/sale/$%7busd%7d", "{path}");
+        }
     }
 
     /// How often `path` was asked for.
@@ -3390,6 +3650,33 @@ mod redirect_tests {
             &events,
             "3 link(s), form(s), call(s) or route(s) name"
         ));
+    }
+
+    #[tokio::test]
+    async fn the_browser_reports_no_address_with_a_template_left_in_it() {
+        // What the script asks for and links to is put together as it runs, so the static
+        // tier sees none of it.
+        let (port, seen) = listener("127.0.0.1", |path| match path {
+            "/" => html(
+                "<html><body><script>const n = '/ask/', d = '$', id = 7;\
+                 fetch(n + d + '{id}');fetch(n + '?q=' + d + '{id}');fetch(n + id);\
+                 for (const to of [d + '{id}', '{id}']) {\
+                 const a = document.createElement('a');\
+                 a.setAttribute('href', '/link/' + to);document.body.append(a);}\
+                 </script></body></html>",
+            ),
+            _ => html("here"),
+        });
+        let Some(events) = browser_crawl(&format!("http://127.0.0.1:{port}/"), &[]).await else {
+            eprintln!("no browser on PATH; skipped");
+            return;
+        };
+        assert_eq!(asked(&seen, "/ask/$%7bid%7d"), 1, "the page asks for it");
+        let urls = urls(&events);
+        assert!(!urls.iter().any(|u| unresolved(u)), "{urls:?}");
+        for want in ["/ask/7", "/link/%7Bid%7D"] {
+            assert!(urls.iter().any(|u| u.ends_with(want)), "{want}: {urls:?}");
+        }
     }
 
     #[tokio::test]
