@@ -635,6 +635,35 @@ async fn a_message_too_long_to_name_it_all_sends_nobody_to_the_page() {
     assert!(note.contains("!app.example.com:300"), "{note}");
 }
 
+/// Exclusions too many for an audit line are counted there, and the line still says which
+/// launch it is about.
+#[tokio::test]
+async fn a_held_launch_with_many_exclusions_keeps_its_audit_line() {
+    let names: Vec<String> = (0..800)
+        .map(|n| format!("kept-out-{n}.example.org"))
+        .chain((0..200).map(|n| format!("10.9.{n}.0/24")))
+        .collect();
+    let file = format!("exclude = {names:?}");
+    let world = held("always", vec![], true);
+    let (t, _, _) = fake_cloud::server_with(&["*.example.org"], &file, world).await;
+    let recon = json!({"domain": "example.org", "mode": "active"});
+    let peer = FakePeer::new(Elicit::None);
+    let v = ok(&t.call(&peer, "start_recon", recon).await).clone();
+    assert_eq!(v["status"], "awaiting_approval", "{v}");
+    let line = t.audit_lines().pop().unwrap();
+    assert!(line.get("truncated").is_none(), "{line}");
+    let handle = line["approval_id"].as_str().unwrap();
+    assert!(handle.starts_with("ap_"), "{line}");
+    let past = line["result"]["past_scope_file"].as_array().unwrap();
+    for (way, total) in past.iter().zip([800, 200]) {
+        let (named, more) = way.as_str().unwrap().rsplit_once(" and ").unwrap();
+        let more: usize = more.strip_suffix(" more").unwrap().parse().unwrap();
+        let named = named.matches('!').count();
+        assert!(named > 0 && named + more == total, "{way}");
+    }
+    assert_eq!(past.len(), 2, "{past:?}");
+}
+
 /// A launch still held when its call ends can be approved after it, so the audit line of a
 /// call that was cancelled, or was open when the server stopped, says what it reaches.
 #[tokio::test]

@@ -126,7 +126,8 @@ pub(crate) struct CloudNote {
     pub approval_id: Option<String>,
     /// The call also read local scans or findings.
     pub local: bool,
-    /// How the launch the call sent reaches past the scope file, each way once.
+    /// How the launch the call sent reaches past the scope file, each way once, as
+    /// [`narrow::audited`] says it.
     pub past_scope_file: Vec<String>,
 }
 

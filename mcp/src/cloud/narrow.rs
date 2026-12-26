@@ -204,6 +204,37 @@ impl std::fmt::Display for Past {
     }
 }
 
+/// The bytes of an audit line past which no more exclusions of a launch are named in it, well
+/// inside what a line holds before it loses more than its arguments.
+const AUDITED_AT_MOST: usize = 4 * 1024;
+
+/// The ways of `past` for the launch's audit line: each with one exclusion at least, and with
+/// as many as fit in [`AUDITED_AT_MOST`] and how many are left out. The scope file's hash, on
+/// the same line, says which file has them all.
+pub(crate) fn audited(past: &[Past]) -> Vec<String> {
+    let mut left = AUDITED_AT_MOST;
+    let mut one = |way: &Past| {
+        left = left.saturating_sub(way.how.len());
+        let mut shown = 0;
+        for x in &way.excluded {
+            if shown > 0 && x.len() + 2 > left {
+                break;
+            }
+            left = left.saturating_sub(x.len() + 2);
+            shown += 1;
+        }
+        let said = Past {
+            how: way.how.clone(),
+            excluded: way.excluded[..shown].to_vec(),
+        };
+        match way.excluded.len() - shown {
+            0 => said.to_string(),
+            more => format!("{said} and {more} more"),
+        }
+    };
+    past.iter().map(&mut one).collect()
+}
+
 /// Every way a launch reaches past what was checked here for a target the scope file
 /// admits, none when the file holds all of it. The platform's start cannot be told the
 /// exclusions, so they hold a launch only as far as this side checked it: the target

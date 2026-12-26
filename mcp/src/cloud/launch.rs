@@ -409,7 +409,7 @@ pub(super) async fn run(
     };
     note.cloud
         .get_or_insert_with(CloudNote::default)
-        .past_scope_file = past.iter().map(ToString::to_string).collect();
+        .past_scope_file = narrow::audited(&past);
     let (status, data): (u16, Value) = cloud
         .request(
             mcp,
