@@ -19,10 +19,12 @@ pub async fn execute(
                 true => negatives.push(NegativeResult {
                     level: "info".to_string(),
                     description: format!("HTTP request timeout for {domain}:{port} {e}"),
+                    failed: None,
                 }),
                 false => negatives.push(NegativeResult {
                     level: "info".to_string(),
                     description: format!("HTTP request failed for {domain}:{port} {e}"),
+                    failed: None,
                 }),
             },
         }

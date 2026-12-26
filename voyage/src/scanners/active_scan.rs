@@ -18,6 +18,8 @@ pub const TECHNIQUES: [&str; 4] = [IPV4_LOOKUP, IPV6_LOOKUP, HTTP_PROBING, HTTPS
 pub struct NegativeResult {
     pub level: String,
     pub description: String,
+    /// Why the lookup failed, for one that did: the name may have the address it asked for.
+    pub failed: Option<String>,
 }
 
 pub struct ActiveScanResult {
@@ -32,6 +34,12 @@ pub struct ActiveScanResult {
 }
 
 impl ActiveScanResult {
+    /// Why a lookup of the name failed, for one not found that may exist all the same.
+    pub fn failed(&self) -> Option<&str> {
+        let mut lookups = self.negatives.iter().filter(|_| !self.found);
+        lookups.find_map(|n| n.failed.as_deref())
+    }
+
     /// Take in that `technique` got an answer, and whose it is. Gives back whether that
     /// finds the name.
     fn answered(&mut self, technique: &str, whose: Whose) -> bool {
@@ -76,6 +84,7 @@ fn admitted(
                 negatives.push(NegativeResult {
                     level: "debug".to_string(),
                     description: format!("{name}:{port} not probed: {why}"),
+                    failed: None,
                 });
             }
             url.map(|url| (port, url))
@@ -262,16 +271,15 @@ mod tests {
         for name in ["my_app.corp.test", "my_six.corp.test", "no_app.corp.test"] {
             let wildcards = Wildcards::default();
             let r = execute(&lab.resolver(), &client, &config, &wildcards, name).await;
-            let levels: Vec<String> = r.negatives.into_iter().map(|n| n.level).collect();
-            got.push((r.source, levels));
+            let failed: Vec<_> = r.negatives.into_iter().map(|n| n.failed).collect();
+            got.push((r.source, failed));
         }
-        let info = || "info".to_string();
         assert_eq!(
             got,
             [
                 (IPV4_LOOKUP.to_string(), vec![]),
-                (IPV6_LOOKUP.to_string(), vec![info()]),
-                (String::new(), vec![info(), info()]),
+                (IPV6_LOOKUP.to_string(), vec![None]),
+                (String::new(), vec![None, None]),
             ]
         );
     }

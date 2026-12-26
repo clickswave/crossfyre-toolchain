@@ -168,7 +168,7 @@ impl<S: Store> Scanner<S> {
             }
         }
         let all_looked_up = left_out.names_late == 0 || !arc_tx.is_closed();
-        let wildcards = Arc::new(Wildcards::default());
+        let tried = Arc::new(Tried::default());
 
         // Every worker's resolver and client before the first name, as an enum that cannot
         // have them tries nothing. One with no word to try needs none.
@@ -224,7 +224,7 @@ impl<S: Store> Scanner<S> {
                     Arc::clone(&self.store),
                     Arc::clone(&arc_tx),
                     Arc::clone(&shared),
-                    Arc::clone(&wildcards),
+                    Arc::clone(&tried),
                     i,
                 ));
             }
@@ -247,7 +247,7 @@ impl<S: Store> Scanner<S> {
                     tools,
                     Arc::clone(&self.store),
                     Arc::clone(&arc_tx),
-                    Arc::clone(&wildcards),
+                    Arc::clone(&tried),
                 ));
             }
             None
@@ -268,8 +268,9 @@ impl<S: Store> Scanner<S> {
             ticker.abort();
         }
 
-        left_out.wildcards = wildcards.counts();
-        left_out.untold = wildcards.untold();
+        left_out.wildcards = tried.wildcards.counts();
+        left_out.untold = tried.wildcards.untold();
+        left_out.failed = tried.failed.lock().unwrap().clone();
         for (level, line) in left_out.lines() {
             emit_log(&Some(Arc::clone(&arc_tx)), level, &line);
         }
@@ -321,6 +322,33 @@ struct LeftOut {
     wildcards: Vec<(String, usize)>,
     /// Names listed with no telling whether a wildcard gave their answer.
     untold: usize,
+    failed: Failed,
+}
+
+/// What the workers of an enum learn of its words between them.
+#[derive(Default)]
+struct Tried {
+    wildcards: Wildcards,
+    failed: Mutex<Failed>,
+}
+
+/// The words of an enum not found though a lookup of them failed, so that they may exist.
+#[derive(Default, Clone)]
+struct Failed {
+    words: usize,
+    /// Why the first of them did.
+    why: String,
+}
+
+impl Failed {
+    /// Count the word `result` is of, if it is one of them.
+    fn note(&mut self, result: &active_scan::ActiveScanResult) {
+        let Some(why) = result.failed() else { return };
+        if self.words == 0 {
+            self.why = why.to_string();
+        }
+        self.words += 1;
+    }
 }
 
 /// How many wildcards have a line of their own at an enum's end.
@@ -337,6 +365,10 @@ impl LeftOut {
             let what = format!("names not listed, as *.{under} gives every name their answer");
             ("warn", what, *n)
         });
+        let failed = format!(
+            "words counted as not found though a lookup of them failed ({})",
+            self.failed.why
+        );
         let counts = [
             (
                 "info",
@@ -369,6 +401,7 @@ impl LeftOut {
                  it failed or its answers are too many",
                 self.untold,
             ),
+            ("warn", &failed, self.failed.words),
         ]
         .map(|(level, what, n)| (level, what.to_string(), n));
         named
@@ -527,7 +560,7 @@ async fn task_handle<S: Store>(
     Tools { resolver, client }: Tools,
     store: Arc<S>,
     event_tx: Arc<mpsc::UnboundedSender<StreamEvent>>,
-    wildcards: Arc<Wildcards>,
+    tried: Arc<Tried>,
 ) {
     loop {
         if config.interval_ms > 0 {
@@ -562,13 +595,19 @@ async fn task_handle<S: Store>(
         };
 
         let name = &work.full_subdomain;
-        let scan_result = active_scan::execute(&resolver, &client, &config, &wildcards, name).await;
+        let scan_result =
+            active_scan::execute(&resolver, &client, &config, &tried.wildcards, name).await;
 
         // Log negative results (debug/info level only)
         for neg in &scan_result.negatives {
             emit_log(&Some(event_tx.clone()), &neg.level, &neg.description);
         }
-        note_wildcard(&scan_result, &work.full_subdomain, &wildcards, &event_tx);
+        note_wildcard(
+            &scan_result,
+            &work.full_subdomain,
+            &tried.wildcards,
+            &event_tx,
+        );
 
         let status = if scan_result.found {
             "found"
@@ -586,6 +625,7 @@ async fn task_handle<S: Store>(
             let _ = store.release(work.entry_id).await;
             continue;
         }
+        tried.failed.lock().unwrap().note(&scan_result);
 
         if scan_result.found {
             emit_log(
@@ -691,8 +731,8 @@ fn emit_log(event_tx: &Option<Arc<mpsc::UnboundedSender<StreamEvent>>>, level: &
 // ---------------------------------------------------------------------------
 
 /// Classify one active-scan outcome for the health signal. A transient DNS
-/// failure surfaces as an "error"-level negative (timeout / SERVFAIL / network),
-/// vs an "info"-level NXDOMAIN which is a healthy definitive "not found". A name with a
+/// failure (timeout / SERVFAIL / network) is told from an NXDOMAIN, which is a
+/// healthy definitive "not found". A name with a
 /// wildcard's answer for one family is definitive only when the other's lookup did not
 /// fail, as that one may hold an address of its own.
 fn classify(res: &active_scan::ActiveScanResult) -> adaptive::ProbeClass {
@@ -700,7 +740,7 @@ fn classify(res: &active_scan::ActiveScanResult) -> adaptive::ProbeClass {
     if res.found {
         return ProbeClass::Success;
     }
-    if res.negatives.iter().any(|n| n.level == "error") {
+    if res.failed().is_some() {
         ProbeClass::Timeout
     } else if res.wildcard.is_some() {
         ProbeClass::Success
@@ -778,7 +818,7 @@ async fn adaptive_task_handle<S: Store>(
     store: Arc<S>,
     event_tx: Arc<mpsc::UnboundedSender<StreamEvent>>,
     shared: Arc<AdaptiveShared>,
-    wildcards: Arc<Wildcards>,
+    tried: Arc<Tried>,
     worker_index: u64,
 ) {
     loop {
@@ -831,7 +871,8 @@ async fn adaptive_task_handle<S: Store>(
         let mut attempt = 0u32;
         let scan_result = loop {
             let name = &work.full_subdomain;
-            let res = active_scan::execute(&resolver, &client, &config, &wildcards, name).await;
+            let res =
+                active_scan::execute(&resolver, &client, &config, &tried.wildcards, name).await;
             let class = classify(&res);
             {
                 shared.window.lock().unwrap().record(class, 0);
@@ -863,7 +904,12 @@ async fn adaptive_task_handle<S: Store>(
         for neg in &scan_result.negatives {
             emit_log(&Some(event_tx.clone()), &neg.level, &neg.description);
         }
-        note_wildcard(&scan_result, &work.full_subdomain, &wildcards, &event_tx);
+        note_wildcard(
+            &scan_result,
+            &work.full_subdomain,
+            &tried.wildcards,
+            &event_tx,
+        );
         let status = if scan_result.found {
             "found"
         } else {
@@ -879,6 +925,7 @@ async fn adaptive_task_handle<S: Store>(
             let _ = store.release(work.entry_id).await;
             continue;
         }
+        tried.failed.lock().unwrap().note(&scan_result);
         if scan_result.found {
             emit_log(
                 &Some(event_tx.clone()),
@@ -1480,6 +1527,51 @@ mod tests {
         config.adaptive_rate = true;
         let (names, log) = tried(config, &["six.corp.test"]).await;
         assert_eq!(names, [("six.corp.test".to_string(), true)], "{log:?}");
+    }
+
+    /// The words whose lookup failed are counted at the enum's end, with the controller or
+    /// without. No line of their own is above info, as a node passes those on.
+    #[tokio::test]
+    async fn the_words_whose_lookup_failed_are_counted() {
+        use hickory_resolver::proto::rr::RecordType::{A, AAAA};
+        let at = Rec::A("203.0.113.5".parse().unwrap());
+        let lab = Lab::with_zone(&[
+            ("www.corp.test", at),
+            // Refused for either address, and for one of them.
+            ("api.corp.test", Rec::Refused(A)),
+            ("api.corp.test", Rec::Refused(AAAA)),
+            ("vpn.corp.test", Rec::Refused(AAAA)),
+        ])
+        .await;
+        for adaptive_rate in [false, true] {
+            let mut config = config(lab.dns_server(), false);
+            config.exclude_active_techniques = vec!["http_probing".into(), "https_probing".into()];
+            config.adaptive_rate = adaptive_rate;
+            let words = Words {
+                passive: Vec::new(),
+                words: Mutex::new(vec![
+                    "www.corp.test",
+                    "api.corp.test",
+                    "vpn.corp.test",
+                    "nope.corp.test",
+                ]),
+            };
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            Scanner::new(config, Arc::new(words))
+                .run_headless_stream(tx)
+                .await
+                .unwrap();
+            let loud: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
+                .filter(|e| matches!(e.log_level.as_deref(), Some("warn" | "error")))
+                .filter_map(|e| e.message)
+                .collect();
+            let [line] = &loud[..] else {
+                panic!("{loud:?}");
+            };
+            let what = "words counted as not found though a lookup of them failed (";
+            assert!(line.starts_with(what) && line.ends_with("): 2"), "{line}");
+            assert!(!line.contains("()"), "{line}");
+        }
     }
 
     /// Without a wildcard, names that share an address are each found, and nothing is said

@@ -11,10 +11,12 @@ pub async fn execute(
         true => NegativeResult {
             level: "info".to_string(),
             description: format!("No IPv6 addresses found for {domain}"),
+            failed: None,
         },
         false => NegativeResult {
-            level: "error".to_string(),
-            description: format!("IPv6 lookup error: {e}"),
+            level: "info".to_string(),
+            description: format!("IPv6 lookup error for {domain}: {e}"),
+            failed: Some(e.to_string()),
         },
     })
 }
