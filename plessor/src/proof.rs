@@ -329,7 +329,7 @@ mod tests {
             vec![Fired {
                 matcher: "regex".into(),
                 part: "body".into(),
-                evidence: "DB_PASSWORD=hunter2-value\nAPP_SECRET: 'also-secret-value'\n\"api_token\": \"json-t0ken-value\"".into(),
+                evidence: "DB_PASSWORD=hunter2-value\nAPP_SECRET: 'also-secret-value'\n\"api_token\": \"json-t0ken-value\"\nX-Api-Key: h3ader-key-value".into(),
             }],
             200,
             "DB_PASSWORD=hunter2-value",
@@ -343,6 +343,7 @@ mod tests {
             "url-t0ken-value",
             "YWRtaW46cGFzc3dvcmQtdmFsdWU=",
             "hunter2-value",
+            "h3ader-key-value",
             "also-secret-value",
             "json-t0ken-value",
         ] {

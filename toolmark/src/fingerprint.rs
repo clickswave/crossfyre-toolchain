@@ -542,7 +542,8 @@ async fn one<O: crate::observe::Observer>(
                     continue;
                 }
                 Err(reason) => {
-                    stopped = json!({"location": capped(location, 2048), "reason": reason});
+                    let location = capped(cfx_db::scans::safe_url(&location), 2048);
+                    stopped = json!({"location": location, "reason": reason});
                 }
             }
         }
@@ -587,11 +588,12 @@ async fn one<O: crate::observe::Observer>(
     // only on the target's own origin, a fence only while it stays inside, and
     // none at all with follow_redirects off. Where it pointed is reported, so
     // the finding says what the target does rather than reading as a site with
-    // nothing on it.
+    // nothing on it. It can be a path, and hold the token of a sign-in.
     let redirect_location = (300..400)
         .contains(&status)
         .then(|| signatures::header_val(&headers, "location"))
-        .flatten();
+        .flatten()
+        .map(|to| cfx_db::scans::safe_url(&to));
     let (waf, cdn) = signatures::waf_cdn(&headers, &cookies);
 
     let favicon = if params.favicon && params.depth_tier >= 1 {
@@ -1075,6 +1077,18 @@ mod redirect_tests {
 
     #[tokio::test]
     async fn the_service_finding_names_a_redirect_it_did_not_follow() {
+        names_the_redirect("https://www.example.test/", "https://www.example.test/").await;
+    }
+
+    /// A sign-in can answer with a path on its own host, and the token in it.
+    #[tokio::test]
+    async fn the_token_in_a_redirect_not_followed_is_not_in_the_finding() {
+        names_the_redirect("/cb#access_token=t-1&state=s", "/cb#access_token=&state=s").await;
+    }
+
+    /// Scan a site that answers with a redirect to `location`, and check that the finding
+    /// says it went to `named`.
+    async fn names_the_redirect(location: &'static str, named: &str) {
         let l = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = l.local_addr().unwrap().port();
         std::thread::spawn(move || {
@@ -1082,10 +1096,11 @@ mod redirect_tests {
                 let Ok(mut s) = s else { return };
                 let mut buf = [0u8; 4096];
                 let _ = s.read(&mut buf);
-                let _ = s.write_all(
-                    b"HTTP/1.1 301 Moved Permanently\r\nLocation: https://www.example.test/\r\n\
-                      Content-Length: 0\r\nConnection: close\r\n\r\n",
+                let answer = format!(
+                    "HTTP/1.1 301 Moved Permanently\r\nLocation: {location}\r\n\
+                     Content-Length: 0\r\nConnection: close\r\n\r\n",
                 );
+                let _ = s.write_all(answer.as_bytes());
             }
         });
         // A quiet scan, so the landing page is the only page asked for.
@@ -1095,6 +1110,7 @@ mod redirect_tests {
             "favicon": false,
             "timeout_ms": 3000,
             "depth_tier": 1,
+            "follow_redirects": false,
         }))
         .unwrap();
         let (tx, mut rx) = mpsc::unbounded_channel();
@@ -1108,7 +1124,7 @@ mod redirect_tests {
         .await;
         assert_eq!(
             *seen.0.lock().unwrap(),
-            [(301, Some("https://www.example.test/".to_string()), 0)],
+            [(301, Some(location.to_string()), 0)],
             "the page it saw is handed on to be kept"
         );
         let mut service = None;
@@ -1119,10 +1135,7 @@ mod redirect_tests {
         }
         let service = service.expect("no service finding");
         assert_eq!(service["status_code"], 301);
-        assert_eq!(
-            service["redirect_location"], "https://www.example.test/",
-            "{service}"
-        );
+        assert_eq!(service["redirect_location"], named, "{service}");
     }
 
     /// A server on 127.0.0.1 answering each request with `answer(path, n)`, n counting from
@@ -1597,7 +1610,11 @@ mod redirect_tests {
     /// A chain is followed for five hops at most.
     #[tokio::test]
     async fn a_chain_of_redirects_stops_after_five_hops() {
-        let (a, a_asked) = serve(|_, n| (302, format!("Location: /hop{n}\r\n"), String::new()));
+        let (a, a_asked) = serve(|_, n| {
+            let token = if n == 6 { "#access_token=t-1" } else { "" };
+            let to = format!("Location: /hop{n}{token}\r\n");
+            (302, to, String::new())
+        });
         let events = fenced(
             format!("http://127.0.0.1:{a}/"),
             vec![format!("127.0.0.1:{a}")],
@@ -1608,7 +1625,11 @@ mod redirect_tests {
         assert_eq!(asked(&a_asked), 6, "{s}");
         assert_eq!(s["redirects"].as_array().map(Vec::len), Some(5), "{s}");
         assert_eq!(s["target"], format!("http://127.0.0.1:{a}/hop5"), "{s}");
-        assert_eq!(s["redirect_stopped"]["reason"], "too_many_redirects", "{s}");
+        assert_eq!(
+            s["redirect_stopped"],
+            json!({"location": "/hop6#access_token=", "reason": "too_many_redirects"}),
+            "{s}"
+        );
     }
 }
 

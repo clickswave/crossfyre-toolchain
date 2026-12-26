@@ -30,8 +30,8 @@ impl Status {
 }
 
 /// Parts of a name that mark what it holds as a credential: a key, a header or a query
-/// parameter whose name, in lower case, contains one of them. A harmless setting whose
-/// name happens to contain one is not kept either.
+/// parameter whose name, in lower case and with `_` for `-`, contains one of them. A
+/// harmless setting whose name happens to contain one is not kept either.
 const SECRET_PARTS: &[&str] = &[
     "token",
     "secret",
@@ -39,6 +39,8 @@ const SECRET_PARTS: &[&str] = &[
     "auth",
     "apikey",
     "api_key",
+    "access_key",
+    "subscription_key",
     "session",
     "credential",
     "cookie",
@@ -55,12 +57,13 @@ const SECRET_PARAMS: &[&str] = &["sig", "key", "code", "pass", "pwd"];
 /// Whether `name`, a key, a header or a query parameter, names a credential (see
 /// [`SECRET_PARTS`]).
 pub fn secret_name(name: &str) -> bool {
-    let name = name.to_ascii_lowercase();
+    let name = name.to_ascii_lowercase().replace('-', "_");
     SECRET_PARTS.iter().any(|part| name.contains(part))
 }
 
-/// `url` without a user or password in it, and without the value of any query parameter
-/// that carries a credential. Text that is not a URL comes back as it was.
+/// `url` without a user or password in it, and without the value of any parameter in its
+/// query or its fragment that carries a credential. Text that is not a URL comes back as
+/// it was.
 pub fn safe_url(url: &str) -> String {
     clean_url(url, None)
 }
@@ -74,13 +77,10 @@ pub fn safe_url_keeping(url: &str, placeholder: &str) -> String {
 
 fn clean_url(url: &str, placeholder: Option<&str>) -> String {
     let Some((scheme, rest)) = url.split_once("://") else {
-        // A path with a query, as a request line or a link gives one, has its query made
-        // safe the same way.
-        return match url.split_once('?') {
-            Some((path, query)) if url.starts_with('/') => {
-                format!("{path}?{}", clean_query(query, placeholder))
-            }
-            _ => url.to_string(),
+        // A path, as a request line or a link gives one, is made safe the same way.
+        return match url.starts_with('/') {
+            true => clean_tail(url, placeholder),
+            false => url.to_string(),
         };
     };
     let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
@@ -88,17 +88,27 @@ fn clean_url(url: &str, placeholder: Option<&str>) -> String {
     let host = authority
         .rsplit_once('@')
         .map_or(authority, |(_, host)| host);
-    let (before, fragment) = match tail.split_once('#') {
-        Some((before, fragment)) => (before, Some(fragment)),
-        None => (tail, None),
-    };
-    let tail = match before.split_once('?') {
+    format!("{scheme}://{host}{}", clean_tail(tail, placeholder))
+}
+
+/// `tail`, what a URL has after its host, with its query and its fragment made safe (see
+/// [`clean_query`]). A fragment can be written as a query is, as a sign-in's answer gives
+/// its token, or be a path with a query of its own, as a page's routes are.
+fn clean_tail(tail: &str, placeholder: Option<&str>) -> String {
+    let with_query = |text: &str| match text.split_once('?') {
         Some((path, query)) => format!("{path}?{}", clean_query(query, placeholder)),
-        None => before.to_string(),
+        None => text.to_string(),
     };
-    match fragment {
-        Some(fragment) => format!("{scheme}://{host}{tail}#{fragment}"),
-        None => format!("{scheme}://{host}{tail}"),
+    match tail.split_once('#') {
+        Some((before, fragment)) => {
+            let route = fragment.split('?').next().unwrap_or_default();
+            let fragment = match route.contains('=') {
+                true => clean_query(fragment, placeholder),
+                false => with_query(fragment),
+            };
+            format!("{}#{fragment}", with_query(before))
+        }
+        None => with_query(tail),
     }
 }
 
@@ -141,7 +151,8 @@ fn clean_text(text: &str, placeholder: Option<&str>) -> String {
             }
             line.split(' ')
                 .map(|word| {
-                    if word.contains("://") || (word.starts_with('/') && word.contains('?')) {
+                    if word.contains("://") || (word.starts_with('/') && word.contains(['?', '#']))
+                    {
                         // Punctuation after a URL, as in "(url)" or "url,", is not part of it.
                         let url = word.trim_end_matches([')', ']', '>', ',', '.', ';', '"', '\'']);
                         format!("{}{}", clean_url(url, placeholder), &word[url.len()..])
@@ -1330,8 +1341,48 @@ mod tests {
         );
         assert_eq!(safe_text("Set-Cookie: sid=abc"), "Set-Cookie: [not kept]");
         assert_eq!(safe_text("x-session-id: 42"), "x-session-id: [not kept]");
+        for name in ["X-Api-Key", "api-key", "Ocp-Apim-Subscription-Key"] {
+            assert_eq!(
+                safe_text(&format!("{name}: k-1")),
+                format!("{name}: [not kept]")
+            );
+        }
         assert_eq!(safe_text("Server: nginx"), "Server: nginx");
         assert_eq!(safe_text("example.com"), "example.com");
+    }
+
+    /// A key's name can be written with hyphens, and a sign-in gives its token in the
+    /// fragment. A fragment that is a place on the page, or a page's route, is kept.
+    #[test]
+    fn a_hyphenated_key_and_a_token_in_a_fragment_are_not_kept() {
+        for (url, safe) in [
+            ("?api-key=k-1&x=1", "?api-key=&x=1"),
+            ("?X-Api-Key=k-1", "?X-Api-Key="),
+            ("?x-access-key=k-1", "?x-access-key="),
+            ("?subscription-key=k-1", "?subscription-key="),
+            ("cb#access_token=k-1?&state=s", "cb#access_token=&state=s"),
+            ("cb?x=1#id_token=k-1", "cb?x=1#id_token="),
+            ("#/cb?code=k-1&x=1", "#/cb?code=&x=1"),
+            ("a?q=1#f", "a?q=1#f"),
+            ("#/route", "#/route"),
+            ("#/route?x=1", "#/route?x=1"),
+        ] {
+            for host in ["https://app.test/", "/"] {
+                let (url, safe) = (format!("{host}{url}"), format!("{host}{safe}"));
+                assert_eq!(safe_url(&url), safe);
+                assert_eq!(safe_text(&format!("to {url}")), format!("to {safe}"));
+            }
+        }
+        let event = serde_json::json!({"fields": [["X-Api-Key", "k-1"]],
+            "location": "/cb#access_token=k-1&state=s"});
+        assert_eq!(
+            safe_stream(&event),
+            serde_json::json!({"fields": [["X-Api-Key", "[not kept]"]],
+                "location": "/cb#access_token=&state=s"})
+        );
+        assert!(carries_credentials(
+            r#"{"target": "https://app.test/?api-key=k-1"}"#
+        ));
     }
 
     async fn status(pool: &PgPool, id: &str) -> String {
