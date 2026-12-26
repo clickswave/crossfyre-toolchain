@@ -565,6 +565,8 @@ where
                     acked(&mut ev, id.as_deref());
                     if let Err(e) = write_line(writer, &ev).await {
                         op.abort();
+                        let _ = op.await;
+                        hold_the_rest(&mut keeper, &mut rx);
                         tokio::join!(keeper.end(), ledger.end());
                         db.finish(scan, Status::Stopped).await;
                         return Err(e);
@@ -585,6 +587,7 @@ where
                     if is_cancel(&l, gate) {
                         op.abort();
                         let _ = op.await;
+                        hold_the_rest(&mut keeper, &mut rx);
                         let cancelled = serde_json::json!({"type": "done", "cancelled": true});
                         // Answered once the scan can be taken up again, but without waiting
                         // for a database that is away or slow.
@@ -602,6 +605,15 @@ where
                 Ok(None) | Err(_) => reading = false,
             },
         }
+    }
+}
+
+/// Have `keeper` keep what an operation that was stopped had said and was not relayed yet. A
+/// finding is said before its template is kept as run, and a scan taken up again does not run
+/// that template a second time.
+fn hold_the_rest(keeper: &mut cfx_db::found::Keeper, rx: &mut mpsc::UnboundedReceiver<Value>) {
+    while let Ok(ev) = rx.try_recv() {
+        keeper.hold(&ev);
     }
 }
 
@@ -1680,11 +1692,24 @@ mod tests {
         scratch.done().await;
     }
 
-    /// A cancel is answered while the database is away, and what the scan found and which
-    /// template it ran are on its record once the database is back.
+    /// A cancel is answered while the database is away, and all that the scan found and which
+    /// template it ran are on its record once the database is back, what was still to be
+    /// relayed included.
     #[tokio::test]
     #[ignore = "needs PostgreSQL's programs"]
     async fn a_cancel_does_not_wait_for_the_database() {
+        stopped_while_the_database_is_away(true).await;
+    }
+
+    /// So they are when it is the client going away that stops the scan.
+    #[tokio::test]
+    #[ignore = "needs PostgreSQL's programs"]
+    async fn what_a_scan_found_is_kept_when_its_client_goes_away() {
+        stopped_while_the_database_is_away(false).await;
+    }
+
+    async fn stopped_while_the_database_is_away(cancelled: bool) {
+        const FOUND: i64 = 60;
         use crate::ledger::{Ledger, Planned, State};
         #[derive(Deserialize)]
         struct Nothing {}
@@ -1716,9 +1741,12 @@ mod tests {
             let (reader, mut writer) = served.unwrap().0.into_split();
             let mut lines = dguard::Lines::new(BufReader::new(reader));
             let run = |_: Nothing, tx: mpsc::UnboundedSender<Value>, ledger: Arc<ScanLedger>| async move {
+                for n in 0..FOUND {
+                    let found =
+                        serde_json::json!({"type": "finding", "data": {"type": "x", "n": n}});
+                    tx.send(found).unwrap();
+                }
                 ledger.state("t", State::Sent).await;
-                let found = serde_json::json!({"type": "finding", "data": {"type": "x"}});
-                tx.send(found).unwrap();
                 std::future::pending::<()>().await;
             };
             let gate = dguard::Gate::default();
@@ -1738,25 +1766,38 @@ mod tests {
             .map_err(|e| e.to_string())
         });
         let (reader, mut writer) = client.unwrap().into_split();
-        let mut said = BufReader::new(reader).lines();
-        let found = said.next_line().await.unwrap().unwrap();
-        assert!(found.contains("finding"), "{found}");
-        writer
-            .write_all(b"{\"operation\":\"cancel\"}\n")
-            .await
-            .unwrap();
-        let answer = tokio::time::timeout(Duration::from_secs(8), said.next_line())
-            .await
-            .expect("an answer while the database is away");
-        assert!(answer.unwrap().unwrap().contains("cancelled"));
+        // Long enough for the scan to have found it all, and not for the first of it to be
+        // relayed, which waits two seconds for the database.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        if cancelled {
+            let mut said = BufReader::new(reader).lines();
+            writer
+                .write_all(b"{\"operation\":\"cancel\"}\n")
+                .await
+                .unwrap();
+            let answer = async {
+                while let Some(line) = said.next_line().await.unwrap() {
+                    if line.contains("cancelled") {
+                        return;
+                    }
+                }
+                panic!("no answer to the cancel");
+            };
+            tokio::time::timeout(Duration::from_secs(8), answer)
+                .await
+                .expect("an answer while the database is away");
+        } else {
+            drop((reader, writer));
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        }
         drop(held);
-        serving.await.unwrap().unwrap();
+        assert_eq!(serving.await.unwrap().is_ok(), cancelled);
         let (status, findings): (String, i64) =
             sqlx::query_as("SELECT status, (SELECT count(*) FROM findings) FROM scans")
                 .fetch_one(&scratch.pool)
                 .await
                 .unwrap();
-        assert_eq!((status.as_str(), findings), ("stopped", 1));
+        assert_eq!((status.as_str(), findings), ("stopped", FOUND));
         let ran: Vec<String> = sqlx::query_scalar("SELECT state FROM template_states")
             .fetch_all(&scratch.pool)
             .await
