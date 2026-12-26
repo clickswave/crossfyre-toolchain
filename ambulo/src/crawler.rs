@@ -1956,8 +1956,8 @@ fn script_address(raw: &str, template: bool) -> Option<String> {
 /// `${API}/users/${id}/orders` -> `/users/1/orders`, and `${API}/search?q=${text}` ->
 /// `/search?q=1`. `None` when the result is not an address we could ask for.
 fn template_to_path(raw: &str) -> Option<String> {
-    // Stands for each interpolation until its place in the address is known. No text of
-    // an address has one: a template with a brace of its own is not a URL to begin with.
+    // Stands for each interpolation until its place in the address is known. The text
+    // between them never has one: a template with a brace there is not a URL to begin with.
     const HOLE: char = '{';
     let mut filled = String::with_capacity(raw.len());
     let mut rest = raw.trim();
@@ -1969,8 +1969,22 @@ fn template_to_path(raw: &str) -> Option<String> {
         }
         filled.push_str(text);
         let Some(at) = at else { break };
+        // It ends at the brace that closes it, past the ones of an object in it.
+        let mut open = 0usize;
+        let end = rest[at..].find(|c: char| {
+            match c {
+                '{' => open += 1,
+                '}' => open -= 1,
+                _ => return false,
+            }
+            open == 0
+        })?;
+        // An object is how a call builds a query, `?${qs({page: 1})}`, and no part of a path.
+        if rest[at + 2..at + end].contains('{') && !filled.contains('?') {
+            return None;
+        }
         filled.push(HOLE);
-        rest = &rest[at + rest[at..].find('}')? + 1..];
+        rest = &rest[at + end + 1..];
     }
     // A leading interpolation is a base-URL constant, not a segment.
     let based = filled.strip_prefix(HOLE);
@@ -2526,6 +2540,12 @@ mod template_tests {
             ("${h}/list?filter[${k}]=${v}&page=${p}", "/list?page=1"),
             ("${h}/list?ids[]=${a}&${b}", "/list?ids[]=1"),
             ("${h}/odata/Users?$filter=${f}", "/odata/Users?$filter=1"),
+            ("${h}/search?${new URLSearchParams({q:t})}", "/search"),
+            ("/items?${qs.stringify({page:1,limit:20})}", "/items"),
+            ("${h}/list?page=${p}&${qs({a:1})}", "/list?page=1"),
+            ("${h}/list?${qs({a:1})}&page=${p}", "/list?page=1"),
+            ("${h}/list?${qs({a:{b:{}}})}&page=${p}", "/list?page=1"),
+            ("${h}/list?f=${enc({a:1})}&page=${p}", "/list?f=1&page=1"),
             ("api/users/${id}", "api/users/1"),
             ("/${slug}", "/1"),
             ("https://h.test/users/${id}", "https://h.test/users/1"),
@@ -2533,6 +2553,15 @@ mod template_tests {
             ("api/users", "api/users"),
         ] {
             assert_eq!(mined(&format!("fetch(`{template}`)")), [address]);
+            for js in [
+                format!("this.http.put(`{template}`)"),
+                format!("x.open('PUT',`{template}`)"),
+            ] {
+                let mut calls = Mined::default();
+                extract_js_calls(&js, &mut calls);
+                let made: Vec<&str> = calls.iter().map(|c| c.url.as_str()).collect();
+                assert_eq!(made, [address], "{js}");
+            }
         }
     }
 
@@ -2547,6 +2576,10 @@ mod template_tests {
             "https://${region}.h.test/users",
             "${scheme}//${host}/users",
             "/users/${JSON.stringify({a:1})}",
+            "/users/${JSON.stringify({a:1})}?page=${p}",
+            "${base({v:2})}/users",
+            "/users?${qs({a:1)}",
+            "/users?${qs(a)}}",
             "/users/${id",
             "/$%7Bthis.host%7D/users/${id}",
         ] {
