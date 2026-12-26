@@ -1664,6 +1664,22 @@ impl Page {
         self.content_type.contains("javascript") || path.ends_with(".js") || path.ends_with(".mjs")
     }
 
+    fn is_source_map(&self) -> bool {
+        self.url.path().to_lowercase().ends_with(".map")
+    }
+
+    /// Where in the body, one served as HTML, its scripts are. All of a script is, or of
+    /// its map, when the server calls it HTML; the page it answers with for one it does
+    /// not have begins with a tag.
+    fn scripts(&self, body: &str) -> Vec<Range<usize>> {
+        let text = body.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+        if (self.is_js() || self.is_source_map()) && !text.starts_with('<') {
+            std::iter::once(0..body.len()).collect()
+        } else {
+            scripts(body)
+        }
+    }
+
     /// Whether the body is something to read.
     fn is_texty(&self) -> bool {
         self.is_html()
@@ -1677,7 +1693,7 @@ impl Page {
     fn read(&mut self, body: &str, parse_js: bool) {
         // The page's own links before what its scripts quote: they are queued in this order,
         // and the page budget can end the crawl before the last of them.
-        let html_scripts = self.is_html().then(|| scripts(body));
+        let html_scripts = self.is_html().then(|| self.scripts(body));
         if let Some(scripts) = &html_scripts {
             extract_html(body, scripts, &mut self.links);
         }
@@ -1703,7 +1719,7 @@ impl Page {
             }
             // A `.map` is JSON, so it is not read as JS above. Mining the sources it
             // carries is the whole point of having fetched it.
-            if parse_js && self.url.path().to_lowercase().ends_with(".map") {
+            if parse_js && self.is_source_map() {
                 for src in crate::spa::sources_from_map(body) {
                     extract_js(&src, &mut self.links);
                     extract_js_calls(&src, &mut self.api_calls);
@@ -2911,6 +2927,42 @@ mod redirect_tests {
             let path = head.split_whitespace().nth(1).unwrap();
             assert!(!unresolved(path) || path == "/sale/$%7busd%7d", "{path}");
         }
+    }
+
+    /// A script and a source map the server calls HTML are still a script's text, and the
+    /// page it answers with for a script it does not have is still a page of its own.
+    #[tokio::test]
+    async fn a_script_served_as_html_is_not_read_as_what_the_server_wrote() {
+        let (port, seen) = listener("127.0.0.1", |path| match path {
+            "/" => html(
+                r#"<script src="/app.js"></script><script src="/app.js.map"></script>
+                   <script src="/gone.js"></script><script src="/gone.mjs"></script>"#,
+            ),
+            "/app.js" => html(r#"t=`<a href="/orders/${id}">x</a><input name="${k}">`"#),
+            "/app.js.map" => html(r#"{"sourcesContent":["t=`<a href='/items/${id}'>x</a>`"]}"#),
+            "/gone.js" => html("\n<a href='/price/${usd}'>p</a>"),
+            "/gone.mjs" => html("\u{feff}<a href='/cost/${usd}'>p</a>"),
+            _ => html("here"),
+        });
+        let urls = paths_from(port, "/", serde_json::json!({})).await;
+        let mut paths: Vec<&str> = urls.iter().map(|(_, p, _)| p.as_str()).collect();
+        paths.sort_unstable();
+        assert_eq!(
+            paths,
+            [
+                "/",
+                "/app.js",
+                "/app.js.map",
+                "/cost/$%7Busd%7D",
+                "/gone.js",
+                "/gone.mjs",
+                "/items/1",
+                "/orders/1",
+                "/price/$%7Busd%7D",
+            ]
+        );
+        assert_eq!(asked(&seen, "/orders/$%7bid%7d"), 0);
+        assert_eq!(asked(&seen, "/items/$%7bid%7d"), 0);
     }
 
     /// How often `path` was asked for.
