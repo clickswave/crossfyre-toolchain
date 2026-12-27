@@ -22,12 +22,24 @@ use std::sync::Arc;
 pub(crate) const EXAMPLE: &str = r#"# Written by a person. crossfyre mcp reads this file when it starts and never writes it.
 entries = ["app.example.com", "api.example.com:8443", "*.staging.example.com", "10.20.0.0/24"]
 exclude = ["admin.staging.example.com", "*.corp.staging.example.com"]   # wins over entries
-allow_writes = false                  # test_writes, and non-GET/HEAD/OPTIONS methods in send_http_request
+allow_writes = false                  # test_writes, and send_http_request writes (GET/HEAD/OPTIONS and GraphQL query POSTs are reads, unless they carry a GraphQL mutation)
 allow_private = false                 # names that resolve to private, loopback or link-local addresses
 max_concurrent_scans = 3              # 1..=10
 max_scan_starts_per_hour = 20         # 1..=200
 requests_per_second_per_host = 2      # 1..=20, every tool's requests to one host, scans included
 max_parallel_per_host = 2             # 1..=20, requests open at once to one host, in every scan
+# Only when a program caps volume: requests to the hosts above, ever and in any hour.
+# Each request this server sends or paces counts, and what each scan sent as its engine
+# counted it; once either is spent every traffic tool refuses. Unset means none.
+# max_requests_total = 5000           # 1..=10000000
+# max_requests_per_hour = 500         # 1..=1000000
+
+# Only for a client that does not show you the authorisation question: your answer, by
+# hand, for this list. `crossfyre mcp scope status` prints the list's list_sha256;
+# editing the entries, exclude, allow_writes or allow_private voids it. These two lines
+# go above every [table] line, such as [request_headers], or that table takes them in.
+# authorised_by = "Your Name, 2026-12-12"
+# authorised_list_sha256 = "<list_sha256 from crossfyre mcp scope status>"
 
 # Only when a program asks for one: headers every request to these hosts carries.
 # [request_headers]
@@ -49,12 +61,20 @@ struct ScopeFile {
     max_concurrent_scans: u32,
     #[serde(default = "d_starts")]
     max_scan_starts_per_hour: u32,
-    #[serde(default = "d_rate")]
-    requests_per_second_per_host: u32,
-    #[serde(default = "d_parallel")]
-    max_parallel_per_host: u32,
+    #[serde(default)]
+    requests_per_second_per_host: Option<u32>,
+    #[serde(default)]
+    max_parallel_per_host: Option<u32>,
+    #[serde(default)]
+    max_requests_total: Option<u32>,
+    #[serde(default)]
+    max_requests_per_hour: Option<u32>,
     #[serde(default)]
     request_headers: Option<std::collections::BTreeMap<String, String>>,
+    #[serde(default)]
+    authorised_by: Option<String>,
+    #[serde(default)]
+    authorised_list_sha256: Option<String>,
 }
 fn d_concurrent() -> u32 {
     3
@@ -89,6 +109,33 @@ impl ScopeState {
     }
 }
 
+/// The authorisation answer a person wrote in the file, for a client that answers the
+/// question without showing it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Statement {
+    None,
+    /// Written for the list this file holds now. `by` is who and when, as written.
+    InForce {
+        by: String,
+    },
+    /// Written for another list: the entries, exclusions, `allow_writes` or
+    /// `allow_private` changed after it, so it answers for none of this one.
+    Stale {
+        by: String,
+    },
+}
+
+impl Statement {
+    /// As `get_scope`, `status` and the audit's start line show it.
+    pub(crate) fn to_json(&self) -> serde_json::Value {
+        match self {
+            Statement::None => serde_json::json!({"state": "none"}),
+            Statement::InForce { by } => serde_json::json!({"state": "in_force", "by": by}),
+            Statement::Stale { by } => serde_json::json!({"state": "stale", "by": by}),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct LoadedScope {
     pub path: PathBuf,
@@ -110,9 +157,19 @@ pub(crate) struct LoadedScope {
     pub max_scan_starts_per_hour: u32,
     pub requests_per_second_per_host: u32,
     pub max_parallel_per_host: u32,
+    /// The person wrote one of those two limits, rather than leaving both to the defaults.
+    pub rate_written: bool,
+    /// Requests to the hosts the entries admit, ever and in any hour, after which every
+    /// traffic tool refuses. None unless the person wrote one.
+    pub max_requests_total: Option<u32>,
+    pub max_requests_per_hour: Option<u32>,
     /// Headers every request to the hosts in `entries` carries, from every tool. None
     /// unless the person wrote them, which they do when a program asks for them.
     pub request_headers: Vec<(String, String)>,
+    /// Of what decides where traffic may go and what it may do there, which is what an
+    /// authorisation statement answers for. See [`list_sha256`].
+    pub list_sha256: String,
+    pub statement: Statement,
     pub loaded_at: String,
 }
 
@@ -162,12 +219,120 @@ impl LoadedScope {
         })
     }
 
+    /// What a Cloud launch leaves out of the rate limits a person wrote, for the questions
+    /// about one and its result: the platform's start takes none, so its nodes keep to
+    /// their own pace. None with no limit written, or no entries for one to hold.
+    pub(crate) fn cloud_rate_note(&self) -> Option<&'static str> {
+        (self.has_entries() && self.rate_written).then_some(
+            "The scope file's requests_per_second_per_host and max_parallel_per_host hold local \
+             scans only: a Cloud scan runs at the platform's own pace.",
+        )
+    }
+
     pub(crate) fn short_sha(&self) -> String {
         self.sha256
             .as_deref()
             .map(|s| s[..12.min(s.len())].to_string())
             .unwrap_or_else(|| "none".into())
     }
+}
+
+/// The hash an `authorised_by` statement is tied to: the entries and exclusions, each
+/// sorted, and `allow_writes` and `allow_private`. Any change to those voids a statement,
+/// since it could reach a destination or do something there the person did not answer
+/// for. The rates, caps and headers are left out, so tuning them keeps it.
+///
+/// Not the file's own hash, which a statement inside the file cannot name.
+pub(crate) fn list_sha256(
+    entries: &[String],
+    exclude: &[String],
+    allow_writes: bool,
+    allow_private: bool,
+) -> String {
+    let sorted = |l: &[String]| {
+        let mut v = l.to_vec();
+        v.sort();
+        v.dedup();
+        v
+    };
+    // An array, not an object: the order of an object's keys would follow whatever
+    // serde_json features the build unifies, and a person's written hash must not.
+    let canon = serde_json::json!([
+        "crossfyre scope list 1",
+        sorted(entries),
+        sorted(exclude),
+        allow_writes,
+        allow_private,
+    ]);
+    sha256_hex(canon.to_string().as_bytes())
+}
+
+/// The two `authorised_` keys, checked. One without the other, a name without a date,
+/// or a hash that is not one is an error, so a person never believes an answer is in
+/// force that the server could not read.
+fn statement(by: Option<String>, sha: Option<String>, list: &str) -> Result<Statement, String> {
+    let (by, sha) = match (by, sha) {
+        (None, None) => return Ok(Statement::None),
+        (Some(_), None) => {
+            return Err(format!(
+                "authorised_by needs authorised_list_sha256 next to it, the hash of the list \
+                 it answers for, which for this file is {list}"
+            ));
+        }
+        (None, Some(_)) => {
+            return Err(
+                "authorised_list_sha256 needs authorised_by next to it, saying who \
+                        answered and when, as \"<your name>, <YYYY-MM-DD>\""
+                    .into(),
+            );
+        }
+        // Checked as written, before any trimming, since it is printed as written.
+        (Some(b), _) if b.chars().any(cfx_untrusted::hidden) => {
+            return Err(format!(
+                "authorised_by = {b:?} has a character in it that does not print, such as a \
+                 control, direction or zero-width one; write it as \"<your name>, <YYYY-MM-DD>\" \
+                 in plain text"
+            ));
+        }
+        (Some(b), Some(s)) => (b.trim().to_string(), s.trim().to_ascii_lowercase()),
+    };
+    let written = by.rsplit_once(',').is_some_and(|(name, date)| {
+        let name = name.trim();
+        !name.is_empty()
+            && name.chars().count() <= 100
+            && !name.contains(['<', '>'])
+            && plain_date(date.trim())
+    });
+    if !written {
+        return Err(format!(
+            "authorised_by = {by:?} is not \"<your name>, <YYYY-MM-DD>\""
+        ));
+    }
+    if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!(
+            "authorised_list_sha256 is not a sha256 in hex; for this file it is {list}"
+        ));
+    }
+    Ok(if sha == list {
+        Statement::InForce { by }
+    } else {
+        Statement::Stale { by }
+    })
+}
+
+/// `YYYY-MM-DD` and nothing else: four digits, two and two, that make a real date. chrono
+/// on its own also takes a sign, a fifth digit and one-digit months and days.
+fn plain_date(d: &str) -> bool {
+    let b = d.as_bytes();
+    b.len() == 10
+        && b.iter().enumerate().all(|(i, c)| {
+            if i == 4 || i == 7 {
+                *c == b'-'
+            } else {
+                c.is_ascii_digit()
+            }
+        })
+        && chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").is_ok()
 }
 
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
@@ -238,7 +403,12 @@ pub(crate) fn load(path: &Path) -> Result<LoadedScope, String> {
         max_scan_starts_per_hour: d_starts(),
         requests_per_second_per_host: d_rate(),
         max_parallel_per_host: d_parallel(),
+        rate_written: false,
+        max_requests_total: None,
+        max_requests_per_hour: None,
         request_headers: Vec::new(),
+        list_sha256: list_sha256(&[], &[], false, false),
+        statement: Statement::None,
         loaded_at: loaded_at.clone(),
     };
     let raw = match std::fs::read(path) {
@@ -278,22 +448,45 @@ pub(crate) fn load(path: &Path) -> Result<LoadedScope, String> {
     ))?;
     out.requests_per_second_per_host = check(bounded(
         "requests_per_second_per_host",
-        file.requests_per_second_per_host,
+        file.requests_per_second_per_host.unwrap_or_else(d_rate),
         1,
         20,
     ))?;
     out.max_parallel_per_host = check(bounded(
         "max_parallel_per_host",
-        file.max_parallel_per_host,
+        file.max_parallel_per_host.unwrap_or_else(d_parallel),
         1,
         20,
     ))?;
+    out.rate_written =
+        file.requests_per_second_per_host.is_some() || file.max_parallel_per_host.is_some();
+    out.max_requests_total = file
+        .max_requests_total
+        .map(|v| check(bounded("max_requests_total", v, 1, 10_000_000)))
+        .transpose()?;
+    out.max_requests_per_hour = file
+        .max_requests_per_hour
+        .map(|v| check(bounded("max_requests_per_hour", v, 1, 1_000_000)))
+        .transpose()?;
     out.request_headers = file
         .request_headers
         .unwrap_or_default()
         .into_iter()
         .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
         .collect();
+    // A key written after the `[request_headers]` line belongs to that table, so the
+    // answer's two keys there would be no answer at all, and a header carrying the
+    // person's name to every host.
+    if let Some((k, _)) = out.request_headers.iter().find(|(k, _)| {
+        let k = k.to_ascii_lowercase();
+        k == "authorised_by" || k == "authorised_list_sha256"
+    }) {
+        return Err(format!(
+            "the scope file {shown} has {k:?} under [request_headers], where it would be sent \
+             to every host as a header and answer nothing; move the authorised_by and \
+             authorised_list_sha256 lines above the first [table] line in the file"
+        ));
+    }
     transport::limit::check_headers(&out.request_headers)
         .map_err(|e| format!("the scope file {shown}: request_headers: {e}"))?;
 
@@ -322,6 +515,13 @@ pub(crate) fn load(path: &Path) -> Result<LoadedScope, String> {
         ));
     }
     out.exclude = exclude;
+    out.list_sha256 = list_sha256(&entries, &out.exclude, out.allow_writes, out.allow_private);
+    out.statement = statement(
+        file.authorised_by,
+        file.authorised_list_sha256,
+        &out.list_sha256,
+    )
+    .map_err(|e| format!("the scope file {shown}: {e}"))?;
     if entries.is_empty() {
         return Ok(out);
     }
@@ -335,7 +535,9 @@ pub(crate) fn load(path: &Path) -> Result<LoadedScope, String> {
         let named: Vec<String> = refused.iter().map(|e| format!("{e:?}")).collect();
         return Err(format!(
             "the scope file {shown} has entries that are not destinations: {}. An entry is a \
-             host, host:port, *.domain or an address range such as 10.0.0.0/24; nothing was \
+             host, host:port, *.domain with no port or an address range such as 10.0.0.0/24, \
+             an IPv4 address is written as four decimal numbers without leading zeros, and a \
+             name with letters outside ASCII in its xn-- form; nothing was \
              started, so fix or remove these and start again",
             named.join(", ")
         ));
@@ -438,6 +640,14 @@ mod unit {
         assert!(s.scope.admits("api.a.test", Some(443)));
         assert!(!s.scope.admits("admin.a.test", Some(443)));
         assert!(!s.per_entry[0].1.admits("x.corp.a.test", Some(443)));
+        // A name written with the dot that ends it is the same name.
+        let s = load(&write(
+            &d,
+            "entries = [\"*.a.test\"]\nexclude = [\"admin.a.test.\"]\n",
+        ))
+        .unwrap();
+        assert!(s.scope.admits("api.a.test", Some(443)));
+        assert!(!s.scope.admits("admin.a.test", Some(443)));
     }
 
     #[test]
@@ -447,6 +657,18 @@ mod unit {
             (
                 "entries = [\"a.test\"]\nexclude = [\"https://b.test/\"]\n",
                 "https://b.test/",
+            ),
+            (
+                "entries = [\"*.a.test\"]\nexclude = [\"*.a.test:8443\"]\n",
+                "*.a.test:8443",
+            ),
+            (
+                "entries = [\"10.0.0.0/24\"]\nexclude = [\"010.0.0.5\"]\n",
+                "010.0.0.5",
+            ),
+            (
+                "entries = [\"10.0.0.0/24\"]\nexclude = [\"10.0.0.5-20\"]\n",
+                "10.0.0.5-20",
             ),
             ("entries = [\"*.a.test\", \"!b.a.test\"]\n", "!b.a.test"),
             (
@@ -492,6 +714,215 @@ mod unit {
     }
 
     #[test]
+    fn a_statement_answers_for_its_own_list_and_any_widening_voids_it() {
+        let d = TempDir::new();
+        let list = |e: &[&str], x: &[&str], w: bool, p: bool| {
+            let s = |l: &[&str]| l.iter().map(|v| v.to_string()).collect::<Vec<_>>();
+            list_sha256(&s(e), &s(x), w, p)
+        };
+        let sha = list(&["a.test", "*.b.test"], &["x.b.test"], false, false);
+        // The keys first, since a `[request_headers]` table would take them in.
+        let file = |body: &str| {
+            format!(
+                "authorised_by = \"Ann Example, 2026-12-12\"\n\
+                 authorised_list_sha256 = \"{}\"\n{body}\n",
+                sha.to_uppercase()
+            )
+        };
+        let base = "entries = [\"a.test\", \"*.b.test\"]\nexclude = [\"x.b.test\"]";
+        let s = load(&write(&d, &file(base))).unwrap();
+        assert_eq!(s.list_sha256, sha);
+        assert_eq!(
+            s.statement,
+            Statement::InForce {
+                by: "Ann Example, 2026-12-12".into()
+            }
+        );
+
+        // Order, blanks, rates, caps and headers are not what it answers for.
+        for same in [
+            "entries = [\"*.b.test\", \" a.test \", \"\"]\nexclude = [\"x.b.test\"]",
+            &format!("{base}\nrequests_per_second_per_host = 5\nmax_parallel_per_host = 4"),
+            &format!("{base}\n[request_headers]\n\"X-Research\" = \"me\""),
+        ] {
+            let st = load(&write(&d, &file(same))).unwrap().statement;
+            assert!(matches!(st, Statement::InForce { .. }), "{same}: {st:?}");
+        }
+        for wider in [
+            "entries = [\"a.test\", \"*.b.test\", \"c.test\"]\nexclude = [\"x.b.test\"]",
+            "entries = [\"a.test\", \"*.b.test\"]",
+            &format!("{base}\nallow_writes = true"),
+            &format!("{base}\nallow_private = true"),
+        ] {
+            let st = load(&write(&d, &file(wider))).unwrap().statement;
+            assert!(matches!(st, Statement::Stale { .. }), "{wider}: {st:?}");
+        }
+        assert_eq!(load(&write(&d, base)).unwrap().statement, Statement::None);
+    }
+
+    /// People write this hash into their files, so its form is a contract: a change
+    /// voids every answer written.
+    #[test]
+    fn the_list_hash_has_one_form() {
+        let s = |l: &[&str]| l.iter().map(|v| v.to_string()).collect::<Vec<_>>();
+        let canon = r#"["crossfyre scope list 1",["*.b.test","a.test"],["x.b.test"],false,true]"#;
+        assert_eq!(
+            list_sha256(
+                &s(&["a.test", "*.b.test", "a.test"]),
+                &s(&["x.b.test"]),
+                false,
+                true
+            ),
+            sha256_hex(canon.as_bytes())
+        );
+    }
+
+    #[test]
+    fn a_statement_the_server_cannot_read_stops_it() {
+        let d = TempDir::new();
+        let sha = "0".repeat(64);
+        for (keys, named) in [
+            (
+                "authorised_by = \"Ann, 2026-12-12\"".to_string(),
+                "authorised_list_sha256",
+            ),
+            (
+                format!("authorised_list_sha256 = \"{sha}\""),
+                "authorised_by",
+            ),
+            (
+                format!("authorised_by = \"Ann\"\nauthorised_list_sha256 = \"{sha}\""),
+                "YYYY-MM-DD",
+            ),
+            (
+                format!("authorised_by = \", 2026-12-12\"\nauthorised_list_sha256 = \"{sha}\""),
+                "YYYY-MM-DD",
+            ),
+            (
+                format!(
+                    "authorised_by = \"<your name>, 2026-12-12\"\n\
+                     authorised_list_sha256 = \"{sha}\""
+                ),
+                "YYYY-MM-DD",
+            ),
+            (
+                format!("authorised_by = \"Ann, 2026-13-01\"\nauthorised_list_sha256 = \"{sha}\""),
+                "YYYY-MM-DD",
+            ),
+            (
+                "authorised_by = \"Ann, 2026-12-12\"\nauthorised_list_sha256 = \"abc123\"".into(),
+                "not a sha256",
+            ),
+        ] {
+            let e = load(&write(&d, &format!("entries = [\"a.test\"]\n{keys}\n"))).unwrap_err();
+            assert!(e.contains(named), "{keys}: {e}");
+        }
+    }
+
+    /// TOML puts a key written below `[request_headers]` into that table, where the
+    /// answer would be a header naming the person on every request and no answer at all.
+    #[test]
+    fn the_answer_under_request_headers_stops_the_server_and_the_example_puts_it_above() {
+        let d = TempDir::new();
+        let sha = "0".repeat(64);
+        for key in ["authorised_by", "Authorised_By", "AUTHORISED_LIST_SHA256"] {
+            let text = format!(
+                "entries = [\"a.test\"]\n[request_headers]\n\"X-HackerOne-Research\" = \"me\"\n\
+                 {key} = \"Ann, 2026-12-12\"\n"
+            );
+            let e = load(&write(&d, &text)).unwrap_err();
+            assert!(e.contains("above the first [table] line"), "{key}: {e}");
+        }
+        let both = format!(
+            "entries = [\"a.test\"]\n[request_headers]\n\"X-HackerOne-Research\" = \"me\"\n\
+             authorised_by = \"Ann, 2026-12-12\"\nauthorised_list_sha256 = \"{sha}\"\n"
+        );
+        assert!(load(&write(&d, &both)).is_err());
+
+        // The example with every commented line written in, in the order it gives.
+        let filled: String = EXAMPLE
+            .lines()
+            .map(|l| match l.strip_prefix("# ") {
+                Some(rest)
+                    if rest.starts_with("authorised_")
+                        || rest.starts_with("[request_headers]")
+                        || rest.starts_with("\"X-HackerOne") =>
+                {
+                    rest.replace("<list_sha256 from crossfyre mcp scope status>", &sha)
+                }
+                _ => l.to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let s = load(&write(&d, &filled)).unwrap();
+        assert_eq!(
+            s.statement,
+            Statement::Stale {
+                by: "Your Name, 2026-12-12".into()
+            }
+        );
+        assert_eq!(
+            s.request_headers,
+            [(
+                "X-HackerOne-Research".to_string(),
+                "your-username".to_string()
+            )]
+        );
+    }
+
+    /// `authorised_by` is printed as written, by `crossfyre mcp scope status` and at
+    /// start, so a character that hides or reorders text is refused wherever it is, and
+    /// the date is the one form the instructions give.
+    #[test]
+    fn an_answer_with_a_hidden_character_or_a_loose_date_stops_the_server() {
+        let d = TempDir::new();
+        let sha = "0".repeat(64);
+        let load_by = |by: &str| {
+            load(&write(
+                &d,
+                &format!(
+                    "entries = [\"a.test\"]\nauthorised_by = \"{by}\"\n\
+                     authorised_list_sha256 = \"{sha}\"\n"
+                ),
+            ))
+        };
+        for by in [
+            "Ann\\r, 2026-12-12",
+            "Ann, 2026-12-12\\n",
+            "\\tAnn, 2026-12-12",
+            "Ann\\u061C, 2026-12-12",
+            "Ann\\u200B, 2026-12-12",
+            "Ann\\u200D, 2026-12-12",
+            "Ann\\u200E, 2026-12-12",
+            "Ann\\u200F, 2026-12-12",
+            "Ann\\u202A, 2026-12-12",
+            "Ann\\u202E, 2026-12-12",
+            "\\u2066Ann, 2026-12-12",
+            "Ann\\u2069, 2026-12-12",
+            "Ann\\u2060, 2026-12-12",
+            "\\uFEFFAnn, 2026-12-12",
+            "Ann\\u2028, 2026-12-12",
+            "Ann\\u2029, 2026-12-12",
+            "An\\u00ADn, 2026-12-12",
+            "Ann\\U000E0041, 2026-12-12",
+            "Ann\\U000E007F, 2026-12-12",
+            "Ann, +2026-12-12",
+            "Ann, 2026-1-2",
+            "Ann, -0001-01-01",
+            "Ann, 12026-12-12",
+            "Ann, 2026-12-1",
+            "Ann, 2026/12/12",
+        ] {
+            let e = load_by(by).unwrap_err();
+            assert!(e.contains("YYYY-MM-DD"), "{by}: {e}");
+        }
+        for by in [" Ann Example ,  2026-12-12 ", "Zoë Ångström, 2026-02-28"] {
+            let st = load_by(by).unwrap().statement;
+            assert!(matches!(st, Statement::Stale { .. }), "{by}: {st:?}");
+        }
+    }
+
+    #[test]
     fn bounds_are_enforced() {
         let d = TempDir::new();
         for bad in [
@@ -502,10 +933,41 @@ mod unit {
             "requests_per_second_per_host = 21",
             "max_parallel_per_host = 0",
             "max_parallel_per_host = 21",
+            "max_requests_total = 0",
+            "max_requests_total = 10000001",
+            "max_requests_total = -1",
+            "max_requests_per_hour = 0",
+            "max_requests_per_hour = 1000001",
         ] {
             let p = write(&d, &format!("entries = [\"a.test\"]\n{bad}\n"));
             assert!(load(&p).is_err(), "{bad} was accepted");
         }
+    }
+
+    #[test]
+    fn a_request_budget_is_read_and_none_is_set_unless_written() {
+        let d = TempDir::new();
+        let s = load(&write(&d, EXAMPLE)).unwrap();
+        assert_eq!(
+            (s.max_requests_total, s.max_requests_per_hour),
+            (None, None)
+        );
+        let p = write(
+            &d,
+            "entries = [\"a.test\"]\nmax_requests_total = 5000\nmax_requests_per_hour = 300\n",
+        );
+        let s = load(&p).unwrap();
+        assert_eq!(s.max_requests_total, Some(5000));
+        assert_eq!(s.max_requests_per_hour, Some(300));
+        let s = load(&write(
+            &d,
+            "entries = [\"a.test\"]\nmax_requests_per_hour = 9\n",
+        ))
+        .unwrap();
+        assert_eq!(
+            (s.max_requests_total, s.max_requests_per_hour),
+            (None, Some(9))
+        );
     }
 
     #[test]

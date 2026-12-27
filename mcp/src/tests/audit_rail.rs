@@ -61,6 +61,25 @@ async fn every_call_leaves_exactly_one_masked_line() {
     assert!(target.last_request().contains("sk-test-SECRET123"));
 }
 
+/// A line too long even without its arguments still says which call it was, in which session
+/// and under which scope file, and which scan or approval it was about.
+#[test]
+fn a_line_cut_to_its_least_still_says_what_it_is_about() {
+    let t = scope(&["example.org".to_string()], "").build();
+    let about = json!({
+        "ts": "t", "event": "call", "session": "s1", "seq": 3, "tool": "start_recon",
+        "scope_sha256": "ab", "decision": "ok", "reason": null, "scan_id": "ap_1",
+        "approval_id": "ap_1", "cloud_call_id": "c1",
+    });
+    let mut line = about.clone();
+    line["args"] = json!({"domain": "example.org"});
+    line["refused"] = json!("x".repeat(20_000));
+    t.mcp.audit.write(line);
+    let mut expected = about;
+    expected["truncated"] = json!(true);
+    assert_eq!(t.audit_lines(), [expected]);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn no_traffic_once_the_audit_cannot_be_written() {
     let target = listener(Reply::ok("x")).await;

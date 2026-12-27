@@ -59,6 +59,13 @@ pub fn not_running(engine: &str, port: u16) -> String {
 
 /// What a client run as root says when no daemon answers on `port`.
 fn not_for_root(engine: &str, port: u16) -> String {
+    if crate::operator::service().is_some() {
+        return format!(
+            "{} daemon is not running on port {port}.\nStart it with `crossfyre extension \
+             start {engine}`.",
+            capitalised(engine)
+        );
+    }
     format!(
         "{} daemon is not running on port {port}, and it is not started as root: the daemon \
          and its database belong to your user.\nRun this without sudo and it starts as you.",
@@ -138,7 +145,7 @@ impl Daemon {
     /// port. Saying it started goes to stderr, since scripts read stdout as JSON.
     pub async fn connect(&self) -> Result<TcpStream, String> {
         if let Ok(stream) = TcpStream::connect(self.addr()).await {
-            return Ok(stream);
+            return self.ours(stream).await;
         }
         if !self.autostart || std::env::var(NO_AUTOSTART_ENV).is_ok_and(|v| v.trim() == "1") {
             return Err(not_running(self.engine, self.port));
@@ -151,12 +158,25 @@ impl Daemon {
         let start = self.start()?;
         let pid = self.wait(start, START_WAIT).await?;
         eprintln!("started {} daemon (pid {pid})", self.engine);
-        TcpStream::connect(self.addr()).await.map_err(|e| {
+        let stream = TcpStream::connect(self.addr()).await.map_err(|e| {
             format!(
                 "the {} daemon started, and then took no connection on port {}: {e}",
                 self.engine, self.port
             )
-        })
+        })?;
+        self.ours(stream).await
+    }
+
+    /// `stream`, once its listener is one a request and its token may be sent to.
+    async fn ours(&self, stream: TcpStream) -> Result<TcpStream, String> {
+        match may_send(&stream).await {
+            Ok(()) => Ok(stream),
+            Err(e) if is_root() => Err(format!(
+                "{e}.\nIf your user runs the {} daemon, run this without sudo",
+                self.engine
+            )),
+            Err(e) => Err(e.to_string()),
+        }
     }
 
     /// Start the daemon: its unit when one serves this port, or its binary.
@@ -230,9 +250,10 @@ impl Daemon {
                 }
                 Answer::Refused => {
                     return Err(format!(
-                        "the {engine} daemon started, and refused this command's token. Give it \
-                         the {} the daemon has",
-                        crate::TOKEN_ENV
+                        "the {engine} daemon started, and refused this command's token. Give \
+                         both the same {}, or the same toolchain directory in {}",
+                        crate::TOKEN_ENV,
+                        crate::TOOLCHAIN_DIR_ENV
                     ));
                 }
                 Answer::NotYet => {}
@@ -327,10 +348,17 @@ impl Daemon {
     }
 }
 
+/// Whether a request and its token may be sent to the listener at the other end of
+/// `stream` (see [`crate::listener::before_token`]).
+async fn may_send(stream: &TcpStream) -> std::io::Result<()> {
+    crate::listener::before_token((stream.local_addr()?, stream.peer_addr()?)).await
+}
+
 /// What the daemon on 127.0.0.1:`port` says when asked for its capabilities.
 async fn ask(port: u16) -> Answer {
     let question = async {
         let stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await.ok()?;
+        may_send(&stream).await.ok()?;
         let (reader, mut writer) = stream.into_split();
         let mut line = crate::encode(&serde_json::json!({"operation": "capabilities"}));
         line.push('\n');
@@ -460,7 +488,7 @@ fn tail(log: &Path, from: u64) -> String {
 
 /// Whether this process runs as root, for whom no daemon is started. Windows has none:
 /// an elevated prompt is its user's own account.
-fn is_root() -> bool {
+pub(crate) fn is_root() -> bool {
     #[cfg(unix)]
     {
         // SAFETY: geteuid has no preconditions and cannot fail.
@@ -614,6 +642,31 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(e, not_running("voyage", port));
+    }
+
+    /// Another account that listens on the port while the daemon is stopped gets neither
+    /// the request nor the token in it.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_client_sends_nothing_to_another_accounts_listener() {
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let other = vec![unsafe { libc::geteuid() }.wrapping_add(1)];
+        let daemon = Daemon::new("voyage", port, true);
+        let (refused, answer) = crate::listener::THIS_ACCOUNT
+            .scope(other, async { (daemon.connect().await, ask(port).await) })
+            .await;
+        let e = refused.unwrap_err();
+        assert!(e.contains("nothing was sent to it"), "{e}");
+        assert_eq!(answer, Answer::NotYet);
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut got = Vec::new();
+            stream.read_to_end(&mut got).await.unwrap();
+            assert!(got.is_empty(), "sent {}", String::from_utf8_lossy(&got));
+        }
     }
 
     #[test]

@@ -189,7 +189,7 @@ pub fn rerun_as_root(command: &str) -> ! {
         eprintln!("crossfyre {command} needs root, {why}");
         std::process::exit(1)
     };
-    let Some(sudo) = find_sudo() else {
+    let Some(sudo) = system_program("sudo") else {
         needs_root("and sudo is not installed here. Run it as root.");
     };
     let exe = match std::env::current_exe().and_then(std::fs::canonicalize) {
@@ -230,13 +230,25 @@ fn rerun_args(
     out
 }
 
-/// sudo on PATH, or where systems put it.
+/// Where to look for a program that comes with the system: the system's own directories,
+/// and only then PATH, for a system that keeps it elsewhere. sudo on macOS hands root the
+/// operator's PATH, which can start with directories any program they run may write to.
 #[cfg(unix)]
-fn find_sudo() -> Option<std::path::PathBuf> {
+pub(crate) fn system_path() -> Vec<std::path::PathBuf> {
     let path = std::env::var_os("PATH").unwrap_or_default();
-    std::env::split_paths(&path)
-        .chain(["/usr/bin", "/bin"].map(std::path::PathBuf::from))
-        .map(|dir| dir.join("sudo"))
+    ["/usr/bin", "/bin"]
+        .map(std::path::PathBuf::from)
+        .into_iter()
+        .chain(std::env::split_paths(&path).filter(|dir| dir.is_absolute()))
+        .collect()
+}
+
+/// The program `name` that comes with the system, by its full path; see [`system_path`].
+#[cfg(unix)]
+pub(crate) fn system_program(name: &str) -> Option<std::path::PathBuf> {
+    system_path()
+        .into_iter()
+        .map(|dir| dir.join(name))
         .find(|p| p.is_file())
 }
 
@@ -284,6 +296,30 @@ pub fn process_alive(pid: u32) -> bool {
         CloseHandle(handle);
         ok != 0 && code == STILL_ACTIVE
     }
+}
+
+/// What the process `pid` was started with: its program and arguments, and nothing when
+/// there is none, when it has ended and waits for its parent, or when this account may
+/// not see it.
+pub fn process_args(pid: u32) -> Vec<std::ffi::OsString> {
+    // Linux answers for the id of a thread as it does for a process.
+    #[cfg(target_os = "linux")]
+    if !std::fs::read_to_string(format!("/proc/{pid}/status")).is_ok_and(|status| {
+        let of = status.lines().find_map(|l| l.strip_prefix("Tgid:"));
+        of.is_some_and(|of| of.trim() == pid.to_string())
+    }) {
+        return Vec::new();
+    }
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, UpdateKind};
+    let mut sys = sysinfo::System::new();
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[Pid::from_u32(pid)]),
+        true,
+        ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always),
+    );
+    sys.process(Pid::from_u32(pid))
+        .map(|p| p.cmd().to_vec())
+        .unwrap_or_default()
 }
 
 /// Ask the process `pid` to stop. On Unix that is SIGTERM, which it may catch to tidy up.
@@ -627,6 +663,47 @@ mod tests {
     fn this_process_is_alive_and_an_unused_id_is_not() {
         assert!(process_alive(std::process::id()));
         assert!(!process_alive(0));
+    }
+
+    /// The sudo a command asks for root is the system's, and so is every program found the
+    /// same way, whatever comes first on PATH and in the working directory an empty part of
+    /// it stands for. Run again in a child process, which has that PATH.
+    #[cfg(unix)]
+    #[test]
+    fn a_program_of_the_systems_is_not_the_one_planted_on_path() {
+        const NAME: &str = "os::tests::a_program_of_the_systems_is_not_the_one_planted_on_path";
+        const CHILD: &str = "CFX_TEST_FIND_SYSTEM_PROGRAMS";
+        if std::env::var_os(CHILD).is_some() {
+            let found = |name| system_program(name).unwrap_or_default();
+            println!("sh={}", found("sh").display());
+            println!("only={}", found("cfx-only-on-path").display());
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("sh"), "").unwrap();
+        std::fs::write(dir.path().join("cfx-only-on-path"), "").unwrap();
+        let find = |path: std::ffi::OsString| {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
+                .env(CHILD, "1")
+                .env("PATH", path)
+                .current_dir(dir.path())
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        let text = find(dir.path().as_os_str().to_owned());
+        assert!(
+            text.contains("sh=/usr/bin/sh\n") || text.contains("sh=/bin/sh\n"),
+            "{text}"
+        );
+        // One the system keeps elsewhere is still found.
+        let only = dir.path().join("cfx-only-on-path");
+        assert!(
+            text.contains(&format!("only={}\n", only.display())),
+            "{text}"
+        );
+        assert!(find("".into()).contains("only=\n"));
     }
 
     /// On Unix the command asks sudo for root itself, so a person types it as it is.

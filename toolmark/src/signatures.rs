@@ -297,7 +297,8 @@ struct Signature {
     detect: Option<Node>,
     /// The first of these that reads a version gives it.
     version: Vec<Leaf>,
-    /// The first of these that reads a tag gives the distribution that built it.
+    /// The first of these that reads a tag beside the version gives the distribution that
+    /// built it.
     distro: Vec<Leaf>,
 }
 
@@ -337,6 +338,28 @@ impl Signature {
             .iter()
             .map(|p| cfx_cve::Cpe::new(&spec.part, &spec.vendor, p))
             .collect()
+    }
+
+    /// Where a version pattern reads `version` in `text`, in order, with those that
+    /// share some of the text as one.
+    fn reads(&self, version: &str, text: &str) -> Vec<std::ops::Range<usize>> {
+        let mut at: Vec<std::ops::Range<usize>> = self
+            .version
+            .iter()
+            .filter_map(|leaf| leaf.regex.as_ref())
+            .flat_map(|regex| regex.captures_iter(text))
+            .filter(|c| first_group(c).is_some_and(|(_, read)| read == version))
+            .filter_map(|c| Some(c.get(0)?.range()))
+            .collect();
+        at.sort_unstable_by_key(|r| r.start);
+        at.dedup_by(|next, last| {
+            let shared = next.start < last.end;
+            if shared {
+                last.end = last.end.max(next.end);
+            }
+            shared
+        });
+        at
     }
 }
 
@@ -585,20 +608,16 @@ impl<'a> Page<'a> {
         }
         let regex = leaf.regex.as_ref()?;
         if let Source::ScriptSrc = leaf.source {
-            return self
-                .scripts
-                .iter()
-                .find(|src| regex.is_match(src))
-                .map(|src| format!("script src {}", truncate(src, 120)));
+            return self.scripts.iter().find_map(|src| {
+                Some(format!("script src {}", around(src, regex.find(src)?, 120)))
+            });
         }
         let text = self.text(&leaf.source)?;
-        if !regex.is_match(text) {
-            return None;
-        }
+        let matched = regex.find(text)?;
         Some(match &leaf.source {
-            Source::Header(name) => format!("header {name}: {}", truncate(text, 80)),
-            Source::Meta(name) => format!("meta {name}: {}", truncate(text, 80)),
-            Source::Banner(name) => format!("{name} banner: {}", truncate(text, 80)),
+            Source::Header(name) => format!("header {name}: {}", around(text, matched, 80)),
+            Source::Meta(name) => format!("meta {name}: {}", around(text, matched, 80)),
+            Source::Banner(name) => format!("{name} banner: {}", around(text, matched, 80)),
             _ => "body pattern".to_string(),
         })
     }
@@ -853,18 +872,22 @@ impl<'a> Host<'a> {
             if let Certificate::Unread = self.certificate {
                 return (Answer::Unknown, None);
             }
-            return match (self.certificate_part(part), &leaf.regex) {
-                (Some(text), Some(regex)) if regex.is_match(text) => {
+            let matched = self
+                .certificate_part(part)
+                .zip(leaf.regex.as_ref())
+                .and_then(|(text, regex)| Some((text, regex.find(text)?)));
+            return match matched {
+                Some((text, matched)) => {
                     let name = match part {
                         CertPart::Subject => "subject",
                         CertPart::Issuer => "issuer",
                     };
                     (
                         Answer::Present,
-                        Some(format!("certificate {name}: {}", truncate(text, 80))),
+                        Some(format!("certificate {name}: {}", around(text, matched, 80))),
                     )
                 }
-                _ => (Answer::Absent, None),
+                None => (Answer::Absent, None),
             };
         }
         if let Source::NotFound = leaf.source {
@@ -1043,8 +1066,8 @@ impl<'a> Host<'a> {
         }
     }
 
-    /// The group of `leaf`'s pattern that reads a version here, and what it reads: the
-    /// first group that takes part in the first match.
+    /// The group of `leaf`'s pattern that reads a version here, and what it reads, from
+    /// the first match.
     fn version_of(&self, leaf: &Leaf) -> Option<(usize, String)> {
         if let Some(table) = &leaf.stamp {
             let stamp = self.answered(leaf)?.gzip_stamp?;
@@ -1052,8 +1075,8 @@ impl<'a> Host<'a> {
         }
         let regex = leaf.regex.as_ref()?;
         self.texts(leaf).into_iter().find_map(|text| {
-            let captures = regex.captures(text)?;
-            (1..captures.len()).find_map(|i| captures.get(i).map(|m| (i, m.as_str().to_string())))
+            let (group, read) = first_group(&regex.captures(text)?)?;
+            Some((group, read.to_string()))
         })
     }
 
@@ -1067,13 +1090,32 @@ impl<'a> Host<'a> {
             .find_map(|leaf| self.version_of(leaf).map(|(_, v)| v))
     }
 
-    /// The distribution `signature` was built by here: from the first of its distro leaves
-    /// that reads a tag.
-    fn distro(&self, signature: &Signature) -> Option<String> {
-        signature
-            .distro
-            .iter()
-            .find_map(|leaf| self.version_of(leaf).map(|(_, tag)| tag))
+    /// The distribution that built the `signature` found here at `version`: the first tag
+    /// its distro leaves read.
+    fn distro(&self, signature: &Signature, version: Option<&str>) -> Option<String> {
+        let mut leaves = signature.distro.iter();
+        leaves.find_map(|leaf| self.tag(signature, leaf, version))
+    }
+
+    /// The first tag `leaf`, a distro leaf of `signature`, reads beside `version`. A tag
+    /// beside another version is another copy's, as when Server names one PHP and
+    /// X-Powered-By a second. With no version read, it is the first tag.
+    fn tag(&self, signature: &Signature, leaf: &Leaf, version: Option<&str>) -> Option<String> {
+        let regex = leaf.regex.as_ref()?;
+        self.texts(leaf).into_iter().find_map(|text| {
+            let read_at = version.map(|v| signature.reads(v, text));
+            if read_at.as_ref().is_some_and(Vec::is_empty) {
+                return None;
+            }
+            regex.captures_iter(text).find_map(|tag| {
+                let at = tag.get(0)?.range();
+                if let Some(read_at) = &read_at {
+                    let next = read_at.partition_point(|r| r.end <= at.start);
+                    read_at.get(next).filter(|r| r.start < at.end)?;
+                }
+                first_group(&tag).map(|(_, tag)| tag.to_string())
+            })
+        })
     }
 
     /// Where `signature`'s version lies here, from its range leaves that are present, all
@@ -1169,12 +1211,12 @@ impl<'a> Host<'a> {
                     category: signature.category.clone(),
                     cpe: signature.cpe(version.as_deref()),
                     cpe_names: self.cpe_names(signature, &outcomes),
-                    version,
                     confidence: outcome.confidence.min(100) as u8,
                     evidence: outcome.evidence.clone(),
                     candidates: self.candidates(signature, &outcomes),
                     version_range,
-                    distro: self.distro(signature),
+                    distro: self.distro(signature, version.as_deref()),
+                    version,
                 },
             ));
         }
@@ -1397,15 +1439,38 @@ pub fn header_val(headers: &[(String, String)], name: &str) -> Option<String> {
         .map(|(_, v)| v.clone())
 }
 
-fn truncate(s: &str, max: usize) -> String {
-    if s.len() <= max {
-        return s.to_string();
+/// The first group that takes part in a match, and what it reads.
+fn first_group<'t>(captures: &regex::Captures<'t>) -> Option<(usize, &'t str)> {
+    (1..captures.len()).find_map(|i| captures.get(i).map(|m| (i, m.as_str())))
+}
+
+/// At most `max` bytes of `text` that show `matched`, with an ellipsis where it was cut:
+/// its start, or when the match, or the version it runs into, ends past that, the part
+/// that ends there. A slash or a space may stand between a name and its version.
+fn around(text: &str, matched: regex::Match, max: usize) -> String {
+    let run = |from: usize| {
+        let version =
+            |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+' | '~' | '_');
+        text[from..]
+            .find(|c| !version(c))
+            .map_or(text.len(), |n| from + n)
+    };
+    let mut end = run(matched.end());
+    if let [b'/' | b' ', b'0'..=b'9', ..] = text.as_bytes()[end..] {
+        end = run(end + 1);
     }
-    let mut end = max;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
+    let mut start = end.saturating_sub(max).min(matched.start());
+    while !text.is_char_boundary(start) {
+        start += 1;
     }
-    format!("{}…", &s[..end])
+    let shown = first_n(&text[start..], max);
+    let before = if start > 0 { "…" } else { "" };
+    let after = if start + shown.len() < text.len() {
+        "…"
+    } else {
+        ""
+    };
+    format!("{before}{shown}{after}")
 }
 
 /// At most the first `n` bytes of `s`, ending on a character boundary.

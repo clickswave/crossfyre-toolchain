@@ -3,7 +3,7 @@
 
 use super::{NoArgs, parse_args};
 use crate::core::{Done, Mcp, Refusal};
-use crate::scope_file::{EXAMPLE, ScopeState};
+use crate::scope_file::{EXAMPLE, ScopeState, Statement};
 use crate::{guard, untrusted};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -36,6 +36,7 @@ fn scope_summary(mcp: &Mcp) -> Value {
         "exclude": s.exclude,
         "allow_writes": s.allow_writes,
         "allow_private": s.allow_private,
+        "authorised": s.statement.to_json(),
         "changed_on_disk": changed,
     })
 }
@@ -97,6 +98,15 @@ pub(crate) async fn status(mcp: &Mcp, args: &Value) -> Result<Done, Refusal> {
              to load it"
                 .into(),
         );
+    }
+    if let Statement::Stale { .. } = mcp.scope.statement {
+        hints.push(format!(
+            "the scope file's authorised_by was written for another list, so it answers for \
+             none of this one; if the person who wrote it is authorised to test the list as it \
+             is now, they set authorised_list_sha256 = \"{}\" by hand and restart the MCP \
+             server",
+            mcp.scope.list_sha256
+        ));
     }
     if !mcp.audit.healthy() {
         hints.push(
@@ -166,6 +176,8 @@ pub(crate) async fn status(mcp: &Mcp, args: &Value) -> Result<Done, Refusal> {
             "max_scan_starts_per_hour": mcp.scope.max_scan_starts_per_hour,
             "requests_per_second_per_host": mcp.scope.requests_per_second_per_host,
             "max_parallel_per_host": mcp.scope.max_parallel_per_host,
+            "max_requests_total": mcp.scope.max_requests_total,
+            "max_requests_per_hour": mcp.scope.max_requests_per_hour,
             "scan_time_limit_minutes": crate::core::SCAN_TIME_LIMIT.as_secs() / 60,
         },
         "refusals": {"total": mcp.guard.refused_total(), "recent": recent},
@@ -186,7 +198,7 @@ pub(crate) async fn status(mcp: &Mcp, args: &Value) -> Result<Done, Refusal> {
     Ok(Done { value, summary })
 }
 
-pub(crate) fn get_scope(mcp: &Mcp, args: &Value) -> Result<Done, Refusal> {
+pub(crate) async fn get_scope(mcp: &Mcp, args: &Value) -> Result<Done, Refusal> {
     let _: NoArgs = parse_args(args)?;
     let s = &mcp.scope;
     let mut value = json!({
@@ -201,9 +213,28 @@ pub(crate) fn get_scope(mcp: &Mcp, args: &Value) -> Result<Done, Refusal> {
         "max_scan_starts_per_hour": s.max_scan_starts_per_hour,
         "requests_per_second_per_host": s.requests_per_second_per_host,
         "max_parallel_per_host": s.max_parallel_per_host,
+        "max_requests_total": s.max_requests_total,
+        "max_requests_per_hour": s.max_requests_per_hour,
         "request_headers": s.request_headers.iter().map(|(k, v)| json!([k, v])).collect::<Vec<_>>(),
+        "list_sha256": s.list_sha256,
+        "authorised": s.statement.to_json(),
         "loaded_at": s.loaded_at,
     });
+    if mcp.budget.is_set() {
+        let scans = mcp.scan_requests().await;
+        let counted = mcp.budget.counted(&s.scope, crate::jobs::now_ms());
+        value["requests_counted"] = match (counted, scans) {
+            (Ok((total, last_hour)), Ok(scans)) => json!({
+                "total": total.saturating_add(scans.ever),
+                "last_hour": last_hour.saturating_add(scans.last_hour()),
+                "by_this_server": total,
+                "by_scans": scans.ever,
+                "file": mcp.budget.path().display().to_string(),
+                "counts": "requests this server sends or paces itself, and those an engine kept on the row of a scan inside the scope",
+            }),
+            _ => Value::Null,
+        };
+    }
     if s.state != ScopeState::Loaded {
         value["how_to"] = json!(format!(
             "Traffic tools refuse until {} lists the destinations to test. Only the person \
@@ -278,7 +309,9 @@ fn entry_port(entry: &str) -> Option<u16> {
     e.rsplit_once(':')?.1.parse().ok()
 }
 
-/// `host`, `host:port` or `[v6]:port`, the way a scope entry is written.
+/// `host`, `host:port` or `[v6]:port`, the way a scope entry is written. The host is read
+/// as the tools that send to it read it, so a name with letters outside ASCII comes back
+/// in its `xn--` form, the one it is sent to and an entry is written in.
 fn parse_host_port(t: &str) -> Option<(String, Option<u16>)> {
     if t.contains('/') || t.contains('@') || t.contains(char::is_whitespace) {
         return None;
@@ -295,10 +328,11 @@ fn parse_host_port(t: &str) -> Option<(String, Option<u16>)> {
     if let Ok(ip) = t.parse::<IpAddr>() {
         return Some((ip.to_string(), None));
     }
-    match t.rsplit_once(':') {
-        Some((h, p)) => Some((h.to_ascii_lowercase(), Some(p.parse().ok()?))),
-        None => Some((t.to_ascii_lowercase(), None)),
-    }
+    let port = match t.rsplit_once(':') {
+        Some((_, p)) => Some(p.parse().ok()?),
+        None => None,
+    };
+    Some((guard::parse_target(t).ok()?.host, port))
 }
 
 pub(crate) fn check_scope(mcp: &Mcp, args: &Value) -> Result<Done, Refusal> {

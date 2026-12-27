@@ -4,7 +4,7 @@
 //! and a local id never leaves this machine.
 
 use super::read::{cursor, decode};
-use super::{Cloud, CloudNote, fit_count, narrow, shape, shrink};
+use super::{Cloud, CloudNote, fit_count, launch, narrow, shape, shrink};
 use crate::core::{CallNote, Done, Mcp, Reason, Refusal};
 use crate::jobs::{self, JobMeta};
 use crate::peer::ClientPeer;
@@ -61,7 +61,7 @@ async fn get_scope(
     peer: &dyn ClientPeer,
     note: &mut CallNote,
 ) -> Result<Done, Refusal> {
-    let Done { mut value, summary } = info::get_scope(mcp, args)?;
+    let Done { mut value, summary } = info::get_scope(mcp, args).await?;
     let mut c = match cloud
         .request::<wire::ScopeList>(
             mcp,
@@ -93,15 +93,27 @@ async fn get_scope(
             .to_string()
     });
     let effective = c["effective"].as_array().map(|a| a.len());
-    value["cloud"] = c;
-    let summary = match effective {
+    let mut summary = match effective {
         Some(e) => format!(
             "{summary} Cloud: {e} entr{} a launch may target.",
             plural(e)
         ),
         None => format!("{summary} The Cloud's scope could not be read."),
     };
+    if let Some(why) = launch::never_started(mcp) {
+        summary.push_str(&format!(" {NEVER_STARTED}"));
+        c["launches_refused"] = refused(&why);
+    }
+    value["cloud"] = c;
     Ok(Done { value, summary })
+}
+
+/// What a summary adds when no launch starts whatever its target. The result says why.
+const NEVER_STARTED: &str =
+    "No Cloud launch starts while the scope file is as it is: launches_refused says why.";
+
+fn refused(why: &Refusal) -> Value {
+    json!({"reason": why.reason.as_str(), "why": why.message})
 }
 
 fn plural(n: usize) -> &'static str {
@@ -177,6 +189,7 @@ async fn check_scope(
         Err(r) => (None, Some(untrusted::clean(&r.message, 400))),
     };
     let narrows = mcp.scope.has_entries();
+    let never = launch::never_started(mcp);
     let mut allowed = 0;
     for (i, r) in results.iter_mut().enumerate() {
         let raw = a.targets.get(i).map(|t| t.trim()).unwrap_or("");
@@ -184,7 +197,7 @@ async fn check_scope(
         let cloud_v = v.map(shape::scope_verdict).unwrap_or(Value::Null);
         let kind = a.kind.unwrap_or_else(|| narrow::kind_of(raw));
         let local_ok = !narrows || narrow::judge(&mcp.scope.scope, kind, raw, false).admitted();
-        let ok = v.is_some_and(|v| v.admitted) && local_ok;
+        let ok = v.is_some_and(|v| v.admitted) && local_ok && never.is_none();
         allowed += usize::from(ok);
         r["cloud"] = cloud_v;
         r["cloud_launch_allowed"] = json!(ok);
@@ -197,11 +210,15 @@ async fn check_scope(
     if let Some(e) = &cloud_error {
         value["cloud_error"] = json!(e);
     }
-    let summary = format!(
+    let mut summary = format!(
         "{in_file} of {} target(s) are in the scope file; a Cloud launch would be allowed \
          against {allowed}. Nothing was sent to a target.",
         a.targets.len()
     );
+    if let Some(why) = &never {
+        summary.push_str(&format!(" {NEVER_STARTED}"));
+        value["launches_refused"] = refused(why);
+    }
     Ok(Done { value, summary })
 }
 
@@ -335,13 +352,14 @@ async fn list_scans(
     let mut local_rows: Vec<Row> = Vec::new();
     let mut cloud_list: Vec<Row> = Vec::new();
     let mut local_more = false;
+    let mut listed = None;
     if l_side != Side::Done {
         let after = match &l_side {
             Side::After(c) => jobs::parse_scan_cursor(c),
             _ => None,
         };
-        let mut all: Vec<JobMeta> = crate::kept::scans(mcp)
-            .await
+        let kept = listed.insert(crate::kept::listed(mcp).await);
+        let mut all: Vec<JobMeta> = std::mem::take(&mut kept.scans)
             .into_iter()
             .filter(|m| status.is_none_or(|s| m.status == s))
             .filter(|m| {
@@ -455,10 +473,13 @@ async fn list_scans(
         value["cloud_error"] = json!(e);
     }
     let in_cloud = taken.iter().filter(|r| r.cloud).count();
-    let summary = format!(
+    let mut summary = format!(
         "{k} scan(s), newest first: {} local, {in_cloud} Cloud.",
         k - in_cloud
     );
+    if let Some(listed) = &listed {
+        listed.say_missing(mcp, &mut value, &mut summary);
+    }
     Ok(Done { value, summary })
 }
 
@@ -466,6 +487,15 @@ async fn list_scans(
 #[serde(deny_unknown_fields)]
 struct ScanIdArgs {
     scan_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GetScanArgs {
+    scan_id: String,
+    /// Through a local fingerprint's rows only.
+    #[serde(default)]
+    cursor: Option<String>,
 }
 
 fn bad_scan_id() -> Refusal {
@@ -481,9 +511,14 @@ async fn get_scan(
     peer: &dyn ClientPeer,
     note: &mut CallNote,
 ) -> Result<Done, Refusal> {
-    let a: ScanIdArgs = parse_args(args)?;
+    let a: GetScanArgs = parse_args(args)?;
     if jobs::valid_scan_id(&a.scan_id) {
         return local(scans::get_scan(mcp, args).await);
+    }
+    if a.cursor.is_some() {
+        return Err(Refusal::invalid(
+            "cursor reads on through the rows of a local fingerprint (s_), and this scan is not one",
+        ));
     }
     match wire::decode(&a.scan_id) {
         Some((IdKind::Scan, uuid)) => {

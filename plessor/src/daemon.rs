@@ -1,10 +1,11 @@
-use crate::plessor_db::PlessorDb;
+use crate::plessor_db::{PlessorDb, ScanLedger};
 use crate::template::Packs;
 use cfx_db::scans::Status;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::future::Future;
+use std::sync::Arc;
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
@@ -116,13 +117,13 @@ pub async fn run(port: u16, role: Role) -> Result<(), Box<dyn std::error::Error>
         },
     )
     .await?;
-    // Loopback unless an operator opts out: this channel has no per-request
-    // credential of its own, so the bind address is the boundary.
     let addr = dguard::bind_addr(port);
-    let gate = dguard::Gate::from_env();
+    let gate = dguard::Gate::of_the_toolchain()?;
+    // Bound before the pack is read: `crossfyre update` takes a refused connection for a
+    // daemon that is yet to read it, and a reload sent meanwhile waits here to be answered.
     let listener = TcpListener::bind(addr).await?;
     let name = role.name();
-    gate.announce(
+    dguard::announce(
         match role {
             Role::Plessor => "Plessor",
             Role::Authz => "plessor-authz",
@@ -215,8 +216,7 @@ async fn handle_connection(
         }
         let (params, egress) = (req.params, req.egress);
         // The template scan keeps its plan; every operation keeps its record and findings.
-        let scan =
-            |p, tx, id| crate::engine::run(p, tx, std::sync::Arc::new(db.ledger(id)), packs.now());
+        let scan = |p, tx, ledger| crate::engine::run(p, tx, ledger, packs.now());
         // Every operation from here on sends: say which pacing it runs with.
         let says = |what: &str| eprintln!("[{}] {what}: {}", role.name(), cfx_pacing::load().say());
         macro_rules! op {
@@ -279,6 +279,12 @@ async fn handle_connection(
                     Ok(said) => serde_json::json!({"status": "completed", "message": said}),
                     Err(why) => serde_json::json!({"status": "error", "message": why}),
                 };
+                write_line(&mut writer, &reply).await?;
+                continue;
+            }
+            // What every scan that kept a count of its requests sent, for a request budget.
+            "sent" => {
+                let reply = cfx_db::scans::answer_sent(db.pool(), params["after"].as_str()).await;
                 write_line(&mut writer, &reply).await?;
                 continue;
             }
@@ -371,8 +377,12 @@ async fn handle_connection(
                             "verify_certs",
                             "rate_cap"
                         ]);
-                        caps["scan"] =
-                            serde_json::json!(["follow_redirects", "resolve", "rate_cap"]);
+                        caps["scan"] = serde_json::json!([
+                            "follow_redirects",
+                            "resolve",
+                            "rate_cap",
+                            "challenge_solver"
+                        ]);
                         caps["verify"] =
                             serde_json::json!(["follow_redirects", "resolve", "rate_cap"]);
                     }
@@ -410,26 +420,35 @@ async fn verify(params: Value, egress: transport::Egress, db: &PlessorDb) -> Val
         Err(e) => return refuse(format!("Invalid verify params: {e}")),
     };
     asked.egress = egress;
-    let proof = match (asked.finding, asked.proof.take()) {
+    let (proof, target) = match (asked.finding, asked.proof.take()) {
         (Some(id), _) => match cfx_db::found::finding(db.pool(), id).await {
-            Ok(Some(kept)) => match kept["data"].get("proof").cloned() {
-                Some(kept) => match serde_json::from_value::<crate::proof::Proof>(kept) {
-                    Ok(proof) => proof,
-                    Err(e) => return refuse(format!("finding {id}'s proof does not read: {e}")),
-                },
-                None => {
-                    return refuse(format!(
-                        "finding {id} has no proof kept, so it cannot be verified"
-                    ));
+            Ok(Some(kept)) => {
+                let scan = kept["scan"].as_str().unwrap_or_default();
+                let target = match cfx_db::found::scan_target(db.pool(), scan).await {
+                    Ok(target) => target.unwrap_or_default(),
+                    Err(e) => return refuse(format!("could not read finding {id}'s scan: {e}")),
+                };
+                match kept["data"].get("proof").cloned() {
+                    Some(kept) => match serde_json::from_value::<crate::proof::Proof>(kept) {
+                        Ok(proof) => (proof, Some(target)),
+                        Err(e) => {
+                            return refuse(format!("finding {id}'s proof does not read: {e}"));
+                        }
+                    },
+                    None => {
+                        return refuse(format!(
+                            "finding {id} has no proof kept, so it cannot be verified"
+                        ));
+                    }
                 }
-            },
+            }
             Ok(None) => return refuse(format!("no finding {id} is kept here")),
             Err(e) => return refuse(format!("could not read finding {id}: {e}")),
         },
-        (None, Some(proof)) => proof,
+        (None, Some(proof)) => (proof, None),
         (None, None) => return refuse("give a finding's id or a proof".to_string()),
     };
-    if let Some(why) = crate::verify::refusal(&proof, &asked) {
+    if let Some(why) = crate::verify::refusal(&proof, &asked, target.as_deref()) {
         return refuse(format!("not replayed: {why}"));
     }
     let mut reply = crate::verify::replay(&proof, &asked).await;
@@ -488,13 +507,13 @@ async fn run_op<P, F, Fut>(
 ) -> Result<(), BoxError>
 where
     P: DeserializeOwned + Routed + Send + 'static,
-    F: FnOnce(P, mpsc::UnboundedSender<Value>, Option<String>) -> Fut,
+    F: FnOnce(P, mpsc::UnboundedSender<Value>, Arc<ScanLedger>) -> Fut,
     Fut: Future<Output = ()> + Send + 'static,
 {
     let asked = params.clone();
     // Held until the operation ends, however it ends. A kept scan carries its cap, so a
     // scan taken up again is held to it as well.
-    let _cap = match rate_cap(&asked) {
+    let held = match rate_cap(&asked) {
         Ok(cap) => cap.map(transport::limit::hold),
         Err(message) => {
             db.finish(taken, Status::Stopped).await;
@@ -530,9 +549,13 @@ where
         None => db.start(what, &asked).await,
     };
     let id = scan.as_ref().map(|s| s.id.clone());
-    let mut keeper = cfx_db::found::Keeper::new(db.pool(), id.as_deref());
+    // What the cap lets through is kept on the scan's row as its request count.
+    let mut keeper = cfx_db::found::Keeper::new(db.pool(), id.as_deref())
+        .counting(held.as_ref().map(transport::limit::Held::sends));
     let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
-    let op = dguard::spawn_busy(run(p, tx, id.clone()));
+    // Kept here as well, so that what it holds is written when the operation is stopped.
+    let ledger = Arc::new(db.ledger(id.clone()));
+    let op = dguard::spawn_busy(run(p, tx, Arc::clone(&ledger)));
     let mut reading = true;
     loop {
         tokio::select! {
@@ -542,7 +565,9 @@ where
                     acked(&mut ev, id.as_deref());
                     if let Err(e) = write_line(writer, &ev).await {
                         op.abort();
-                        let _ = keeper.flush().await;
+                        let _ = op.await;
+                        hold_the_rest(&mut keeper, &mut rx);
+                        tokio::join!(keeper.end(), ledger.end());
                         db.finish(scan, Status::Stopped).await;
                         return Err(e);
                     }
@@ -552,7 +577,7 @@ where
                         Ok(()) => Status::Completed,
                         Err(_) => Status::Failed,
                     };
-                    let _ = keeper.flush().await;
+                    tokio::join!(keeper.end(), ledger.end());
                     db.finish(scan, ended).await;
                     return Ok(());
                 }
@@ -562,19 +587,33 @@ where
                     if is_cancel(&l, gate) {
                         op.abort();
                         let _ = op.await;
-                        let _ = keeper.flush().await;
+                        hold_the_rest(&mut keeper, &mut rx);
+                        let cancelled = serde_json::json!({"type": "done", "cancelled": true});
+                        // Answered once the scan can be taken up again, but without waiting
+                        // for a database that is away or slow.
+                        let kept = tokio::join!(keeper.flush(), ledger.flush());
+                        if kept == (true, true) {
+                            db.finish(scan, Status::Stopped).await;
+                            return write_line(writer, &cancelled).await;
+                        }
+                        let told = write_line(writer, &cancelled).await;
+                        tokio::join!(keeper.end(), ledger.end());
                         db.finish(scan, Status::Stopped).await;
-                        write_line(
-                            writer,
-                            &serde_json::json!({"type": "done", "cancelled": true}),
-                        )
-                        .await?;
-                        return Ok(());
+                        return told;
                     }
                 }
                 Ok(None) | Err(_) => reading = false,
             },
         }
+    }
+}
+
+/// Have `keeper` keep what an operation that was stopped had said and was not relayed yet. A
+/// finding is said before its template is kept as run, and a scan taken up again does not run
+/// that template a second time.
+fn hold_the_rest(keeper: &mut cfx_db::found::Keeper, rx: &mut mpsc::UnboundedReceiver<Value>) {
+    while let Ok(ev) = rx.try_recv() {
+        keeper.hold(&ev);
     }
 }
 
@@ -597,7 +636,7 @@ fn acked(ev: &mut Value, scan: Option<&str>) {
 }
 
 /// An operation that keeps nothing of its own between runs, as [`run_op`] takes one.
-fn plain<P, F, Fut>(run: F) -> impl FnOnce(P, mpsc::UnboundedSender<Value>, Option<String>) -> Fut
+fn plain<P, F, Fut>(run: F) -> impl FnOnce(P, mpsc::UnboundedSender<Value>, Arc<ScanLedger>) -> Fut
 where
     F: FnOnce(P, mpsc::UnboundedSender<Value>) -> Fut,
 {
@@ -617,7 +656,6 @@ async fn write_line(writer: &mut OwnedWriteHalf, v: &Value) -> Result<(), BoxErr
 mod tests {
     //! Cancellation, counted at the target's socket.
     use super::*;
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, Lines};
@@ -872,12 +910,7 @@ mod tests {
         );
         let mut sorted = starts.clone();
         sorted.sort();
-        let closest = sorted.windows(2).map(|w| w[1] - w[0]).min().unwrap();
-        // 100 ms apart at the sender; the loopback can bunch two arrivals a little.
-        assert!(
-            closest >= Duration::from_millis(80),
-            "two requests {closest:?} apart"
-        );
+        spaced(&sorted, Duration::from_millis(100));
 
         let (port, starts, most) = timed_target("127.0.0.8").await;
         let events = run_to_done(dport, &timed_inject("127.0.0.8", port, None)).await;
@@ -896,6 +929,26 @@ mod tests {
             "uncapped, the scan overlaps more than two: {}",
             most.load(Ordering::SeqCst)
         );
+    }
+
+    /// Arrival times, sorted, of requests a cap let go `every` apart. The cap spaces
+    /// them where they leave, and one can then spend longer on its connection than
+    /// the next, so two may arrive a little closer than `every`. What has to hold is
+    /// the rate across the run, which that jitter moves by at most half a step at its
+    /// ends, and that no two arrive anywhere near together.
+    fn spaced<T: Copy + Ord + std::ops::Sub<Output = std::time::Duration>>(
+        at: &[T],
+        every: std::time::Duration,
+    ) {
+        let span = *at.last().unwrap() - at[0];
+        let least = every * (at.len() as u32 - 1) - every / 2;
+        assert!(
+            span >= least,
+            "{} requests in {span:?}, under {least:?}",
+            at.len()
+        );
+        let closest = at.windows(2).map(|w| w[1] - w[0]).min().unwrap();
+        assert!(closest >= every * 2 / 5, "two requests {closest:?} apart");
     }
 
     /// A cap that cannot be kept stops the scan before anything is sent.
@@ -1606,6 +1659,218 @@ mod tests {
         );
     }
 
+    /// The daemon's own token is on every request line and is no setting of the scan it
+    /// asks for, so the scan is not kept as one with a credential.
+    #[test]
+    fn the_daemons_token_is_not_a_setting_of_the_scan() {
+        let asked = serde_json::json!({"operation": "scan", "target": "http://app.test/"});
+        let line = dguard::encode_with(&asked, Some("t"));
+        let params = parse_request(&line).unwrap().params;
+        assert_eq!(params, serde_json::json!({"target": "http://app.test/"}));
+        assert!(!cfx_db::scans::carries_credentials(&params.to_string()));
+    }
+
+    /// A stopped scan that was given no credential is taken up again by the same request,
+    /// and by its id alone, though each request carried the daemon's token.
+    #[tokio::test]
+    #[ignore = "needs PostgreSQL's programs"]
+    async fn a_stopped_scan_asked_for_with_a_token_is_taken_up_again() {
+        let scratch = cfx_db::testing::Scratch::new(&crate::plessor_db::ENGINE).await;
+        let db = PlessorDb::new(scratch.pool.clone());
+        let asked = serde_json::json!({"operation": "scan", "target": "http://app.test/"});
+        let line = dguard::encode_with(&asked, Some("t"));
+        let ask = || parse_request(&line).unwrap().params;
+        let first = db.start("scan", &ask()).await.expect("kept");
+        let id = first.id.clone();
+        db.finish(Some(first), Status::Stopped).await;
+        let again = db.start("scan", &ask()).await.expect("kept");
+        assert_eq!(again.id, id, "the same request is another scan");
+        db.finish(Some(again), Status::Stopped).await;
+        let (settings, taken) = db.taken_up(&id).await.expect("taken up by its id");
+        assert_eq!(settings["target"], "http://app.test/");
+        db.finish(Some(taken), Status::Stopped).await;
+        scratch.done().await;
+    }
+
+    /// A cancel is answered while the database is away, and all that the scan found and which
+    /// template it ran are on its record once the database is back, what was still to be
+    /// relayed included.
+    #[tokio::test]
+    #[ignore = "needs PostgreSQL's programs"]
+    async fn a_cancel_does_not_wait_for_the_database() {
+        stopped_while_the_database_is_away(true).await;
+    }
+
+    /// So they are when it is the client going away that stops the scan.
+    #[tokio::test]
+    #[ignore = "needs PostgreSQL's programs"]
+    async fn what_a_scan_found_is_kept_when_its_client_goes_away() {
+        stopped_while_the_database_is_away(false).await;
+    }
+
+    async fn stopped_while_the_database_is_away(cancelled: bool) {
+        const FOUND: i64 = 60;
+        use crate::ledger::{Ledger, Planned, State};
+        #[derive(Deserialize)]
+        struct Nothing {}
+        impl Routed for Nothing {
+            fn route(&mut self, _: transport::Egress) {}
+        }
+        let scratch = cfx_db::testing::Scratch::new(&crate::plessor_db::ENGINE).await;
+        let params = serde_json::json!({"target": "http://app.test/"});
+        let kept = PlessorDb::new(scratch.pool.clone());
+        let taken = kept.start("scan", &params).await;
+        let template = Planned {
+            id: "t".into(),
+            state: State::Queued,
+            reason: None,
+        };
+        let id = taken.as_ref().map(|scan| scan.id.clone());
+        kept.ledger(id).plan("pack", &[template]).await;
+        // A pool with its one connection taken gets none, as while the server is away.
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect_lazy_with((*scratch.pool.connect_options()).clone());
+        let held = pool.acquire().await.unwrap();
+        let db = PlessorDb::new(pool);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let to = listener.local_addr().unwrap();
+        let (client, served) = tokio::join!(TcpStream::connect(to), listener.accept());
+        let serving = tokio::spawn(async move {
+            let (reader, mut writer) = served.unwrap().0.into_split();
+            let mut lines = dguard::Lines::new(BufReader::new(reader));
+            let run = |_: Nothing, tx: mpsc::UnboundedSender<Value>, ledger: Arc<ScanLedger>| async move {
+                for n in 0..FOUND {
+                    let found =
+                        serde_json::json!({"type": "finding", "data": {"type": "x", "n": n}});
+                    tx.send(found).unwrap();
+                }
+                ledger.state("t", State::Sent).await;
+                std::future::pending::<()>().await;
+            };
+            let gate = dguard::Gate::default();
+            let egress = transport::Egress::default();
+            run_op(
+                params,
+                egress,
+                "scan",
+                run,
+                &mut writer,
+                &mut lines,
+                &gate,
+                &db,
+                taken,
+            )
+            .await
+            .map_err(|e| e.to_string())
+        });
+        let (reader, mut writer) = client.unwrap().into_split();
+        // Long enough for the scan to have found it all, and not for the first of it to be
+        // relayed, which waits two seconds for the database.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        if cancelled {
+            let mut said = BufReader::new(reader).lines();
+            writer
+                .write_all(b"{\"operation\":\"cancel\"}\n")
+                .await
+                .unwrap();
+            let answer = async {
+                while let Some(line) = said.next_line().await.unwrap() {
+                    if line.contains("cancelled") {
+                        return;
+                    }
+                }
+                panic!("no answer to the cancel");
+            };
+            tokio::time::timeout(Duration::from_secs(8), answer)
+                .await
+                .expect("an answer while the database is away");
+        } else {
+            drop((reader, writer));
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        }
+        drop(held);
+        assert_eq!(serving.await.unwrap().is_ok(), cancelled);
+        let (status, findings): (String, i64) =
+            sqlx::query_as("SELECT status, (SELECT count(*) FROM findings) FROM scans")
+                .fetch_one(&scratch.pool)
+                .await
+                .unwrap();
+        assert_eq!((status.as_str(), findings), ("stopped", FOUND));
+        let ran: Vec<String> = sqlx::query_scalar("SELECT state FROM template_states")
+            .fetch_all(&scratch.pool)
+            .await
+            .unwrap();
+        assert_eq!(ran, ["sent"]);
+        scratch.done().await;
+    }
+
+    /// A capped scan keeps on its row how many requests its cap let through, which is what
+    /// the target was sent.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "needs PostgreSQL's programs"]
+    async fn a_capped_scan_keeps_its_request_count_on_its_row() {
+        let scratch = cfx_db::testing::Scratch::new(&crate::plessor_db::ENGINE).await;
+        let db = PlessorDb::new(scratch.pool.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let dport = listener.local_addr().expect("addr").port();
+        tokio::spawn(serve(
+            listener,
+            dguard::Gate::default(),
+            db.clone(),
+            std::sync::Arc::new(Packs::load(None)),
+            Role::Plessor,
+        ));
+        let (port, starts, _) = timed_target("127.0.0.41").await;
+        let cap = serde_json::json!({"per_second": 50, "parallel": 2, "hosts": ["127.0.0.41"]});
+        let events = run_to_done(dport, &timed_inject("127.0.0.41", port, Some(cap))).await;
+        let ack = events.iter().find(|e| e["type"] == "ack").expect("an ack");
+        let id = ack["scan"].as_str().expect("the scan id").to_string();
+        let mut row = Value::Null;
+        for _ in 0..50 {
+            let scans = verified(
+                dport,
+                &serde_json::json!({"operation": "scans", "response": "instant"}),
+            )
+            .await;
+            row = scans["scans"]
+                .as_array()
+                .and_then(|a| a.iter().find(|r| r["id"] == id.as_str()))
+                .cloned()
+                .unwrap_or(Value::Null);
+            if row["status"] == "completed" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(row["status"], "completed", "{row}");
+        let sent: usize = starts
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, said)| said.matches(" HTTP/1.1\r\n").count())
+            .sum();
+        assert!(sent >= 1, "the target was sent nothing");
+        assert_eq!(row["progress"]["requests"], sent, "{row}");
+        // The same count is in what the daemon answers a request budget with.
+        let said = verified(
+            dport,
+            &serde_json::json!({"operation": "sent", "response": "instant"}),
+        )
+        .await;
+        assert_eq!(
+            (
+                &said["more"],
+                &said["sent"][0]["id"],
+                &said["sent"][0]["requests"]
+            ),
+            (&false.into(), &id.as_str().into(), &sent.into()),
+            "{said}"
+        );
+        scratch.done().await;
+    }
+
     /// A finding kept with its proof is listed, and verified by its id, and what that came
     /// to is kept beside it, which it does not change. One kept with no proof, as an
     /// injection finding is, is listed as having none and refused for it.
@@ -1711,6 +1976,29 @@ mod tests {
                 .unwrap();
         assert_eq!(kept, [(Some(id), "reproduced".to_string())]);
 
+        // A finding whose proof goes anywhere but its scan's target is not sent again.
+        sqlx::query(
+            "UPDATE findings SET data = jsonb_set(data, '{proof,requests,0,url}', to_jsonb($2::text)) \
+             WHERE id = $1",
+        )
+        .bind(id)
+        .bind(format!("http://localhost:{tport}/about"))
+        .execute(db.pool())
+        .await
+        .unwrap();
+        let elsewhere = verified(
+            dport,
+            &serde_json::json!({"operation": "verify", "response": "instant", "finding": id,
+                                "evasive": false}),
+        )
+        .await;
+        assert!(
+            elsewhere["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("not the target of the scan")),
+            "{elsewhere}"
+        );
+
         let refused = verified(
             dport,
             &serde_json::json!({"operation": "verify", "response": "instant",
@@ -1728,8 +2016,106 @@ mod tests {
         scratch.done().await;
     }
 
+    /// What a verify by its id says of the finding a template with the matcher `pattern`
+    /// makes of a target whose page is `page`, which goes on answering as it did, and the id.
+    async fn verified_by_its_id(db: &PlessorDb, page: &str, pattern: &str) -> (i64, Value) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let dport = listener.local_addr().expect("addr").port();
+        tokio::spawn(serve(
+            listener,
+            dguard::Gate::default(),
+            db.clone(),
+            std::sync::Arc::new(Packs::load(None)),
+            Role::Plessor,
+        ));
+        let (tport, _) = settable_target("", page).await;
+        let dir = std::env::temp_dir().join(format!("plessor-by-id-{tport}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("widget.yaml"),
+            format!(
+                "id: widget-version\ninfo:\n  name: widget version\n  severity: info\n\
+                 http:\n  - method: GET\n    path:\n      - \"{{{{BaseURL}}}}/about\"\n    \
+                 matchers:\n      - type: regex\n        regex:\n          - '{pattern}'\n"
+            ),
+        )
+        .unwrap();
+        run_to_done(
+            dport,
+            &serde_json::json!({
+                "operation": "scan", "response": "stream",
+                "target": format!("http://127.0.0.1:{tport}"),
+                "templates_dir": dir.to_string_lossy(), "only": ["widget-version"],
+                "evasive": false, "timeout_ms": 5000,
+            }),
+        )
+        .await;
+        let _ = std::fs::remove_dir_all(&dir);
+        let listed = verified(
+            dport,
+            &serde_json::json!({"operation": "findings", "response": "instant"}),
+        )
+        .await;
+        let id = listed["findings"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|r| r["check"] == "widget-version"))
+            .and_then(|r| r["id"].as_i64())
+            .unwrap_or_else(|| panic!("{listed}"));
+        let again = verified(
+            dport,
+            &serde_json::json!({"operation": "verify", "response": "instant", "finding": id,
+                                "evasive": false}),
+        )
+        .await;
+        (id, again)
+    }
+
+    /// A finding is judged by its matchers as they were written, one that names a credential
+    /// before a colon included, and what the target showed there is not kept.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "needs PostgreSQL's programs"]
+    async fn a_finding_on_a_pattern_that_names_a_credential_is_verified_by_its_id() {
+        let scratch = cfx_db::testing::Scratch::new(&crate::plessor_db::ENGINE).await;
+        let db = PlessorDb::new(scratch.pool.clone());
+        let token = "2f0b7c1e-55aa-4a0e-9d43-0c6b1f3f9a11";
+        let page = format!(r#"{{"setup-token":"{token}","has-user-setup":false}}"#);
+        let pattern = r#""setup-token"\s*:\s*"[a-f0-9-]{36}""#;
+        let (id, again) = verified_by_its_id(&db, &page, pattern).await;
+        assert_eq!(again["answer"], "reproduced", "{again}");
+        let kept: String = sqlx::query_scalar("SELECT data::text FROM findings WHERE id = $1")
+            .bind(id)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+        assert!(!kept.contains(token), "{kept}");
+        scratch.done().await;
+    }
+
+    /// A finding whose evidence held a NUL, which no kept text does, is reproduced by its id
+    /// while the target answers as it did, and that is kept beside it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "needs PostgreSQL's programs"]
+    async fn a_finding_on_text_with_a_nul_is_verified_by_its_id() {
+        let scratch = cfx_db::testing::Scratch::new(&crate::plessor_db::ENGINE).await;
+        let db = PlessorDb::new(scratch.pool.clone());
+        let page = "<html>widget\0version 1.2</html>";
+        let (id, again) = verified_by_its_id(&db, page, "widget.version [0-9.]+").await;
+        assert_eq!(again["answer"], "reproduced", "{again}");
+        let kept: Vec<(Option<i64>, String, String)> = sqlx::query_as(
+            "SELECT finding_id, answer, evidence->0->>'evidence' FROM verifications",
+        )
+        .fetch_all(db.pool())
+        .await
+        .unwrap();
+        let evidence = "widget\u{FFFD}version 1.2".to_string();
+        assert_eq!(kept, [(Some(id), "reproduced".to_string(), evidence)]);
+        scratch.done().await;
+    }
+
     /// A proof that needs what was not given, or would change the target, is not sent at
-    /// all, and the answer says why.
+    /// all, and the answer says why. Nor is one whose check had an Authorization header of
+    /// its own, as a forged token is: the caller's would be let see what the forged one was.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_proof_that_cannot_be_sent_is_refused_unsent() {
         let (tport, seen) = recording_target().await;
@@ -1742,16 +2128,24 @@ mod tests {
                 "matchers": [{"type": "word", "words": ["ok"]}],
                 "fired": [], "status": 200, "response_sha256": "", "slots": slots})
         };
+        let mut forged = proof("GET", serde_json::json!(["header.Authorization"]));
+        forged["requests"][0]["fields"] =
+            serde_json::json!([["Authorization", "{{slot:header.Authorization}}"]]);
         for (p, why) in [
             (
                 proof("GET", serde_json::json!(["auth.cookie"])),
                 "it needs auth.cookie",
             ),
             (proof("DELETE", serde_json::json!([])), "test_writes"),
+            (
+                forged,
+                "the Authorization header of the check itself was not kept",
+            ),
         ] {
             let answer = verified(
                 dport,
-                &serde_json::json!({"operation": "verify", "response": "instant", "proof": p}),
+                &serde_json::json!({"operation": "verify", "response": "instant", "proof": p,
+                    "auth": {"headers": {"Authorization": "Bearer admin-session"}}}),
             )
             .await;
             assert_eq!(answer["status"], "error", "{answer}");
@@ -1761,6 +2155,87 @@ mod tests {
             );
         }
         assert!(seen.lock().unwrap().is_empty(), "a refused proof was sent");
+    }
+
+    /// A replay sends the credential it is given only with a proof that names a slot of it:
+    /// what was found without one is not reproduced by what a session is let see.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_proof_found_without_a_credential_is_replayed_without_one() {
+        let (tport, seen) = recording_target().await;
+        let dport = daemon().await;
+        for (slots, carried) in [(vec![], 0), (vec!["auth.cookie"], 1)] {
+            seen.lock().unwrap().clear();
+            let proof = serde_json::json!({"format": 1, "engine": "plessor", "pack": "built in",
+                "kind": "template", "check": "t",
+                "requests": [{"method": "GET", "url": format!("http://127.0.0.1:{tport}/a"),
+                              "fields": []}],
+                "matchers": [{"type": "word", "words": ["ok"]}],
+                "fired": [], "status": 200, "response_sha256": "", "slots": slots});
+            let answer = verified(
+                dport,
+                &serde_json::json!({"operation": "verify", "response": "instant", "proof": proof,
+                    "auth": {"cookies": "session=s1"}, "evasive": false}),
+            )
+            .await;
+            assert_eq!(answer["status"], "completed", "{answer}");
+            let sent = seen.lock().unwrap().join("");
+            assert!(sent.contains("GET /a "), "{sent}");
+            assert_eq!(
+                sent.matches("session=s1").count(),
+                carried,
+                "{slots:?}: {sent}"
+            );
+        }
+    }
+
+    /// A template's request goes out with the method it names, and one marked `unsafe` with
+    /// the path it writes, waiting on a callback or not.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_template_request_goes_out_as_it_is_written() {
+        let (tport, seen) = recording_target().await;
+        let dport = daemon().await;
+        let dir = std::env::temp_dir().join(format!("plessor-as-written-{tport}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (id, request) in [
+            (
+                "allowed",
+                "method: OPTIONS\n    path: [\"{{BaseURL}}/allowed\"]",
+            ),
+            (
+                "called",
+                "method: GET\n    unsafe: true\n    \
+                 path: [\"{{BaseURL}}/a/.%2e/b?u={{interactsh-url}}\"]",
+            ),
+        ] {
+            let text = format!(
+                "id: {id}\ninfo:\n  name: {id}\n  severity: info\nhttp:\n  - {request}\n    \
+                 matchers: [{{type: word, words: [ok]}}]\n"
+            );
+            std::fs::write(dir.join(format!("{id}.yaml")), text).unwrap();
+        }
+        let api = crate::oast::fake::Api::default();
+        let events = run_to_done(
+            dport,
+            &serde_json::json!({
+                "operation": "scan", "response": "stream",
+                "target": format!("http://127.0.0.1:{tport}"),
+                "templates_dir": dir.to_string_lossy(), "only": ["allowed", "called"],
+                "oast": {"domains": ["oast.example"], "api_url": api.serve()},
+                "evasive": false, "timeout_ms": 5000,
+            }),
+        )
+        .await;
+        let _ = std::fs::remove_dir_all(&dir);
+        let seen = seen.lock().unwrap().join("");
+        assert!(seen.contains("OPTIONS /allowed HTTP/1.1"), "{seen}");
+        assert!(!seen.contains("GET /allowed"), "{seen}");
+        assert!(seen.contains("GET /a/.%2e/b?u="), "{seen}");
+        let sent = events
+            .iter()
+            .find(|e| e["data"]["template"] == "allowed")
+            .map(|e| e["data"]["proof"]["requests"][0]["method"].clone());
+        assert_eq!(sent, Some("OPTIONS".into()), "{events:?}");
     }
 
     /// A template scan and a verify given a name pinned to an address dial that address,
@@ -2625,6 +3100,57 @@ mod session_tls_tests {
         op["resolve"] = pin;
         run_to_done(dport, &op).await;
         assert!(carried_session(&seen) > 0, "the fixture was never reached");
+    }
+
+    /// An injection pass and a GraphQL one whose callbacks could not be read say so, so that
+    /// no blind finding is not read as a clean target.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_pass_whose_callbacks_could_not_be_read_says_so() {
+        const SCHEMA: &str = r#"{"data": {"__schema": {"queryType": {"name": "Query",
+            "fields": [{"name": "paste", "args": [{"name": "id", "type": {"kind": "SCALAR",
+            "name": "String"}}], "type": {"kind": "SCALAR", "name": "String"}}]},
+            "types": []}}}"#;
+        let schema: &'static [u8] = Box::leak(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n\
+                 {SCHEMA}",
+                SCHEMA.len()
+            )
+            .into_bytes()
+            .into_boxed_slice(),
+        );
+        let (page, _) = plain(PAGE).await;
+        let (graphql, _) = plain(schema).await;
+        let dport = daemon().await;
+        let url = format!("http://127.0.0.1:{page}/p?callback_url=http://a.test/");
+        for lost in [true, false] {
+            for mut op in [
+                serde_json::json!({
+                    "operation": "inject", "target": url, "classes": ["ssrf"],
+                    "endpoints": [{"method": "GET", "url": url}],
+                }),
+                serde_json::json!({
+                    "operation": "graphql", "target": format!("http://127.0.0.1:{graphql}"),
+                    "classes": ["injection"],
+                }),
+            ] {
+                let api = crate::oast::fake::Api::default();
+                api.lost.store(lost, std::sync::atomic::Ordering::SeqCst);
+                op["response"] = "stream".into();
+                op["evasive"] = false.into();
+                op["oast"] = serde_json::json!({
+                    "domains": ["oast.example"], "api_url": api.serve(),
+                });
+                let events = run_to_done(dport, &op).await;
+                let polled = api.polled.load(std::sync::atomic::Ordering::SeqCst);
+                assert!(polled > 0, "nothing was waited for: {events:?}");
+                let said = events.iter().any(|e| {
+                    let message = e["message"].as_str().unwrap_or_default();
+                    e["type"] == "log" && message.contains("INCOMPLETE")
+                });
+                assert_eq!(said, lost, "{events:?}");
+            }
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

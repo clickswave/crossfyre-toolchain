@@ -214,28 +214,76 @@ pub(crate) fn from_toolmark(data: &Value, st: Stamp<'_>) -> Option<Value> {
     Some(Value::Object(o))
 }
 
+/// A takeover voyage found. What voyage decided is at the top: the kind, how severe, how
+/// sure, and the name. What it read from DNS and the name's pages, its description, the
+/// records it followed and what each name server answered, goes under `target_data`.
+fn from_takeover(data: &Value, st: Stamp<'_>) -> Value {
+    const SHOWN: &[&str] = &[
+        "type",
+        "source",
+        "severity",
+        "name",
+        "confidence",
+        "target",
+        "matched_at",
+        "description",
+        "evidence",
+    ];
+    let mut o = base(st, "voyage");
+    o.insert("source_detail".into(), top(data.get("source")));
+    o.insert("vuln_class".into(), json!("takeover"));
+    o.insert("name".into(), top(data.get("name")));
+    let sev = severity(data.get("severity").and_then(|s| s.as_str()).unwrap_or(""));
+    o.insert("severity".into(), json!(sev));
+    o.insert("confidence".into(), top(data.get("confidence")));
+    o.insert("url".into(), top(data.get("target")));
+    o.insert("method".into(), Value::Null);
+    o.insert("param".into(), Value::Null);
+    o.insert("location".into(), Value::Null);
+    o.insert("template".into(), Value::Null);
+    let extra: Map<String, Value> = data
+        .as_object()
+        .map(|m| {
+            m.iter()
+                .filter(|(k, _)| !SHOWN.contains(&k.as_str()))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    o.insert(
+        "target_data".into(),
+        target_data(
+            &text_of(data.get("description")),
+            &text_of(data.get("evidence")),
+            extra,
+        ),
+    );
+    Value::Object(o)
+}
+
 /// What voyage, doorward or ambulo found: a name, an open port, a path. Each is said as
 /// a finding of `info` severity unless the engine gave it one, with the rest of what the
-/// engine kept as what the target said.
+/// engine kept as what the target said. A takeover voyage found is shaped by
+/// `from_takeover`.
 pub(crate) fn from_result(engine: &str, data: &Value, st: Stamp<'_>) -> Value {
+    if engine == "voyage" && data.get("type").and_then(|t| t.as_str()) == Some("takeover") {
+        return from_takeover(data, st);
+    }
     let text = |k: &str| {
         data.get(k)
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string()
     };
+    let mut description = String::new();
+    let mut next = None;
     let (class, name, url, evidence) = match engine {
-        "voyage" if data.get("type").and_then(|t| t.as_str()) == Some("takeover") => {
-            let host = text("subdomain");
-            (
-                "takeover",
-                format!("{host} can be taken over"),
-                host,
-                String::new(),
-            )
-        }
         "voyage" => {
             let host = text("subdomain");
+            if let Some(dns) = data.get("dns") {
+                description = resolved(dns);
+                next = next_step(dns);
+            }
             ("subdomain", host.clone(), host, String::new())
         }
         "doorward" => {
@@ -273,6 +321,9 @@ pub(crate) fn from_result(engine: &str, data: &Value, st: Stamp<'_>) -> Value {
     o.insert("param".into(), Value::Null);
     o.insert("location".into(), Value::Null);
     o.insert("template".into(), Value::Null);
+    if let Some(n) = next {
+        o.insert("next_step".into(), json!(n));
+    }
     let extra: Map<String, Value> = data
         .as_object()
         .map(|m| {
@@ -282,8 +333,84 @@ pub(crate) fn from_result(engine: &str, data: &Value, st: Stamp<'_>) -> Value {
                 .collect()
         })
         .unwrap_or_default();
-    o.insert("target_data".into(), target_data("", &evidence, extra));
+    o.insert(
+        "target_data".into(),
+        target_data(&description, &evidence, extra),
+    );
     Value::Object(o)
+}
+
+/// The most CNAMEs voyage follows from a name. A chain that long may go on past its last.
+const CNAME_HOPS: usize = 8;
+
+/// What voyage's resolvers said of a name, in a line that a list of findings keeps: the
+/// answer first, then the records. The records are what the name's zone says.
+fn resolved(dns: &Value) -> String {
+    let list = |k: &str| -> Vec<String> {
+        dns[k]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let (cname, a, aaaa) = (list("cname"), list("a"), list("aaaa"));
+    let withheld = dns["withheld"].as_u64().unwrap_or(0);
+    let via = match cname.as_slice() {
+        [] => String::new(),
+        chain => format!(" through CNAME {}", chain.join(" > ")),
+    };
+    match dns["answer"].as_str().unwrap_or_default() {
+        "resolves" => {
+            let mut parts = Vec::new();
+            if !a.is_empty() {
+                parts.push(format!("A {}", a.join(", ")));
+            }
+            if !aaaa.is_empty() {
+                parts.push(format!("AAAA {}", aaaa.join(", ")));
+            }
+            match withheld {
+                0 => {}
+                1 => parts.push(
+                    "1 address withheld, which the scope file would not let a send reach"
+                        .to_string(),
+                ),
+                n => parts.push(format!(
+                    "{n} addresses withheld, which the scope file would not let a send reach"
+                )),
+            }
+            format!("Resolves{via}: {}.", parts.join("; "))
+        }
+        "dangling" if cname.len() >= CNAME_HOPS => format!(
+            "Dangling: its CNAME chain ends in a name that does not exist, at or past the \
+             last of the {} names followed ({}).",
+            cname.len(),
+            cname.join(" > ")
+        ),
+        "dangling" => format!(
+            "Dangling: its CNAME chain ends in a name that does not exist ({}).",
+            cname.join(" > ")
+        ),
+        "nxdomain" => "Does not resolve: the name does not exist.".to_string(),
+        "no_address" => format!("Does not resolve: the name exists{via} with no A or AAAA record."),
+        "servfail" => "Does not resolve: the resolvers answered SERVFAIL, which a lame NS \
+                       delegation gives too."
+            .to_string(),
+        "unanswered" => "Not known: the resolvers did not answer every query about it.".to_string(),
+        _ => String::new(),
+    }
+}
+
+/// What to do next with a name voyage looked up, when there is something: said outside
+/// `target_data`, since it is the toolchain's own advice and not what the target wrote.
+fn next_step(dns: &Value) -> Option<&'static str> {
+    match dns["answer"].as_str()? {
+        "dangling" => Some("A takeover lead: check the name with check_takeover."),
+        "servfail" => Some("check_takeover asks the name servers whether the delegation is lame."),
+        _ => None,
+    }
 }
 
 fn redact_strings(v: &mut Value) {
@@ -292,10 +419,9 @@ fn redact_strings(v: &mut Value) {
         Value::Array(a) => a.iter_mut().for_each(redact_strings),
         Value::Object(o) => {
             for (k, x) in o.iter_mut() {
-                if redact::sensitive_name(k) && x.is_string() {
-                    *x = json!(redact::MASK);
-                } else {
-                    redact_strings(x);
+                match x.as_str() {
+                    Some(s) if redact::sensitive_name(k) => *x = json!(redact::hidden_under(k, s)),
+                    _ => redact_strings(x),
                 }
             }
         }
@@ -384,4 +510,30 @@ pub(crate) fn shrink_evidence(f: &mut Value) -> bool {
     td.insert("evidence".into(), json!(e));
     td.insert("truncated".into(), json!(true));
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A chain voyage stopped following names the end it reached, which still exists, so
+    /// the text says the name that does not exist is that one or past it.
+    #[test]
+    fn a_dangling_chain_cut_at_the_hop_limit_says_where_it_was_cut() {
+        let chain: Vec<String> = (1..=CNAME_HOPS)
+            .map(|n| format!("c{n}.corp.test"))
+            .collect();
+        let said = resolved(&json!({"answer": "dangling", "cname": chain, "a": [], "aaaa": []}));
+        assert_eq!(
+            said,
+            "Dangling: its CNAME chain ends in a name that does not exist, at or past the last \
+             of the 8 names followed (c1.corp.test > c2.corp.test > c3.corp.test > c4.corp.test \
+             > c5.corp.test > c6.corp.test > c7.corp.test > c8.corp.test)."
+        );
+        let said = resolved(&json!({"answer": "dangling", "cname": ["c1.corp.test"]}));
+        assert_eq!(
+            said,
+            "Dangling: its CNAME chain ends in a name that does not exist (c1.corp.test)."
+        );
+    }
 }

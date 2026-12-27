@@ -154,10 +154,11 @@ fn parse_one(raw: &str) -> Option<Rule> {
         // `*.com` is not an authorisation, it is an accident. Nor is `*.0.0.1`: a
         // host ending in a number is an address to a URL parser, so that base could
         // only ever match addresses, whichever network they are on.
-        if !rest.contains('.') || rest.starts_with('.') || ends_in_number(rest) {
+        let base = name_in(rest)?;
+        if !base.contains('.') || misspells_an_address(base) {
             return None;
         }
-        return Some(Rule::Suffix(rest.to_string()));
+        return Some(Rule::Suffix(base.to_string()));
     }
     if e.contains('*') {
         return None;
@@ -182,10 +183,7 @@ fn parse_one(raw: &str) -> Option<Rule> {
     }
     if let Some((host, port)) = e.rsplit_once(':') {
         let port: u16 = port.parse().ok()?;
-        if host.is_empty() {
-            return None;
-        }
-        return Some(Rule::HostPort(host.to_string(), port));
+        return Some(Rule::HostPort(host_in(host)?.to_string(), port));
     }
     // A single label is a destination. `jira`, `intranet`, `wiki`, `gitlab`: on an
     // internal engagement these are the most common scope entries there are, and
@@ -200,13 +198,39 @@ fn parse_one(raw: &str) -> Option<Rule> {
     // operator on an internal network with no way to write their scope down at all.
     //
     // The loudness moves to where it belongs, which is a list the operator reads back.
-    if !e
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.' || c == '_')
-    {
-        return None;
-    }
-    Some(Rule::Host(e))
+    Some(Rule::Host(host_in(&e)?.to_string()))
+}
+
+/// The name or IPv4 address an entry holds, or `None` when it is an address in a form no
+/// host is asked about by, which would match nothing.
+fn host_in(text: &str) -> Option<&str> {
+    let host = name_in(text)?;
+    (host.parse::<IpAddr>().is_ok() || !misspells_an_address(host)).then_some(host)
+}
+
+/// Is this name, which is not an address as one is written, meant as one? `010.0.0.5` is
+/// 8.0.0.5 to a URL parser and `10.5` is 10.0.0.5, so neither is ever a host asked about,
+/// and `10.0.0.5-20` is a run of addresses, which is written as a range.
+fn misspells_an_address(name: &str) -> bool {
+    ends_in_number(name)
+        || name.contains('.')
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_digit() || b".-".contains(&b))
+}
+
+/// The name an entry holds, without the one dot that can end it, or `None` when it is not
+/// a name a host is asked about by. A rule keeping anything else, such as the port in
+/// `*.example.com:8443` or letters outside ASCII, would match nothing, and an exclusion
+/// that matches nothing leaves in what it was written to keep out.
+fn name_in(text: &str) -> Option<&str> {
+    let name = text.strip_suffix('.').unwrap_or(text);
+    let label = |l: &str| {
+        !l.is_empty()
+            && l.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    };
+    name.split('.').all(label).then_some(name)
 }
 
 /// Does this name end in a label a URL parser reads as a number, decimal or hex
@@ -266,6 +290,53 @@ impl Scope {
             .iter()
             .find(|r| takes_in(r, &h, addr, port))
             .map(|r| format!("!{r}"))
+    }
+
+    /// Every `host:port` exclusion that keeps one of the ports `reached` says yes to out of
+    /// `host`, with its `!`, in list order. [`Scope::matching`] asked about no port in
+    /// particular cannot see one, so whatever goes on to reach several ports of a host
+    /// admitted that way has to ask this as well.
+    pub fn excluding_a_port(&self, host: &str, reached: impl Fn(u16) -> bool) -> Vec<String> {
+        let h = bare(host);
+        let addr = h.parse::<IpAddr>().ok();
+        self.excluded_where(|r| match r {
+            Rule::HostPort(_, p) => reached(*p) && takes_in(r, &h, addr, Some(*p)),
+            _ => false,
+        })
+    }
+
+    /// Every exclusion that names `domain` or a name under it, with its `!`, in list order.
+    /// [`Scope::matching_zone`] admits a domain with such a name under it, which is
+    /// refused where it would be contacted, so whatever contacts the names under the
+    /// domain without that check has to ask this as well.
+    pub fn excluding_in_zone(&self, domain: &str) -> Vec<String> {
+        let d = bare(domain);
+        let under = |n: &str| *n == d || n.ends_with(&format!(".{d}"));
+        self.excluded_where(|r| match r {
+            Rule::Host(n) | Rule::HostPort(n, _) | Rule::Suffix(n) => under(n),
+            Rule::Net(..) => false,
+        })
+    }
+
+    /// Every exclusion written as an address or a range, on every port or on one, with its
+    /// `!`, in list order. A name can resolve to such an address, which no question asked
+    /// about the name alone shows, so whatever contacts names nobody has looked up has to
+    /// ask this as well.
+    pub fn excluding_an_address(&self) -> Vec<String> {
+        self.excluded_where(|r| match r {
+            Rule::Host(n) | Rule::HostPort(n, _) => n.parse::<IpAddr>().is_ok(),
+            Rule::Net(..) => true,
+            Rule::Suffix(_) => false,
+        })
+    }
+
+    /// The exclusions `wanted` says yes to, each as it would be typed with its `!`.
+    fn excluded_where(&self, wanted: impl Fn(&Rule) -> bool) -> Vec<String> {
+        self.excluded
+            .iter()
+            .filter(|r| wanted(r))
+            .map(|r| format!("!{r}"))
+            .collect()
     }
 
     /// Is this destination one the operator listed?
@@ -368,10 +439,12 @@ impl Scope {
     }
 }
 
-/// A host as the rules hold one: trimmed, lowercased, and an IPv6 address out of its
-/// brackets.
+/// A host as the rules hold one: trimmed, lowercased, without the one dot that can end a
+/// name, and an IPv6 address out of its brackets.
 fn bare(host: &str) -> String {
-    host.trim()
+    let host = host.trim();
+    host.strip_suffix('.')
+        .unwrap_or(host)
         .trim_start_matches('[')
         .trim_end_matches(']')
         .to_lowercase()
@@ -706,6 +779,162 @@ mod tests {
     }
 
     // ----- Exclusions -----
+
+    #[test]
+    fn a_port_or_a_name_kept_out_under_what_is_admitted_is_named() {
+        let s = scope(&[
+            "app.example.com",
+            "10.0.0.0/24",
+            "*.example.org",
+            "!app.example.com:22",
+            "!app.example.com:3306",
+            "![::1]:8080",
+            "!10.0.0.5:22",
+            "!admin.example.org",
+            "!*.corp.dev.example.org",
+        ]);
+        // Admitted with no port in particular, and still one port out.
+        assert!(s.admits("app.example.com", None));
+        let any = |host| s.excluding_a_port(host, |_| true);
+        assert_eq!(
+            any("APP.example.com"),
+            ["!app.example.com:22", "!app.example.com:3306"]
+        );
+        assert_eq!(any("10.0.0.5"), ["!10.0.0.5:22"]);
+        assert_eq!(any("[::1]"), ["![::1]:8080"]);
+        assert!(any("10.0.0.6").is_empty());
+        assert!(any("api.example.com").is_empty());
+        // Only the ports reached count.
+        let app = |port| s.excluding_a_port("app.example.com", move |p| p == port);
+        assert_eq!(app(22), ["!app.example.com:22"]);
+        assert!(app(443).is_empty());
+        // A zone admitted for active work, with names under it kept out.
+        assert!(s.admits_zone("example.org", true));
+        assert_eq!(
+            s.excluding_in_zone("example.org"),
+            ["!admin.example.org", "!*.corp.dev.example.org"]
+        );
+        assert!(s.admits_zone("admin.example.org", true));
+        assert_eq!(
+            s.excluding_in_zone("admin.example.org"),
+            ["!admin.example.org"]
+        );
+        assert_eq!(
+            s.excluding_in_zone("dev.example.org"),
+            ["!*.corp.dev.example.org"]
+        );
+        assert!(s.excluding_in_zone("www.example.org").is_empty());
+        assert!(s.excluding_in_zone("xadmin.example.org").is_empty());
+    }
+
+    #[test]
+    fn every_exclusion_written_as_an_address_is_named() {
+        let s = scope(&[
+            "*.example.org",
+            "!10.0.0.5",
+            "!10.0.0.5:22",
+            "!admin.example.org",
+            "!10.0.0.0/24",
+            "![::1]:8080",
+        ]);
+        assert_eq!(
+            s.excluding_an_address(),
+            ["!10.0.0.5", "!10.0.0.5:22", "!10.0.0.0/24", "![::1]:8080"]
+        );
+        let names = scope(&[
+            "*.example.org",
+            "10.0.0.5",
+            "!admin.example.org",
+            "!www.example.org:22",
+            "!*.corp.example.org",
+        ]);
+        assert!(names.excluding_an_address().is_empty());
+    }
+
+    /// An exclusion that could match nothing is refused, not kept.
+    #[test]
+    fn an_exclusion_no_host_could_match_is_refused() {
+        for bad in [
+            "!*.example.com:8443",
+            "!*.example.com,b.test",
+            "!*.b\u{fc}cher.example.com",
+            "!b\u{fc}cher.example.com:8080",
+            "!a:b:80",
+            "!.example.com",
+            "!admin..example.com",
+            "!admin.example.com..",
+            "!*.com.",
+            "!.",
+            "!010.0.0.5",
+            "!010.0.0.5:22",
+            "!10.0.5",
+            "!0x0a.0.0.5",
+            "!167772165",
+            "!10.0.0.256",
+            "!10.0.0.5-20",
+            "!10.0.0.5-10.0.0.20",
+            "!10.0.0.5-20:22",
+            "!*.10.0.0-5",
+        ] {
+            let (s, refused) = parse(&["*.example.com".to_string(), bad.to_string()]);
+            assert_eq!(refused, [bad]);
+            assert_eq!(s.entries(), ["*.example.com"]);
+        }
+    }
+
+    /// Digits and hyphens are not always an address.
+    #[test]
+    fn a_name_with_numbers_in_it_is_still_a_name() {
+        let names = ["10-0-0-5", "web-1.example.com", "1.example.com", "5-20.a1"];
+        assert_eq!(scope(&names).entries(), names);
+    }
+
+    /// `admin.example.com.` is the same name as `admin.example.com`.
+    #[test]
+    fn a_dot_that_ends_a_name_in_an_entry_is_not_kept() {
+        let s = scope(&[
+            "*.example.com.",
+            "example.org.",
+            "10.0.0.0/24",
+            "!admin.example.com.",
+            "!*.corp.example.com.",
+            "!api.example.com.:8443",
+            "!10.0.0.5.",
+        ]);
+        assert_eq!(
+            s.entries(),
+            [
+                "*.example.com",
+                "example.org",
+                "10.0.0.0/24",
+                "!admin.example.com",
+                "!*.corp.example.com",
+                "!api.example.com:8443",
+                "!10.0.0.5",
+            ]
+        );
+        assert!(s.admits("example.org", Some(443)));
+        assert!(s.admits("api.example.com", Some(443)));
+        assert!(!s.admits("api.example.com", Some(8443)));
+        assert!(!s.admits("admin.example.com", Some(443)));
+        assert!(!s.admits("git.corp.example.com", Some(443)));
+        assert!(!s.admits("10.0.0.5", Some(443)));
+        // Nor is it in a host asked about, whichever list answers.
+        assert!(s.admits("example.org.", Some(443)));
+        assert!(s.admits("api.example.com.", Some(443)));
+        assert!(!s.admits("api.example.com.", Some(8443)));
+        assert!(!s.admits("admin.example.com.", Some(443)));
+        assert!(!s.admits("git.corp.example.com.", Some(443)));
+        assert!(!s.admits("10.0.0.5.", Some(443)));
+        assert_eq!(
+            s.excluding_in_zone("example.com."),
+            [
+                "!admin.example.com",
+                "!*.corp.example.com",
+                "!api.example.com:8443"
+            ]
+        );
+    }
 
     #[test]
     fn an_exclusion_wins_over_the_wildcard_it_sits_under() {

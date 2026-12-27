@@ -6,7 +6,9 @@
 
 pub(crate) mod content;
 pub(crate) mod engine_scan;
+pub(crate) mod extract;
 pub(crate) mod fingerprint;
+pub(crate) mod graphql;
 pub(crate) mod http;
 pub(crate) mod info;
 pub(crate) mod inject;
@@ -16,6 +18,7 @@ pub(crate) mod overrides;
 pub(crate) mod ports;
 pub(crate) mod scans;
 pub(crate) mod subdomains;
+pub(crate) mod takeover;
 pub(crate) mod templates;
 pub(crate) mod verify;
 pub(crate) mod workbench;
@@ -38,23 +41,26 @@ pub(crate) const TOOLS_WORKBENCH_JSON: &str = include_str!("../tools_workbench.j
 pub(crate) const TOOLS_CLOUD_JSON: &str = include_str!("../tools_cloud.json");
 
 /// Every tool, in the order they are listed.
-pub(crate) const NAMES: [&str; 19] = [
+pub(crate) const NAMES: [&str; 22] = [
     "status",
     "get_scope",
     "check_scope",
     "fingerprint",
     "find_subdomains",
+    "check_takeover",
     "scan_ports",
     "discover_content",
     "test_injection",
     "scan_templates",
     "verify_finding",
     "send_http_request",
+    "extract_saved",
     "oast_new",
     "oast_hits",
     "list_scans",
     "get_scan",
     "list_findings",
+    "export_findings",
     "get_finding",
     "get_inventory",
     "cancel_scan",
@@ -95,18 +101,21 @@ pub(crate) fn known(name: &str, b: &Backends) -> bool {
 
 /// The tools whose results carry text from a scanned system.
 #[cfg(test)]
-pub(crate) const TARGET_DATA_TOOLS: [&str; 13] = [
+pub(crate) const TARGET_DATA_TOOLS: [&str; 16] = [
     "fingerprint",
     "find_subdomains",
+    "check_takeover",
     "scan_ports",
     "discover_content",
     "test_injection",
     "scan_templates",
     "verify_finding",
     "send_http_request",
+    "extract_saved",
     "oast_hits",
     "get_scan",
     "list_findings",
+    "export_findings",
     "get_finding",
     "get_inventory",
 ];
@@ -137,21 +146,24 @@ pub(crate) async fn dispatch(
     }
     let r = match tool {
         "status" => info::status(mcp, args).await,
-        "get_scope" => info::get_scope(mcp, args),
+        "get_scope" => info::get_scope(mcp, args).await,
         "check_scope" => info::check_scope(mcp, args),
         "fingerprint" => fingerprint::run(mcp, args, peer, ct, note).await,
         "find_subdomains" => subdomains::run(mcp, args, peer, ct, note).await,
+        "check_takeover" => takeover::run(mcp, args, peer, ct, note).await,
         "scan_ports" => ports::run(mcp, args, peer, ct, note).await,
         "discover_content" => content::run(mcp, args, peer, ct, note).await,
         "test_injection" => inject::run(mcp, args, peer, ct, note).await,
         "scan_templates" => templates::run(mcp, args, peer, ct, note).await,
         "verify_finding" => verify::run(mcp, args, peer, ct, note).await,
         "send_http_request" => http::run(mcp, args, peer, ct, note).await,
+        "extract_saved" => extract::extract_saved(mcp, args).await,
         "oast_new" => oast::oast_new(mcp, args).await,
         "oast_hits" => oast::oast_hits(mcp, args).await,
         "list_scans" => scans::list_scans(mcp, args).await,
         "get_scan" => scans::get_scan(mcp, args).await,
         "list_findings" => scans::list_findings(mcp, args).await,
+        "export_findings" => scans::export_findings(mcp, args).await,
         "get_finding" => scans::get_finding(mcp, args).await,
         "get_inventory" => inventory::get_inventory(mcp, args).await,
         "cancel_scan" => scans::cancel_scan(mcp, args, note).await,
@@ -196,9 +208,13 @@ pub(crate) fn in_range(name: &str, v: u64, lo: u64, hi: u64) -> Result<u64, Refu
 pub(crate) struct NoArgs {}
 
 /// The size a result reaches a model at. A client hands the model either the text
-/// block or the structured value, so the larger of the two is what has to fit.
+/// block or the structured value, so the larger of the two is what has to fit. The note
+/// on what was masked is added after a result is made to fit, so its size is counted
+/// here, in the longer of its two forms, which is the one said with masking on.
 pub(crate) fn result_size(summary: &str, value: &Value) -> usize {
-    untrusted::mirror(summary, value)
+    let mut value = value.clone();
+    crate::redact::add_note(&mut value, true);
+    untrusted::mirror(summary, &value)
         .chars()
         .count()
         .max(value.to_string().chars().count())

@@ -6,7 +6,7 @@
 //! the same redacted [`TraceEvent`] shape and streamed to the control plane. The only prerequisite
 //! is a browser - no external tools.
 //!
-//! The reduction + streaming pipeline (`redact_url` / `shape` / `Batcher` / `post_batch`) is shared
+//! The reduction + streaming pipeline (`redact_url` / `shape` / `trace_outbox`) is shared
 //! verbatim with Method 1; only the capture front-end differs. Forwarding to the origin uses the
 //! crate's existing `reqwest` (redirects disabled so the browser still sees them; no body rewriting).
 
@@ -25,7 +25,8 @@ use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tokio_rustls::TlsAcceptor;
 
-use super::trace::{Batcher, RawCapture, TraceConfig, TraceEvent, post_batch, shape};
+use super::trace::{RawCapture, TraceConfig, TraceEvent, host_part, shape};
+use super::trace_outbox::{Outbox, Refusal, Session};
 
 type BoxErr = Box<dyn Error + Send + Sync>;
 type Body = BoxBody<Bytes, Infallible>;
@@ -46,19 +47,38 @@ fn empty() -> Body {
 /// keeps only the DESKTOP-specific persistence + browser-trust plumbing around it.
 use super::capture::{self, SessionCa};
 
-/// On-disk home for the persistent CA: `~/.config/crossfyre/web-tracer/` (honors SUDO_USER, same
-/// base as the node configs). Returns (cert path, key path).
+/// On-disk home for the persistent CA: `web-tracer` in the toolchain directory (honors SUDO_USER,
+/// same base as the node configs), or in root's own, whatever `--data-dir` names, where the engines
+/// have a system account.
+fn ca_dir() -> std::path::PathBuf {
+    let base = crate::toolchain::config::get_toolchain_dir();
+    crate::toolchain::service_account::web_tracer_dir(&base)
+}
+
+/// The persistent CA in [`ca_dir`]: (cert path, key path).
 fn ca_paths() -> (std::path::PathBuf, std::path::PathBuf) {
-    let dir = crate::toolchain::config::get_toolchain_dir().join("web-tracer");
+    let dir = ca_dir();
     (dir.join("ca-cert.pem"), dir.join("ca-key.pem"))
 }
 
 /// Load the persisted CA if present, otherwise mint one and persist it. The key is the half that
 /// matters for trust: as long as it is stable, every leaf the proxy mints verifies against the CA
-/// the user already installed, so they install it exactly once.
+/// the user already installed, so they install it once for the 30 days it is valid.
 fn load_or_generate_ca() -> Result<SessionCa, BoxErr> {
     let (cert_path, key_path) = ca_paths();
     load_or_generate_ca_at(&cert_path, &key_path)
+}
+
+/// A saved CA with less than this left is replaced: every HTTPS page fails once the CA a browser
+/// trusts has expired, and that should not happen in the middle of a trace.
+const CA_RENEW_BEFORE: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
+/// Whether the saved CA certificate is about to expire, or already has.
+fn ca_expiring(cert_pem: &str) -> Result<bool, BoxErr> {
+    use x509_cert::der::DecodePem;
+    let cert = x509_cert::Certificate::from_pem(cert_pem)?;
+    let not_after = cert.tbs_certificate.validity.not_after.to_system_time();
+    Ok(not_after <= std::time::SystemTime::now() + CA_RENEW_BEFORE)
 }
 
 /// Under sudo the directory is the operator's, so the reads and writes here go through
@@ -73,8 +93,13 @@ fn load_or_generate_ca_at(
             sudo_user::read_to_string(cert_path),
             sudo_user::read_to_string(key_path),
         ) {
-            (Ok(cert_pem), Ok(key_pem)) => match capture::load_ca(&cert_pem, &key_pem) {
-                Ok(ca) => return Ok(ca),
+            (Ok(cert_pem), Ok(key_pem)) => match ca_expiring(&cert_pem)
+                .and_then(|expiring| Ok((expiring, capture::load_ca(&cert_pem, &key_pem)?)))
+            {
+                Ok((false, ca)) => return Ok(ca),
+                Ok((true, _)) => println!(
+                    "Web Tracer: the saved CA is at the end of its 30 days, so a new one replaces it. Install the new one in any browser that trusted the old one, and remove the old one there."
+                ),
                 // A corrupt or partial file must not wedge tracing: regenerate and let the user
                 // re-install the new CA once.
                 Err(e) => eprintln!("web tracer: saved CA unreadable ({e}); regenerating"),
@@ -170,6 +195,15 @@ const AUTH_HEADERS: &[&str] = &[
     "x-session-token",
 ];
 
+/// The origin a CONNECT names, as the base URL of every request on its tunnel: the port stays unless
+/// it is 443, the default of https.
+fn tunnel_base(authority: &hyper::http::uri::Authority) -> String {
+    match authority.port_u16() {
+        Some(port) if port != 443 => format!("https://{}:{port}", authority.host()),
+        _ => format!("https://{}", authority.host()),
+    }
+}
+
 /// The host[:port] a request targets, keeping a non-default port so it matches the asset graph's
 /// host convention (and so two apps on the same host but different ports do not share a credential).
 fn target_authority(base: &str, uri: &hyper::Uri) -> String {
@@ -187,11 +221,40 @@ fn target_authority(base: &str, uri: &hyper::Uri) -> String {
             _ => host.to_string(),
         }
     } else {
-        // MITM https: base is already "https://host" (default :443 elided upstream).
+        // MITM https: `tunnel_base` has already left the default :443 out.
         base.trim_start_matches("https://")
             .trim_start_matches("http://")
             .to_string()
     }
+}
+
+/// Whether the auth on a request to `target` may be saved. The scope has to be in the URL, as for a
+/// capture, and has to name the host the request goes to.
+fn seeds(scope: Option<&str>, target: &str, url: &str) -> bool {
+    scope.is_none_or(|s| url.contains(s) && host_part(s).is_some_and(|h| names_host(h, target)))
+}
+
+/// Whether `target` (host[:port]) is the host `named` or a subdomain of it, on the port `named`
+/// gives if it gives one. An address has no subdomains: `10.0.0.1` does not name `10.0.0.12`.
+fn names_host(named: &str, target: &str) -> bool {
+    use hyper::http::uri::Authority;
+    let (Ok(named), Ok(target)) = (named.parse::<Authority>(), target.parse::<Authority>()) else {
+        return false;
+    };
+    let bare = |host: &str| host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase();
+    let (host, to) = (
+        bare(named.host().trim_start_matches('.')),
+        bare(target.host()),
+    );
+    let below = || {
+        !host.is_empty()
+            && to.ends_with(&format!(".{host}"))
+            && to.parse::<std::net::Ipv4Addr>().is_err()
+    };
+    named
+        .port_u16()
+        .is_none_or(|p| target.port_u16() == Some(p))
+        && (to == host || below())
 }
 
 /// Record the auth material on one request against its host. No-op when nothing auth-bearing is present.
@@ -260,14 +323,81 @@ fn build_seed_creds(store: &SeedStore) -> Vec<serde_json::Value> {
     out
 }
 
-/// Magic hostnames the proxy answers itself (Burp-style) to hand out the CA,
-/// instead of forwarding upstream. Reached because the browser sends proxied
-/// requests by name without resolving DNS.
-fn is_portal_host(host: &str) -> bool {
-    matches!(
-        host.trim().to_ascii_lowercase().as_str(),
-        "cfx" | "crossfyre" | "cfx.trace" | "crossfyre.trace"
-    )
+/// Sends the session credentials the browse presents to the arsenal, live, so they are there
+/// while the operator is still browsing and not only at Ctrl-C. An idempotent upsert on the
+/// server.
+struct Seeding<'a> {
+    client: reqwest::Client,
+    cfg: &'a TraceConfig,
+    store: &'a SeedStore,
+    session: Arc<Session>,
+    /// The server refused them in a way that sending them again cannot change.
+    refused: bool,
+}
+
+impl<'a> Seeding<'a> {
+    fn new(cfg: &'a TraceConfig, store: &'a SeedStore, session: Arc<Session>) -> Self {
+        Self {
+            client: crate::api::client(),
+            cfg,
+            store,
+            session,
+            refused: false,
+        }
+    }
+
+    /// Send them every `flush_secs` in which they changed: a new host, or a rotated secret.
+    /// Never ends.
+    async fn run(&mut self) {
+        let every = std::time::Duration::from_secs(self.cfg.flush_secs.max(1));
+        let mut last_seeded = Vec::new();
+        loop {
+            tokio::time::sleep(every).await;
+            let creds = build_seed_creds(self.store);
+            if creds != last_seeded && self.post(creds.clone()).await.is_some() {
+                last_seeded = creds;
+            }
+        }
+    }
+
+    /// Send `creds`, if there are any and the server still takes them: how many it took.
+    async fn post(&mut self, creds: Vec<serde_json::Value>) -> Option<usize> {
+        if self.refused || creds.is_empty() || !self.session.may_send() {
+            return None;
+        }
+        let why = match super::trace::post_seed_credentials(&self.client, self.cfg, &creds).await {
+            Ok(n) => return Some(n),
+            Err(Refusal::Ended(why)) => {
+                self.session.refused(&why);
+                return None;
+            }
+            Err(Refusal::Failed(why)) => {
+                eprintln!("\n  credential seed error: {why}");
+                return None;
+            }
+            Err(Refusal::Denied(why)) => why,
+            Err(Refusal::TooLarge) => "they are too large for one upload".to_string(),
+        };
+        self.refused = true;
+        eprintln!(
+            "\n  Crossfyre refused the session credentials: {why}. None are sent from here on."
+        );
+        None
+    }
+}
+
+/// Whether `target` (host[:port]) is one of the magic hostnames the proxy answers
+/// itself (Burp-style) to hand out the CA, instead of forwarding upstream. Reached
+/// because the browser sends proxied requests by name without resolving DNS.
+fn is_portal(target: &str) -> bool {
+    target
+        .parse::<hyper::http::uri::Authority>()
+        .is_ok_and(|a| {
+            matches!(
+                a.host().to_ascii_lowercase().as_str(),
+                "cfx" | "crossfyre" | "cfx.trace" | "crossfyre.trace"
+            )
+        })
 }
 
 /// The cert portal: a download endpoint for the CA (any `*ca.pem` / `*ca.crt` /
@@ -295,13 +425,23 @@ fn portal_response(path: &str, ca_pem: &str) -> Response<Body> {
         .status(200)
         .header("content-type", "text/html; charset=utf-8")
         .header("cache-control", "no-store")
-        .body(full(Bytes::from(PORTAL_HTML)))
+        .body(full(Bytes::from(portal_html(&ca_dir()))))
         .unwrap_or_else(|_| Response::new(empty()))
 }
 
+/// The install-instructions page, with `ca_dir` as the place the CA and its key are in.
+fn portal_html(ca_dir: &std::path::Path) -> String {
+    let dir = ca_dir
+        .to_string_lossy()
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    PORTAL_HTML.replace("{{CA_DIR}}", &dir)
+}
+
 /// Forward one request to its origin, relay the response back, and emit a shape. `base` is empty for
-/// a plain-HTTP request (the URI is already absolute) or `https://host` for a request read off a
-/// MITM-terminated CONNECT tunnel (the URI is origin-form).
+/// a plain-HTTP request (the URI is already absolute) or the tunnel's [`tunnel_base`] for a request
+/// read off a MITM-terminated CONNECT tunnel (the URI is origin-form).
 async fn forward(req: Request<Incoming>, base: &str, ctx: &Ctx) -> Response<Body> {
     let method = req.method().clone();
     let uri = req.uri().clone();
@@ -309,14 +449,8 @@ async fn forward(req: Request<Incoming>, base: &str, ctx: &Ctx) -> Response<Body
     // Built-in cert portal (Burp-style). A request whose host is one of the magic
     // names is answered here - the CA download + install page - and never
     // forwarded upstream or recorded as a captured endpoint.
-    let portal_host = if base.is_empty() {
-        uri.host().unwrap_or("").to_string()
-    } else {
-        base.trim_start_matches("https://")
-            .trim_start_matches("http://")
-            .to_string()
-    };
-    if is_portal_host(&portal_host) {
+    let target = target_authority(base, &uri);
+    if is_portal(&target) {
         return portal_response(uri.path(), &ctx.ca_pem);
     }
 
@@ -331,8 +465,10 @@ async fn forward(req: Request<Incoming>, base: &str, ctx: &Ctx) -> Response<Body
     let (parts, body) = req.into_parts();
 
     // Opt-in credential capture (never runs unless --seed-credentials armed the store).
-    if let Some(store) = &ctx.seed {
-        capture_auth(store, &target_authority(base, &uri), &parts.headers);
+    if let Some(store) = &ctx.seed
+        && seeds(ctx.scope.as_deref(), &target, &url)
+    {
+        capture_auth(store, &target, &parts.headers);
     }
 
     // Content-Type is a structural, non-secret header describing the request contract; keep it.
@@ -545,7 +681,7 @@ async fn handle(req: Request<Incoming>, ctx: Ctx) -> Result<Response<Body>, Infa
         let Some(authority) = req.uri().authority().cloned() else {
             return Ok(Response::builder().status(400).body(empty()).unwrap());
         };
-        let host = authority.host().to_string();
+        let base = tunnel_base(&authority);
         let ctx2 = ctx.clone();
         tokio::spawn(async move {
             if let Ok(upgraded) = hyper::upgrade::on(req).await {
@@ -553,7 +689,6 @@ async fn handle(req: Request<Incoming>, ctx: Ctx) -> Result<Response<Body>, Infa
                     Ok(t) => t,
                     Err(_) => return, // browser rejected the cert (CA not trusted) or handshake failed
                 };
-                let base = format!("https://{host}");
                 let inner = ctx2.clone();
                 let svc = service_fn(move |r| {
                     let inner = inner.clone();
@@ -624,7 +759,7 @@ pub async fn run_proxy(cfg: TraceConfig) -> Result<(), BoxErr> {
     // run's own rather than a fixed name in the shared temp dir, where a link someone
     // left would be followed. The browser profile goes there too. Both go when the run
     // ends.
-    let scratch = super::trace::scratch_dir()?;
+    let scratch = super::scratch::scratch_dir("cfx-trace-")?;
     let ca_path = scratch.path().join("ca.pem");
     std::fs::OpenOptions::new()
         .write(true)
@@ -656,9 +791,19 @@ pub async fn run_proxy(cfg: TraceConfig) -> Result<(), BoxErr> {
 
     // Armed only under --seed-credentials; otherwise no secret is ever read.
     let seed_store: Option<SeedStore> = if cfg.seed_credentials {
-        println!(
-            "  --seed-credentials: session auth for the hosts you browse will be saved to the arsenal"
-        );
+        match cfg.host_filter.as_deref() {
+            None => println!(
+                "  --seed-credentials: session auth for the hosts you browse will be saved to the arsenal"
+            ),
+            Some(scope) => match host_part(scope) {
+                Some(host) => println!(
+                    "  --seed-credentials: session auth for {host} and its subdomains, on URLs in scope, will be saved to the arsenal"
+                ),
+                None => println!(
+                    "  --seed-credentials: --scope {scope} names no host, so no session auth will be saved"
+                ),
+            },
+        }
         Some(Arc::new(Mutex::new(HashMap::new())))
     } else {
         None
@@ -765,70 +910,37 @@ pub async fn run_proxy(cfg: TraceConfig) -> Result<(), BoxErr> {
     }
     println!("  browsing captures into the session; Ctrl-C (or close the browser) to end.");
 
-    // Batch + flush loop.
-    let post_client = crate::api::client();
-    let mut batcher = Batcher::new(cfg.batch_size);
-    let mut total = 0usize;
-    let mut ticker = tokio::time::interval(std::time::Duration::from_secs(cfg.flush_secs.max(1)));
-    // Signature of the last-seeded credential set, so periodic seeding re-posts only when the
-    // observed session auth actually changed (a new host, or a rotated secret).
-    let mut last_seed_sig: Option<String> = None;
-
-    loop {
-        tokio::select! {
-            ev = rx.recv() => {
-                match ev {
-                    Some(ev) => {
-                        if let Some(batch) = batcher.push(ev) {
-                            match post_batch(&post_client, &cfg, &batch, false).await {
-                                Ok(n) => { total += n; print!("\r  captured {total} endpoints"); let _ = std::io::Write::flush(&mut std::io::stdout()); }
-                                Err(e) => eprintln!("\n  ingest error: {e}"),
-                            }
-                        }
-                    }
-                    None => break,
-                }
+    let mut outbox = Outbox::new(&cfg);
+    let mut seeding = seed_store
+        .as_ref()
+        .map(|store| Seeding::new(&cfg, store, outbox.session()));
+    tokio::select! {
+        _ = outbox.run(async || rx.recv().await, tokio::signal::ctrl_c()) => {}
+        () = async {
+            match &mut seeding {
+                Some(seeding) => seeding.run().await,
+                None => std::future::pending().await,
             }
-            _ = ticker.tick() => {
-                if !batcher.is_empty() {
-                    let batch = batcher.drain();
-                    if let Ok(n) = post_batch(&post_client, &cfg, &batch, false).await { total += n; }
-                }
-                // Seed observed session credentials live, so they land in the arsenal while the
-                // operator is still browsing instead of only at Ctrl-C. Idempotent upsert on the
-                // server; skip the round-trip when nothing changed since the last seed.
-                if let Some(store) = &seed_store {
-                    let creds = build_seed_creds(store);
-                    if !creds.is_empty() {
-                        let sig = serde_json::to_string(&creds).unwrap_or_default();
-                        if last_seed_sig.as_deref() != Some(sig.as_str()) {
-                            match super::trace::post_seed_credentials(&post_client, &cfg, &creds).await {
-                                Ok(_) => last_seed_sig = Some(sig),
-                                Err(e) => eprintln!("\n  credential seed error: {e}"),
-                            }
-                        }
-                    }
-                }
-            }
-            _ = tokio::signal::ctrl_c() => { println!("\n  stopping…"); break; }
-        }
+        } => {}
     }
 
     // Seed captured credentials while the session is still live (before the final `ended` flush).
-    if let Some(store) = &seed_store {
-        let creds = build_seed_creds(store);
-        if !creds.is_empty() {
-            match super::trace::post_seed_credentials(&post_client, &cfg, &creds).await {
-                Ok(n) => println!("\n  seeded {n} session credential(s) to the arsenal"),
-                Err(e) => eprintln!("\n  credential seed error: {e}"),
+    if let Some(seeding) = &mut seeding {
+        tokio::select! {
+            seeded = seeding.post(build_seed_creds(seeding.store)) => if let Some(n) = seeded {
+                println!("\n  seeded {n} session credential(s) to the arsenal");
+            },
+            _ = tokio::signal::ctrl_c() => {
+                eprintln!("\n  the last session credentials were not seeded to the arsenal")
             }
         }
     }
 
-    let tail = batcher.drain();
-    if let Err(e) = post_batch(&post_client, &cfg, &tail, true).await {
-        eprintln!("  final flush error: {e}");
+    // What was captured last may still be in the channel.
+    while let Ok(ev) = rx.try_recv() {
+        outbox.push(ev);
     }
+    let total = outbox.finish().await;
     if let Some(mut b) = browser_child {
         let _ = b.start_kill();
     }
@@ -883,7 +995,7 @@ const PORTAL_HTML: &str = r#"<!doctype html>
 <div class="wrap">
   <div class="brand"><span class="dot"></span> Crossfyre <span class="sub">/ Web Tracer</span></div>
   <h1>Install the trace CA</h1>
-  <p class="lede">You're browsing through the Crossfyre trace proxy. To read <b>HTTPS</b> traffic, your browser needs to trust this session's certificate authority. It's ephemeral - minted for this capture only.</p>
+  <p class="lede">You're browsing through the Crossfyre trace proxy. To read <b>HTTPS</b> traffic, your browser needs to trust this session's certificate authority. Crossfyre keeps this CA on your computer and uses it again for up to 30 days, so you install it once in that time.</p>
 
   <div class="card dl">
     <div class="txt">
@@ -960,7 +1072,7 @@ sudo update-ca-trust</pre>
     </div>
   </details>
 
-  <p class="note">Plain <b>HTTP</b> targets capture without any of this - the CA is only for decrypting HTTPS. When the capture ends, the CA is gone; remove it from your trust store afterwards if you like.</p>
+  <p class="note">Plain <b>HTTP</b> targets capture without any of this - the CA is only for decrypting HTTPS. The CA and its key stay in <code>{{CA_DIR}}</code> after the capture ends. Remove the CA from your trust store when you are done tracing.</p>
 </div>
 </body>
 </html>"#;
@@ -990,5 +1102,367 @@ mod root_link_tests {
             "kept\n"
         );
         assert!(!elsewhere.join("ca-cert.pem").exists());
+    }
+}
+
+#[cfg(test)]
+mod forward_tests {
+    use super::*;
+    use crate::toolchain::trace_outbox::tests::{SENDS_NOTHING, config, ingest};
+
+    /// A trace proxy on loopback, which accepts any certificate of the origins it reaches.
+    struct Proxy {
+        port: u16,
+        ca: Arc<SessionCa>,
+        events: mpsc::Receiver<TraceEvent>,
+    }
+
+    async fn start_proxy() -> Proxy {
+        start_proxy_seeding(None, None).await
+    }
+
+    async fn start_proxy_seeding(scope: Option<String>, seed: Option<SeedStore>) -> Proxy {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let ca = Arc::new(capture::generate_ca().unwrap());
+        let (tx, events) = mpsc::channel(16);
+        let ctx = Ctx {
+            client: reqwest::Client::builder()
+                .no_proxy()
+                .danger_accept_invalid_certs(true)
+                .build()
+                .unwrap(),
+            acceptor: capture::mitm_acceptor(ca.clone()),
+            tx,
+            scope,
+            ca_pem: Arc::new(ca.pem.clone()),
+            seed,
+            capture: Arc::new(cfx_capture::CaptureConfig::default()),
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(serve(listener, ctx));
+        Proxy { port, ca, events }
+    }
+
+    /// A client that sends everything through the proxy, as the traced browser does.
+    fn browser(proxy: &Proxy) -> reqwest::Client {
+        reqwest::Client::builder()
+            .proxy(reqwest::Proxy::all(format!("http://127.0.0.1:{}", proxy.port)).unwrap())
+            .danger_accept_invalid_certs(true)
+            .timeout(std::time::Duration::from_secs(20))
+            .build()
+            .unwrap()
+    }
+
+    /// An https origin on a port of its own that answers every request with "origin".
+    async fn https_origin(ca: Arc<SessionCa>) -> u16 {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let acceptor = capture::mitm_acceptor(ca);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let Ok(tls) = acceptor.accept(stream).await else {
+                    continue;
+                };
+                let svc = service_fn(|_req| async {
+                    Ok::<_, Infallible>(Response::new(full(Bytes::from("origin"))))
+                });
+                tokio::spawn(http1::Builder::new().serve_connection(TokioIo::new(tls), svc));
+            }
+        });
+        port
+    }
+
+    #[tokio::test]
+    async fn https_on_another_port_reaches_that_port() {
+        let mut proxy = start_proxy().await;
+        let port = https_origin(proxy.ca.clone()).await;
+        let url = format!("https://localhost:{port}/in");
+
+        let answer = browser(&proxy).get(&url).send().await.unwrap();
+
+        assert_eq!(answer.status(), 200);
+        assert_eq!(answer.text().await.unwrap(), "origin");
+        assert_eq!(proxy.events.recv().await.unwrap().url, url);
+    }
+
+    #[tokio::test]
+    async fn the_certificate_page_answers_on_any_port() {
+        let proxy = start_proxy().await;
+        for url in ["http://cfx:8080/ca.pem", "https://cfx:8443/ca.pem"] {
+            let answer = browser(&proxy).get(url).send().await.unwrap();
+            assert_eq!(answer.text().await.unwrap(), proxy.ca.pem, "{url}");
+        }
+    }
+
+    /// A store with the cookie of one host.
+    fn one_cookie() -> SeedStore {
+        let store = SeedStore::default();
+        let auth = HostAuth {
+            cookie: Some("session=1".into()),
+            ..Default::default()
+        };
+        store.lock().unwrap().insert("app.example".into(), auth);
+        store
+    }
+
+    /// How many times the credentials were sent to a server that answers `status`, over two
+    /// turns of the timer and the end of a trace. `before` acts on the outbox and the folder
+    /// of the machine's policy first.
+    async fn times_seeded(
+        status: u16,
+        before: impl AsyncFnOnce(&mut Outbox, &std::path::Path),
+    ) -> usize {
+        let (url, seen) = ingest(move |_, _| status).await;
+        let data = tempfile::tempdir().unwrap();
+        let cfg = config(url, data.path().into());
+        let mut outbox = Outbox::new(&cfg);
+        before(&mut outbox, data.path()).await;
+        let already = seen.lock().unwrap().uploads.len();
+        let store = one_cookie();
+        let mut seeding = Seeding::new(&cfg, &store, outbox.session());
+        let turns = std::time::Duration::from_millis(2700);
+        let _ = tokio::time::timeout(turns, seeding.run()).await;
+        seeding.post(build_seed_creds(&store)).await;
+        seen.lock().unwrap().uploads.len() - already
+    }
+
+    /// Credentials the server took are sent again only at the end, and those it could not
+    /// take for a moment on the next turn. Once it refuses them for good, or the session or
+    /// the account's part in it is over, they are not sent again, at the end either.
+    #[tokio::test]
+    async fn credentials_the_server_refused_are_not_sent_again() {
+        for (status, times) in [(200, 2), (502, 3), (401, 1), (403, 1), (400, 1), (413, 1)] {
+            let sent = times_seeded(status, async |_, _| {}).await;
+            assert_eq!(sent, times, "{status}");
+        }
+    }
+
+    /// Once the uploads have ended the session, or the machine's policy sends nothing about
+    /// targets, no credential is sent.
+    #[tokio::test]
+    async fn no_credential_is_sent_once_the_session_is_over() {
+        let ended = async |outbox: &mut Outbox, _: &std::path::Path| {
+            outbox.push(TraceEvent::default());
+            // The timer goes off as a run begins, and is told that the session is over.
+            let turn = tokio::time::sleep(std::time::Duration::from_millis(500));
+            outbox
+                .run(async || std::future::pending().await, turn)
+                .await;
+        };
+        assert_eq!(times_seeded(401, ended).await, 0);
+        for policy in SENDS_NOTHING {
+            let set = async |_: &mut Outbox, data: &std::path::Path| {
+                std::fs::write(crate::policy::path(data), policy).unwrap();
+            };
+            assert_eq!(times_seeded(200, set).await, 0, "{policy}");
+        }
+    }
+
+    /// The hosts whose auth is stored after a browse of two hosts, `localhost` and `127.0.0.1`.
+    async fn seeded_hosts(scope: Option<&str>) -> Vec<String> {
+        let store = SeedStore::default();
+        let proxy = start_proxy_seeding(scope.map(str::to_string), Some(store.clone())).await;
+        let browser = browser(&proxy);
+        for url in [
+            "http://localhost:1/api/me",
+            "http://127.0.0.1:1/out",
+            // A sign-in page that names the scope as the address to come back to.
+            "http://127.0.0.1:1/authorize?redirect_uri=http://localhost:1/api/",
+        ] {
+            // Nothing listens on port 1: the proxy answers 502 after it has read the request.
+            let answer = browser
+                .get(url)
+                .header("cookie", "session=1")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(answer.status(), 502);
+        }
+        let mut hosts: Vec<String> = build_seed_creds(&store)
+            .iter()
+            .map(|c| c["host"].as_str().unwrap().to_string())
+            .collect();
+        hosts.sort();
+        hosts
+    }
+
+    #[tokio::test]
+    async fn session_auth_is_saved_only_for_the_hosts_in_scope() {
+        for scope in ["localhost", "localhost:1/api/", "http://localhost:1/api/"] {
+            assert_eq!(seeded_hosts(Some(scope)).await, ["localhost:1"], "{scope}");
+        }
+        // The scope's host is right and its path is not.
+        assert!(seeded_hosts(Some("localhost:1/other/")).await.is_empty());
+        // A scope without a host cannot say whose auth to save.
+        assert!(seeded_hosts(Some("/api/")).await.is_empty());
+        assert_eq!(seeded_hosts(None).await, ["127.0.0.1:1", "localhost:1"]);
+    }
+
+    #[test]
+    fn a_scope_names_a_host_and_its_subdomains_and_no_neighbour() {
+        let saved = |scope: &str, target: &str| {
+            seeds(Some(scope), target, &format!("https://{target}/api/me"))
+        };
+        for (scope, target) in [
+            ("10.0.0.1", "10.0.0.1"),
+            ("10.0.0.1", "10.0.0.1:8443"),
+            ("example.com", "example.com"),
+            ("example.com", "app.example.com:8443"),
+            (".example.com", "app.example.com"),
+            ("example.com:8443", "app.example.com:8443"),
+            ("https://example.com/api/", "example.com"),
+            ("[::1]:8443", "[::1]:8443"),
+            ("jenkins", "jenkins:8080"),
+            ("localhost", "app.localhost:3000"),
+            ("corp", "wiki.corp."),
+        ] {
+            assert!(saved(scope, target), "{scope} {target}");
+        }
+        for (scope, target) in [
+            ("10.0.0.1", "10.0.0.12"),
+            ("10.0.0.1", "110.0.0.1"),
+            ("0.0.1", "10.0.0.1"),
+            ("example.com", "notexample.com"),
+            ("example.com", "example.com.other.net"),
+            ("example.com:844", "example.com:8443"),
+            ("example", "www.example.com"),
+            ("host", "localhost"),
+        ] {
+            assert!(!saved(scope, target), "{scope} {target}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_page_that_names_the_scope_is_not_captured() {
+        let origin_ca = Arc::new(capture::generate_ca().unwrap());
+        let port = https_origin(origin_ca).await;
+        let mut proxy = start_proxy_seeding(Some(format!("localhost:{port}")), None).await;
+        let browser = browser(&proxy);
+        let back = format!("https://localhost:{port}/cb");
+        let sign_in = format!("https://127.0.0.1:{port}/authorize?redirect_uri={back}");
+
+        for url in [&sign_in, &back] {
+            let answer = browser.get(url).header("cookie", "session=1").send().await;
+            assert_eq!(answer.unwrap().status(), 200);
+        }
+
+        // An event is sent before its answer, so both would be here by now.
+        let event = proxy.events.try_recv().unwrap();
+        assert_eq!(event.full_url.as_ref(), Some(&back));
+        assert!(proxy.events.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_tunnel_keeps_its_port_unless_it_is_the_default() {
+        for (connect, base, target) in [
+            (
+                "staging.example.com:8443",
+                "https://staging.example.com:8443",
+                "staging.example.com:8443",
+            ),
+            ("example.com:443", "https://example.com", "example.com"),
+            ("[::1]:8443", "https://[::1]:8443", "[::1]:8443"),
+        ] {
+            let made = tunnel_base(&connect.parse().unwrap());
+            assert_eq!(made, base);
+            assert_eq!(target_authority(&made, &"/x".parse().unwrap()), target);
+        }
+    }
+}
+
+#[cfg(test)]
+mod saved_ca_tests {
+    use super::*;
+    use std::time::{Duration, SystemTime};
+
+    const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+
+    /// Save a CA valid until `not_after` in `dir` and load it the way a trace does. Returns the
+    /// certificate and key saved, then the certificate the trace uses and what the two files hold.
+    fn load_saved(dir: &std::path::Path, not_after: SystemTime) -> ([String; 2], [String; 3]) {
+        let (cert_path, key_path) = (dir.join("ca-cert.pem"), dir.join("ca-key.pem"));
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut params = capture::ca_params().unwrap();
+        params.not_before = (not_after - 30 * DAY).into();
+        params.not_after = not_after.into();
+        let saved = [params.self_signed(&key).unwrap().pem(), key.serialize_pem()];
+        std::fs::write(&cert_path, &saved[0]).unwrap();
+        std::fs::write(&key_path, &saved[1]).unwrap();
+
+        let used = load_or_generate_ca_at(&cert_path, &key_path).unwrap().pem;
+        let now = [
+            used,
+            std::fs::read_to_string(&cert_path).unwrap(),
+            std::fs::read_to_string(&key_path).unwrap(),
+        ];
+        (saved, now)
+    }
+
+    #[test]
+    fn a_saved_ca_is_replaced_with_its_key_when_its_days_are_over() {
+        let now = SystemTime::now();
+        for not_after in [now - 10 * DAY, now + DAY / 2] {
+            let t = tempfile::tempdir().unwrap();
+            let ([old_cert, old_key], [used, cert, key]) = load_saved(t.path(), not_after);
+            assert_ne!(used, old_cert);
+            assert_eq!(cert, used);
+            assert_ne!(key, old_key);
+            assert!(!ca_expiring(&used).unwrap());
+            // The next trace keeps the new one.
+            let again =
+                load_or_generate_ca_at(&t.path().join("ca-cert.pem"), &t.path().join("ca-key.pem"));
+            assert_eq!(again.unwrap().pem, used);
+        }
+    }
+
+    #[test]
+    fn a_saved_ca_with_days_left_is_used_again() {
+        let t = tempfile::tempdir().unwrap();
+        let ([old_cert, old_key], [used, cert, key]) =
+            load_saved(t.path(), SystemTime::now() + 5 * DAY);
+        assert_eq!((&used, &cert, &key), (&old_cert, &old_cert, &old_key));
+    }
+
+    #[test]
+    fn the_certificate_page_says_the_ca_is_kept() {
+        assert!(!PORTAL_HTML.contains("minted for this capture only"));
+        assert!(!PORTAL_HTML.contains("the CA is gone"));
+        assert!(PORTAL_HTML.contains("up to 30 days"));
+    }
+
+    /// The CA and its key are in root's own directory where the engines have an account, and
+    /// not in the toolchain directory, which is that account's or one `--data-dir` names.
+    #[cfg(unix)]
+    #[test]
+    fn the_ca_is_in_root_s_own_directory_where_the_engines_have_an_account() {
+        use crate::toolchain::service_account::with_own_dir;
+        let toolchain = crate::toolchain::config::TestToolchainDir::new();
+        let in_dir = |dir: &std::path::Path| {
+            let dir = dir.join("web-tracer");
+            (dir.join("ca-cert.pem"), dir.join("ca-key.pem"))
+        };
+        let own = std::path::Path::new("/root/.config/crossfyre");
+        assert_eq!(with_own_dir(own, ca_paths), in_dir(own));
+        assert_eq!(ca_paths(), in_dir(toolchain.path()));
+    }
+
+    /// The page names the directory the key is in on this system, not the one it has on
+    /// another.
+    #[tokio::test]
+    async fn the_certificate_page_names_the_directory_the_key_is_in() {
+        let toolchain = crate::toolchain::config::TestToolchainDir::new();
+        let page = portal_response("/", "").into_body().collect().await;
+        let page = String::from_utf8(page.expect("a body").to_bytes().to_vec()).unwrap();
+        let (_, key) = ca_paths();
+        let dir = key.parent().unwrap();
+        assert!(dir.starts_with(toolchain.path()), "{}", dir.display());
+        assert!(page.contains(&format!("<code>{}</code>", dir.display())));
+        assert!(!page.contains("~/.config"));
+
+        let page = portal_html(std::path::Path::new("/home/a&b/<c>/web-tracer"));
+        assert!(page.contains("<code>/home/a&amp;b/&lt;c&gt;/web-tracer</code>"));
+        assert!(!page.contains("{{"), "a placeholder was left");
     }
 }

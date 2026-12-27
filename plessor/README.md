@@ -13,14 +13,16 @@ The checks run in plessor's daemon, on 127.0.0.1:4445, and the commands here are
 clients. The first command starts the daemon when none is running, and a daemon
 started that way exits after 30 minutes with no client and no scan. `plessor daemon`
 runs one by hand, and `--no-autostart` turns the starting off. It keeps each scan in
-PostgreSQL with what it found, and for a template scan where each template got to, so a
-scan stopped part way carries on from there when the same scan is asked for again, and
-reports what it had found before. The first daemon makes the database, so install
-PostgreSQL's programs before the first scan (`sudo apt install postgresql` on Debian,
-Ubuntu or Kali), or point it at a database you run with `crossfyre db external`.
-`plessor scans` lists the scans it keeps, the latest first, and Enter on a stopped
-template scan takes it up again. `plessor db purge --scan ID` deletes one scan, and
-`plessor db reset` everything it keeps. The root [README](../#how-the-engines-run) has the details.
+PostgreSQL with what it found, and for a template scan where each template got to, so
+a scan stopped part way carries on from there when the same scan is asked for again
+within 24 hours, says when it was started, and reports what it had found before. With
+`--fresh-start`, or later than that, every template runs again. The first daemon makes
+the database, so install PostgreSQL's programs before the first scan (`sudo apt
+install postgresql` on Debian, Ubuntu or Kali), or point it at a database you run with
+`crossfyre db external`. `plessor scans` lists the scans it keeps, the latest first,
+and Enter on a stopped template scan takes it up again, however old it is. `plessor db
+purge --scan ID` deletes one scan, and `plessor db reset` everything it keeps. The
+root [README](../#how-the-engines-run) has the details.
 
 ```sh
 # scan a target
@@ -68,7 +70,16 @@ plessor inject https://example.com/search -d 'q=shoes&page=1' -H 'Authorization:
 
 With no URLs it reads them from stdin, one per line, so another engine's output can
 be piped in. It only sends GET and POST: a DELETE, PUT or PATCH could change or
-remove what it tests, and the engine needs a separate opt-in for those.
+remove what it tests, and those go through `plessor exec`, with `"test_writes": true`. A
+POST is tested without the SQL payloads that can make a DELETE or UPDATE behind it reach
+other rows (an `OR`, or a comment or `;` that ends the statement early), and the pass says
+so. `--test-writes` sends them too, for a target you are willing to change.
+Inside an SQL `IN (...)` an `AND` selects another row too, so a parameter that looks like
+a list of ids (`ids`, `id[]`, or a value such as `5,6`) is sent no `AND` condition or
+delay without that flag. One that goes into such a list without looking like it still is.
+The JSON body of a POST, which `plessor exec` and other callers can give, is not tested for
+NoSQL injection without `"test_writes": true` either: the operator it would send matches
+every record.
 
 ## Out-of-band confirmation
 

@@ -111,6 +111,11 @@ pub struct ScanArgs {
     /// --products, toolmark is not asked
     #[arg(long, value_name = "PORT")]
     pub toolmark_port: Option<u16>,
+
+    /// Run every template again, rather than carry on the same scan when it was stopped
+    /// part way in the last 24 hours
+    #[arg(long)]
+    pub fresh_start: bool,
 }
 
 #[derive(Parser, Clone)]
@@ -132,6 +137,11 @@ pub struct InjectArgs {
     /// tests these fields as well as the query.
     #[arg(short = 'd', long, value_name = "FORM")]
     pub data: Option<String>,
+
+    /// Test what can change or remove data too: a form whose _method is DELETE, and on a
+    /// POST the payloads that make a DELETE or UPDATE behind it reach other rows
+    #[arg(long)]
+    pub test_writes: bool,
 }
 
 #[derive(Parser, Clone)]

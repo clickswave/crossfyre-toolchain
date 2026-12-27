@@ -110,15 +110,6 @@ pub fn try_build_client(
     build(o, redirect, resolve, true)
 }
 
-/// [`build_client`] for a caller that puts credentials on each request rather than
-/// in `auth`, such as a recorded flow's own headers: it follows a redirect only
-/// while it stays on the origin it started from. Every target client does that
-/// (see [`transport::ClientConfig::same_origin_redirects`]); this one says so
-/// where the reason is the headers.
-pub fn build_client_keeping_origin(o: ClientOpts) -> Option<Client> {
-    build(o, transport::Redirect::Limited(3), Vec::new(), true).ok()
-}
-
 fn build(
     o: ClientOpts,
     redirect: transport::Redirect,
@@ -165,7 +156,9 @@ fn build(
 /// session handed in for the target is never sent there, and none of the target's name
 /// pins. It always checks the certificate: what the scan accepts from the target says
 /// nothing about our own server, and whoever answered in its place would read each
-/// correlation's secret and decide which callbacks the scan is shown.
+/// correlation's secret and decide which callbacks the scan is shown. For the same reason
+/// it follows a redirect only on the API's own origin: one that leaves it is refused, so a
+/// registration's body is never carried anywhere else.
 pub fn oast_client(
     evasive: bool,
     identify: Option<String>,
@@ -186,10 +179,10 @@ pub fn oast_client(
             egress,
             verify_certs: true,
         },
-        transport::Redirect::Limited(3),
+        transport::Redirect::SameOrigin(3),
         Vec::new(),
-        // The out-of-band API is the node's own service, not a scanned target,
-        // and this client carries nothing for it.
+        // The out-of-band API is the node's own service, not a scanned target, and
+        // SameOrigin already holds every hop to it.
         false,
     )
 }
@@ -668,9 +661,8 @@ pub async fn send_with(
     // baseline request", which skipped the site and read as a detection
     // failure. Hand-testing never reproduced it, because a hand test opens a
     // fresh connection every time.
-    let t0 = Instant::now();
     let mut attempt = 0;
-    let outcome = loop {
+    let (outcome, t0) = loop {
         // Any method, not a list of five. This was a match on POST/PUT/DELETE/
         // PATCH with `_ => client.get(url)`, so every other method was silently
         // sent as a GET: the caller's body went out attached to a GET, the
@@ -695,7 +687,14 @@ pub async fn send_with(
             rb = rb.header("content-type", ctype).body(b.to_string());
         }
         let cap = transport::limit::admit_url(url).await;
+        // The clock starts once the rate cap has let the request go. The wait for that is
+        // the scan's own, and the time-based checks read `elapsed_ms` as the target's.
+        let t0 = Instant::now();
         let r = transport::limit::carry(rb, &cap).send().await;
+        meter::WAIT_MS.fetch_add(
+            t0.elapsed().as_millis() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         let retryable = r
             .as_ref()
             .err()
@@ -705,13 +704,9 @@ pub async fn send_with(
             attempt += 1;
             continue;
         }
-        break r;
+        break (r, t0);
     };
     meter::REQUESTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    meter::WAIT_MS.fetch_add(
-        t0.elapsed().as_millis() as u64,
-        std::sync::atomic::Ordering::Relaxed,
-    );
     match outcome {
         Ok(r) => {
             pacer.ok();
@@ -839,8 +834,9 @@ pub fn pct_decode(s: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                out.push(v);
+            let digit = |at: usize| (bytes[at] as char).to_digit(16);
+            if let (Some(high), Some(low)) = (digit(i + 1), digit(i + 2)) {
+                out.push((high * 16 + low) as u8);
                 i += 3;
                 continue;
             }
@@ -871,6 +867,14 @@ mod tests {
         assert!(is_server_error(200, "java.lang.NullPointerException"));
         assert!(!is_server_error(200, "ok"));
         assert!(!is_server_error(400, "bad request"));
+    }
+
+    #[test]
+    fn a_percent_sign_before_other_text_is_kept() {
+        assert_eq!(pct_decode("a%2Fb+c%c3%a9"), "a/b c\u{e9}");
+        for text in ["50%\u{4f18}", "100% \u{e9}", "5%+5", "9%", "9%4"] {
+            assert_eq!(pct_decode(text), text.replace('+', " "));
+        }
     }
 
     #[test]
@@ -1006,6 +1010,47 @@ mod timing_tests {
         p.touch_for_test(pace::idle_reset_ms_for_test() + 1_000);
         assert_eq!(p.delay(), 0, "an idle host should not inherit a brake");
         assert!(!p.serialising());
+    }
+}
+
+#[cfg(test)]
+mod clock_tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    /// What a request waits for the scan's own rate cap is not time the target took, or a
+    /// time-based check would read the cap as a delay.
+    #[tokio::test]
+    async fn the_wait_for_the_rate_cap_is_not_the_targets_time() {
+        let l = std::net::TcpListener::bind("127.0.0.21:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                let Ok(mut s) = s else { return };
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf);
+                let _ = s.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                );
+            }
+        });
+        // A loopback address of its own: a cap holds a host for the whole process.
+        let cap = transport::limit::Cap::new(1, 4, &["127.0.0.21".to_string()]).unwrap();
+        let _held = transport::limit::hold(cap);
+        let client = transport::build_client(Default::default(), &transport::Egress::Direct)
+            .expect("a client");
+        let url = format!("http://127.0.0.21:{port}/");
+        let started = Instant::now();
+        let (a, b, c) = tokio::join!(
+            send(&client, "GET", &url, None),
+            send(&client, "GET", &url, None),
+            send(&client, "GET", &url, None),
+        );
+        assert!(started.elapsed().as_millis() >= 1900, "the cap held");
+        for r in [a, b, c] {
+            let ms = r.expect("an answer").elapsed_ms;
+            assert!(ms < 900, "{ms}ms counted for an answer given at once");
+        }
     }
 }
 
@@ -1159,5 +1204,104 @@ mod oast_client_tests {
             0,
             "a request reached a server whose certificate nothing vouches for"
         );
+    }
+    /// A plain HTTP listener answering each request with `answer(path)`, and what it was
+    /// sent, each request whole.
+    async fn api(
+        answer: impl Fn(&str) -> String + Send + Sync + 'static,
+    ) -> (u16, Arc<std::sync::Mutex<Vec<String>>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let kept = Arc::clone(&seen);
+        let answer = Arc::new(answer);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let (kept, answer) = (Arc::clone(&kept), Arc::clone(&answer));
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    // The head, then as much body as it says there is.
+                    loop {
+                        let n = stream.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        request.extend_from_slice(&buf[..n]);
+                        let text = String::from_utf8_lossy(&request).to_string();
+                        if let Some(head) = text.find("\r\n\r\n") {
+                            let length = text[..head]
+                                .lines()
+                                .find_map(|l| {
+                                    l.to_ascii_lowercase()
+                                        .strip_prefix("content-length:")
+                                        .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                                })
+                                .unwrap_or(0);
+                            if request.len() >= head + 4 + length {
+                                break;
+                            }
+                        }
+                    }
+                    let text = String::from_utf8_lossy(&request).to_string();
+                    let path = text.split(' ').nth(1).unwrap_or("/").to_string();
+                    kept.lock().unwrap().push(text);
+                    let _ = stream.write_all(answer(&path).as_bytes()).await;
+                });
+            }
+        });
+        (port, seen)
+    }
+
+    /// The out-of-band client follows a redirect on the API's own origin and refuses one
+    /// that leaves it. Here the API moves a registration once on its own origin, then
+    /// with a 307, which would carry the body along, to another port: the call fails and
+    /// nothing reaches the other origin.
+    #[tokio::test]
+    async fn the_out_of_band_client_follows_no_redirect_off_the_api_origin() {
+        let ok = |_: &str| {
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_string()
+        };
+        let (other, other_seen) = api(ok).await;
+        let (port, seen) = api(move |path| {
+            let to = match path {
+                "/register" => "/register-here".to_string(),
+                _ => format!("http://127.0.0.1:{other}/collect"),
+            };
+            format!(
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: {to}\r\nContent-Length: 0\r\n\
+                 Connection: close\r\n\r\n"
+            )
+        })
+        .await;
+        let http = super::oast_client(
+            false,
+            None,
+            "https://target.example/",
+            5000,
+            false,
+            &transport::Egress::Direct,
+        )
+        .expect("client builds");
+        let r = http
+            .post(format!("http://127.0.0.1:{port}/register"))
+            .body("correlation-secret")
+            .send()
+            .await;
+        assert!(
+            r.is_err(),
+            "a redirect off the API's origin was followed: {:?}",
+            r.map(|r| r.status())
+        );
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert!(seen[1].starts_with("POST /register-here "), "{seen:?}");
+        assert!(seen[1].ends_with("correlation-secret"), "{seen:?}");
+        assert_eq!(*other_seen.lock().unwrap(), Vec::<String>::new());
     }
 }

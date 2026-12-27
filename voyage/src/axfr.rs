@@ -15,11 +15,13 @@
 //! turn, over TCP as the protocol requires, and stops at the closing SOA.
 
 use hickory_proto::op::{Message, Query};
-use hickory_proto::rr::{Name, RecordType};
+use hickory_proto::rr::{IntoName, RecordType};
 use hickory_resolver::TokioResolver;
 use std::net::SocketAddr;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+use crate::libs::dns::{Asked, written};
 
 /// One server's answer to an AXFR request.
 pub struct Transfer {
@@ -37,18 +39,15 @@ pub async fn authoritative(
     port: u16,
 ) -> Vec<(String, SocketAddr)> {
     let mut out: Vec<(String, SocketAddr)> = Vec::new();
-    let Ok(name) = Name::from_utf8(zone) else {
-        return out;
-    };
-    let Ok(ns) = resolver.lookup(name, RecordType::NS).await else {
+    let Ok(ns) = resolver.lookup(Asked(zone), RecordType::NS).await else {
         return out;
     };
     for rec in ns.answers() {
         let hickory_proto::rr::RData::NS(target) = &rec.data else {
             continue;
         };
-        let host = target.0.to_utf8().trim_end_matches('.').to_string();
-        if let Ok(ips) = resolver.lookup_ip(host.clone()).await {
+        let host = written(&target.0);
+        if let Ok(ips) = resolver.lookup_ip(Asked(&host)).await {
             for ip in ips.iter() {
                 out.push((host.clone(), SocketAddr::new(ip, port)));
             }
@@ -73,7 +72,7 @@ pub async fn transfer(
         refused: Some(why),
     };
 
-    let Ok(name) = Name::from_utf8(zone) else {
+    let Ok(name) = Asked(zone).into_name() else {
         return fail(format!("invalid zone name '{zone}'"));
     };
     let mut msg = Message::query();
@@ -142,7 +141,7 @@ pub async fn transfer(
             if rec.record_type() == RecordType::SOA {
                 soa_seen += 1;
             }
-            let n = rec.name.to_utf8().trim_end_matches('.').to_string();
+            let n = written(&rec.name);
             if !n.is_empty() {
                 names.push(n);
             }
@@ -177,6 +176,34 @@ mod tests {
         .await;
         assert!(t.names.is_empty());
         assert!(t.refused.is_some());
+    }
+
+    /// A zone with an underscore inside a label, on a name server with one, is found and
+    /// asked for.
+    #[tokio::test]
+    async fn a_zone_with_an_underscore_inside_a_label_is_asked_for() {
+        use crate::delegation::lab::{Lab, Rec};
+        let lab = Lab::with_zone(&[
+            ("my_zone.test", Rec::Ns("my_ns.corp.test")),
+            ("my_ns.corp.test", Rec::A("127.0.0.1".parse().unwrap())),
+            ("odd.test", Rec::Ns("-ns.corp.test")),
+            ("-ns.corp.test", Rec::A("127.0.0.1".parse().unwrap())),
+        ])
+        .await;
+        let at = SocketAddr::from(([127, 0, 0, 1], lab.port));
+        let found = authoritative(&lab.resolver(), "my_zone.test", lab.port).await;
+        assert_eq!(found, [("my_ns.corp.test".to_string(), at)]);
+        let found = authoritative(&lab.resolver(), "odd.test", lab.port).await;
+        assert_eq!(found, [("-ns.corp.test".to_string(), at)]);
+        let t = transfer(
+            "my_zone.test",
+            at,
+            Duration::from_secs(5),
+            &transport::Egress::Direct,
+        )
+        .await;
+        assert_eq!(lab.asked(), [("my_zone.test".into(), RecordType::AXFR)]);
+        assert!(t.refused.unwrap().starts_with("server answered"));
     }
 
     #[tokio::test]

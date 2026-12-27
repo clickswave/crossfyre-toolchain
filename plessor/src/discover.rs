@@ -16,6 +16,7 @@
 //! requests (including writes) - the caller has opted into that.
 
 use crate::engine::AuthSpec;
+use crate::inject::WITH_WRITES;
 use crate::probe::{self, Resp};
 use regex::Regex;
 use serde::Deserialize;
@@ -61,6 +62,9 @@ pub struct DiscoverParams {
     /// is the opt-in, because nothing in this schema ever asked for one.
     /// Measured against a target that records what it receives: one DELETE
     /// endpoint in the list produced 59 DELETE requests at the same resource.
+    ///
+    /// It is also the opt-in to guessing [`ACCOUNT_FIELDS`] on an endpoint that did not
+    /// declare them, and to sending a credential field only an error named.
     #[serde(default)]
     pub test_writes: bool,
     /// Where this op's connections go. Never read from the op's own fields: the
@@ -155,16 +159,38 @@ pub async fn run(mut params: DiscoverParams, tx: mpsc::UnboundedSender<Value>) {
         }));
     }
     let mut done = 0i64;
+    let mut account_fields_said = false;
 
     for ep in params.endpoints.iter().take(MAX_ENDPOINTS) {
         if crate::inject::destroys_a_resource(&ep.method) && !params.test_writes {
             let _ = tx.send(json!({"type":"log","message": format!(
-                "skipped {} {} without sending anything at it: discovery learns a body shape by                  sending bodies, and on a method that overwrites or destroys the resource every                  one of those is the damage rather than a test. Its shape is untested here, not                  clean. Re-run with writes enabled against a target you are willing to change.",
+                "skipped {} {} without sending anything at it: discovery learns a body shape by                  sending bodies, and on a method that overwrites or destroys the resource every                  one of those is the damage rather than a test. Its shape is untested here, not                  clean. {WITH_WRITES}",
                 ep.method, ep.url
             )}));
             done += 1;
             let _ = tx.send(json!({"type":"progress","processed": done, "total": total}));
             continue;
+        }
+        if crate::inject::is_an_action(&ep.method, &ep.url, &[], params.test_writes, &tx) {
+            done += 1;
+            let _ = tx.send(json!({"type":"progress","processed": done, "total": total}));
+            continue;
+        }
+        let mut ep = ep.clone();
+        // A form's name can be handed in as it was sent, and is encoded again on its way out.
+        if !ep.content_type.eq_ignore_ascii_case("json") {
+            for name in &mut ep.known_fields {
+                *name = crate::inject::decoded_field_name(name);
+            }
+        }
+        // A password-change link carries the new password in its own query, which every
+        // probe keeps, so it goes from the URL. It joins the known fields, which are held
+        // back as they are rendered: see `sendable`.
+        let mut names = crate::inject::query_param_names(&ep.url);
+        names.extend(ep.known_fields.iter().cloned());
+        for name in crate::inject::credential_change(&names) {
+            ep.url = crate::inject::drop_param(&ep.url, &name);
+            ep.known_fields.push(name);
         }
         let orig = ep.method.to_uppercase();
         if orig == "GET" || orig == "HEAD" {
@@ -179,6 +205,7 @@ pub async fn run(mut params: DiscoverParams, tx: mpsc::UnboundedSender<Value>) {
             // it those parameters took SQL injection from 0/9 to 4/9 with no
             // other change.
             let known: HashSet<String> = ep.known_fields.iter().cloned().collect();
+            say_left_out(&orig, &ep.url, &known, &[], &tx);
             let cal = calibrate_query(&client, &orig, &ep.url, &known).await;
             if let QueryCal::EchoesAnything = cal {
                 // Report one usable name rather than nothing. Any name reaches
@@ -213,7 +240,7 @@ pub async fn run(mut params: DiscoverParams, tx: mpsc::UnboundedSender<Value>) {
                     if new_here >= MAX_NEW_PER_EP {
                         break;
                     }
-                    if known.contains(*cand) {
+                    if known.contains(*cand) || withheld(&known, cand) {
                         continue;
                     }
                     let mark = candidate_marker(cand);
@@ -366,10 +393,19 @@ pub async fn run(mut params: DiscoverParams, tx: mpsc::UnboundedSender<Value>) {
         // fields we treat as satisfied (known + discovered) so the next round reaches deeper.
         let mut known: HashSet<String> = ep.known_fields.iter().cloned().collect();
         let mut discovered: Vec<(String, &'static str)> = Vec::new(); // (field, confidence)
+        // Fields that could set a credential which only an error named. They are reported and
+        // not sent: the endpoint may be one that changes the account the scan was given.
+        let mut held: HashSet<String> = HashSet::new();
+        // The names each request of the error mining carried.
+        let mut carried: Vec<Vec<String>> = Vec::new();
 
         // ---- 1. error-mining ----
         for _round in 0..ERR_MINE_ROUNDS {
-            let body = render_body(&known, is_json, None);
+            let fields = to_send(&known, &held);
+            let body = render_body(&fields, is_json, None);
+            let mut names = crate::inject::query_param_names(&ep.url);
+            names.extend(fields);
+            carried.push(names);
             let r = match send(&client, &method, &ep.url, &body, is_json).await {
                 Some(r) => r,
                 None => break,
@@ -377,6 +413,9 @@ pub async fn run(mut params: DiscoverParams, tx: mpsc::UnboundedSender<Value>) {
             let mut added = false;
             for name in mine_fields(&r.body) {
                 if is_probably_field(&name) && known.insert(name.clone()) {
+                    if !params.test_writes && crate::inject::is_credential_field(&name) {
+                        held.insert(name.clone());
+                    }
                     discovered.push((name.clone(), "high"));
                     let _ = tx.send(discovery_event(
                         &method,
@@ -394,19 +433,44 @@ pub async fn run(mut params: DiscoverParams, tx: mpsc::UnboundedSender<Value>) {
                     }
                 }
             }
+            // A name learned can make a change of the password the URL has carried so far.
+            let mut names = crate::inject::query_param_names(&ep.url);
+            names.extend(known.iter().cloned());
+            for name in crate::inject::credential_change(&names) {
+                ep.url = crate::inject::drop_param(&ep.url, &name);
+                known.insert(name);
+            }
             if !added || discovered.len() >= MAX_NEW_PER_EP {
                 break;
             }
         }
 
+        // Said here because the errors may have named the fields that make it a change.
+        say_left_out(&method, &ep.url, &known, &carried, &tx);
+        say_held(&method, &ep.url, &known, &held, &tx);
+        let carried = to_send(&known, &held);
+
         // ---- 2. calibrated field brute-force ----
         if discovered.len() < MAX_NEW_PER_EP {
-            if let Some(base) = calibrate(&client, &method, &ep.url, &known, is_json).await {
+            if let Some(base) = calibrate(&client, &method, &ep.url, &carried, is_json).await {
+                if !params.test_writes && !account_fields_said {
+                    account_fields_said = true;
+                    let _ = tx.send(json!({"type":"log","message": format!(
+                        "{} were not tried as body fields on any endpoint that did not declare \
+                         them: an endpoint that updates the scan's own account from what it is \
+                         sent would store the probe's value in them. A field an endpoint's error \
+                         names is still reported. {WITH_WRITES}",
+                        ACCOUNT_FIELDS.join(", ")
+                    )}));
+                }
                 for cand in WORDLIST {
-                    if known.contains(*cand) {
+                    if known.contains(*cand)
+                        || withheld(&known, cand)
+                        || (!params.test_writes && ACCOUNT_FIELDS.contains(cand))
+                    {
                         continue;
                     }
-                    let body = render_body_probe(&known, cand, is_json);
+                    let body = render_body_probe(&carried, cand, is_json);
                     let r = match send(&client, &method, &ep.url, &body, is_json).await {
                         Some(r) => r,
                         None => continue,
@@ -659,9 +723,9 @@ fn without_markers(body: &str, sent: &[String]) -> String {
 fn render_query_probe(url: &str, known: &HashSet<String>, candidate: &str, value: &str) -> String {
     let mut out = String::from(url);
     let mut sep = if url.contains('?') { '&' } else { '?' };
-    let mut names: Vec<&String> = known.iter().collect();
+    let mut names = sendable(known);
     names.sort();
-    for n in names {
+    for n in &names {
         out.push(sep);
         out.push_str(&pct(n));
         out.push_str("=1");
@@ -841,14 +905,14 @@ mod query_probe_tests {
 /// Render a JSON/form body from a set of field names, each with a benign placeholder. When `only`
 /// is given, only that single field is included (used nowhere yet but kept for targeted probes).
 fn render_body(fields: &HashSet<String>, is_json: bool, only: Option<&str>) -> String {
-    let names: Vec<&String> = match only {
-        Some(o) => fields.iter().filter(|f| f.as_str() == o).collect(),
-        None => fields.iter().collect(),
-    };
+    let mut names = sendable(fields);
+    if let Some(o) = only {
+        names.retain(|n| n == o);
+    }
     if is_json {
         let mut m = serde_json::Map::new();
         for n in &names {
-            m.insert((*n).clone(), Value::String("1".into()));
+            m.insert(n.clone(), Value::String("1".into()));
         }
         Value::Object(m).to_string()
     } else {
@@ -858,6 +922,110 @@ fn render_body(fields: &HashSet<String>, is_json: bool, only: Option<&str>) -> S
             .collect::<Vec<_>>()
             .join("&")
     }
+}
+
+/// Those of `names` a request may carry together: all but those that perform an action by
+/// being in it and, when they are a form that changes a credential, those that would set it.
+/// A name learned from an error is reported either way, and [`say_left_out`] says which are
+/// left out.
+fn sendable(names: &HashSet<String>) -> Vec<String> {
+    let mut names: Vec<String> = names.iter().cloned().collect();
+    let secrets = crate::inject::credential_change(&names);
+    let buttons = crate::inject::action_fields(&names);
+    names.retain(|n| !secrets.contains(n) && !buttons.contains(n));
+    names
+}
+
+/// Say on `tx` which of the `known` fields [`sendable`] leaves out, when it leaves any out,
+/// and which of those that set a credential were in a request before the form was known for
+/// one: `carried` has the names of each request sent so far.
+fn say_left_out(
+    method: &str,
+    url: &str,
+    known: &HashSet<String>,
+    carried: &[Vec<String>],
+    tx: &mpsc::UnboundedSender<Value>,
+) {
+    let known: Vec<String> = known.iter().cloned().collect();
+    let mut buttons = crate::inject::action_fields(&known);
+    if !buttons.is_empty() {
+        buttons.sort();
+        let _ = tx.send(json!({"type":"log","message": format!(
+            "{method} {url}: {} field(s) named after an action were left out of the requests \
+             ({}), because handing one over is pressing its button. The other fields are probed \
+             as usual.",
+            buttons.len(), buttons.join(", ")
+        )}));
+    }
+    let mut dropped = crate::inject::credential_change(&known);
+    if dropped.is_empty() {
+        return;
+    }
+    dropped.sort();
+    let with = |n: &String| carried.iter().filter(|names| names.contains(n)).count();
+    let before: Vec<String> = dropped
+        .iter()
+        .filter(|n| with(n) > 0)
+        .map(|n| format!("{n} in {} request(s)", with(n)))
+        .collect();
+    let (since, before) = if before.is_empty() {
+        ("", String::new())
+    } else {
+        (
+            " from here on",
+            format!(
+                " Before an answer named the field that shows it is one, {} went out, so check \
+                 the account the scan was given.",
+                before.join(" and ")
+            ),
+        )
+    };
+    let _ = tx.send(json!({"type":"log","message": format!(
+        "{method} {url}: this is a credential-change form, so {} field(s) that could set the \
+         secret are left out of the requests{since} ({}), and no other field that could is \
+         tried. A request without them cannot change the credential.{before} The other fields \
+         are probed as usual.",
+        dropped.len(), dropped.join(", ")
+    )}));
+}
+
+/// The fields of `known` a request carries: the [`sendable`] ones that are not `held`.
+fn to_send(known: &HashSet<String>, held: &HashSet<String>) -> HashSet<String> {
+    sendable(known)
+        .into_iter()
+        .filter(|n| !held.contains(n))
+        .collect()
+}
+
+/// Say on `tx` which fields are `held`, unless [`say_left_out`] has said it of them as part
+/// of a credential-change form.
+fn say_held(
+    method: &str,
+    url: &str,
+    known: &HashSet<String>,
+    held: &HashSet<String>,
+    tx: &mpsc::UnboundedSender<Value>,
+) {
+    let known: Vec<String> = known.iter().cloned().collect();
+    if held.is_empty() || !crate::inject::credential_change(&known).is_empty() {
+        return;
+    }
+    let mut held: Vec<&str> = held.iter().map(String::as_str).collect();
+    held.sort();
+    let _ = tx.send(json!({"type":"log","message": format!(
+        "{method} {url}: an error named {}, which is reported and was not sent: on an endpoint \
+         that updates an account, a request with it sets the account's credential. What the \
+         endpoint takes beside it may be untested here. {WITH_WRITES}",
+        held.join(", ")
+    )}));
+}
+
+/// Whether `candidate` is one [`sendable`] leaves out beside the `known` fields, and so one
+/// that is not tried.
+fn withheld(known: &HashSet<String>, candidate: &str) -> bool {
+    let mut names = known.clone();
+    names.insert(candidate.to_string());
+    !sendable(&names).iter().any(|n| n == candidate)
 }
 
 /// Body = the known fields plus one extra candidate field.
@@ -1066,6 +1234,32 @@ const QUERY_WORDLIST: &[&str] = &[
     "error_description",
     "test",
     "seed",
+];
+
+/// Those of [`WORDLIST`] that say who an account is, how to reach it, how it signs in,
+/// whether it is in use or what it may do.
+///
+/// A POST that updates the caller's own account from whatever fields it is given stores a
+/// guessed one, and discovery sends each guess to learn whether it exists: `{"password":"1"}`
+/// set the password of the account the scan ran as. A field the endpoint declared is sent as
+/// ever; these are guesses, so without `test_writes` they are not made.
+const ACCOUNT_FIELDS: &[&str] = &[
+    "name",
+    "email",
+    "username",
+    "password",
+    "status",
+    "role",
+    "phone",
+    "address",
+    "country",
+    "city",
+    "zip",
+    "first_name",
+    "last_name",
+    "enabled",
+    "active",
+    "verified",
 ];
 
 const WORDLIST: &[&str] = &[

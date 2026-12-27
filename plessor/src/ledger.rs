@@ -38,6 +38,7 @@ impl State {
 }
 
 /// A template of a scan's plan, with where it starts and why, when it is not run.
+#[derive(Clone)]
 pub struct Planned {
     pub id: String,
     pub state: State,
@@ -56,6 +57,8 @@ pub struct Planning {
     /// The scan was taken up again, but the templates it started with are gone, so its
     /// plan was made again and it starts over.
     pub replanned: bool,
+    /// When the scan taken up again was first started, in UTC, unless it starts over.
+    pub started: Option<String>,
 }
 
 /// Where a template scan's plan and the state of each of its templates are kept.

@@ -21,6 +21,8 @@ cfx_cve = { path = "../cve" }
 # The engines' database settings in config.toml, and the password they get.
 cfx_db = { path = "../db" }
 adaptive = { path = "../adaptive" }
+# What a script prints, which can be a target's text, made safe for the terminal.
+cfx_untrusted = { path = "../untrusted" }
 # Installs the pacing module, after checking it as an engine will (components.rs).
 cfx_pacing = { path = "../pacing" }
 async-nats = "0.50.0"
@@ -60,6 +62,7 @@ cfx_tunnel = { path = "../tunnel" }
 # The gateway's per-op credentials.
 getrandom = "0.3"
 # The gateway's place for a scope check on each connection, unused until that check lands.
+# The Web Tracer's saved auth: whether a request goes to the host --scope names.
 cfx_scope = { path = "../scope" }
 # The privacy policy and policy.toml, read here the way every program on the machine reads
 # them; this crate writes the file.
@@ -72,6 +75,8 @@ hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
 tokio-rustls = "0.26"
+# Reads the date the Web Tracer's saved CA expires.
+x509-cert = "0.2"
 toml = "1.0.3"
 
 [dev-dependencies]

@@ -1,10 +1,11 @@
 //! What every engine keeps in the database, seen from outside the engines: for
 //! `crossfyre db status` and `crossfyre db purge`, which need no daemon running.
 
-use crate::ready::NotReady;
+use crate::ready::{NotReady, not_reached};
 use crate::scans::{Purge, purge};
 use crate::settings::Settings;
 use sqlx::{Connection, PgConnection};
+use std::path::Path;
 use std::time::Duration;
 
 /// What one engine keeps.
@@ -16,11 +17,12 @@ pub struct Held {
     pub bytes: i64,
 }
 
-/// A connection to the engines' database, or None while it has not been made.
-async fn connect(settings: &Settings) -> Result<Option<PgConnection>, NotReady> {
+/// A connection to the engines' database, or None while it has not been made. `config` is
+/// the config.toml `settings` were read from.
+async fn connect(settings: &Settings, config: &Path) -> Result<Option<PgConnection>, NotReady> {
     let tried = tokio::time::timeout(
         Duration::from_secs(10),
-        PgConnection::connect_with(&settings.options(&settings.db_name)),
+        PgConnection::connect_with(&settings.options(Some(config), &settings.db_name)),
     )
     .await
     .map_err(|_| {
@@ -32,13 +34,7 @@ async fn connect(settings: &Settings) -> Result<Option<PgConnection>, NotReady> 
     match tried {
         Ok(conn) => Ok(Some(conn)),
         Err(sqlx::Error::Database(e)) if e.code().as_deref() == Some("3D000") => Ok(None),
-        Err(e) => Err(NotReady::new(
-            format!(
-                "could not reach the database on {}: {e}",
-                settings.address()
-            ),
-            None,
-        )),
+        Err(e) => Err(not_reached(settings, Some(config), e)),
     }
 }
 
@@ -61,10 +57,10 @@ fn quoted(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
-/// What each engine keeps in the database `settings` names, by engine. None of it while
-/// the database has not been made.
-pub async fn held(settings: &Settings) -> Result<Vec<Held>, NotReady> {
-    let Some(mut conn) = connect(settings).await? else {
+/// What each engine keeps in the database `settings` names, read from the config.toml at
+/// `config`, by engine. None of it while the database has not been made.
+pub async fn held(settings: &Settings, config: &Path) -> Result<Vec<Held>, NotReady> {
+    let Some(mut conn) = connect(settings, config).await? else {
         return Ok(Vec::new());
     };
     let failed = |e: sqlx::Error| NotReady::new(format!("could not read the database: {e}"), None);
@@ -95,12 +91,14 @@ pub async fn held(settings: &Settings) -> Result<Vec<Held>, NotReady> {
 }
 
 /// Delete the scans `which` names in every engine's schema of the database `settings`
-/// names, and say how many went from each engine. A running scan is left alone.
+/// names, read from the config.toml at `config`, and say how many went from each engine. A
+/// running scan is left alone.
 pub async fn purge_all(
     settings: &Settings,
+    config: &Path,
     which: Purge<'_>,
 ) -> Result<Vec<(String, u64)>, NotReady> {
-    let Some(mut conn) = connect(settings).await? else {
+    let Some(mut conn) = connect(settings, config).await? else {
         return Ok(Vec::new());
     };
     let failed = |e: sqlx::Error| NotReady::new(format!("could not purge: {e}"), None);
@@ -132,9 +130,10 @@ mod tests {
     async fn every_engine_is_counted_and_purged_in_its_own_schema() {
         let settings = local_on(free_port());
         let (_dir, toolchain) = toolchain_with(&settings);
+        let config = toolchain.join(crate::settings::CONFIG_FILE);
         assert_eq!(
-            held(&settings).await.unwrap_err().fix(),
-            None,
+            held(&settings, &config).await.unwrap_err().fix(),
+            Some("crossfyre db up"),
             "not started yet"
         );
         let refused = ready_in(
@@ -182,7 +181,7 @@ mod tests {
             }
             pool.close().await;
         }
-        let counted = held(&settings).await.unwrap();
+        let counted = held(&settings, &config).await.unwrap();
         assert_eq!(
             counted
                 .iter()
@@ -193,10 +192,18 @@ mod tests {
         assert!(counted.iter().all(|h| h.bytes > 0));
 
         assert_eq!(
-            purge_all(&settings, Purge::OlderThanDays(0)).await.unwrap(),
+            purge_all(&settings, &config, Purge::OlderThanDays(0))
+                .await
+                .unwrap(),
             [("one".to_string(), 2), ("two-x".to_string(), 2)]
         );
-        assert!(held(&settings).await.unwrap().iter().all(|h| h.scans == 0));
+        assert!(
+            held(&settings, &config)
+                .await
+                .unwrap()
+                .iter()
+                .all(|h| h.scans == 0)
+        );
         let account = ThisAccount::new().unwrap();
         assert_eq!(
             Toolchain::new(toolchain, &account).stop().unwrap(),

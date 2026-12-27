@@ -6,6 +6,7 @@
 //! engagement's scope, and a scan of a target outside it is another engagement's: it is
 //! not listed, and an id of one is answered as if there were none.
 
+use crate::budget::ScanSent;
 use crate::core::Mcp;
 use crate::jobs::{self, Counts, JobMeta, Owner, Progress};
 use serde_json::{Value, json};
@@ -16,16 +17,38 @@ pub(crate) const ENGINES: [&str; 5] = ["plessor", "toolmark", "voyage", "doorwar
 
 /// What `engine`'s daemon answers `op` with, or None when it is not running or does not
 /// answer it.
-async fn ask(mcp: &Mcp, engine: &str, op: Value) -> Option<Value> {
-    let port = mcp
-        .settings
-        .engines
-        .iter()
-        .find(|e| e.name == engine && e.installed)?
-        .port;
-    let conn = crate::engine::connect(port).await.ok()?;
-    let answer = conn.local(&op).await.ok()?;
-    (answer["status"] == "completed").then_some(answer)
+pub(crate) async fn ask(mcp: &Mcp, engine: &str, op: Value) -> Option<Value> {
+    answered(mcp, engine, op).await.ok().flatten()
+}
+
+/// What `engine`'s daemon answers `op` with, None when it is not installed or not running,
+/// or why there is no answer to read from one that is running. It is not running when
+/// another account listens on its port.
+async fn answered(mcp: &Mcp, engine: &str, op: Value) -> Result<Option<Value>, String> {
+    let Some(port) = port_of(mcp, engine) else {
+        return Ok(None);
+    };
+    let Ok(conn) = crate::engine::connect(port).await else {
+        return Ok(None);
+    };
+    let answer = match conn.local(&op).await {
+        Ok(answer) => answer,
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return Ok(None),
+        Err(e) => return Err(e.to_string()),
+    };
+    if answer["status"] == "completed" {
+        return Ok(Some(answer));
+    }
+    let why = answer["message"]
+        .as_str()
+        .unwrap_or("its answer was not one");
+    Err(crate::untrusted::clean(why, 300))
+}
+
+/// The port of `engine`'s daemon, or None when it is not installed.
+fn port_of(mcp: &Mcp, engine: &str) -> Option<u16> {
+    let installed = |e: &&crate::EngineInfo| e.name == engine && e.installed;
+    mcp.settings.engines.iter().find(installed).map(|e| e.port)
 }
 
 /// Whether `target`, a scan's as its engine kept it, is inside the loaded scope file: each
@@ -59,6 +82,23 @@ pub(crate) fn in_scope(mcp: &Mcp, target: &str) -> bool {
         })
 }
 
+/// The ports `settings` say a scan tried, as `[first, last]` ranges, or None when they name
+/// none. A list of scans says ranges, and a scan read alone its ports one by one.
+fn ports_tried(settings: &Value) -> Option<Vec<(u64, u64)>> {
+    let ports = settings["ports"].as_array().filter(|p| !p.is_empty())?;
+    // One that does not read is a port no file admits.
+    let port = |v: &Value| v.as_u64().unwrap_or(u64::MAX);
+    Some(
+        ports
+            .iter()
+            .map(|p| match p.as_array() {
+                Some(r) => (port(&r[0]), r.get(1).map_or(u64::MAX, port)),
+                None => (port(p), port(p)),
+            })
+            .collect(),
+    )
+}
+
 /// Whether `row`, a scan as `engine` kept it, is inside the loaded scope file. voyage's
 /// target is a domain, which is inside when the file lists it or a `*.` entry covers it.
 /// doorward's is a host, inside when every port the scan tried there is admitted, as
@@ -66,17 +106,23 @@ pub(crate) fn in_scope(mcp: &Mcp, target: &str) -> bool {
 /// [`in_scope`] says so.
 fn row_in_scope(mcp: &Mcp, engine: &str, row: &Value) -> bool {
     let target = row["target"].as_str().unwrap_or_default();
-    match (engine, row["settings"]["ports"].as_array()) {
+    match (engine, ports_tried(&row["settings"])) {
+        // An enumeration's domain, or the names a takeover check was given.
         ("voyage", _) => {
-            let domain = target.trim().trim_end_matches('.');
-            !domain.is_empty()
-                && mcp
-                    .scope
-                    .per_entry
-                    .iter()
-                    .any(|(_, s)| s.admits_zone(domain, false))
+            let names: Vec<&str> = target
+                .split([',', ' '])
+                .map(|t| t.trim().trim_end_matches('.'))
+                .filter(|t| !t.is_empty())
+                .collect();
+            !names.is_empty()
+                && names.iter().all(|name| {
+                    mcp.scope
+                        .per_entry
+                        .iter()
+                        .any(|(_, s)| s.admits_zone(name, false))
+                })
         }
-        ("doorward", Some(ports)) if !ports.is_empty() => {
+        ("doorward", Some(ports)) => {
             let hosts: Vec<&str> = target
                 .split([',', ' '])
                 .map(str::trim)
@@ -84,13 +130,14 @@ fn row_in_scope(mcp: &Mcp, engine: &str, row: &Value) -> bool {
                 .collect();
             !hosts.is_empty()
                 && hosts.iter().all(|host| {
-                    ports.iter().all(|p| {
-                        let port = p.as_u64().and_then(|p| u16::try_from(p).ok());
-                        port.is_some_and(|port| {
-                            mcp.scope
-                                .per_entry
-                                .iter()
-                                .any(|(_, s)| s.admits(host, Some(port)))
+                    ports.iter().all(|(first, last)| {
+                        (*first..=*last).all(|p| {
+                            u16::try_from(p).is_ok_and(|port| {
+                                mcp.scope
+                                    .per_entry
+                                    .iter()
+                                    .any(|(_, s)| s.admits(host, Some(port)))
+                            })
                         })
                     })
                 })
@@ -214,25 +261,100 @@ fn meta_of(mcp: &Mcp, engine: &str, row: &Value) -> JobMeta {
         cancellable: said["cancellable"].as_bool().unwrap_or(false),
         test_writes: said["test_writes"].as_bool().unwrap_or(false),
         source: said.get("source").filter(|s| !s.is_null()).cloned(),
+        scan_start: said["scan_start"].as_bool().unwrap_or(false),
         id,
     }
 }
 
-/// Every scan the engines keep whose target is in scope, newest first.
-pub(crate) async fn scans(mcp: &Mcp) -> Vec<JobMeta> {
+/// What the engines answered when asked to list their scans.
+pub(crate) struct Listed {
+    /// The scans whose target is in scope, newest first.
+    pub scans: Vec<JobMeta>,
+    /// Each engine that is running and whose list could not be read, and why.
+    pub unread: Vec<(&'static str, String)>,
+    /// The engines that are not installed or not running.
+    pub stopped: Vec<&'static str>,
+}
+
+impl Listed {
+    /// Say in a list of [`Listed::scans`] which installed engines it holds none of, and why.
+    pub(crate) fn say_missing(&self, mcp: &Mcp, value: &mut Value, summary: &mut String) {
+        if !self.unread.is_empty() {
+            value["unread"] = unread_json(&self.unread);
+            summary.push_str(&format!(
+                " Not every engine's scans could be read: {}.",
+                unread_text(&self.unread)
+            ));
+        }
+        let mut stopped = self.stopped.clone();
+        stopped.retain(|e| port_of(mcp, e).is_some());
+        say_stopped(&stopped, value, summary);
+    }
+}
+
+/// The engines that did not give all they keep, and why, as a result lists them.
+pub(crate) fn unread_json(unread: &[(&'static str, String)]) -> Value {
+    unread
+        .iter()
+        .map(|(engine, why)| json!({"engine": engine, "why": why}))
+        .collect()
+}
+
+/// [`unread_json`], as a summary says it.
+pub(crate) fn unread_text(unread: &[(&'static str, String)]) -> String {
+    let each: Vec<String> = unread
+        .iter()
+        .map(|(engine, why)| format!("{engine} ({why})"))
+        .collect();
+    each.join(", ")
+}
+
+/// Say in a result which installed engines are not running, so that a list without what
+/// they keep is not read as whole. Nothing is left to read until a person starts them, so
+/// this is apart from `unread`, which a cursor reads on from.
+pub(crate) fn say_stopped(stopped: &[&'static str], value: &mut Value, summary: &mut String) {
+    if stopped.is_empty() {
+        return;
+    }
+    let start = |engine: &str| format!("crossfyre extension start {engine}");
+    value["not_running"] = stopped
+        .iter()
+        .map(|engine| json!({"engine": engine, "start": start(engine)}))
+        .collect();
+    let starts: Vec<String> = stopped.iter().map(|e| format!("`{}`", start(e))).collect();
+    summary.push_str(&format!(
+        " Not running, so anything they keep is left out: {}. Start with {}.",
+        stopped.join(", "),
+        starts.join(", ")
+    ));
+}
+
+/// The scans the engines list whose target is in scope, and the engines that did not list
+/// theirs.
+pub(crate) async fn listed(mcp: &Mcp) -> Listed {
     // The engines are asked together, so one that is not running costs one refused
     // connect and not one each. On Windows a refused connect is tried again before it
     // fails, which took half a second an engine when they were asked in turn.
-    let listed = |engine: &'static str| async move {
+    let list = |engine: &'static str| async move {
         let op = json!({"operation": "scans", "response": "instant"});
-        (engine, ask(mcp, engine, op).await)
+        (engine, answered(mcp, engine, op).await)
     };
     let [a, b, c, d, e] = ENGINES;
-    let (a, b, c, d, e) = tokio::join!(listed(a), listed(b), listed(c), listed(d), listed(e));
+    let (a, b, c, d, e) = tokio::join!(list(a), list(b), list(c), list(d), list(e));
     let mut all = Vec::new();
+    let mut unread = Vec::new();
+    let mut stopped = Vec::new();
     for (engine, answer) in [a, b, c, d, e] {
-        let Some(answer) = answer else {
-            continue;
+        let answer = match answer {
+            Ok(Some(answer)) => answer,
+            Ok(None) => {
+                stopped.push(engine);
+                continue;
+            }
+            Err(why) => {
+                unread.push((engine, why));
+                continue;
+            }
         };
         for row in answer["scans"].as_array().into_iter().flatten() {
             if row_in_scope(mcp, engine, row) {
@@ -241,7 +363,60 @@ pub(crate) async fn scans(mcp: &Mcp) -> Vec<JobMeta> {
         }
     }
     all.sort_by(|x, y| (y.created_ms, &y.id).cmp(&(x.created_ms, &x.id)));
-    all
+    Listed {
+        scans: all,
+        unread,
+        stopped,
+    }
+}
+
+/// What the scans of each installed engine sent, in scope or not, or None for an engine
+/// that did not say.
+pub(crate) async fn sent(mcp: &Mcp) -> Vec<(&'static str, Option<Vec<ScanSent>>)> {
+    let said = |engine: &'static str| async move { (engine, sent_by(mcp, engine).await) };
+    let [a, b, c, d, e] = ENGINES;
+    let (a, b, c, d, e) = tokio::join!(said(a), said(b), said(c), said(d), said(e));
+    [a, b, c, d, e]
+        .into_iter()
+        .filter(|(engine, _)| port_of(mcp, engine).is_some())
+        .collect()
+}
+
+/// What each scan `engine` keeps a count for sent, or None when it did not say all of it.
+/// A count that is no whole number is as large as one gets, and a time that does not read
+/// is now, so neither counts for less than it was.
+async fn sent_by(mcp: &Mcp, engine: &str) -> Option<Vec<ScanSent>> {
+    let mut all: Vec<ScanSent> = Vec::new();
+    loop {
+        let after = all.last().map(|s| s.id.clone());
+        let op = json!({"operation": "sent", "response": "instant", "after": after});
+        let answer = ask(mcp, engine, op).await?;
+        for row in answer["sent"].as_array()? {
+            all.push(ScanSent {
+                engine: engine.to_string(),
+                id: row["id"].as_str()?.to_string(),
+                requests: row["requests"].as_u64().unwrap_or(u64::MAX),
+                updated_ms: row["updated_at"]
+                    .as_str()
+                    .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+                    .map_or_else(jobs::now_ms, |at| at.timestamp_millis()),
+                target: row["target"].clone(),
+                ports: row["ports"].clone(),
+            });
+        }
+        if !answer["more"].as_bool()? {
+            return Some(all);
+        }
+        if all.last().map(|s| &s.id) == after.as_ref() {
+            return None;
+        }
+    }
+}
+
+/// Whether a scan the request budget keeps is inside the loaded scope file, as its row is.
+pub(crate) fn sent_in_scope(mcp: &Mcp, s: &ScanSent) -> bool {
+    let row = json!({"target": s.target, "settings": {"ports": s.ports}});
+    row_in_scope(mcp, &s.engine, &row)
 }
 
 /// Scan `id` as its engine keeps it, with what it said, or None when there is none in
@@ -306,7 +481,8 @@ fn captured(of: &JobMeta, mut f: Value) -> Value {
     f
 }
 
-/// Where a list of findings stands in each engine's: the last finding read of each.
+/// Where a list of findings stands in each engine's: the last finding read of each, or 0
+/// for one with none read yet.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct FindingsCursor(pub BTreeMap<&'static str, i64>);
 
@@ -332,32 +508,83 @@ impl FindingsCursor {
         }
         Some(Self(at))
     }
+
+    /// Where the list stands in `engine`'s findings, which has a place in it from now on.
+    pub(crate) fn place(&mut self, engine: &'static str) -> i64 {
+        *self.0.entry(engine).or_insert(0)
+    }
+
+    /// Stand after `f`, a finding as this server shows it.
+    pub(crate) fn pass(&mut self, f: &Value) {
+        if let Some((engine, id)) = f["id"].as_str().and_then(parse_finding_id) {
+            self.0.insert(engine, id);
+        }
+    }
 }
 
-/// The findings of scan `scan`, or of every scan in scope, oldest first, after `after`, at
-/// most `limit`, each as this server shows it, with where the list stands after them and
-/// whether there are more.
+/// What one read of the findings kept gave.
+pub(crate) struct FindingsPage {
+    pub found: Vec<Value>,
+    /// Whether more were read than `found` holds.
+    pub more: bool,
+    /// Each engine whose findings in scope could not all be read, and why.
+    pub unread: Vec<(&'static str, String)>,
+    /// The installed engines that are not running and are not in `unread`, whose findings,
+    /// if they kept any in scope, are not in `found`.
+    pub stopped: Vec<&'static str>,
+}
+
+/// The most findings an engine answers one `findings` request with, as `cfx_db` caps it.
+const ENGINE_FINDINGS_AT_MOST: usize = 500;
+
+/// Why the findings of an engine a list was reading could not be read on.
+const STOPPED: &str = "it is no longer running";
+
+/// The findings of `scan`, or of every scan listed in scope, oldest first, after `at`, at
+/// most `limit`, each as this server shows it. Each engine that has a scan to read, or that
+/// could not say, is given a place in `at`, so a later read from there says so when the
+/// engine has stopped, and with it whatever it still had to give.
 pub(crate) async fn findings(
     mcp: &Mcp,
-    scan: Option<&str>,
-    after: &FindingsCursor,
+    scan: Option<&JobMeta>,
+    at: &mut FindingsCursor,
     limit: usize,
-) -> (Vec<Value>, FindingsCursor, bool) {
-    let engines: Vec<(&'static str, Option<&str>)> = match scan.and_then(parse_scan_id) {
-        Some((engine, own)) => vec![(engine, Some(own))],
-        None if scan.is_some() => Vec::new(),
-        None => ENGINES.iter().map(|e| (*e, None)).collect(),
-    };
+) -> FindingsPage {
     // The scans in scope, so a finding of one out of it is never shown, and those of a
-    // request captured somewhere else, whose findings stay masked (see [`captured`]).
-    let in_scope: Vec<JobMeta> = scans(mcp).await;
+    // request captured somewhere else, whose findings stay masked (see [`captured`]). A
+    // scan asked for is not looked for on its engine's list, as an old one is on none.
+    let (all, mut unread, stopped) = match scan {
+        Some(_) => (Vec::new(), Vec::new(), Vec::new()),
+        None => {
+            let Listed {
+                scans,
+                mut unread,
+                stopped,
+            } = listed(mcp).await;
+            for (engine, _) in &unread {
+                at.place(engine);
+            }
+            let (read_before, mut stopped): (Vec<_>, Vec<_>) =
+                stopped.into_iter().partition(|e| at.0.contains_key(e));
+            unread.extend(read_before.into_iter().map(|e| (e, STOPPED.to_string())));
+            stopped.retain(|e| port_of(mcp, e).is_some());
+            (scans, unread, stopped)
+        }
+    };
+    let in_scope = scan.map_or(all.as_slice(), std::slice::from_ref);
+    let own = scan.and_then(|m| parse_scan_id(&m.id)).map(|(_, own)| own);
     let mut found: Vec<(i64, &'static str, i64, Value)> = Vec::new();
     let mut more = false;
-    for (engine, own) in engines {
-        let mut from = after.0.get(engine).copied().unwrap_or(0);
-        // How many to ask for at once: fewer when an answer was too long to read, as one
-        // of findings this large can be.
-        let mut batch = limit + 1;
+    // An engine with no scan in scope has no finding to show.
+    for engine in ENGINES {
+        if !in_scope.iter().any(|m| m.engine == engine) {
+            continue;
+        }
+        let mut from = at.place(engine);
+        // How many to ask for at once: no more than an engine answers one request with, so
+        // an answer shorter than asked for is the end, and fewer when an answer was too long
+        // to read, as one of findings this large can be.
+        let mut batch = (limit + 1).min(ENGINE_FINDINGS_AT_MOST);
         // Read on past findings out of scope until enough are in.
         loop {
             let mut op = json!({"operation": "findings", "response": "instant",
@@ -365,12 +592,20 @@ pub(crate) async fn findings(
             if let Some(own) = own {
                 op["scan"] = json!(own);
             }
-            let Some(answer) = ask(mcp, engine, op).await else {
-                if batch > 1 {
+            let answer = match answered(mcp, engine, op).await {
+                Ok(Some(answer)) => answer,
+                Err(_) if batch > 1 => {
                     batch /= 2;
                     continue;
                 }
-                break;
+                Err(why) => {
+                    unread.push((engine, why));
+                    break;
+                }
+                Ok(None) => {
+                    unread.push((engine, STOPPED.to_string()));
+                    break;
+                }
             };
             let rows = answer["findings"].as_array().cloned().unwrap_or_default();
             let got = rows.len();
@@ -398,11 +633,12 @@ pub(crate) async fn findings(
         more = true;
         found.truncate(limit);
     }
-    let mut next = after.clone();
-    for (_, engine, id, _) in &found {
-        next.0.insert(engine, *id);
+    FindingsPage {
+        found: found.into_iter().map(|(.., f)| f).collect(),
+        more,
+        unread,
+        stopped,
     }
-    (found.into_iter().map(|(.., f)| f).collect(), next, more)
 }
 
 /// Finding `id` as its engine kept it, with the scan it is of, or None when there is none
@@ -447,14 +683,10 @@ pub(crate) fn running(mcp: &Mcp, scans: &[JobMeta]) -> usize {
         .count()
 }
 
-/// How many of `scans`, of `tools`, this scope file's servers started since `since_ms`.
-pub(crate) fn starts_since(mcp: &Mcp, scans: &[JobMeta], tools: &[&str], since_ms: i64) -> usize {
+/// How many of `scans` this scope file's servers started as scans since `since_ms`.
+pub(crate) fn starts_since(mcp: &Mcp, scans: &[JobMeta], since_ms: i64) -> usize {
     scans
         .iter()
-        .filter(|m| {
-            tools.contains(&m.tool.as_str())
-                && m.created_ms >= since_ms
-                && m.scope_sha256 == mcp.scope.sha256
-        })
+        .filter(|m| m.scan_start && m.created_ms >= since_ms && m.scope_sha256 == mcp.scope.sha256)
         .count()
 }

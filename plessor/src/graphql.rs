@@ -7,11 +7,11 @@
 //! out-of-band callback, never a destructive payload.
 
 use crate::engine::{AuthSpec, OastSpec};
+use crate::inject::WITH_WRITES;
 use crate::probe::{self, de_null_seq, is_sql_error};
 use cfx_finding::Finding;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::time::Duration;
 use tokio::sync::mpsc;
 use transport::Client;
 
@@ -382,8 +382,20 @@ pub async fn run(params: GraphqlParams, tx: mpsc::UnboundedSender<Value>) {
             &tx,
         )
     });
-    let oob_reg = match (oast.as_ref(), oast_http.as_ref()) {
-        (Some(oc), Some(http)) => oc.register(http).await,
+    let oast = oast.map(std::sync::Arc::new);
+    let listening = match (&oast, &oast_http) {
+        (Some(oc), Some(http)) => {
+            let listening = crate::listen::Listening::start(oc, http).await;
+            if listening.is_none() {
+                let _ = tx.send(json!({
+                    "type": "log",
+                    "message": "out-of-band callbacks are UNAVAILABLE (registration failed); \
+                                blind injection cannot be confirmed in this run, and its absence \
+                                from the results is not evidence."
+                }));
+            }
+            listening
+        }
         _ => None,
     };
     let oob_queue: crate::inject::OobQueue = Default::default();
@@ -673,13 +685,8 @@ pub async fn run(params: GraphqlParams, tx: mpsc::UnboundedSender<Value>) {
             // `settings { id }` with a pathless INTERNAL_SERVER_ERROR and
             // `settings { project_name }` with the data.
             let mut probe = f.clone();
-            let mut candidates: Vec<Option<String>> = Vec::new();
-            if f.needs_selection {
-                candidates.push(f.selection.clone());
-                candidates.extend(f.alt_selections.iter().cloned().map(Some));
-            } else {
-                candidates.push(None);
-            }
+            let others = f.alt_selections.iter().cloned().map(Some);
+            let candidates = std::iter::once(f.selection.clone()).chain(others);
 
             let mut settled = false;
             for cand in candidates {
@@ -694,20 +701,46 @@ pub async fn run(params: GraphqlParams, tx: mpsc::UnboundedSender<Value>) {
                     settled = true;
                     break;
                 }
-                if resolver_ran(&r.body, &probe) {
-                    let _ = tx.send(finding(
-                        "graphql_bfla",
-                        "Privileged GraphQL operation reachable without authorization",
-                        "high",
-                        &url, "POST",
-                        &format!("The privileged {} `{}` resolved for a caller sending no credential at all, with no authorization error. Function-level access control is missing on a sensitive operation (OWASP API5: BFLA) - anyone who can reach the endpoint can invoke admin/destructive functionality directly.", f.op, name),
-                    ).param(&name).event());
+                if field_answered(&r.body, &probe) {
+                    let privileged = is_privileged_name(&f.name)
+                        || f.parent.as_deref().is_some_and(is_privileged_name);
+                    let reached = if privileged {
+                        finding(
+                            "graphql_bfla",
+                            "Privileged GraphQL operation reachable without authorization",
+                            "high",
+                            &url,
+                            "POST",
+                            &format!(
+                                "The privileged {} `{}` resolved for a caller sending no credential at all, with no authorization error. Function-level access control is missing on a sensitive operation (OWASP API5: BFLA) - anyone who can reach the endpoint can invoke admin/destructive functionality directly.",
+                                f.op, name
+                            ),
+                        )
+                    } else {
+                        // The field and not what it holds, which can be a password.
+                        let place = match &probe.selection {
+                            Some(leaf) => format!("in `{leaf}`"),
+                            None => "of its own".to_string(),
+                        };
+                        finding(
+                            "graphql_bfla",
+                            "GraphQL settings or system state readable without authorization",
+                            "info",
+                            &url,
+                            "POST",
+                            &format!(
+                                "The {} `{}` answered a caller sending no credential at all with a value {place}, which is not repeated here. Its name says it holds the application's own set-up, which many APIs publish for their pages to read, so whether an authorization check is missing depends on what came back: look for anything only an administrator should see.",
+                                f.op, name
+                            ),
+                        )
+                    };
+                    let _ = tx.send(reached.param(&name).event());
                     found += 1;
                     settled = true;
                     break;
                 }
-                // Answered 200, refused nothing, returned nothing. Inconclusive:
-                // try the next selection.
+                // Answered 200 with nothing, or with an error that is not a refusal this
+                // probe can read. Inconclusive: try the next selection.
             }
             if !settled {
                 inconclusive.push(name);
@@ -736,8 +769,11 @@ pub async fn run(params: GraphqlParams, tx: mpsc::UnboundedSender<Value>) {
             inconclusive.dedup();
             let _ = tx.send(json!({"type":"log","message": format!(
                 "{} privileged operation(s) could not be settled either way: {}. Each answered 200 \
-                 without refusing and without returning anything readable, on every field this \
-                 probe knew how to ask for. Whether they are protected is untested here, not clean.",
+                 with no data, or no more than an empty list, a yes or no, a count of 0, an \
+                 empty text or the name of its type, and with no error or one this probe cannot \
+                 read as a refusal, on every field it knew how to ask for, those that only repeat \
+                 the paging left out. \
+                 Whether they are protected is untested here, not clean.",
                 inconclusive.len(),
                 inconclusive.join(", ")
             )}));
@@ -749,8 +785,7 @@ pub async fn run(params: GraphqlParams, tx: mpsc::UnboundedSender<Value>) {
                 "{} privileged operation(s) were found and NOT invoked: {}. Their names say they \
                  perform an action, and the only way to prove an authorization check is missing on \
                  one is to call it, which on this schema means running it. Whether they are \
-                 protected is therefore untested here, not clean. Re-run with writes enabled \
-                 against a target you are willing to change.",
+                 protected is therefore untested here, not clean. {WITH_WRITES}",
                 declined.len(),
                 declined.join(", ")
             )}));
@@ -1092,8 +1127,8 @@ pub async fn run(params: GraphqlParams, tx: mpsc::UnboundedSender<Value>) {
     }
 
     // --- 7. Argument injection (SQLi error-based, cmdi OAST-confirmed) -------------------------
-    // Runs LAST: it is the slow phase (a blind-cmdi OAST poll per string arg), so the fast
-    // schema-level checks above always emit even if a per-field OAST wait runs long.
+    // Runs LAST, as it sends the most requests: what the schema-level checks above found is
+    // out before it starts.
     if want("injection") && !fields.is_empty() {
         // The same gate the authorization probe has, for the same reason, and it
         // was missing here. This loop put payloads into every argument of every
@@ -1121,8 +1156,8 @@ pub async fn run(params: GraphqlParams, tx: mpsc::UnboundedSender<Value>) {
                     &url,
                     f,
                     arg,
-                    oast.as_ref(),
-                    oob_reg.as_ref(),
+                    oast.as_deref(),
+                    listening.as_ref().map(|l| &*l.reg),
                     Some(&oob_queue),
                 )
                 .await
@@ -1138,65 +1173,53 @@ pub async fn run(params: GraphqlParams, tx: mpsc::UnboundedSender<Value>) {
             let _ = tx.send(json!({"type":"log","message": format!(
                 "{} operation(s) with injectable arguments were NOT tested for injection: {}. \
                  Each one performs an action, and putting a payload in its arguments means \
-                 running it. Whether they are injectable is untested here, not clean. Re-run \
-                 with writes enabled against a target you are willing to change.",
+                 running it. Whether they are injectable is untested here, not clean. \
+                 {WITH_WRITES}",
                 injection_declined.len(),
                 injection_declined.join(", ")
             )}));
         }
     }
 
-    // Out-of-band callbacks, collected once for the whole pass.
-    if let (Some(oc), Some(reg), Some(http)) = (oast.as_ref(), oob_reg.as_ref(), oast_http.as_ref())
-    {
+    // Out-of-band callbacks, for the whole pass.
+    if let Some(listening) = listening {
         let pending: Vec<crate::inject::PendingOob> = oob_queue
             .lock()
             .map(|mut v| std::mem::take(&mut *v))
             .unwrap_or_default();
-        if !pending.is_empty() {
-            let mut hosts: Vec<String> = Vec::new();
-            for wait in [0u64, 2000, 4000] {
-                if wait > 0 {
-                    tokio::time::sleep(Duration::from_millis(wait)).await;
-                }
-                hosts = oc.poll_hosts(http, reg).await;
-                if !hosts.is_empty() {
-                    break;
-                }
-            }
-            for p in pending {
-                if hosts.iter().any(|h| h.contains(&p.marker)) {
-                    let _ = tx.send(json!({"type":"finding","data": p.finding}));
-                    found += 1;
-                }
+        let heard = listening.collect(&pending, &tx).await;
+        for p in &pending {
+            if let Some(proven) = p.proven(&heard.callbacks) {
+                let _ = tx.send(json!({"type":"finding","data": proven}));
+                found += 1;
             }
         }
-        oc.deregister(http, reg).await;
     }
 
     let _ = tx.send(json!({"type":"done","found":found}));
 }
 
-/// Root-field name substrings that read as privileged/administrative or destructive.
-static PRIV_NAME: &[&str] = &[
-    "admin",
+/// Words of a root field's name that read as privileged/administrative or destructive. Whole
+/// words, since `ban` is also in banners, `run` in trunkShows and `import` in importantDates.
+static PRIV_WORD: &[&str] = &[
     "delete",
     "remove",
     "destroy",
     "drop",
-    "system",
-    "config",
-    "setting",
     "debug",
     "exec",
+    "execute",
     "run",
     "command",
+    "commands",
     "shell",
     "grant",
     "revoke",
     "promote",
     "role",
+    "roles",
     "permission",
+    "permissions",
     "createuser",
     "updateuser",
     "deleteuser",
@@ -1209,13 +1232,39 @@ static PRIV_NAME: &[&str] = &[
     "reset",
     "internal",
     "audit",
+    "audits",
     "diagnostic",
+    "diagnostics",
     "update",
 ];
 
+/// Words that name the application's own set-up. Reading it may be an administrator's right,
+/// and is as often what the home page does: Magento's `storeConfig` is public.
+static SETUP_WORD: &[&str] = &[
+    "system",
+    "systems",
+    "config",
+    "configs",
+    "configuration",
+    "configurations",
+    "setting",
+    "settings",
+];
+
 fn is_privileged_name(name: &str) -> bool {
-    let low = name.to_lowercase();
-    PRIV_NAME.iter().any(|k| low.contains(k))
+    let words = crate::inject::path_words(name);
+    words.iter().any(|w| {
+        // `adminusers` and `superadmin`, and not `badminton`.
+        w.starts_with("admin") || w.ends_with("admin") || PRIV_WORD.contains(&w.as_str())
+    }) || words
+        .windows(2)
+        .any(|w| PRIV_WORD.contains(&w.concat().as_str()))
+}
+
+fn names_the_setup(name: &str) -> bool {
+    crate::inject::path_words(name)
+        .iter()
+        .any(|w| SETUP_WORD.contains(&w.as_str()))
 }
 
 /// Machine-readable refusals. Apollo, graphql-js and the server frameworks built
@@ -1284,30 +1333,6 @@ fn error_is_denial(e: &Value) -> bool {
     DENY_PHRASE.iter().any(|p| msg.contains(p))
 }
 
-/// Is the server blaming this specific field for the error? Per the GraphQL spec a
-/// field error carries the response `path` it occurred at, and a request error
-/// (parse, validation, variable coercion) carries no `path` at all, because no
-/// execution happened for it to have a path in. That distinction is structural,
-/// so it is the one to test.
-fn error_blames_field(e: &Value, field: &Field) -> bool {
-    let Some(path) = e.get("path").and_then(|p| p.as_array()) else {
-        return false;
-    };
-    // The path a namespaced operation errors at is ["system", "info", ...], so
-    // the namespace has to match too. An error at `system.flags` says nothing
-    // about whether `system.info` ran.
-    let want: Vec<&str> = match &field.parent {
-        Some(ns) => vec![ns.as_str(), field.name.as_str()],
-        None => vec![field.name.as_str()],
-    };
-    if path.len() < want.len() {
-        return false;
-    }
-    want.iter()
-        .zip(path.iter())
-        .all(|(w, got)| got.as_str() == Some(*w))
-}
-
 /// The GraphQL response denied the operation (authorization error), so it is NOT a BFLA hit.
 fn denied(body: &str) -> bool {
     match serde_json::from_str::<Value>(body) {
@@ -1325,41 +1350,44 @@ fn denied(body: &str) -> bool {
     }
 }
 
-/// The named resolver actually ran (returned data, or errored on something other than authorization -
-/// e.g. a validation/type error means auth let the call THROUGH to the resolver).
-fn resolver_ran(body: &str, field: &Field) -> bool {
-    let Ok(v) = serde_json::from_str::<Value>(body) else {
-        return false;
-    };
+/// The named field returned data, which is the only answer that proves the call was let
+/// through.
+///
+/// An error does not, whatever it says. A validation error is raised before execution begins.
+/// One the server attributes to the field by `path` is raised by its resolver, and that is
+/// also where a resolver refuses, in words of its own (`Admins only`) or by failing on the
+/// user that is not there (`Cannot read properties of null`). No phrase list tells those from
+/// a resolver that ran and broke, so the caller counts all of them as unsettled.
+///
+/// The data has to hold something. An object whose every leaf is null is a refusal made per
+/// field, an empty list is what a resolver that shows a caller its own rows has for a
+/// stranger, and `isAdmin: false` is the right answer to one.
+///
+/// With no field to select, what was asked for is `__typename`, and that is of the schema.
+fn field_answered(body: &str, field: &Field) -> bool {
+    let of_the_data = !field.needs_selection || field.selection.is_some();
+    of_the_data && value_of(body, field).is_some_and(|v| holds_a_value(&v))
+}
+
+/// What `body` holds for the field.
+fn value_of(body: &str, field: &Field) -> Option<Value> {
+    let v = serde_json::from_str::<Value>(body).ok()?;
     let ptr = match &field.parent {
         Some(ns) => format!("/data/{ns}/{}", field.name),
         None => format!("/data/{}", field.name),
     };
-    // The unambiguous case: the field answered.
-    if v.pointer(&ptr).map(|d| !d.is_null()).unwrap_or(false) {
-        return true;
+    v.pointer(&ptr).cloned()
+}
+
+/// Whether anything in `v` is more than a null, a yes or no, a count of nothing or an empty text.
+fn holds_a_value(v: &Value) -> bool {
+    match v {
+        Value::Null | Value::Bool(_) => false,
+        Value::Number(n) => n.as_f64() != Some(0.0),
+        Value::String(s) => !s.is_empty(),
+        Value::Array(items) => items.iter().any(holds_a_value),
+        Value::Object(map) => map.values().any(holds_a_value),
     }
-    // Otherwise the only thing that proves execution reached the resolver is an
-    // error the server attributes to this field and does not describe as a
-    // refusal.
-    //
-    // This used to accept any error the phrase list did not recognise, on the
-    // reasoning that a validation or type error means authorization let the call
-    // through to the resolver. In GraphQL that reasoning does not hold, because
-    // validation is a phase that completes before execution begins: a validation
-    // error is proof the resolver did NOT run. It also made the phrase list
-    // load-bearing in the fail-open direction, so an API that refused in wording
-    // nobody had written down yet was read as an API that had not refused.
-    // Measured against six real refusal wordings and four validation errors, all
-    // ten came back as `true`, which on any correctly secured GraphQL API is one
-    // confirmed high-severity BFLA per privileged-looking field in the schema.
-    v.get("errors")
-        .and_then(|e| e.as_array())
-        .map(|errs| {
-            errs.iter()
-                .any(|e| error_blames_field(e, field) && !error_is_denial(e))
-        })
-        .unwrap_or(false)
 }
 
 /// A `Field` standing for a bare root operation, for the tests and for anywhere
@@ -1416,24 +1444,9 @@ fn executes_something(name: &str) -> bool {
     ];
     // camelCase and snake_case both split into words here: `deleteAllPastes`
     // and `delete_all_pastes` give the same first token.
-    let mut words: Vec<String> = Vec::new();
-    let mut cur = String::new();
-    for ch in name.chars() {
-        if ch == '_' || ch == '-' {
-            if !cur.is_empty() {
-                words.push(std::mem::take(&mut cur));
-            }
-        } else if ch.is_ascii_uppercase() && !cur.is_empty() {
-            words.push(std::mem::take(&mut cur));
-            cur.push(ch.to_ascii_lowercase());
-        } else {
-            cur.push(ch.to_ascii_lowercase());
-        }
-    }
-    if !cur.is_empty() {
-        words.push(cur);
-    }
-    words.iter().any(|w| VERBS.contains(&w.as_str()))
+    crate::inject::path_words(name)
+        .iter()
+        .any(|w| VERBS.contains(&w.as_str()))
 }
 
 fn resolve_url(target: &str, endpoint: &str) -> String {
@@ -1564,10 +1577,38 @@ fn scalar_leaf(t: &Value) -> Option<String> {
     scalar_leaves(t).into_iter().next()
 }
 
-/// Every freely readable scalar or enum field of this type, in schema order,
-/// capped at a few. More than one is needed because the first is not always
-/// readable: it is very often `id`, and `id` is the field most likely to be
-/// special-cased, computed, or to blow up on a singleton.
+/// The first few of [`scalar_leaves`] whose value is something of the data. More than one is
+/// needed because the first is not always readable: it is very often `id`, and `id` is the
+/// field most likely to be special-cased, computed, or to blow up on a singleton.
+fn telling_leaves(t: &Value) -> Vec<String> {
+    let mut leaves = scalar_leaves(t);
+    leaves.retain(|name| !repeats_the_paging(name));
+    leaves.truncate(4);
+    leaves
+}
+
+/// Does the field `name` say which page of a list this is, as `pageSize`, `rowsPerPage`,
+/// `lastPage` and `offset` do? An empty page answers it as a full one does. A `totalCount` is
+/// of the data.
+fn repeats_the_paging(name: &str) -> bool {
+    const PAGING: &[&str] = &[
+        "page", "pages", "size", "limit", "offset", "skip", "take", "number", "index",
+    ];
+    // What stands beside one of those and says which, or how many.
+    const WHICH: &[&str] = &[
+        "current", "total", "count", "items", "first", "last", "next", "previous", "prev", "num",
+        "no",
+    ];
+    let words = crate::inject::path_words(name);
+    let paging = |w: &String| PAGING.contains(&w.as_str());
+    words.windows(2).any(|w| w[0] == "per" && w[1] == "page")
+        || (words.iter().any(paging)
+            && words
+                .iter()
+                .all(|w| paging(w) || WHICH.contains(&w.as_str())))
+}
+
+/// Every freely readable scalar or enum field of this type, in schema order.
 fn scalar_leaves(t: &Value) -> Vec<String> {
     let Some(fields) = t.get("fields").and_then(|f| f.as_array()) else {
         return Vec::new();
@@ -1590,7 +1631,6 @@ fn scalar_leaves(t: &Value) -> Vec<String> {
             let (kind, _) = f.get("type").map(unwrap_type).unwrap_or_default();
             matches!(kind.as_str(), "SCALAR" | "ENUM").then(|| name.to_string())
         })
-        .take(4)
         .collect()
 }
 
@@ -1630,13 +1670,13 @@ fn authz_probes(schema: &Value, roots: &[Field]) -> Vec<Field> {
     // What to select out of a field, given the type it returns.
     let selections_for = |ret: Option<&String>| -> Vec<String> {
         ret.and_then(|n| type_by_name(n))
-            .map(scalar_leaves)
+            .map(telling_leaves)
             .unwrap_or_default()
     };
 
     let mut out = Vec::new();
     for r in roots {
-        if !is_privileged_name(&r.name) {
+        if !is_privileged_name(&r.name) && !names_the_setup(&r.name) {
             continue;
         }
         let ret = r.ret_type_name.as_ref().and_then(|n| type_by_name(n));
@@ -2414,17 +2454,9 @@ async fn probe_field_injection(
     if let (Some(oc), Some(reg), Some(q)) = (oast, oob_reg, oob_queue) {
         let (host, marker) = oc.host_marked(reg);
         for sep in [";", "|", "&&", "$(", "`"] {
-            let close = if sep == "$(" {
-                ")"
-            } else if sep == "`" {
-                "`"
-            } else {
-                ""
-            };
-            let pl = format!("1{sep}{} http://{host}/g{close}", crate::inject::OOB_CURL);
-            let _ = post(client, url, &build_doc(field, arg, &pl)).await;
-            let pl2 = format!("1{sep}{} {host}{close}", crate::inject::OOB_NSLOOKUP);
-            let _ = post(client, url, &build_doc(field, arg, &pl2)).await;
+            for command in crate::inject::call_home(sep, &host) {
+                let _ = post(client, url, &build_doc(field, arg, &format!("1{command}"))).await;
+            }
         }
         if let Ok(mut v) = q.lock() {
             v.push(crate::inject::PendingOob {
@@ -2436,12 +2468,13 @@ async fn probe_field_injection(
                     url,
                     "POST",
                     &format!(
-                        "A shell metacharacter injected into the `{arg}` argument of `{}` produced an out-of-band callback: the value is passed to a shell.",
+                        "A shell metacharacter injected into the `{arg}` argument of `{}` produced an out-of-band callback to a host name that only a shell could complete: the payload names it with an expression (`$((a*b))`, or `%OS%` on Windows) and the callback came with its value. The argument is passed to a shell.",
                         field.name
                     ),
                 )
                 .param(arg)
                 .build(),
+                needs: crate::inject::Needs::Shell,
             });
         }
     }
@@ -2497,6 +2530,51 @@ mod tests {
         assert!(!doc.contains("or \"1\" {"));
     }
 
+    /// The blind command check on an argument is proven by a host name a shell completed,
+    /// and not by a callback to the address as anything that reads text would find it.
+    #[tokio::test]
+    async fn a_callback_to_an_argument_needs_a_shell_behind_it() {
+        use crate::oast::Callback;
+        let (oc, listening) = crate::oast::fake::registered(Default::default()).await;
+        let q = crate::inject::OobQueue::default();
+        let f = Field {
+            ret_type_name: None,
+            parent: None,
+            selection: None,
+            alt_selections: Vec::new(),
+            has_args: true,
+            op: "query",
+            name: "debug".into(),
+            string_args: vec!["arg".into()],
+            req_args: Vec::new(),
+            returns_list: false,
+            needs_selection: false,
+        };
+        let client = transport::build_client(Default::default(), &transport::Egress::Direct)
+            .expect("a client");
+        // Nothing listens there: what is sent is not what this is about.
+        let url = "http://127.0.0.1:1/graphql";
+        let reg = Some(&*listening.reg);
+        let now = probe_field_injection(&client, url, &f, "arg", Some(&oc), reg, Some(&q)).await;
+        assert_eq!(now, None);
+        let pending = q
+            .into_inner()
+            .unwrap()
+            .pop()
+            .expect("one payload is parked");
+        let host = format!("abcdefghij0123456789{}.oast.example", pending.marker);
+        let called = |host: String| {
+            let requested = true;
+            pending
+                .proven(&[Callback { host, requested }].into())
+                .is_some()
+        };
+        assert!(!called(host.clone()));
+        assert!(!called(format!("$((199933*314573)).{host}")));
+        assert!(called(format!("62893523609.{host}")));
+        assert!(called(format!("windows_nt.{host}")));
+    }
+
     #[test]
     fn resolves_endpoint() {
         assert_eq!(resolve_url("http://x.test", ""), "http://x.test/graphql");
@@ -2524,6 +2602,10 @@ mod tests {
             "resetDatabase",
             "shutdown",
             "revokeToken",
+            "s3DeleteObject",
+            "v2DeleteUser",
+            "oauth2RevokeToken",
+            "v2RunJob",
         ] {
             assert!(
                 executes_something(n),
@@ -2554,6 +2636,8 @@ mod tests {
     #[test]
     fn camel_and_snake_split_the_same_way() {
         assert!(executes_something("deleteAllPastes"));
+        assert!(executes_something("DELETE_ALL_PASTES"));
+        assert!(executes_something("runXMLImport"));
         assert!(executes_something("delete_all_pastes"));
         assert!(!executes_something("undeleted"));
         assert!(!executes_something("createdAt"));
@@ -2607,7 +2691,7 @@ mod tests {
     /// they prove the opposite. Six are real refusals from real APIs, whose
     /// wording the phrase list did not happen to contain.
     #[test]
-    fn a_request_level_error_is_not_evidence_the_resolver_ran() {
+    fn a_request_level_error_is_not_evidence_the_field_answered() {
         for body in [
             r#"{"errors":[{"message":"Field \"adminUsers\" argument \"first\" of type \"Int!\" is required but not provided.","locations":[{"line":1,"column":9}]}]}"#,
             r#"{"errors":[{"message":"Cannot query field \"adminSettings\" on type \"Query\". Did you mean \"settings\"?"}]}"#,
@@ -2615,7 +2699,7 @@ mod tests {
             r#"{"errors":[{"message":"Syntax Error: Expected Name, found }"}]}"#,
         ] {
             assert!(
-                !resolver_ran(body, &root_field("adminUsers")),
+                !field_answered(body, &root_field("adminUsers")),
                 "validation happens before execution: {body}"
             );
         }
@@ -2632,7 +2716,7 @@ mod tests {
             r#"{"errors":[{"message":"Signature has expired","path":["adminUsers"]}]}"#,
         ] {
             assert!(
-                !resolver_ran(body, &root_field("adminUsers")),
+                !field_answered(body, &root_field("adminUsers")),
                 "a refused call did not reach the resolver: {body}"
             );
         }
@@ -2641,36 +2725,125 @@ mod tests {
         // carry the ones the prose misses.
         let by_code = r#"{"data":null,"errors":[{"message":"nope","path":["adminUsers"],"extensions":{"code":"FORBIDDEN"}}]}"#;
         assert!(denied(by_code), "extensions.code FORBIDDEN is a refusal");
-        assert!(!resolver_ran(by_code, &root_field("adminUsers")));
+        assert!(!field_answered(by_code, &root_field("adminUsers")));
     }
 
     #[test]
     fn a_field_that_answered_is_still_a_hit() {
         // The whole point of the probe. None of the tightening above may cost it.
-        assert!(resolver_ran(
+        assert!(field_answered(
             r#"{"data":{"audits":[{"__typename":"AuditObject"}]}}"#,
             &root_field("audits")
         ));
-        assert!(resolver_ran(
+        assert!(field_answered(
             r#"{"data":{"systemHealth":"System Load: 0.92\n"}}"#,
             &root_field("systemHealth")
         ));
-        // A resolver that ran and then failed on its own account: the server
-        // blames the field by path, and the reason is not a refusal.
-        assert!(resolver_ran(
-            r#"{"data":{"adminUsers":null},"errors":[{"message":"Database connection failed","path":["adminUsers"]}]}"#,
-            &root_field("adminUsers")
-        ));
         // Data for the field wins even alongside an unrelated error elsewhere.
-        assert!(resolver_ran(
+        assert!(field_answered(
             r#"{"data":{"audits":[1]},"errors":[{"message":"whatever","path":["other"]}]}"#,
             &root_field("audits")
         ));
     }
 
     #[test]
+    fn a_yes_or_no_and_an_empty_answer_are_not_an_answer() {
+        for (name, answer) in [
+            ("isAdmin", json!(false)),
+            ("isAdmin", json!(true)),
+            ("systemStatus", json!({"initialized": false})),
+            ("audits", json!([])),
+            ("audits", json!([{"seen": true, "by": null}])),
+            ("adminUsers", json!({"totalCount": 0})),
+            ("adminUsers", json!({"totalCount": 0.0, "cursor": ""})),
+            ("adminNote", json!("")),
+        ] {
+            let body = json!({"data": {name: answer}}).to_string();
+            assert!(!field_answered(&body, &root_field(name)), "{body}");
+        }
+        let counted = json!({"data": {"adminUsers": {"totalCount": 3}}}).to_string();
+        assert!(field_answered(&counted, &root_field("adminUsers")));
+    }
+
+    /// Privileged by its words, about the set-up, or neither, however the name is written.
+    #[test]
+    fn a_name_is_privileged_by_its_words_and_not_by_letters_inside_them() {
+        for name in [
+            "adminUsers",
+            "adminusers",
+            "isSuperadmin",
+            "audits",
+            "deleteAllPastes",
+            "create_user",
+            "createUserAccount",
+            "userRoles",
+            "debugConfig",
+            "systemDiagnostics",
+            "importPaste",
+            "banUser",
+            "v2BanUser",
+        ] {
+            assert!(is_privileged_name(name), "{name}");
+        }
+        for name in ["storeConfig", "siteSettings", "systemHealth", "system"] {
+            assert!(!is_privileged_name(name) && names_the_setup(name), "{name}");
+        }
+        for name in [
+            "banners",
+            "trunkShows",
+            "importantDates",
+            "dropdowns",
+            "presets",
+            "badmintonCourts",
+            "internationalRates",
+            "auditoriums",
+            "ecosystem",
+            "users",
+        ] {
+            assert!(
+                !is_privileged_name(name) && !names_the_setup(name),
+                "{name}"
+            );
+        }
+    }
+
+    /// None of these wordings is on the phrase list, and none carries a code that says it is a
+    /// refusal. A field that answered beside an error in one of its parts is still a hit.
+    #[test]
+    fn an_error_at_the_field_is_not_an_answer_however_it_is_worded() {
+        for message in [
+            "Not authenticated",
+            "Admins only",
+            "You must be signed in",
+            "Cannot read properties of null (reading 'role')",
+            "Database connection failed",
+        ] {
+            let error = |path: Value| {
+                json!([{"message": message, "path": path,
+                        "extensions": {"code": "INTERNAL_SERVER_ERROR"}}])
+            };
+            for body in [
+                json!({"data": {"adminUsers": null}, "errors": error(json!(["adminUsers"]))}),
+                json!({"data": null, "errors": error(json!(["adminUsers"]))}),
+                json!({"data": {"adminUsers": [{"email": null}]},
+                       "errors": error(json!(["adminUsers", 0, "email"]))}),
+            ] {
+                let body = body.to_string();
+                assert!(!denied(&body), "the list knows this wording: {body}");
+                assert!(!field_answered(&body, &root_field("adminUsers")), "{body}");
+            }
+            let partly = json!({"data": {"adminUsers": [{"id": 1, "email": null}]},
+                                "errors": error(json!(["adminUsers", 0, "email"]))});
+            assert!(field_answered(
+                &partly.to_string(),
+                &root_field("adminUsers")
+            ));
+        }
+    }
+
+    #[test]
     fn an_error_blaming_a_different_field_says_nothing_about_this_one() {
-        assert!(!resolver_ran(
+        assert!(!field_answered(
             r#"{"data":{"audits":null},"errors":[{"message":"Database connection failed","path":["pastes"]}]}"#,
             &root_field("audits")
         ));
@@ -2894,17 +3067,17 @@ mod tests {
         // refusal is only readable as prose, which is why the phrase list is kept.
         let forbidden = r#"{"errors":[{"message":"Forbidden","path":["system","info"],"extensions":{"code":"INTERNAL_SERVER_ERROR"}}],"data":{"system":{"info":null}}}"#;
         assert!(denied(forbidden));
-        assert!(!resolver_ran(forbidden, info));
+        assert!(!field_answered(forbidden, info));
         // And an error at a sibling says nothing about this operation.
-        assert!(!resolver_ran(forbidden, flags));
+        assert!(!field_answered(forbidden, flags));
 
         // The container answering is not the operation answering.
         let container_only = r#"{"data":{"system":{"__typename":"SystemQuery"}}}"#;
-        assert!(!resolver_ran(container_only, info));
+        assert!(!field_answered(container_only, info));
 
         // A leaf that really did answer.
         let leaked = r#"{"data":{"system":{"info":{"__typename":"SystemInfo"}}}}"#;
-        assert!(resolver_ran(leaked, info));
+        assert!(field_answered(leaked, info));
     }
 
     #[test]

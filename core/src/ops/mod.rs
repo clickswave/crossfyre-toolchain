@@ -83,6 +83,59 @@ impl EngineLines {
         }
         self.rest.next_line().await
     }
+
+    /// What engine `ext` says next of the op it was sent, for the workflow the op is of.
+    /// It does not wait for a line to notice that the workflow was stopped: an engine can
+    /// be silent for as long as its target is slow.
+    pub async fn hear(&mut self, ext: &str, workflow_id: &str) -> Heard {
+        loop {
+            let line = tokio::select! {
+                biased;
+                () = until_cancelled(workflow_id) => return Heard::Cancelled,
+                line = self.next_line() => line,
+            };
+            let line = match line {
+                Ok(Some(line)) => line,
+                Ok(None) => return Heard::Failed(format!("{ext} stopped before it finished")),
+                Err(e) => return Heard::Failed(format!("{ext} stopped before it finished: {e}")),
+            };
+            let Ok(event) = serde_json::from_str::<serde_json::Value>(&line) else {
+                continue;
+            };
+            if event["type"] == "error" {
+                return Heard::Failed(reported(ext, &event));
+            }
+            return Heard::Event(event);
+        }
+    }
+}
+
+/// What an engine says of an op, one line at a time (see [`EngineLines::hear`]).
+pub(crate) enum Heard {
+    /// An event of the op. Its `done` is one, and the only thing that says it finished.
+    Event(serde_json::Value),
+    /// The workflow was paused, stopped or deleted. The op ends unsaid, for a later
+    /// dispatch to run.
+    Cancelled,
+    /// The engine gave the op up, or went away before its `done`, and why. The op fails
+    /// with it, and what was found by then is kept.
+    Failed(String),
+}
+
+/// Why an op failed when engine `ext` answered it with an error.
+pub(crate) fn reported(ext: &str, answer: &serde_json::Value) -> String {
+    let said = answer["message"].as_str().unwrap_or("no reason given");
+    format!("{ext} reported an error: {said}")
+}
+
+/// Ends when the workflow is stopped, and never for an op of no workflow.
+async fn until_cancelled(workflow_id: &str) {
+    if workflow_id.is_empty() {
+        std::future::pending::<()>().await;
+    }
+    while !crate::is_workflow_cancelled(workflow_id) {
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
 }
 
 /// Connect to engine `ext` and send it `req`, wrapped with the lease's egress when the
@@ -145,8 +198,9 @@ pub async fn publish_egress(
         .await;
 }
 
-/// End an op that could not run at all: `completed` with code 1 on the result subject,
-/// as nodes have always sent it, now naming the op, the node and why. A control plane
+/// End an op that could not run, or that its engine did not finish: `completed` with code
+/// 1 on the result subject, as nodes have always sent it, now naming the op, the node and
+/// why. A control plane
 /// that does not read the reason sees the same `completed` it always has. Nothing goes on
 /// the status subject, where an `operation_completed` reads as an op that ran and found
 /// nothing.
@@ -272,7 +326,8 @@ impl Relay<'_> {
         .await;
     }
 
-    /// The op could not run: log why, then publish it. See [`publish_failed`].
+    /// The op could not run, or did not finish: log why, then publish it. See
+    /// [`publish_failed`].
     pub async fn fail(&self, why: &str) {
         eprintln!("[op] FAIL {why}");
         publish_failed(

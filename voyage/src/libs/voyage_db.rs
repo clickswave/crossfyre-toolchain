@@ -20,8 +20,8 @@ impl VoyageDb {
         Self { pool }
     }
 
-    /// A handle that has never connected and connects only if it is used, for tests
-    /// of daemon paths that do not touch the database.
+    /// A handle that has never connected and gives up at once when used, for tests of
+    /// daemon paths that run without a database: their scans are not kept.
     #[cfg(test)]
     pub fn unconnected() -> Self {
         let opts = sqlx::postgres::PgConnectOptions::new()
@@ -30,7 +30,9 @@ impl VoyageDb {
             .username("none")
             .database("none");
         Self {
-            pool: sqlx::PgPool::connect_lazy_with(opts),
+            pool: sqlx::postgres::PgPoolOptions::new()
+                .acquire_timeout(std::time::Duration::from_millis(100))
+                .connect_lazy_with(opts),
         }
     }
 
@@ -60,13 +62,39 @@ impl VoyageDb {
         .await
     }
 
+    /// Start keeping a takeover check of `target` asked for with `params`. Every check
+    /// is a new scan, as it has no names queued that a stopped one could carry on from.
+    /// A check runs whether or not it could be kept, so a failure is only said.
+    pub async fn start_takeover(
+        &self,
+        target: &str,
+        params: &serde_json::Value,
+    ) -> Option<cfx_db::scans::Running> {
+        let asked = params.to_string();
+        let key = format!("takeover {}", cfx_db::scans::without_secrets(&asked));
+        let started = cfx_db::scans::start(
+            &self.pool,
+            cfx_db::scans::Asked::new(target, &asked),
+            cfx_db::scans::Key::Settings(&key),
+            true,
+        )
+        .await;
+        match started {
+            Ok(running) => Some(running),
+            Err(e) => {
+                eprintln!("[voyage] could not keep a record of the takeover check: {e}");
+                None
+            }
+        }
+    }
+
     /// End scan `scan`: completed when it tried every name, stopped when some were left
-    /// untried, failed when it failed.
+    /// untried, failed when it failed. Gives back which.
     pub async fn end_scan(
         &self,
         scan: cfx_db::scans::Running,
         failed: bool,
-    ) -> Result<(), sqlx::Error> {
+    ) -> Result<cfx_db::scans::Status, sqlx::Error> {
         let left: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM scan_entries \
              WHERE scan_id = $1 AND status IN ('queued', 'scanning'))",
@@ -79,7 +107,7 @@ impl VoyageDb {
             (false, true) => cfx_db::scans::Status::Stopped,
             (false, false) => cfx_db::scans::Status::Completed,
         };
-        cfx_db::scans::finish(scan, status).await
+        cfx_db::scans::finish(scan, status).await.map(|()| status)
     }
 
     // --- Entries ---
@@ -252,6 +280,17 @@ impl Store for VoyageDb {
             .await
             .map_err(|e| e.to_string())?;
         Ok(())
+    }
+
+    async fn left(&self, scan: &str) -> Result<i64, String> {
+        sqlx::query_scalar(
+            "SELECT COUNT(*) FROM scan_entries \
+             WHERE scan_id = $1 AND status IN ('queued', 'scanning')",
+        )
+        .bind(scan)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| e.to_string())
     }
 
     async fn totals(&self, scan: &str) -> Result<(i64, i64), String> {

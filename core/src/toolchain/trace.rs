@@ -14,13 +14,14 @@
 //! fingerprinting. This is a hunter capturing their OWN browsing, but we still minimise egress.
 //!
 //! ## Testability
-//! The pure reduction pipeline ([`redact_url`], [`parse_ek_line`], [`shape`], [`Batcher`]) is unit
-//! tested below. The capture orchestration in [`run`] shells out to `tshark`/`dumpcap` and a real
-//! browser, which cannot run in CI; it is written to be correct against real tooling and is
-//! exercised manually. `crossfyre doctor` checks for `tshark` on PATH.
+//! The pure reduction pipeline ([`redact_url`], [`parse_ek_line`], [`shape`]) is unit tested below,
+//! and the uploads in `trace_outbox`. The capture orchestration in [`run`] shells out to
+//! `tshark`/`dumpcap` and a real browser, which cannot run in CI; it is written to be correct
+//! against real tooling and is exercised manually. `crossfyre doctor` checks for `tshark` on PATH.
 
+use super::scratch::{ScratchDir, scratch_dir};
+use super::trace_outbox::{Outbox, Refusal, answer_of};
 use crate::api::SendApi;
-use std::collections::VecDeque;
 use std::error::Error;
 
 type BoxErr = Box<dyn Error>;
@@ -113,17 +114,32 @@ pub fn parse_ek_line(line: &str) -> Option<RawCapture> {
     }
 }
 
+/// The host[:port] of a URL, or of a `--scope` value, which may be a host, a host with a path, or a
+/// whole URL. `None` when there is none, as in `/api/`.
+pub fn host_part(s: &str) -> Option<&str> {
+    let rest = s.split_once("://").map_or(s, |(_, rest)| rest);
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host = authority.rsplit('@').next()?;
+    (!host.is_empty()).then_some(host)
+}
+
+/// Whether a request to `url` may be captured under `--scope`. The scope has to be in the URL, and
+/// the host it names in the host the request goes to: a sign-in page elsewhere often carries the
+/// scope in its own URL, as the address to come back to.
+fn in_scope(scope: &str, url: &str) -> bool {
+    url.contains(scope)
+        && host_part(scope).is_none_or(|h| host_part(url).is_some_and(|u| u.contains(h)))
+}
+
 /// Turn a raw capture into a wire [`TraceEvent`], applying redaction. Returns `None` for a capture
 /// that is neither a usable request (needs a method+uri) nor carries a status we can attach.
-pub fn shape(raw: &RawCapture, host_filter: Option<&str>) -> Option<TraceEvent> {
+pub fn shape(raw: &RawCapture, scope: Option<&str>) -> Option<TraceEvent> {
     if !raw.is_request() {
         return None;
     }
     let uri = raw.uri.as_deref()?;
-    if let Some(f) = host_filter {
-        if !uri.contains(f) {
-            return None;
-        }
+    if !scope.is_none_or(|s| in_scope(s, uri)) {
+        return None;
     }
     Some(TraceEvent {
         method: raw
@@ -180,75 +196,11 @@ pub fn body_param_keys(content_type: Option<&str>, body: &[u8]) -> Vec<String> {
             let key = pair.split('=').next().unwrap_or("").trim();
             if !key.is_empty() {
                 // percent-decode just the key so `user%5Bid%5D` reads as `user[id]`.
-                push(percent_decode_key(key));
+                push(cfx_capture::decode_field_name(key));
             }
         }
     }
     out
-}
-
-/// Minimal percent-decode for form KEYS (we never decode values). `+` -> space, `%XX` -> byte.
-fn percent_decode_key(k: &str) -> String {
-    let bytes = k.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'+' => {
-                out.push(b' ');
-                i += 1;
-            }
-            b'%' if i + 2 < bytes.len() => {
-                let hi = (bytes[i + 1] as char).to_digit(16);
-                let lo = (bytes[i + 2] as char).to_digit(16);
-                if let (Some(h), Some(l)) = (hi, lo) {
-                    out.push((h * 16 + l) as u8);
-                    i += 3;
-                } else {
-                    out.push(bytes[i]);
-                    i += 1;
-                }
-            }
-            b => {
-                out.push(b);
-                i += 1;
-            }
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-/// Size/flush-time batcher. Requests and their responses arrive as separate packets; correlating
-/// them into one shape is out of scope for v1, so we send request shapes as they arrive and let the
-/// server dedupe by normalized endpoint. This just bounds how often we POST.
-pub struct Batcher {
-    queue: VecDeque<TraceEvent>,
-    max: usize,
-}
-
-impl Batcher {
-    pub fn new(max: usize) -> Self {
-        Self {
-            queue: VecDeque::new(),
-            max: max.max(1),
-        }
-    }
-    /// Push an event; returns a full batch to flush if the buffer reached `max`.
-    pub fn push(&mut self, ev: TraceEvent) -> Option<Vec<TraceEvent>> {
-        self.queue.push_back(ev);
-        if self.queue.len() >= self.max {
-            Some(self.drain())
-        } else {
-            None
-        }
-    }
-    /// Take everything currently buffered (used on the timer tick and at shutdown).
-    pub fn drain(&mut self) -> Vec<TraceEvent> {
-        self.queue.drain(..).collect()
-    }
-    pub fn is_empty(&self) -> bool {
-        self.queue.is_empty()
-    }
 }
 
 /// Which capture backend a trace run uses.
@@ -265,6 +217,8 @@ pub enum CaptureMethod {
 /// Setup/Deploy tab pre-fills).
 #[derive(Debug, Clone)]
 pub struct TraceConfig {
+    /// Where this machine keeps its policy, which is read before anything is sent.
+    pub data_dir: std::path::PathBuf,
     pub api_url: String,
     pub workflow_id: String,
     pub token: String,
@@ -276,7 +230,8 @@ pub struct TraceConfig {
     pub interface: String,
     /// Browser to launch (`chrome`/`chromium`/`firefox`), or None to let the user drive their own.
     pub browser: Option<String>,
-    /// Only send shapes whose URL contains this substring (keeps out-of-scope hosts out).
+    /// Only send requests whose URL contains this substring, and whose host contains the host it
+    /// names, if it names one.
     pub host_filter: Option<String>,
     pub batch_size: usize,
     pub flush_secs: u64,
@@ -286,48 +241,15 @@ pub struct TraceConfig {
     pub seed_credentials: bool,
 }
 
-/// POST one batch to the nodeless ingest endpoint. `ended=true` on the final flush closes the
-/// session server-side. Returns the accepted count.
-pub async fn post_batch(
-    client: &reqwest::Client,
-    cfg: &TraceConfig,
-    events: &[TraceEvent],
-    ended: bool,
-) -> Result<usize, BoxErr> {
-    let res = client
-        .post(format!(
-            "{}/api/v1/web-trace/ingest",
-            cfg.api_url.trim_end_matches('/')
-        ))
-        .json(&serde_json::json!({
-            "workflow_id": cfg.workflow_id,
-            "token": cfg.token,
-            "events": events,
-            "ended": ended,
-        }))
-        .send_api()
-        .await?;
-    let ok = res.status().is_success();
-    let body: serde_json::Value = res.json().await.unwrap_or(serde_json::json!({}));
-    if !ok {
-        let msg = body["message"]
-            .as_str()
-            .unwrap_or("ingest rejected")
-            .to_string();
-        return Err(msg.into());
-    }
-    Ok(body["data"]["accepted"].as_u64().unwrap_or(0) as usize)
-}
-
 /// POST the session credentials the proxy observed to the token-gated seed endpoint. Each entry is
 /// `{host, auth_type, config?, secret}`; the server encrypts the secret and stores a host-scoped
 /// credential. Returns the number seeded. Only ever called when `--seed-credentials` is set.
-pub async fn post_seed_credentials(
+pub(super) async fn post_seed_credentials(
     client: &reqwest::Client,
     cfg: &TraceConfig,
     credentials: &[serde_json::Value],
-) -> Result<usize, BoxErr> {
-    let res = client
+) -> Result<usize, Refusal> {
+    let sent = client
         .post(format!(
             "{}/api/v1/web-trace/seed-credential",
             cfg.api_url.trim_end_matches('/')
@@ -338,17 +260,9 @@ pub async fn post_seed_credentials(
             "credentials": credentials,
         }))
         .send_api()
-        .await?;
-    let ok = res.status().is_success();
-    let body: serde_json::Value = res.json().await.unwrap_or(serde_json::json!({}));
-    if !ok {
-        let msg = body["message"]
-            .as_str()
-            .unwrap_or("seed rejected")
-            .to_string();
-        return Err(msg.into());
-    }
-    Ok(body["data"]["seeded"].as_u64().unwrap_or(0) as usize)
+        .await;
+    let data = answer_of(sent).await?;
+    Ok(data["seeded"].as_u64().unwrap_or(0) as usize)
 }
 
 /// The `tshark` argv for a decrypted-HTTP capture over the given keylog file. Split out so the
@@ -386,6 +300,12 @@ pub fn tshark_args(interface: &str, keylog_path: &str) -> Vec<String> {
 /// drives is unit tested. Streams `tshark -T ek`, shapes each packet, batches, and POSTs; flushes
 /// on a timer and on shutdown (Ctrl-C or browser exit) with `ended=true`.
 pub async fn run(cfg: TraceConfig) -> Result<(), BoxErr> {
+    if let Some(host) = cfg.host_filter.as_deref().and_then(host_part) {
+        println!(
+            "Web Tracer: --scope keeps only requests to a host with {host} in its name. A path on any host starts with a slash, as /api/."
+        );
+    }
+
     // Method 2 (local proxy) is the default, minimal-prerequisite path.
     if cfg.method == CaptureMethod::Proxy {
         return super::trace_proxy::run_proxy(cfg)
@@ -447,49 +367,28 @@ pub async fn run(cfg: TraceConfig) -> Result<(), BoxErr> {
     let stdout = tshark.stdout.take().ok_or("tshark produced no stdout")?;
     let mut lines = BufReader::new(stdout).lines();
 
-    let client = crate::api::client();
-    let mut batcher = Batcher::new(cfg.batch_size);
-    let mut total = 0usize;
-    let mut ticker = tokio::time::interval(std::time::Duration::from_secs(cfg.flush_secs.max(1)));
-
-    loop {
-        tokio::select! {
-            line = lines.next_line() => {
-                match line {
-                    Ok(Some(l)) => {
-                        if let Some(raw) = parse_ek_line(&l) {
-                            if let Some(ev) = shape(&raw, cfg.host_filter.as_deref()) {
-                                if let Some(batch) = batcher.push(ev) {
-                                    match post_batch(&client, &cfg, &batch, false).await {
-                                        Ok(n) => { total += n; print!("\r  captured {total} endpoints"); let _ = std::io::Write::flush(&mut std::io::stdout()); }
-                                        Err(e) => eprintln!("\n  could not send the captured requests to Crossfyre: {e}"),
-                                    }
-                                }
-                            }
-                        }
+    let mut outbox = Outbox::new(&cfg);
+    let next = async || {
+        loop {
+            match lines.next_line().await {
+                Ok(Some(line)) => {
+                    let raw = parse_ek_line(&line);
+                    let event = raw.and_then(|raw| shape(&raw, cfg.host_filter.as_deref()));
+                    if event.is_some() {
+                        return event;
                     }
-                    Ok(None) => break, // tshark exited
-                    Err(e) => { eprintln!("\n  capture read error: {e}"); break; }
                 }
-            }
-            _ = ticker.tick() => {
-                if !batcher.is_empty() {
-                    let batch = batcher.drain();
-                    if let Ok(n) = post_batch(&client, &cfg, &batch, false).await { total += n; }
+                Ok(None) => return None, // tshark exited
+                Err(e) => {
+                    eprintln!("\n  capture read error: {e}");
+                    return None;
                 }
-            }
-            _ = tokio::signal::ctrl_c() => {
-                println!("\n  stopping…");
-                break;
             }
         }
-    }
+    };
+    outbox.run(next, tokio::signal::ctrl_c()).await;
 
-    // Final flush closes the session.
-    let tail = batcher.drain();
-    if let Err(e) = post_batch(&client, &cfg, &tail, true).await {
-        eprintln!("  could not send the last captured requests to Crossfyre: {e}");
-    }
+    let total = outbox.finish().await;
     let _ = tshark.start_kill();
     if let Some(mut b) = browser_child {
         let _ = b.start_kill();
@@ -514,50 +413,10 @@ fn create_keylog() -> std::io::Result<Keylog> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    let dir = scratch_dir()?;
+    let dir = scratch_dir("cfx-trace-")?;
     let path = dir.path().join("session.keys");
     opts.open(&path)?;
     Ok(Keylog { path, _dir: dir })
-}
-
-/// A directory of one capture session's own, with a random name, removed with everything
-/// in it when this is dropped. The browser and tshark are handed paths in it, and open
-/// them as this process can, so nobody else may be able to change it while they do.
-pub(crate) struct ScratchDir {
-    path: std::path::PathBuf,
-}
-
-impl ScratchDir {
-    pub(crate) fn path(&self) -> &std::path::Path {
-        &self.path
-    }
-}
-
-impl Drop for ScratchDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
-
-/// A new [`ScratchDir`] in the temp dir, mode 700 on Unix. Elevated on Windows it is in
-/// the system's temp dir instead and open to administrators only, since the operator's
-/// %TEMP% is theirs to change; see [`super::win::admin_temp_dir`].
-pub(crate) fn scratch_dir() -> std::io::Result<ScratchDir> {
-    #[cfg(windows)]
-    if super::sudo_user::root_guards() {
-        let path = super::win::admin_temp_dir("cfx-trace-")?;
-        return Ok(ScratchDir { path });
-    }
-    let mut builder = tempfile::Builder::new();
-    builder.prefix("cfx-trace-");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        builder.permissions(std::fs::Permissions::from_mode(0o700));
-    }
-    Ok(ScratchDir {
-        path: builder.tempdir()?.keep(),
-    })
 }
 
 /// The program to launch for `--browser <name>`. On Linux the browsers are on PATH under
@@ -616,41 +475,6 @@ mod tests {
         let path = keylog.path.clone();
         drop(keylog);
         assert!(!path.exists(), "the keylog outlived its session");
-    }
-
-    /// Elevated on Windows, the operator's %TEMP% is theirs to change, and a junction
-    /// they put in place of the session's directory would send what the browser, tshark
-    /// and this process write there anywhere on the machine.
-    #[cfg(windows)]
-    #[test]
-    fn an_elevated_session_dir_is_admin_only_and_outside_the_operators_temp() {
-        let _root = crate::toolchain::sudo_user::act_as_root();
-        let dir = scratch_dir().expect("scratch dir");
-        assert!(
-            !dir.path().starts_with(std::env::temp_dir()),
-            "{} is in the operator's temp dir",
-            dir.path().display()
-        );
-        let secured = crate::toolchain::win::security_of(dir.path()).expect("security");
-        const ADMINS: [&str; 2] = ["S-1-5-18", "S-1-5-32-544"];
-        if ADMINS.contains(&secured.owner.as_str()) {
-            let allows = secured.allows.expect("an access list");
-            assert!(!allows.is_empty(), "nobody may open it");
-            for (sid, _) in &allows {
-                assert!(
-                    ADMINS.contains(&sid.as_str()),
-                    "{sid} may open the session's dir"
-                );
-            }
-        } else {
-            // Wine, which these tests also run under, keeps no security a directory is
-            // made with and reports one of its own.
-            eprintln!("access list not checked: this system did not keep it");
-        }
-        std::fs::write(dir.path().join("session.keys"), "x").expect("write inside");
-        let path = dir.path().to_path_buf();
-        drop(dir);
-        assert!(!path.exists(), "the directory outlived its session");
     }
 
     #[test]
@@ -737,6 +561,47 @@ mod tests {
     }
 
     #[test]
+    fn a_scope_that_names_a_host_keeps_out_other_hosts_whose_url_holds_it() {
+        let kept = |scope: &str, url: &str| {
+            let raw = RawCapture {
+                method: Some("GET".into()),
+                uri: Some(url.into()),
+                ..Default::default()
+            };
+            shape(&raw, Some(scope)).is_some()
+        };
+        for (scope, url) in [
+            ("app.example.com", "https://app.example.com/cb?code=1"),
+            ("app.example.com", "https://user:pw@app.example.com:8443/"),
+            ("example.com/api/", "https://example.com/api/me"),
+            ("https://app.example.com/", "https://app.example.com/in"),
+            ("example", "https://www.example.com/"),
+            // No host in the scope, so any host will do.
+            ("/api/", "https://other.example/api/me"),
+        ] {
+            assert!(kept(scope, url), "{scope} {url}");
+        }
+        for (scope, url) in [
+            (
+                "app.example.com",
+                "https://login.idp.example/authorize?redirect_uri=https%3A%2F%2Fapp.example.com%2Fcb",
+            ),
+            (
+                "https://app.example.com/",
+                "https://login.idp.example/authorize?next=https://app.example.com/",
+            ),
+            (
+                "example.com",
+                "https://login.idp.example/example.com/authorize",
+            ),
+            ("example.com", "https://example.com@login.idp.example/"),
+            ("example.com/api/", "https://example.com/other"),
+        ] {
+            assert!(!kept(scope, url), "{scope} {url}");
+        }
+    }
+
+    #[test]
     fn body_param_keys_extracts_names_never_values() {
         // JSON object: keys only, values discarded.
         // serde_json's default object map is sorted, so the field SET comes back alphabetical
@@ -763,26 +628,5 @@ mod tests {
         assert!(body_param_keys(None, b"").is_empty());
         // malformed JSON -> nothing, never panics.
         assert!(body_param_keys(Some("application/json"), b"{not json").is_empty());
-    }
-
-    #[test]
-    fn batcher_flushes_at_capacity_and_drains() {
-        let mut b = Batcher::new(2);
-        let ev = TraceEvent {
-            method: "GET".into(),
-            url: "https://h/x".into(),
-            status: None,
-            tech: None,
-            authed: false,
-            content_type: None,
-            body_params: Vec::new(),
-            ..Default::default()
-        };
-        assert!(b.push(ev.clone()).is_none());
-        let flushed = b.push(ev.clone()).expect("flush at capacity");
-        assert_eq!(flushed.len(), 2);
-        assert!(b.is_empty());
-        assert!(b.push(ev).is_none()); // one below capacity, no flush
-        assert_eq!(b.drain().len(), 1);
     }
 }

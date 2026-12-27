@@ -79,17 +79,17 @@ impl Prober {
 
         let mut headers_map = HeaderMap::new();
 
+        // An error here reaches whoever reads the scan, so it says no value, nor a header
+        // or a login that is miswritten, which can hold one.
         for header in &config.headers {
             if let Some((key, value)) = header.split_once(':') {
                 let header_name = HeaderName::from_bytes(key.trim().as_bytes())
-                    .map_err(|e| format!("Invalid header name '{key}': {e}"))?;
+                    .map_err(|e| format!("{e}. A header is written 'Name: value'"))?;
                 let header_value = HeaderValue::from_str(value.trim())
-                    .map_err(|e| format!("Invalid header value '{value}': {e}"))?;
+                    .map_err(|e| format!("Invalid value for header '{key}': {e}"))?;
                 headers_map.insert(header_name, header_value);
             } else {
-                return Err(format!(
-                    "Invalid header format '{header}'. Use 'Key: Value'"
-                ));
+                return Err("Invalid header. One is written 'Name: value'".to_string());
             }
         }
 
@@ -122,17 +122,16 @@ impl Prober {
                         .map_err(|e| format!("Invalid basic auth header: {e}"))?,
                 );
             } else {
-                return Err(format!(
-                    "Invalid basic_auth format '{}'. Use 'username:password'",
-                    config.basic_auth
-                ));
+                return Err("Invalid basic_auth. It is written 'username:password'".to_string());
             }
         }
 
         // Content-discovery client via the transport layer. Config headers/cookies
         // are app headers (always sent); the impersonate backend emulates a real
-        // browser fingerprint from the UA family. No timeout, matching the prior
-        // bare client. accept_invalid_certs stays false as before.
+        // browser fingerprint from the UA family. accept_invalid_certs stays false as
+        // before. The timeout covers the body too: a target that takes a request and
+        // never finishes answering would otherwise keep a worker, and its place under a
+        // rate cap, for ever.
         // Attribution token (Identify posture) survives emulation as an app header.
         if let Some(token) = &config.identify {
             if let Ok(val) = transport::HeaderValue::from_str(token) {
@@ -141,7 +140,7 @@ impl Prober {
         }
         let reqwest_client = transport::build_client(
             transport::ClientConfig {
-                timeout: None,
+                timeout: Some(std::time::Duration::from_millis(config.timeout.max(1000))),
                 redirect: policy,
                 accept_invalid_certs: false,
                 cookie_store: config.store_cookies,
@@ -151,6 +150,8 @@ impl Prober {
                 emulate: config.evasive,
                 resolve: config.resolve.clone(),
                 block_internal: config.block_internal,
+                block_metadata: false,
+                keep_out: None,
                 // A redirect off the target's origin is reported as the 3xx it is,
                 // not followed to a host the run was not pointed at.
                 same_origin_redirects: true,
@@ -370,6 +371,61 @@ mod tests {
             calibration_url("http://h/app/", "::FUZZ::", "probe"),
             "http://h/app/probe"
         );
+    }
+
+    /// A target that takes every request, writes `said` and then keeps the connection
+    /// open without another byte.
+    async fn stalls_after(said: &'static str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = s.read(&mut buf).await;
+                    let _ = s.write_all(said.as_bytes()).await;
+                    while matches!(s.read(&mut buf).await, Ok(n) if n > 0) {}
+                });
+            }
+        });
+        base
+    }
+
+    /// What a probe of a target that [`stalls_after`] `said` gives, with a timeout of a
+    /// second, or a panic when it is still waiting after five.
+    async fn probed(said: &'static str) -> Result<ProbeResult, ProbeError> {
+        let base = stalls_after(said).await;
+        let mut args = cli_args::defaults_for_tests();
+        args.url = vec![format!("{base}/::FUZZ::")];
+        args.timeout = 1000;
+        let prober = Prober::new(&args).await.unwrap();
+        let work = Work {
+            url: format!("{base}/admin"),
+            entry_id: 1,
+            method: "get".into(),
+        };
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            prober.probe_url(&work, false),
+        )
+        .await
+        .expect("the probe waits on a target that never finishes answering")
+    }
+
+    #[tokio::test]
+    async fn a_target_that_never_answers_is_a_failed_request() {
+        let got = probed("").await;
+        assert!(matches!(got, Err(ProbeError::RequestFailed(_))), "{got:?}");
+    }
+
+    /// The path answered, so it is found, whatever became of its body.
+    #[tokio::test]
+    async fn a_body_that_never_ends_does_not_hold_the_probe() {
+        let got = probed("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n")
+            .await
+            .unwrap();
+        assert_eq!((got.status.as_str(), got.response.status), ("found", 200));
     }
 
     #[tokio::test]

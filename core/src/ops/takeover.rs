@@ -6,7 +6,12 @@
 //! below matches the vuln-scan handler rather than the enum one.
 
 use super::{OpEnv, Relay};
-use crate::*;
+
+/// Whether a `finding` event's data is a takeover found. voyage also sends a name it could
+/// not settle as a finding at `info`, which is passed on but found nothing.
+fn is_found(data: &serde_json::Value) -> bool {
+    data["verdict"] != "unknown"
+}
 
 pub async fn handle(env: OpEnv) {
     let OpEnv {
@@ -66,7 +71,7 @@ pub async fn handle(env: OpEnv) {
     let mut total: i64 = 0;
     let mut last_prog = std::time::Instant::now();
 
-    let (mut lines, writer) = match super::open_engine("voyage", &req, lease).await {
+    let (mut lines, _writer) = match super::open_engine("voyage", &req, lease).await {
         Ok(c) => c,
         Err(super::EngineOpen::Refused(why)) => {
             relay.refuse(&why).await;
@@ -77,22 +82,21 @@ pub async fn handle(env: OpEnv) {
             return;
         }
     };
-    while let Ok(Some(line)) = lines.next_line().await {
-        if !workflow_id.is_empty() && is_workflow_cancelled(&workflow_id) {
-            drop(lines);
-            drop(writer);
-            return;
-        }
-        if line.trim().is_empty() {
-            continue;
-        }
-        let Ok(event) = serde_json::from_str::<serde_json::Value>(&line) else {
-            continue;
+    loop {
+        let event = match lines.hear("voyage", &workflow_id).await {
+            super::Heard::Event(e) => e,
+            super::Heard::Cancelled => return,
+            super::Heard::Failed(why) => {
+                relay.fail(&why).await;
+                return;
+            }
         };
 
         match event["type"].as_str().unwrap_or("") {
             "finding" => {
-                found_count += 1;
+                if is_found(&event["data"]) {
+                    found_count += 1;
+                }
                 let mut fdata = event["data"].clone();
                 if let Some(obj) = fdata.as_object_mut() {
                     obj.insert("operation_id".to_string(), serde_json::json!(op_id));
@@ -124,13 +128,6 @@ pub async fn handle(env: OpEnv) {
                 }
             }
             "done" => break,
-            "error" => {
-                eprintln!(
-                    "[op] FAIL voyage takeover error: {}",
-                    event["message"].as_str().unwrap_or("unknown")
-                );
-                break;
-            }
             _ => {}
         }
 
@@ -156,4 +153,23 @@ pub async fn handle(env: OpEnv) {
             Some((processed.max(1), total.max(processed).max(1))),
         )
         .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A name voyage could not settle is not counted as found; each of its findings is.
+    #[test]
+    fn a_name_not_settled_is_not_counted_as_found() {
+        for (verdict, found) in [
+            ("dangling_nxdomain", true),
+            ("unclaimed_service", true),
+            ("lame_delegation", true),
+            ("unknown", false),
+        ] {
+            let data = serde_json::json!({"target": "a.example.test", "verdict": verdict});
+            assert_eq!(is_found(&data), found, "{verdict}");
+        }
+    }
 }

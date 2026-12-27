@@ -1,25 +1,14 @@
 //! Inbound listener policy for the engine daemons.
 //!
-//! The daemons speak newline-delimited JSON over raw TCP. There is no session,
-//! no handshake and no per-connection state, so **the bind address is the
-//! security boundary**. They used to bind `0.0.0.0`, which put an unauthenticated
-//! command channel on every interface: anyone who could reach the port could
-//! drive a scan, and `ambulo`'s wordlist parameter is a filesystem path, so they
-//! could also read files off the host one line at a time.
+//! The daemons speak newline-delimited JSON over raw TCP, with no session and no
+//! handshake, so two things say who may use one: the address it listens on, which is
+//! loopback, and the token every request carries, which keeps out the other accounts on
+//! the machine (see [`secret`]).
 //!
-//! Loopback is now the default. That costs nothing in the normal deployment,
-//! because the node dials `127.0.0.1` (`toolchain::config::engine_addr`) whether
-//! or not the daemon is listening more widely.
-//!
-//! Two escape hatches exist for operators who genuinely split the node and the
-//! engines across hosts, and they are deliberately awkward:
+//! Two variables are for operators who split the node and the engines across hosts:
 //!
 //! * [`BIND_ENV`] moves the listener off loopback.
-//! * [`TOKEN_ENV`] sets a shared secret that clients must present.
-//!
-//! Binding off loopback without a token is permitted (an operator may have put
-//! the port behind a firewall or a private network) but it is announced on every
-//! start, because it is the configuration that used to be the silent default.
+//! * [`TOKEN_ENV`] sets the token, where the clients cannot read the file it is kept in.
 //!
 //! It is also where an engine's client starts the engine's daemon when none runs
 //! ([`Daemon`]), and where a daemon started that way exits once nothing uses it
@@ -28,13 +17,20 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 mod db;
+mod follow;
 mod idle;
 mod lines;
+pub mod listener;
+pub mod operator;
 pub mod ports;
+pub mod secret;
 mod start;
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
 mod words;
 
-pub use db::{DbAction, PurgeArgs, answer, ask, list_scans, resume_request, run_db};
+pub use db::{DbAction, PurgeArgs, answer, ask, exchange, list_scans, resume_request, run_db};
+pub use follow::{BROKEN_OFF, follow};
 pub use idle::{IDLE_EXIT_ENV, exit_when_idle, spawn_busy};
 pub use lines::{Lines, MAX_LINE};
 pub use start::{Daemon, LOG_LIMIT, NO_AUTOSTART_ENV, daemon_args, not_running, unit_name};
@@ -43,7 +39,8 @@ pub use words::{CHUNK_WORDS, WORDS_FOLLOW, WordChunks, list_name, send_words};
 /// Moves a daemon listener off loopback. Value is an IP, not a host name.
 pub const BIND_ENV: &str = "CFX_DAEMON_BIND";
 
-/// Shared secret required in each request envelope when set.
+/// The token each request has to carry, in place of the one kept in the toolchain
+/// directory (see [`secret`]).
 pub const TOKEN_ENV: &str = "CFX_DAEMON_TOKEN";
 
 /// Bind address for a daemon on `port`.
@@ -78,27 +75,42 @@ pub fn bind_addr_from(raw: Option<&str>, port: u16) -> SocketAddr {
     }
 }
 
-/// The shared-secret check applied to each request envelope.
+/// The token check applied to each request envelope. A default one holds no token and
+/// lets every request through, for the daemons' own tests.
 #[derive(Clone, Debug, Default)]
 pub struct Gate {
     secret: Option<String>,
 }
 
 impl Gate {
-    /// Reads [`TOKEN_ENV`]. An unset, blank or whitespace-only value disables the
-    /// check, matching the treatment of empty secrets elsewhere in the platform:
-    /// a blank secret must never be a secret that everything matches.
-    pub fn from_env() -> Self {
-        let secret = std::env::var(TOKEN_ENV)
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        Self { secret }
+    /// The gate a daemon starts with, which holds the token [`TOKEN_ENV`] sets or the one
+    /// kept in the toolchain directory, written now when there is none. Taken before the
+    /// daemon listens, so whoever reaches it finds the token there. A daemon that can
+    /// have no token does not start.
+    pub fn of_the_toolchain() -> std::io::Result<Self> {
+        Self::holding(secret::from_env(), toolchain_dir().as_deref())
     }
 
-    /// Whether a token is required at all.
-    pub fn enabled(&self) -> bool {
-        self.secret.is_some()
+    /// [`Gate::of_the_toolchain`] given what the environment says.
+    fn holding(set: Option<String>, dir: Option<&std::path::Path>) -> std::io::Result<Self> {
+        let token = match (set, dir) {
+            (Some(token), _) => token,
+            (None, Some(dir)) => secret::keep_in(dir)?,
+            (None, None) => {
+                return Err(std::io::Error::other(format!(
+                    "there is no home directory to keep the daemon's token in. Set \
+                     {TOOLCHAIN_DIR_ENV} to the toolchain directory"
+                )));
+            }
+        };
+        Ok(Self::with_token(token))
+    }
+
+    /// The gate that lets through what carries `token`.
+    pub fn with_token(token: String) -> Self {
+        Self {
+            secret: Some(token),
+        }
     }
 
     /// Whether `token` satisfies the gate.
@@ -135,29 +147,11 @@ impl Gate {
             Some(UNAUTHORIZED)
         }
     }
+}
 
-    /// Prints the listener's posture once at start.
-    ///
-    /// Worth the line on stdout: "unauthenticated on every interface" was the old
-    /// default and left no trace, so the configuration that reproduces it should
-    /// be the one that is hardest to run without noticing.
-    pub fn announce(&self, service: &str, addr: SocketAddr) {
-        let public = !addr.ip().is_loopback();
-        match (public, self.enabled()) {
-            (true, false) => eprintln!(
-                "warning: {service} daemon is listening on {addr}, which is not \
-                 loopback, and {TOKEN_ENV} is unset. Any host that can reach this \
-                 port can drive this engine. Set {TOKEN_ENV} or bind loopback."
-            ),
-            (true, true) => {
-                println!("{service} daemon listening on {addr} (token required)")
-            }
-            (false, true) => {
-                println!("{service} daemon listening on {addr} (token required)")
-            }
-            (false, false) => println!("{service} daemon listening on {addr}"),
-        }
-    }
+/// Says once, at start, where a daemon listens.
+pub fn announce(service: &str, addr: SocketAddr) {
+    println!("{service} daemon listening on {addr}");
 }
 
 /// Sent before closing on a line that is not a JSON object. It carries both
@@ -165,7 +159,7 @@ impl Gate {
 const NOT_A_REQUEST: &str =
     "{\"type\":\"error\",\"status\":\"error\",\"message\":\"not a JSON request\"}\n";
 
-/// Sent before closing on a request without the configured token, in the same
+/// Sent before closing on a request without the daemon's token, in the same
 /// `type`/`message` envelope as every other reply: a client that breaks on
 /// `type == "error"` has to recognise it, or it waits for a line that never comes.
 const UNAUTHORIZED: &str = "{\"type\":\"error\",\"message\":\"unauthorized\"}\n";
@@ -206,12 +200,29 @@ mod tests {
         assert_eq!(a.port(), 4441);
     }
 
+    /// With no token set, a daemon holds its callers to the one in the toolchain
+    /// directory, which its clients read.
     #[test]
-    fn an_unset_token_allows_everything() {
-        let g = Gate { secret: None };
-        assert!(g.allows(None));
-        assert!(g.allows(Some("anything")));
-        assert!(!g.enabled());
+    fn a_daemon_takes_only_requests_with_its_toolchains_token() {
+        let dir = std::env::temp_dir().join(format!("dguard-gate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let gate = Gate::holding(None, Some(&dir)).unwrap();
+        let req = serde_json::json!({"operation": "db_reset"});
+        assert_eq!(gate.refusal(&req.to_string()), Some(UNAUTHORIZED));
+        let guess = encode_with(&req, Some(&"0".repeat(64)));
+        assert_eq!(gate.refusal(&guess), Some(UNAUTHORIZED));
+        let line = encode_from(&req, None, Some(&dir));
+        assert_eq!(gate.refusal(&line), None);
+
+        // One that is set stands in its place, for the daemon and the client alike.
+        let set = || Some("sekrit".to_string());
+        let gate = Gate::holding(set(), Some(&dir)).unwrap();
+        assert_eq!(gate.refusal(&line), Some(UNAUTHORIZED));
+        let line = encode_from(&req, set(), Some(&dir));
+        assert_eq!(gate.refusal(&line), None);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(Gate::holding(None, None).is_err());
     }
 
     #[test]
@@ -224,7 +235,6 @@ mod tests {
         assert!(!g.allows(Some("")));
         assert!(!g.allows(Some("sekri")));
         assert!(!g.allows(Some("sekrit ")));
-        assert!(g.enabled());
     }
 
     #[test]
@@ -270,15 +280,23 @@ mod tests {
     }
 }
 
-/// Serialises a daemon request envelope, stamping in the configured token.
+/// Serialises a daemon request envelope, stamping in the daemons' token: the one
+/// [`TOKEN_ENV`] sets, or the one kept in the toolchain directory. A client that can read
+/// neither sends none, and is refused.
 ///
-/// Callers build their request as a `json!` object and hand it here instead of
-/// calling `serde_json::to_string` directly, so that a deployment which sets
-/// [`TOKEN_ENV`] authenticates every call site at once. With no token set this
-/// is exactly `to_string`, which is why turning the gate on is a deployment
-/// decision rather than a code change.
+/// The line is for a listener [`listener::before_token`] let through.
 pub fn encode(req: &serde_json::Value) -> String {
-    encode_with(req, std::env::var(TOKEN_ENV).ok().as_deref())
+    encode_from(req, secret::from_env(), toolchain_dir().as_deref())
+}
+
+/// [`encode`] given what the environment says.
+fn encode_from(
+    req: &serde_json::Value,
+    set: Option<String>,
+    dir: Option<&std::path::Path>,
+) -> String {
+    let token = set.or_else(|| secret::kept_in(dir?));
+    encode_with(req, token.as_deref())
 }
 
 /// The stamping decision, without touching the environment. See [`bind_addr_from`].
@@ -315,7 +333,7 @@ pub const EGRESS_OP: &str = "egress";
 /// The fields a wrapper may have. Anything else is an instruction this engine does
 /// not understand, and an op whose traffic it might change is refused rather than
 /// run without it.
-const WRAPPER_FIELDS: [&str; 4] = ["operation", "egress", "inner", "token"];
+const WRAPPER_FIELDS: [&str; 3] = ["operation", "egress", "inner"];
 
 /// `inner` wrapped with the egress a node chose for it.
 pub fn wrap_egress(inner: &serde_json::Value, egress: &serde_json::Value) -> serde_json::Value {
@@ -323,6 +341,10 @@ pub fn wrap_egress(inner: &serde_json::Value, egress: &serde_json::Value) -> ser
 }
 
 /// The request a line asks for, and the egress it was wrapped with.
+///
+/// The token [`encode`] put on the line was for the [`Gate`], which has checked it, so the
+/// request comes back without it: what is left is kept as a scan's settings, and a token
+/// among them reads as a credential of the scan's.
 ///
 /// A request with no wrapper comes back as it is, with `None`. A wrapped one comes
 /// back as its `inner` request and the `egress` object, unread: what the object
@@ -337,11 +359,12 @@ pub fn wrap_egress(inner: &serde_json::Value, egress: &serde_json::Value) -> ser
 ///   name, so it would otherwise be dropped without a word and the op sent by
 ///   whatever route it would have taken.
 pub fn split_egress(
-    v: serde_json::Value,
+    mut v: serde_json::Value,
 ) -> Result<(serde_json::Value, Option<serde_json::Value>), String> {
-    let Some(obj) = v.as_object() else {
+    let Some(obj) = v.as_object_mut() else {
         return Ok((v, None));
     };
+    obj.remove("token");
     if obj.get("operation").and_then(|o| o.as_str()) != Some(EGRESS_OP) {
         if obj.contains_key(EGRESS_OP) {
             return Err(stray_egress());
@@ -396,9 +419,14 @@ mod egress_tests {
         assert_eq!(split_egress(wrapped), Ok((inner, Some(egress))));
     }
 
+    /// A request comes back without the token its client put on the line, wrapped or not.
     #[test]
-    fn the_token_rides_on_the_wrapper() {
+    fn the_token_stays_on_the_line() {
         let inner = json!({"operation": "scan"});
+        let line = encode_with(&inner, Some("t"));
+        let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(v["token"], "t");
+        assert_eq!(split_egress(v), Ok((inner.clone(), None)));
         let line = encode_with(&wrap_egress(&inner, &json!({"v": 1})), Some("t"));
         let v: serde_json::Value = serde_json::from_str(&line).unwrap();
         assert_eq!(v["token"], "t");
@@ -1572,16 +1600,27 @@ pub const TOOLCHAIN_DIR_ENV: &str = "CROSSFYRE_TOOLCHAIN_DIR";
 /// The toolchain directory: the one [`TOOLCHAIN_DIR_ENV`] names, else
 /// `~/.config/crossfyre` on Linux and `crossfyre` in the per-user config directory
 /// elsewhere (`~/Library/Application Support` on macOS, `%APPDATA%` on Windows), which
-/// is where the CLI writes it. None when there is no home directory to look in.
+/// is where the CLI writes it. For root itself it is in the home of the account the
+/// engines run as for it (see [`operator::service`]). None when there is no home
+/// directory to look in.
 pub fn toolchain_dir() -> Option<std::path::PathBuf> {
-    toolchain_dir_from(std::env::var_os(TOOLCHAIN_DIR_ENV))
+    toolchain_dir_from(
+        std::env::var_os(TOOLCHAIN_DIR_ENV),
+        operator::service().map(|(_, _, home, _)| home),
+    )
 }
 
-/// [`toolchain_dir`] given the variable's value, so it is tested without changing the
-/// environment. An empty value names nothing.
-fn toolchain_dir_from(named: Option<std::ffi::OsString>) -> Option<std::path::PathBuf> {
+/// [`toolchain_dir`] given the variable's value and the service account's home, so it is
+/// tested without changing the environment. An empty value names nothing.
+fn toolchain_dir_from(
+    named: Option<std::ffi::OsString>,
+    service: Option<std::path::PathBuf>,
+) -> Option<std::path::PathBuf> {
     if let Some(dir) = named.filter(|d| !d.is_empty()) {
         return Some(dir.into());
+    }
+    if let Some(home) = service {
+        return Some(home.join(".config").join("crossfyre"));
     }
     let root = if cfg!(target_os = "linux") {
         dirs::home_dir()?.join(".config")
@@ -1599,7 +1638,7 @@ mod toolchain_dir_tests {
     #[test]
     fn the_directory_the_variable_names_is_the_one_used() {
         assert_eq!(
-            toolchain_dir_from(Some("/srv/cfx".into())),
+            toolchain_dir_from(Some("/srv/cfx".into()), Some("/var/lib/s".into())),
             Some(PathBuf::from("/srv/cfx"))
         );
     }
@@ -1607,8 +1646,16 @@ mod toolchain_dir_tests {
     #[test]
     fn an_empty_variable_names_nothing() {
         assert_eq!(
-            toolchain_dir_from(Some("".into())),
-            toolchain_dir_from(None)
+            toolchain_dir_from(Some("".into()), None),
+            toolchain_dir_from(None, None)
+        );
+    }
+
+    #[test]
+    fn root_finds_the_directory_of_the_account_the_engines_run_as() {
+        assert_eq!(
+            toolchain_dir_from(None, Some("/var/lib/s".into())),
+            Some(PathBuf::from("/var/lib/s/.config/crossfyre"))
         );
     }
 
@@ -1617,7 +1664,7 @@ mod toolchain_dir_tests {
     #[test]
     fn without_the_variable_it_is_in_the_user_s_config_directory() {
         let home = dirs::home_dir().expect("a home directory");
-        let dir = toolchain_dir_from(None).expect("a toolchain directory");
+        let dir = toolchain_dir_from(None, None).expect("a toolchain directory");
         if cfg!(target_os = "linux") {
             assert_eq!(dir, home.join(".config").join("crossfyre"));
         } else {
@@ -1632,8 +1679,9 @@ mod toolchain_dir_tests {
 // ---------------------------------------------------------------------------
 
 /// How [`wait_for`] begins each line that says what a daemon waits for. A client that
-/// started the daemon reads it in the daemon's log, and stops waiting itself.
-pub(crate) const WAITING: &str = "[dguard] waiting for ";
+/// started the daemon reads it in the daemon's log, and stops waiting itself; crossfyre
+/// reads it there to say why an engine that runs does not work.
+pub const WAITING: &str = "[dguard] waiting for ";
 
 /// Wait for a dependency the daemon cannot start without, instead of dying.
 ///

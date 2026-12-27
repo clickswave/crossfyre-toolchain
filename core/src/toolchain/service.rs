@@ -286,6 +286,25 @@ pub fn install_node_service(
     Ok(())
 }
 
+/// Whether the node service runs the nodes registered in `data_dir`.
+pub fn node_service_names(data_dir: &std::path::Path) -> bool {
+    let names = format!(" --data-dir {}", data_dir.display());
+    std::fs::read_to_string(dguard::operator::NODE_UNIT)
+        .is_ok_and(|unit| unit.lines().any(|l| l.ends_with(&names)))
+}
+
+/// Write the node service that is there again, for `data_dir`, and restart it if it runs.
+pub fn renew_node_service(
+    cli: &std::path::Path,
+    data_dir: &std::path::Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    node::create(cli, data_dir)?;
+    if matches!(node::status().as_str(), "running" | "activating") {
+        node::action("restart")?;
+    }
+    Ok(())
+}
+
 /// The node worker the node unit runs: the one in the bin directory.
 pub fn node_binary() -> std::path::PathBuf {
     super::config::get_bin_dir().join(super::config::file_name("node"))
@@ -410,6 +429,88 @@ pub fn root_may_run(path: &std::path::Path) -> Result<(), String> {
         judge_root_run(&chain)?;
     }
     Ok(())
+}
+
+/// [`root_may_run`] for everything in the folder `top`, a canonical path that has itself
+/// been judged with the directories above it. A link is judged by where it leads as well,
+/// and one to a folder outside `top`, whose contents are not looked at, is refused.
+#[cfg(unix)]
+pub fn root_may_run_all_in(top: &std::path::Path) -> Result<(), String> {
+    for path in everything_in(top)? {
+        judge_one_in(top, &path)?;
+    }
+    Ok(())
+}
+
+/// [`root_may_run_all_in`] for `path`, one thing in `top`. One that has gone since it was
+/// listed, as a file Python writes under a passing name does, cannot be loaded. Its folder
+/// was judged before it, so only root can put something in its place.
+#[cfg(unix)]
+fn judge_one_in(top: &std::path::Path, path: &std::path::Path) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    let failed = |e: std::io::Error| format!("{}: {e}", path.display());
+    let judged = || {
+        let m = std::fs::symlink_metadata(path).map_err(failed)?;
+        if !m.is_symlink() {
+            return judge_root_run(&[PathOwner {
+                path: path.to_path_buf(),
+                uid: m.uid(),
+                gid: m.gid(),
+                mode: m.mode(),
+            }]);
+        }
+        let real = std::fs::canonicalize(path).map_err(failed)?;
+        if real.is_dir() && !real.starts_with(top) {
+            return Err(format!(
+                "{} leads to a folder outside {}",
+                path.display(),
+                top.display()
+            ));
+        }
+        root_may_run(path)
+    };
+    judged().or_else(|why| if is_gone(path) { Ok(()) } else { Err(why) })
+}
+
+/// Whether nothing is at `path` any more, not even a link.
+#[cfg(unix)]
+fn is_gone(path: &std::path::Path) -> bool {
+    std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// The path of everything in the folder `top` and the folders below it, following no link.
+/// A folder comes before what is in it. One that goes away meanwhile is passed over, and
+/// `top` is not.
+#[cfg(unix)]
+fn everything_in(top: &std::path::Path) -> Result<Vec<std::path::PathBuf>, String> {
+    let mut found = Vec::new();
+    let mut folders = vec![top.to_path_buf()];
+    while let Some(dir) = folders.pop() {
+        match folder_entries(&dir) {
+            Ok(entries) => {
+                for (path, is_folder) in entries {
+                    if is_folder {
+                        folders.push(path.clone());
+                    }
+                    found.push(path);
+                }
+            }
+            Err(_) if dir != top && is_gone(&dir) => {}
+            Err(e) => return Err(format!("{}: {e}", dir.display())),
+        }
+    }
+    Ok(found)
+}
+
+/// The path of each thing in the folder `dir`, and whether it is a folder itself.
+#[cfg(unix)]
+fn folder_entries(dir: &std::path::Path) -> std::io::Result<Vec<(std::path::PathBuf, bool)>> {
+    std::fs::read_dir(dir)?
+        .map(|entry| {
+            let entry = entry?;
+            Ok((entry.path(), entry.file_type()?.is_dir()))
+        })
+        .collect()
 }
 
 /// The owner of a file or directory on Windows and who its access list lets do what, as
@@ -860,7 +961,7 @@ mod node {
     use std::fs;
 
     const UNIT: &str = "crossfyre-node.service";
-    const UNIT_PATH: &str = "/etc/systemd/system/crossfyre-node.service";
+    const UNIT_PATH: &str = dguard::operator::NODE_UNIT;
 
     fn require_root() -> Result<(), Box<dyn std::error::Error>> {
         if unsafe { libc::geteuid() } != 0 {
@@ -879,7 +980,7 @@ mod node {
         if !super::systemd_runs() {
             return Err("systemd is not running here, so the node cannot run as a service".into());
         }
-        let sudo_user = super::super::sudo_user::sudo_user_info().map(|(_, _, _, name)| name);
+        let sudo_user = dguard::operator::sudo_user();
         // The supervisor is the separate `node` worker binary in the bin directory,
         // and it runs as root, so it has to be a file only root can replace.
         super::root_may_run(&super::node_binary())?;
@@ -1115,7 +1216,7 @@ mod node {
         data_dir: &std::path::Path,
     ) -> Result<(), Box<dyn std::error::Error>> {
         require_root()?;
-        let sudo_user = super::super::sudo_user::sudo_user_info().map(|(_, _, _, name)| name);
+        let sudo_user = dguard::operator::sudo_user();
         // The daemon runs the node worker as root, so it has to be a file only root can
         // replace.
         super::root_may_run(&super::node_binary())?;
@@ -1502,8 +1603,7 @@ mod imp {
 #[cfg(target_os = "macos")]
 mod imp {
     use super::super::sudo_user::{
-        create_dir_all_for_invoking_user, invoking_user_home, sudo_user_info,
-        write_for_invoking_user,
+        create_dir_all_for_invoking_user, invoking_user_home, operator, write_for_invoking_user,
     };
     use super::launchd;
     use std::path::PathBuf;
@@ -1523,7 +1623,7 @@ mod imp {
 
     /// The user whose agents these are: the invoking one under sudo.
     fn domain() -> String {
-        let uid = sudo_user_info()
+        let uid = operator()
             .map(|(uid, _, _, _)| uid)
             .unwrap_or_else(|| unsafe { libc::getuid() });
         launchd::user_domain(uid)
@@ -2048,6 +2148,64 @@ mod tests {
         let err = admin_only_along(given, real, security_of)
             .expect_err("a path through a junction the user owns");
         assert!(err.contains(USER), "{err}");
+    }
+
+    /// Everything below the folder is looked at, however deep. Whether root's own files then
+    /// pass, and only they, shows when the tests run as root.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_root_loads_code_from_is_judged_with_all_that_is_in_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let top = std::env::temp_dir().join(format!("cfx-judged-folder-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&top);
+        let site = top.join("python/lib/site-packages");
+        std::fs::create_dir_all(&site).expect("mkdir");
+        std::fs::create_dir_all(top.join("elsewhere")).expect("mkdir");
+        std::fs::write(top.join("elsewhere/theirs.py"), "").expect("write");
+        let top = std::fs::canonicalize(&top).expect("canonicalize");
+        let (python, site) = (top.join("python"), top.join("python/lib/site-packages"));
+        let pth = site.join("some.pth");
+        std::fs::write(&pth, "").expect("write");
+        let link = python.join("linked");
+        std::os::unix::fs::symlink("lib", &link).expect("symlink");
+        let mode = |mode| {
+            std::fs::set_permissions(&pth, std::fs::Permissions::from_mode(mode)).expect("chmod")
+        };
+
+        let mut found = everything_in(&python).expect("read");
+        found.sort();
+        assert_eq!(
+            found,
+            [python.join("lib"), site.clone(), pth.clone(), link.clone()]
+        );
+
+        // A link may lead to a folder that is looked at as well, and to no other.
+        let outside = "leads to a folder outside";
+        let why = judge_one_in(&python, &link).err().unwrap_or_default();
+        assert!(!why.contains(outside), "{why}");
+        let out = python.join("out");
+        std::os::unix::fs::symlink("../elsewhere", &out).expect("symlink");
+        let why = judge_one_in(&python, &out).expect_err("leads outside");
+        assert!(why.contains(outside), "{why}");
+        std::fs::remove_file(&out).expect("remove");
+        // What has gone since it was listed refuses nothing, and a folder that is not
+        // there to begin with does.
+        judge_one_in(&python, &out).expect("gone");
+        everything_in(&out).expect_err("not there");
+
+        if crate::os::is_elevated() {
+            mode(0o644);
+            root_may_run_all_in(&python).expect("all of it is root's");
+            mode(0o666);
+            let refused = root_may_run_all_in(&python).expect_err("open to others");
+            assert!(refused.contains("some.pth may be written"), "{refused}");
+            mode(0o644);
+            std::fs::remove_file(&link).expect("remove");
+            std::os::unix::fs::symlink("../elsewhere", &link).expect("symlink");
+            let refused = root_may_run_all_in(&python).expect_err("leads outside");
+            assert!(refused.contains("leads to a folder outside"), "{refused}");
+        }
+        let _ = std::fs::remove_dir_all(&top);
     }
 
     fn owned(path: &str, uid: u32, gid: u32, mode: u32) -> PathOwner {

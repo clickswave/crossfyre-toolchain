@@ -4,6 +4,7 @@
 
 mod address_rail;
 mod audit_rail;
+mod budget_rail;
 mod cancel_rail;
 mod cloud_approval_rail;
 mod cloud_key_rail;
@@ -17,6 +18,7 @@ mod exclude_rail;
 mod fake_cloud;
 #[cfg(unix)]
 pub(crate) mod fake_wb;
+mod fingerprint_rail;
 mod http_rail;
 mod injection_rail;
 mod kept_paging;
@@ -24,8 +26,10 @@ mod limits_rail;
 mod oast_rail;
 mod rate_cap_rail;
 mod redirect_rail;
+mod refusal_text;
 mod scope_rail;
 pub(crate) mod support;
+mod takeover_rail;
 mod templates_rail;
 mod tools_snapshot;
 mod verify_rail;

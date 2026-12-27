@@ -226,6 +226,156 @@ async fn serve_nats(s: TcpStream, keep: Arc<Mutex<Vec<(String, Value)>>>) {
     }
 }
 
+/// A NATS credential good for `secs` from now: a user JWT and its seed.
+pub fn nats_credential(secs: u64) -> (String, String) {
+    use base64::Engine as _;
+    let user = nkeys::KeyPair::new_user();
+    let now = unix_now().as_secs();
+    let claims = json!({"sub": user.public_key(), "iat": now, "exp": now + secs});
+    let claims = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims.to_string());
+    (format!("h.{claims}.s"), user.seed().unwrap())
+}
+
+fn unix_now() -> Duration {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+}
+
+/// How long `jwt` is still good for, when `sig` is its user's signature of `nonce`.
+fn signed_for(jwt: &str, sig: &str, nonce: &str) -> Option<Duration> {
+    use base64::Engine as _;
+    let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let claims: Value = serde_json::from_slice(&b64.decode(jwt.split('.').nth(1)?).ok()?).ok()?;
+    nkeys::KeyPair::from_public_key(claims["sub"].as_str()?)
+        .ok()?
+        .verify(nonce.as_bytes(), &b64.decode(sig).ok()?)
+        .ok()?;
+    Duration::from_secs(claims["exp"].as_u64()?).checked_sub(unix_now())
+}
+
+/// A NATS server that takes a connection only with a [`nats_credential`], and ends it when
+/// that one runs out, as nats-server does.
+pub struct SignedNats {
+    pub url: String,
+    state: Arc<Mutex<Signed>>,
+    revoked: tokio::sync::watch::Sender<Vec<String>>,
+}
+
+#[derive(Default)]
+struct Signed {
+    logins: Vec<String>,
+    /// The subject and id of each subscription, and the connection it was made on.
+    subs: Vec<(String, String, tokio::sync::mpsc::UnboundedSender<String>)>,
+}
+
+impl SignedNats {
+    pub async fn start() -> SignedNats {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("nats://127.0.0.1:{}", l.local_addr().unwrap().port());
+        let nats = SignedNats {
+            url,
+            state: Arc::default(),
+            revoked: tokio::sync::watch::Sender::new(Vec::new()),
+        };
+        let (state, revoked) = (Arc::clone(&nats.state), nats.revoked.subscribe());
+        tokio::spawn(async move {
+            while let Ok((s, _)) = l.accept().await {
+                tokio::spawn(serve_signed(s, Arc::clone(&state), revoked.clone()));
+            }
+        });
+        nats
+    }
+
+    /// The JWT of each connection taken, in order.
+    pub fn logins(&self) -> Vec<String> {
+        self.state.lock().unwrap().logins.clone()
+    }
+
+    /// Deliver `payload` to every connection subscribed to `subject`.
+    pub fn send(&self, subject: &str, payload: &str) {
+        for (_, sid, out) in self
+            .state
+            .lock()
+            .unwrap()
+            .subs
+            .iter()
+            .filter(|(s, _, _)| s == subject)
+        {
+            let _ = out.send(format!(
+                "MSG {subject} {sid} {}\r\n{payload}\r\n",
+                payload.len()
+            ));
+        }
+    }
+
+    /// End the connections made with `jwt`, and take no more.
+    pub fn revoke(&self, jwt: &str) {
+        self.revoked.send_modify(|r| r.push(jwt.to_string()));
+    }
+}
+
+async fn serve_signed(
+    s: TcpStream,
+    state: Arc<Mutex<Signed>>,
+    mut revoked: tokio::sync::watch::Receiver<Vec<String>>,
+) {
+    const NONCE: &str = "bm9uY2U";
+    let (r, mut w) = s.into_split();
+    let info = json!({
+        "server_id": "fake", "server_name": "fake", "version": "2.10.0", "proto": 1,
+        "max_payload": 1048576, "headers": true, "auth_required": true, "nonce": NONCE,
+    });
+    let _ = w.write_all(format!("INFO {info}\r\n").as_bytes()).await;
+    let mut lines = BufReader::new(r).lines();
+    let Ok(Some(connect)) = lines.next_line().await else {
+        return;
+    };
+    let connect: Value =
+        serde_json::from_str(connect.strip_prefix("CONNECT ").unwrap_or("")).unwrap_or(Value::Null);
+    let text = |k: &str| connect[k].as_str().unwrap_or("").to_string();
+    let jwt = text("jwt");
+    let good_for =
+        signed_for(&jwt, &text("sig"), NONCE).filter(|_| !revoked.borrow().contains(&jwt));
+    let Some(good_for) = good_for else {
+        let _ = w.write_all(b"-ERR 'Authorization Violation'\r\n").await;
+        return;
+    };
+    state.lock().unwrap().logins.push(jwt.clone());
+    let (out, mut outgoing) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let runs_out = tokio::time::sleep(good_for);
+    tokio::pin!(runs_out);
+    loop {
+        tokio::select! {
+            _ = &mut runs_out => {
+                let _ = w.write_all(b"-ERR 'User Authentication Expired'\r\n").await;
+                return;
+            }
+            _ = async { revoked.wait_for(|r| r.contains(&jwt)).await.is_ok() } => return,
+            Some(text) = outgoing.recv() => {
+                if w.write_all(text.as_bytes()).await.is_err() {
+                    return;
+                }
+            }
+            line = lines.next_line() => {
+                let Ok(Some(line)) = line else { return };
+                let parts: Vec<&str> = line.split_whitespace().collect();
+                match parts.as_slice() {
+                    ["PING"] => {
+                        let _ = out.send("PONG\r\n".into());
+                    }
+                    ["SUB", subject, .., sid] => state.lock().unwrap().subs.push((
+                        subject.to_string(),
+                        sid.to_string(),
+                        out.clone(),
+                    )),
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
 /// The platform's node-facing routes. `answer(path, body)` gives the status and the
 /// JSON body of each answer.
 pub struct FakePlatform {

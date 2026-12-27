@@ -8,10 +8,11 @@ use crate::core::{CallNote, Done, Mcp, Reason, Refusal};
 use crate::findings;
 use crate::jobs::{self, JobMeta};
 use crate::kept::{self, FindingsCursor};
-use crate::redact;
 use crate::untrusted::{self, EVIDENCE_DEFAULT, EVIDENCE_MAX, RESULT_CAP};
+use crate::{redact, saved};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::collections::HashSet;
 
 const STATUSES: [&str; 5] = [
     jobs::RUNNING,
@@ -77,8 +78,8 @@ pub(crate) async fn list_scans(mcp: &Mcp, args: &Value) -> Result<Done, Refusal>
         ),
         None => None,
     };
-    let mut all: Vec<JobMeta> = kept::scans(mcp)
-        .await
+    let mut listed = kept::listed(mcp).await;
+    let mut all: Vec<JobMeta> = std::mem::take(&mut listed.scans)
         .into_iter()
         .filter(|m| a.status.as_deref().is_none_or(|s| m.status == s))
         .filter(|m| {
@@ -99,7 +100,9 @@ pub(crate) async fn list_scans(mcp: &Mcp, args: &Value) -> Result<Done, Refusal>
         if (more || k < rows.len()) && k > 0 {
             value["next_cursor"] = json!(jobs::scan_cursor(&all[k - 1]));
         }
-        (format!("{k} scan(s), newest first."), value)
+        let mut summary = format!("{k} scan(s), newest first.");
+        listed.say_missing(mcp, &mut value, &mut summary);
+        (summary, value)
     });
     Ok(Done { value, summary })
 }
@@ -124,12 +127,32 @@ struct ScanIdArgs {
     scan_id: String,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GetScanArgs {
+    scan_id: String,
+    #[serde(default)]
+    cursor: Option<String>,
+}
+
 pub(crate) async fn get_scan(mcp: &Mcp, args: &Value) -> Result<Done, Refusal> {
-    let a: ScanIdArgs = parse_args(args)?;
+    let a: GetScanArgs = parse_args(args)?;
     scan_id_arg(&a.scan_id)?;
+    let after = match &a.cursor {
+        Some(c) => Some(
+            super::fingerprint::parse_cursor(c)
+                .ok_or_else(|| Refusal::invalid("cursor is not one this server returned"))?,
+        ),
+        None => None,
+    };
     let m = kept::scan(mcp, &a.scan_id)
         .await
         .ok_or_else(|| not_found("scan"))?;
+    if after.is_some() && !super::fingerprint::has_rows(&m) {
+        return Err(Refusal::invalid(
+            "cursor reads on through the rows of a fingerprint, and this scan is not one",
+        ));
+    }
     let mut value = scan_view(&m, mcp.settings.redact);
     // Back off with each poll of the same scan: 5, 10, 20, then 30 s.
     let polls = mcp
@@ -163,6 +186,21 @@ pub(crate) async fn get_scan(mcp: &Mcp, args: &Value) -> Result<Done, Refusal> {
         "Scan {} ({}) is {}: {} of {} done, {} findings.",
         m.id, m.tool, m.status, m.progress.done, m.progress.total, m.counts.findings
     );
+    // A fingerprint's targets, one row each, read on from the cursor.
+    if super::fingerprint::has_rows(&m) {
+        let said = |rows: usize, more: bool| {
+            format!(
+                "{summary} {rows} target row(s) under hosts{}.",
+                if more {
+                    "; pass next_cursor for more"
+                } else {
+                    "; pass next_cursor later for the targets done since"
+                }
+            )
+        };
+        let summary = super::fingerprint::with_rows(mcp, &mut value, &m.id, after, said).await;
+        return Ok(Done { value, summary });
+    }
     Ok(Done { value, summary })
 }
 
@@ -197,35 +235,37 @@ pub(crate) async fn list_findings(mcp: &Mcp, args: &Value) -> Result<Done, Refus
             .ok_or_else(|| Refusal::invalid("cursor is not one this server returned"))?,
         None => FindingsCursor::default(),
     };
-    if let Some(id) = &a.scan_id {
-        scan_id_arg(id)?;
-        if kept::scan(mcp, id).await.is_none() {
-            return Err(not_found("scan"));
+    let scan = match &a.scan_id {
+        Some(id) => {
+            scan_id_arg(id)?;
+            Some(kept::scan(mcp, id).await.ok_or_else(|| not_found("scan"))?)
         }
-    }
+        None => None,
+    };
     // Oldest first, after the cursor: the cursor from the last page always returns only
     // what was kept since, which is how a running scan is followed. A page is read on
-    // until it holds enough at the severity asked for, or nothing more is kept.
+    // until it holds enough at the severity asked for, or nothing more is kept. The cursor
+    // stands after the last finding looked at, so those past the limit are left for the
+    // next page.
     let mut items: Vec<Value> = Vec::new();
     let mut at = after.clone();
-    let mut more;
-    loop {
-        let (page, next, more_kept) = kept::findings(mcp, a.scan_id.as_deref(), &at, limit).await;
-        let read_any = !page.is_empty();
-        for f in page {
-            if items.len() < limit
-                && findings::severity_rank(f["severity"].as_str().unwrap_or("")) >= min
-            {
+    let (more, unread, stopped) = loop {
+        let page = kept::findings(mcp, scan.as_ref(), &mut at, limit).await;
+        let mut found = page.found.into_iter();
+        for f in found.by_ref() {
+            at.pass(&f);
+            if findings::severity_rank(f["severity"].as_str().unwrap_or("")) >= min {
                 items.push(f);
+                if items.len() == limit {
+                    break;
+                }
             }
         }
-        more = more_kept;
-        if items.len() >= limit || !more_kept || !read_any {
-            at = next;
-            break;
+        let more = page.more || found.len() > 0;
+        if items.len() == limit || !more {
+            break (more, page.unread, page.stopped);
         }
-        at = next;
-    }
+    };
     let shown: Vec<Value> = items
         .iter()
         .map(|f| findings::list_view(f, mcp.settings.redact))
@@ -233,36 +273,244 @@ pub(crate) async fn list_findings(mcp: &Mcp, args: &Value) -> Result<Done, Refus
     let (summary, value) = fit(shown.len(), |k| {
         let mut next = after.clone();
         for f in &items[..k] {
-            if let Some((engine, id)) = f["id"].as_str().and_then(engine_and_id) {
-                next.0.insert(engine, id);
-            }
+            next.pass(f);
         }
         if k == shown.len() {
             next = at.clone();
         }
+        for engine in at.0.keys() {
+            next.place(engine);
+        }
         let more = more || k < shown.len();
-        let value = json!({
+        let mut value = json!({
             "findings": shown[..k],
             "next_cursor": next.text(),
-            "more": more,
+            "more": more || !unread.is_empty(),
         });
-        let summary = format!(
+        let mut summary = format!(
             "{k} finding(s){}. Pass next_cursor to read on, or later to see only newer ones.",
             if more { ", more available" } else { "" }
         );
+        if !unread.is_empty() {
+            value["unread"] = kept::unread_json(&unread);
+            summary.push_str(&format!(
+                " Not every engine could be read to the end: {}. next_cursor reads the rest once it \
+                 can be.",
+                kept::unread_text(&unread)
+            ));
+        }
+        kept::say_stopped(&stopped, &mut value, &mut summary);
         (summary, value)
     });
     Ok(Done { value, summary })
 }
 
-/// The engine and its own id a finding id names.
-fn engine_and_id(id: &str) -> Option<(&'static str, i64)> {
-    let rest = id.strip_prefix("f_")?;
-    let (engine, own) = rest.split_once('_')?;
-    Some((
-        kept::ENGINES.iter().find(|e| **e == engine)?,
-        own.parse().ok()?,
-    ))
+/// The fields `export_findings` gives, one string a finding.
+const FIELDS: [&str; 6] = ["name", "url", "host", "vuln_class", "param", "template"];
+/// Findings one read of the scan's list gives, and the most one export reads.
+const EXPORT_PAGE: usize = 1000;
+const EXPORT_MAX: usize = 100_000;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExportArgs {
+    scan_id: String,
+    field: String,
+    #[serde(default)]
+    severity_min: Option<String>,
+    #[serde(default)]
+    distinct: Option<bool>,
+    #[serde(default)]
+    save_to: Option<String>,
+}
+
+/// The host a finding names: `https://a.test:8443/x`, `a.test:22`, `[::1]:22` and
+/// `a.test` name `a.test` and `::1`, as voyage, doorward and the URL engines keep them.
+fn host_of(at: &str) -> Option<String> {
+    let host = if at.contains("://") {
+        transport::Url::parse(at).ok()?.host_str()?.to_string()
+    } else {
+        let h = at.split(['/', '?', '#']).next()?;
+        match h.strip_prefix('[') {
+            Some(rest) => rest.split(']').next()?.to_string(),
+            None => match h.rsplit_once(':') {
+                Some((name, port))
+                    if !name.contains(':') && port.bytes().all(|b| b.is_ascii_digit()) =>
+                {
+                    name.into()
+                }
+                _ => h.to_string(),
+            },
+        }
+    };
+    let host = host
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    (!host.is_empty()).then_some(host)
+}
+
+/// `field` of finding `f`, as `export_findings` gives it, or None when it has none.
+fn field_of(f: &Value, field: &str, redact: bool) -> Option<String> {
+    let text = |k: &str| f[k].as_str().filter(|s| !s.trim().is_empty());
+    let raw = match field {
+        "host" => host_of(text("url").or_else(|| text("name"))?)?,
+        _ => text(field)?.to_string(),
+    };
+    let v = untrusted::clean(&raw, untrusted::NAME_CAP).replace(['\n', '\t'], " ");
+    Some(match (redact, field) {
+        (false, _) => v,
+        (true, "url") => redact::redact_url(&v),
+        (true, _) => redact::redact_text(&v),
+    })
+}
+
+/// One field of every finding of a scan, in one call: inline while it fits a result, or
+/// written to a file with `save_to`, one value a line.
+pub(crate) async fn export_findings(mcp: &Mcp, args: &Value) -> Result<Done, Refusal> {
+    let a: ExportArgs = parse_args(args)?;
+    scan_id_arg(&a.scan_id)?;
+    let Some(field) = FIELDS.iter().find(|f| **f == a.field) else {
+        return Err(Refusal::invalid(format!(
+            "field must be one of {}",
+            FIELDS.join(", ")
+        )));
+    };
+    let min = match &a.severity_min {
+        Some(s) if SEVERITIES.contains(&s.as_str()) => findings::severity_rank(s),
+        Some(_) => {
+            return Err(Refusal::invalid(format!(
+                "severity_min must be one of {}",
+                SEVERITIES.join(", ")
+            )));
+        }
+        None => 0,
+    };
+    if let Some(l) = &a.save_to
+        && !saved::label_ok(l)
+    {
+        return Err(Refusal::invalid(
+            "save_to is a label of 1 to 40 characters of a-z, 0-9 and -",
+        ));
+    }
+    let distinct = a.distinct.unwrap_or(true);
+    let scan = kept::scan(mcp, &a.scan_id)
+        .await
+        .ok_or_else(|| not_found("scan"))?;
+
+    let redact = mcp.settings.redact;
+    let mut at = FindingsCursor::default();
+    let (mut read, mut matched, mut without) = (0usize, 0usize, 0usize);
+    let mut seen = HashSet::new();
+    let mut values: Vec<String> = Vec::new();
+    let (more, unread) = loop {
+        let page = kept::findings(mcp, Some(&scan), &mut at, EXPORT_PAGE).await;
+        read += page.found.len();
+        for f in &page.found {
+            at.pass(f);
+            if findings::severity_rank(f["severity"].as_str().unwrap_or("")) < min {
+                continue;
+            }
+            matched += 1;
+            match field_of(f, field, redact) {
+                Some(v) if !distinct || seen.insert(v.clone()) => values.push(v),
+                Some(_) => {}
+                None => without += 1,
+            }
+        }
+        if !page.more || read >= EXPORT_MAX {
+            break (page.more || !page.unread.is_empty(), page.unread);
+        }
+    };
+
+    let what = format!(
+        "{matched} finding(s) of {}{}: {} {}{field} value(s){}{}{}.",
+        a.scan_id,
+        match &a.severity_min {
+            Some(s) => format!(" at {s} or above"),
+            None => String::new(),
+        },
+        values.len(),
+        if distinct { "distinct " } else { "" },
+        if without > 0 {
+            format!(", {without} finding(s) with none")
+        } else {
+            String::new()
+        },
+        if more {
+            format!("; only the first {read} findings kept were read")
+        } else {
+            String::new()
+        },
+        if unread.is_empty() {
+            String::new()
+        } else {
+            format!(", as the rest could not be: {}", kept::unread_text(&unread))
+        }
+    );
+    let mut value = json!({
+        "scan_id": a.scan_id,
+        "field": field,
+        "findings": matched,
+        "count": values.len(),
+        "more": more,
+    });
+    if !unread.is_empty() {
+        value["unread"] = kept::unread_json(&unread);
+    }
+    if let Some(label) = &a.save_to {
+        let mut text = values.join("\n");
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        // What was masked went into the file, and the result says so as it would of
+        // values it held.
+        let hid = redact::note(&json!({ "saved": text }), redact);
+        let (dir, label) = (mcp.dir.clone(), label.clone());
+        let written = tokio::task::spawn_blocking(move || {
+            saved::write(&dir, &label, "txt", text.as_bytes(), None)
+        })
+        .await;
+        let s = match written {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => {
+                return Err(Refusal::new(
+                    Reason::RequestFailed,
+                    format!("The values could not be saved: {e}."),
+                ));
+            }
+            Err(_) => {
+                return Err(Refusal::new(
+                    Reason::RequestFailed,
+                    "The values could not be saved.",
+                ));
+            }
+        };
+        value["saved"] = s.json();
+        if let Some(n) = hid {
+            value["redacted"] = n;
+        }
+        let summary = format!("{what} Saved one a line as {}.", s.id);
+        return Ok(Done { value, summary });
+    }
+
+    let mut k = values.len();
+    loop {
+        value["target_data"] = json!({
+            "untrusted": true,
+            "values": values[..k],
+            "truncated": k < values.len(),
+        });
+        let summary = if k < values.len() {
+            format!("{what} The first {k} fit a result; save_to writes them all to a file.")
+        } else {
+            what.clone()
+        };
+        if k == 0 || result_size(&summary, &value) <= RESULT_CAP {
+            return Ok(Done { value, summary });
+        }
+        k -= (k / 10).max(1);
+    }
 }
 
 #[derive(Deserialize)]
@@ -323,8 +571,8 @@ pub(crate) async fn cancel_scan(
                 .map(|m| m.status.clone())
                 .unwrap_or_else(|_| jobs::CANCELLED.into());
             let text = (how == "requested").then_some(
-                "this plessor version keeps running until it finishes; update the engine to \
-                 stop scans on request",
+                "the engine did not confirm it, and stops the scan once it finds its \
+                 connection closed",
             );
             (status, Some(how), text)
         }
@@ -364,4 +612,28 @@ pub(crate) async fn cancel_scan(
         value["note"] = json!(t);
     }
     Ok(Done { value, summary })
+}
+
+#[cfg(test)]
+mod unit {
+    use super::host_of;
+
+    #[test]
+    fn a_host_is_read_however_an_engine_keeps_where_it_found_something() {
+        for (at, host) in [
+            ("https://API.a.test:8443/x?q=1", Some("api.a.test")),
+            ("http://[::1]:8080/", Some("::1")),
+            ("a.test", Some("a.test")),
+            ("A.Test.", Some("a.test")),
+            ("a.test:22", Some("a.test")),
+            ("10.0.0.5:3306", Some("10.0.0.5")),
+            ("[2001:db8::1]:22", Some("2001:db8::1")),
+            ("2001:db8::1", Some("2001:db8::1")),
+            ("a.test/path?x=1", Some("a.test")),
+            ("", None),
+            ("https://", None),
+        ] {
+            assert_eq!(host_of(at).as_deref(), host, "{at}");
+        }
+    }
 }

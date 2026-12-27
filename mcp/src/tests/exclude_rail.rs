@@ -4,6 +4,7 @@
 //! same holes.
 
 use super::support::*;
+use crate::guard::{AddrRefusal, parse_target, resolve_checked};
 use serde_json::json;
 
 fn names() -> FakeResolver {
@@ -120,4 +121,157 @@ async fn work_under_a_zone_that_is_wholly_excluded_is_refused() {
         .await;
     assert_eq!(reason(&r), "out_of_scope", "{}", r.text);
     assert!(voyage.ops().is_empty());
+}
+
+/// A name in scope that resolves to an excluded address is not sent to it, as the target
+/// or as a redirect's, and the exclusion is named.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_name_that_resolves_to_an_excluded_address_is_refused_unsent() {
+    let target = listener(Reply::ok("x")).await;
+    let url = format!("http://www.example.test:{}/", target.port);
+    let hop = listener(Reply::Redirect(url.clone())).await;
+    let names = || {
+        FakeResolver::default()
+            .with("www.example.test", &["127.0.0.1"])
+            .with("hop.example.test", &["127.0.0.1"])
+    };
+    let get = |url: &str| json!({"method": "GET", "url": url, "follow_redirects": true});
+    let peer = FakePeer::new(Elicit::None);
+    for exclude in [
+        "127.0.0.0/8".to_string(),
+        format!("127.0.0.1:{}", target.port),
+    ] {
+        let extra = format!("allow_private = true\nexclude = [{exclude:?}]");
+        let t = scope(&["*.example.test".into()], &extra)
+            .resolver(names())
+            .build();
+        let r = t.call(&peer, "send_http_request", get(&url)).await;
+        assert_eq!(reason(&r), "out_of_scope", "{}", r.text);
+        assert!(
+            r.text.contains(&format!("excluded by !{exclude}")),
+            "{}",
+            r.text
+        );
+    }
+    assert_eq!(target.conns(), 0, "an excluded address was dialled");
+
+    let extra = format!(
+        "allow_private = true\nexclude = [\"127.0.0.1:{}\"]",
+        target.port
+    );
+    let t = scope(&["*.example.test".into()], &extra)
+        .resolver(names())
+        .build();
+    let at = format!("http://hop.example.test:{}/", hop.port);
+    let r = t.call(&peer, "send_http_request", get(&at)).await;
+    assert!(r.text.contains("redirect_out_of_scope"), "{}", r.text);
+    assert_eq!(hop.conns(), 1);
+    assert_eq!(target.conns(), 0, "the hop reached an excluded address");
+
+    // Without the exclusion both are sent, so the fixture is sound.
+    let t = scope(&["*.example.test".into()], "allow_private = true")
+        .resolver(names())
+        .build();
+    ok(&t.call(&peer, "send_http_request", get(&at)).await);
+    assert_eq!(target.conns(), 1);
+}
+
+#[tokio::test]
+async fn a_name_is_dialled_only_at_the_addresses_not_excluded() {
+    let names = FakeResolver::default().with(
+        "www.example.test",
+        &["203.0.113.9", "::ffff:203.0.113.10", "93.184.216.34"],
+    );
+    let parsed =
+        |l: &[&str]| cfx_scope::parse(&l.iter().map(|e| e.to_string()).collect::<Vec<_>>());
+    // The entry that lists the range does not win over the exclusion.
+    let (s, _) = parsed(&["*.example.test", "203.0.113.0/24", "!203.0.113.0/24"]);
+    let d = parse_target("https://www.example.test/").unwrap();
+    for allow_private in [false, true] {
+        assert_eq!(
+            resolve_checked(&names, &d, &s, allow_private).await,
+            Ok(vec![sock("93.184.216.34", 443)])
+        );
+    }
+    let (s, _) = parsed(&["*.example.test", "!203.0.113.0/24", "!93.184.216.34:443"]);
+    assert_eq!(
+        resolve_checked(&names, &d, &s, true).await,
+        Err(AddrRefusal::Excluded("!203.0.113.0/24".into()))
+    );
+    // On another port than the one excluded, the address is dialled.
+    let d = parse_target("http://www.example.test/").unwrap();
+    assert_eq!(
+        resolve_checked(&names, &d, &s, true).await,
+        Ok(vec![sock("93.184.216.34", 80)])
+    );
+}
+
+/// The guard clears a port scan's address on its first port, and the exclusion can be on
+/// any of the others.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_port_scan_leaves_alone_the_ports_excluded_at_the_address_a_name_has() {
+    let doorward = stub_engine(StubOpts::default()).await;
+    let t = scope(&entries(), r#"exclude = ["93.184.216.34:22"]"#)
+        .resolver(names())
+        .engine("doorward", doorward.port)
+        .build();
+    let peer = FakePeer::new(Elicit::None);
+    let scan = |ports: &[u16]| json!({"host": "api.example.test", "ports": ports});
+    let r = t.call(&peer, "scan_ports", scan(&[21, 22, 80])).await;
+    assert_eq!(reason(&r), "out_of_scope", "{}", r.text);
+    assert!(
+        r.text
+            .contains("on port 22 (excluded by !93.184.216.34:22)"),
+        "{}",
+        r.text
+    );
+    assert!(doorward.ops().is_empty());
+    ok(&t.call(&peer, "scan_ports", scan(&[21, 80])).await);
+    assert_eq!(doorward.ops().len(), 1);
+}
+
+/// A name with letters outside ASCII is sent to, and excluded, in its `xn--` form, so
+/// check_scope answers for that form whether it is asked about a URL or a bare name.
+#[tokio::test]
+async fn check_scope_reads_a_bare_host_as_the_tools_do() {
+    let t = scope(
+        &["*.example.test".into(), "8.0.0.0/24".into()],
+        r#"exclude = ["xn--bcher-kva.example.test"]"#,
+    )
+    .build();
+    let r = t
+        .call(
+            &FakePeer::new(Elicit::None),
+            "check_scope",
+            json!({"targets": [
+                "http://b\u{fc}cher.example.test/", "b\u{fc}cher.example.test",
+                "b\u{fc}cher.example.test:80", "http://010.0.0.5/", "010.0.0.5"
+            ]}),
+        )
+        .await;
+    let v = ok(&r);
+    let got: Vec<_> = v["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| {
+            (
+                x["host"].clone(),
+                x["admitted"].clone(),
+                x["excluded_by"].clone(),
+            )
+        })
+        .collect();
+    let out = (
+        json!("xn--bcher-kva.example.test"),
+        json!(false),
+        json!("!xn--bcher-kva.example.test"),
+    );
+    let octal = (json!("8.0.0.5"), json!(true), json!(null));
+    assert_eq!(
+        got,
+        [out.clone(), out.clone(), out, octal.clone(), octal],
+        "{}",
+        r.text
+    );
 }

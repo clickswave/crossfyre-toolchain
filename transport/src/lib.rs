@@ -53,6 +53,25 @@ pub use egress::{
     BuildError, EGRESS_PROXY_VAR, Egress, EgressWire, Io, Tunnel, TunnelError, WIRE_VERSION, dial,
 };
 
+/// `resp`'s body as decoded, read no further than `cap` bytes, and whether what was read
+/// ended there or where the body did. On an error it is what came before it. The clients
+/// decode what they are sent, so a few bytes on the wire can be gigabytes here, and
+/// whoever answers a scan picks them: a body read whole is as large as they like.
+pub async fn read_capped(mut resp: Response, cap: usize) -> (Vec<u8>, Result<(), Error>) {
+    let mut body = Vec::new();
+    while body.len() < cap {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                let take = chunk.len().min(cap - body.len());
+                body.extend_from_slice(&chunk[..take]);
+            }
+            Ok(None) => break,
+            Err(e) => return (body, Err(e)),
+        }
+    }
+    (body, Ok(()))
+}
+
 /// Build a [`HeaderMap`] from `(name, value)` string pairs, skipping any that
 /// fail to parse. Convenience for turning an identity's header list (from
 /// `adaptive::identity`) into `ClientConfig::browser_headers`.
@@ -69,6 +88,9 @@ pub fn headers_from_pairs(pairs: &[(&'static str, String)]) -> HeaderMap {
     m
 }
 
+/// Why a [`Redirect::SameOrigin`] client did not follow a redirect.
+const OFF_ORIGIN: &str = "redirect to another origin refused";
+
 /// Redirect handling for a client.
 #[derive(Clone, Copy, Debug)]
 pub enum Redirect {
@@ -76,6 +98,12 @@ pub enum Redirect {
     None,
     /// Follow up to `n` redirects.
     Limited(usize),
+    /// Follow up to `n` redirects, each to the very origin (scheme, host and port) the
+    /// request was first sent to. A redirect anywhere else is refused with an error, so
+    /// neither the request nor its body goes on to another origin, not even its own
+    /// host over https. For a client of one service of our own, such as the out-of-band
+    /// API, which has no reason to send us anywhere else.
+    SameOrigin(usize),
 }
 
 /// Backend-agnostic client configuration. The engines fill this from the scan
@@ -139,6 +167,17 @@ pub struct ClientConfig {
     /// the like, and cannot be built while `CROSSFYRE_EGRESS_PROXY` is set. Under
     /// [`Egress::Proxy`] the filter is the proxy's job, which a node's gateway does.
     pub block_internal: bool,
+    /// Refuse a name that resolves to a cloud metadata address, as
+    /// [`guard::is_metadata`] names them, where `block_internal` is off. Enforced at the
+    /// resolver, as `block_internal` is, and through a proxy left to the proxy. A
+    /// redirect to such an address written as one is refused by the redirect policy,
+    /// with a proxy or without. A request the caller itself sends to an address is not
+    /// filtered: that destination is the caller's to check.
+    pub block_metadata: bool,
+    /// Refuse the addresses this says yes to as well, such as those a scope excludes, for
+    /// a client asked for names nobody has looked up. Enforced as `block_metadata` is, at
+    /// the resolver and in the redirect policy, and through a proxy left to the proxy.
+    pub keep_out: Option<guard::Refused>,
     /// Follow a redirect only while it stays on the origin of the request that
     /// started it (the same host, port and scheme, or the same host moved from
     /// `http` to `https` on the default ports). A redirect anywhere else comes back
@@ -168,8 +207,26 @@ impl Default for ClientConfig {
             emulate: false,
             resolve: Vec::new(),
             block_internal: false,
+            block_metadata: false,
+            keep_out: None,
             same_origin_redirects: false,
         }
+    }
+}
+
+impl ClientConfig {
+    /// The addresses its flags and `keep_out` refuse, or `None` when they refuse none.
+    fn refused(&self) -> Option<guard::Refused> {
+        let (internal, metadata) = (self.block_internal, self.block_metadata);
+        let keep_out = self.keep_out.clone();
+        if !internal && !metadata && keep_out.is_none() {
+            return None;
+        }
+        Some(std::sync::Arc::new(move |ip| {
+            internal && guard::is_internal(ip)
+                || metadata && guard::is_metadata(ip)
+                || keep_out.as_ref().is_some_and(|k| k(ip))
+        }))
     }
 }
 
@@ -250,10 +307,11 @@ pub fn build_client(cfg: ClientConfig, egress: &Egress) -> Result<Client, BuildE
     // Through a proxy no destination is resolved here, so the filter would only
     // ever be asked about the proxy itself.
     let proxied = matches!(route, egress::Route::Proxy { .. });
-    if cfg.block_internal && !proxied {
+    let refused = cfg.refused();
+    if let Some(refused) = refused.clone().filter(|_| !proxied) {
         // Both backends expose the same `dns_resolver` hook and an identical
         // `Resolve` trait, so one value serves whichever is compiled.
-        b = b.dns_resolver(std::sync::Arc::new(guard::PublicOnlyResolver));
+        b = b.dns_resolver(std::sync::Arc::new(guard::FilteringResolver(refused)));
     }
     if let Some(t) = cfg.timeout {
         b = b.timeout(t);
@@ -261,19 +319,14 @@ pub fn build_client(cfg: ClientConfig, egress: &Egress) -> Result<Client, BuildE
     let same_origin = cfg.same_origin_redirects || !cfg.extra_headers.is_empty();
     b = match cfg.redirect {
         Redirect::None => b.redirect(redirect::Policy::none()),
-        Redirect::Limited(n) if cfg.block_internal || same_origin => {
+        Redirect::Limited(n) if refused.is_some() || same_origin => {
             let limit = redirect::Policy::limited(n);
-            let block_internal = cfg.block_internal;
             b.redirect(redirect::Policy::custom(move |attempt| {
                 // The resolver above is never asked about an address written into a
-                // URL, so a hop to `http://127.0.0.1/` would get past it. Such a hop
-                // is refused here, before it is dialled.
-                if block_internal
-                    && attempt
-                        .url()
-                        .host_str()
-                        .is_some_and(guard::is_internal_literal)
-                {
+                // URL, so a hop to `http://127.0.0.1/` or `http://169.254.169.254/`
+                // would get past it. Such a hop is refused here, before it is dialled.
+                let to = attempt.url().host_str().and_then(guard::literal);
+                if to.is_some_and(|ip| refused.as_ref().is_some_and(|r| r(&ip))) {
                     return attempt.error(guard::NOT_PERMITTED);
                 }
                 // The first URL is the one the caller asked for. Every hop is held
@@ -291,6 +344,19 @@ pub fn build_client(cfg: ClientConfig, egress: &Egress) -> Result<Client, BuildE
             }))
         }
         Redirect::Limited(n) => b.redirect(redirect::Policy::limited(n)),
+        Redirect::SameOrigin(n) => {
+            let limit = redirect::Policy::limited(n);
+            b.redirect(redirect::Policy::custom(move |attempt| {
+                let stays = attempt
+                    .previous()
+                    .first()
+                    .is_some_and(|from| from.origin() == attempt.url().origin());
+                if !stays {
+                    return attempt.error(OFF_ORIGIN);
+                }
+                limit.redirect(attempt)
+            }))
+        }
     };
     if cfg.cookie_store {
         b = b.cookie_store(true);
@@ -369,7 +435,7 @@ pub fn peer_certificate(response: &Response) -> Option<&[u8]> {
 /// True when a redirect from `from` to `to` stays where `from`'s credentials
 /// belong: the same host on the same scheme and port, or the same host moved from
 /// `http` to `https` with both on their default ports.
-fn keeps_origin(from: &Url, to: &Url) -> bool {
+pub fn keeps_origin(from: &Url, to: &Url) -> bool {
     if from.host_str() != to.host_str() {
         return false;
     }
@@ -474,6 +540,8 @@ pub fn build_scan_client_with(
             emulate: spec.emulate,
             resolve: spec.resolve,
             block_internal: spec.block_internal,
+            block_metadata: false,
+            keep_out: None,
             same_origin_redirects,
         },
         egress,
@@ -509,6 +577,55 @@ mod tests {
             &Egress::Direct,
         );
         assert!(c.is_ok(), "build failed: {:?}", c.err());
+    }
+
+    /// A body is read as decoded to the cap it is given and no further, whatever it would
+    /// come to: 64 MiB here, from a few dozen bytes. One the other side cuts short is what
+    /// came of it, with the error.
+    #[tokio::test]
+    async fn a_body_is_read_no_further_than_its_cap() {
+        use std::io::{Read, Write};
+        let mut bomb = Vec::new();
+        brotli::BrotliCompress(
+            &mut std::io::repeat(b'a').take(64 * 1024 * 1024),
+            &mut bomb,
+            &brotli::enc::BrotliEncoderParams::default(),
+        )
+        .unwrap();
+        assert!(bomb.len() < 4096, "{}", bomb.len());
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                let Ok(mut s) = s else { return };
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let (extra, len, body) = if buf[..n].starts_with(b"GET /cut") {
+                    ("", 10, &b"abc"[..])
+                } else {
+                    ("Content-Encoding: br\r\n", bomb.len(), &bomb[..])
+                };
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\n{extra}Content-Length: {len}\r\nConnection: close\r\n\r\n"
+                );
+                let _ = s.write_all(head.as_bytes());
+                let _ = s.write_all(body);
+            }
+        });
+        let c = build_client(ClientConfig::default(), &Egress::Direct).unwrap();
+        let get = async |path: &str| {
+            c.get(format!("http://127.0.0.1:{port}/{path}"))
+                .send()
+                .await
+                .unwrap()
+        };
+        let (body, ended) = read_capped(get("bomb").await, 100_000).await;
+        assert!(ended.is_ok(), "{ended:?}");
+        assert_eq!(body.len(), 100_000);
+        assert!(body.iter().all(|b| *b == b'a'));
+        let (body, ended) = read_capped(get("cut").await, 100_000).await;
+        assert!(ended.is_err());
+        assert_eq!(body, b"abc");
     }
 
     /// A listener on loopback that answers every request with `reply` and counts them.
@@ -566,6 +683,82 @@ mod tests {
         let r = client(false).get(&url).send().await.unwrap();
         assert_eq!(r.status().as_u16(), 200);
         assert_eq!(inner_seen.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn block_metadata_stops_a_redirect_to_a_metadata_address_literal() {
+        // A takeover fetch has block_metadata on and block_internal off. Its resolver
+        // never sees an address written into a URL, so every spelling of the metadata
+        // address has to be refused by the redirect policy, before it is dialled.
+        for to in [
+            "http://169.254.169.254/latest/meta-data/iam/security-credentials/",
+            "http://[::ffff:169.254.169.254]/",
+            "http://2852039166/",
+        ] {
+            let (outer, _) = counting_listener(format!(
+                "HTTP/1.1 302 Found\r\nLocation: {to}\r\n\
+                 Content-Length: 0\r\nConnection: close\r\n\r\n"
+            ));
+            let client = build_client(
+                ClientConfig {
+                    timeout: Some(Duration::from_secs(3)),
+                    redirect: Redirect::Limited(3),
+                    block_metadata: true,
+                    ..Default::default()
+                },
+                &Egress::Direct,
+            )
+            .unwrap();
+            let e = client
+                .get(format!("http://127.0.0.1:{outer}/"))
+                .send()
+                .await
+                .expect_err(to);
+            // A dial would end in a failed connect or a timeout. The redirect policy's
+            // refusal comes back as a redirect error carrying its message.
+            assert!(e.is_redirect(), "{to}: {e:?}");
+            assert!(
+                format!("{e:?}").contains(guard::NOT_PERMITTED),
+                "{to}: {e:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn keep_out_stops_a_name_and_a_redirect_that_lead_to_its_addresses() {
+        let (inner, inner_seen) = counting_listener(
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".into(),
+        );
+        let (outer, _) = counting_listener(format!(
+            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{inner}/\r\n\
+             Content-Length: 0\r\nConnection: close\r\n\r\n"
+        ));
+        let client = |keep_out: Option<guard::Refused>| {
+            build_client(
+                ClientConfig {
+                    timeout: Some(Duration::from_secs(5)),
+                    redirect: Redirect::Limited(3),
+                    keep_out,
+                    ..Default::default()
+                },
+                &Egress::Direct,
+            )
+            .unwrap()
+        };
+        let named = format!("http://localhost:{inner}/");
+        let hop = format!("http://127.0.0.1:{outer}/");
+        let out = client(Some(std::sync::Arc::new(|ip| ip.is_loopback())));
+        for url in [&named, &hop] {
+            let r = out.get(url).send().await;
+            assert!(r.is_err(), "{url}: {:?}", r.map(|r| r.status()));
+        }
+        assert_eq!(inner_seen.load(std::sync::atomic::Ordering::SeqCst), 0);
+        // A rule that says yes to neither lets both through, so the fixture is sound.
+        let other = client(Some(std::sync::Arc::new(|ip| !ip.is_loopback())));
+        for url in [&named, &hop] {
+            assert_eq!(other.get(url).send().await.unwrap().status().as_u16(), 200);
+        }
+        assert_eq!(inner_seen.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
     #[test]

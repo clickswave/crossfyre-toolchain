@@ -20,7 +20,8 @@
 //!
 //! The connector does not ask it about a host that is already an address, so a
 //! redirect to `http://10.0.0.5/` is refused by the client's redirect policy
-//! instead, with [`is_internal_literal`].
+//! instead. The policy applies the same rule as the resolver: what `block_internal`,
+//! `block_metadata` and `keep_out` of [`crate::ClientConfig`] refuse between them.
 //!
 //! ## Why filtering rather than rejecting
 //!
@@ -45,7 +46,8 @@
 //! filter; see [`crate::egress`] for which combinations are refused.
 
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
 
 /// The one refusal message. Generic on purpose: the precise reason is a useful
 /// oracle for mapping an internal network, which is the thing being prevented.
@@ -59,11 +61,23 @@ pub use cfx_tunnel::is_internal;
 /// Is `host`, as a URL spells it, an internal address? A name is not: names are
 /// filtered when they are resolved. IPv6 may come with or without its brackets.
 pub fn is_internal_literal(host: &str) -> bool {
-    let bare = host
-        .strip_prefix('[')
+    literal(host).is_some_and(|ip| is_internal(&ip))
+}
+
+/// Is `host`, as a URL spells it, a cloud metadata address? A name is not, as for
+/// [`is_internal_literal`].
+pub fn is_metadata_literal(host: &str) -> bool {
+    literal(host).is_some_and(|ip| is_metadata(&ip))
+}
+
+/// The address `host` spells out, if it is one. IPv6 may come with or without its
+/// brackets.
+pub(crate) fn literal(host: &str) -> Option<IpAddr> {
+    host.strip_prefix('[')
         .and_then(|h| h.strip_suffix(']'))
-        .unwrap_or(host);
-    bare.parse::<IpAddr>().is_ok_and(|ip| is_internal(&ip))
+        .unwrap_or(host)
+        .parse()
+        .ok()
 }
 
 /// Does `host`, as a URL spells it, name this machine or its network outright: an
@@ -75,54 +89,122 @@ pub fn is_internal_host(host: &str) -> bool {
     is_internal_literal(&host) || host == "localhost" || host.ends_with(".localhost")
 }
 
+/// Cloud instance metadata. Refused even where private addresses are allowed, because
+/// reaching one through a name is how a scan of a web app turns into credentials for the
+/// account it runs in. A scope file that lists the address itself still reaches it.
+///
+/// An IPv6 address that carries one of the IPv4 addresses is one too, in every form
+/// [`is_internal`] unwraps (mapped, IPv4-compatible, NAT64's well-known prefix, 6to4),
+/// and wherever NAT64's local-use prefix may carry it.
+pub fn is_metadata(ip: &IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            *v4 == Ipv4Addr::new(169, 254, 169, 254) || *v4 == Ipv4Addr::new(100, 100, 100, 200)
+        }
+        IpAddr::V6(v6) => {
+            *v6 == Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x254)
+                || carried(v6).any(|m| is_metadata(&IpAddr::V4(m)))
+        }
+    }
+}
+
+/// The exclusion of `scope` that keeps `ip` out on `port`, or on every port when none is
+/// given, as [`cfx_scope::Scope::excluding`] names it. For an address a name resolved to:
+/// the scope admits the name without knowing where it leads. An IPv6 address that carries
+/// an IPv4 one, in the forms [`is_metadata`] reads, is kept out with it, since a connection
+/// to it ends at that address.
+pub fn excluding(scope: &cfx_scope::Scope, ip: &IpAddr, port: Option<u16>) -> Option<String> {
+    let inner = match ip {
+        IpAddr::V4(_) => None,
+        IpAddr::V6(v6) => Some(carried(v6).map(IpAddr::V4)),
+    };
+    std::iter::once(*ip)
+        .chain(inner.into_iter().flatten())
+        .find_map(|a| scope.excluding(&a.to_string(), port))
+}
+
+/// The IPv4 addresses `v6` stands for or may stand for.
+fn carried(v6: &Ipv6Addr) -> impl Iterator<Item = Ipv4Addr> + use<> {
+    cfx_tunnel::carried_v4(v6)
+        .into_iter()
+        .chain(local_nat64_v4(v6))
+}
+
+/// The IPv4 addresses an address in `64:ff9b:1::/48`, NAT64's prefix for use inside one
+/// network, may carry. RFC 6052 puts it at a place that depends on the length of the
+/// prefix the network chose, /48, /56, /64 or /96, which the address does not say, so
+/// each place is read.
+fn local_nat64_v4(v6: &Ipv6Addr) -> Vec<Ipv4Addr> {
+    if v6.segments()[..3] != [0x64, 0xff9b, 1] {
+        return Vec::new();
+    }
+    let o = v6.octets();
+    [
+        [o[6], o[7], o[9], o[10]],
+        [o[7], o[9], o[10], o[11]],
+        [o[9], o[10], o[11], o[12]],
+        [o[12], o[13], o[14], o[15]],
+    ]
+    .into_iter()
+    .map(Ipv4Addr::from)
+    .collect()
+}
+
 /// Resolve `host` and keep only the addresses that are safe to dial.
 ///
-/// Shared by both backend impls below and by [`crate::dial`], so the filtering
-/// logic exists once. The addresses come back on port 0, for the caller to set.
+/// For [`crate::dial`]. The addresses come back on port 0, for the caller to set.
 pub(crate) async fn resolve_public(host: &str) -> io::Result<Vec<SocketAddr>> {
+    resolve_except(host, is_internal).await
+}
+
+/// Resolve `host` and drop the addresses `refused` says no to, refusing it when none is
+/// left. The addresses come back on port 0.
+async fn resolve_except(
+    host: &str,
+    refused: impl Fn(&IpAddr) -> bool,
+) -> io::Result<Vec<SocketAddr>> {
     let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, 0))
         .await
         .map_err(|e| io::Error::new(e.kind(), format!("could not resolve {host}: {e}")))?
+        .filter(|a| !refused(&a.ip()))
         .collect();
-
-    let public: Vec<SocketAddr> = addrs
-        .iter()
-        .copied()
-        .filter(|a| !is_internal(&a.ip()))
-        .collect();
-
-    if public.is_empty() {
+    if addrs.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             NOT_PERMITTED,
         ));
     }
-    Ok(public)
+    Ok(addrs)
 }
 
-/// A DNS resolver that only ever returns publicly routable addresses.
+/// Says whether an address may not be connected to.
+pub type Refused = Arc<dyn Fn(&IpAddr) -> bool + Send + Sync>;
+
+/// A DNS resolver that leaves out the addresses its rule refuses.
 ///
 /// Implements the resolver trait of whichever backend(s) are compiled, so one
 /// value can be installed on a `reqwest` or a `wreq` client.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct PublicOnlyResolver;
+#[derive(Clone)]
+pub(crate) struct FilteringResolver(pub(crate) Refused);
 
-impl reqwest::dns::Resolve for PublicOnlyResolver {
+impl reqwest::dns::Resolve for FilteringResolver {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
         let host = name.as_str().to_string();
+        let refused = Arc::clone(&self.0);
         Box::pin(async move {
-            let addrs = resolve_public(&host).await?;
+            let addrs = resolve_except(&host, |ip| refused(ip)).await?;
             Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
         })
     }
 }
 
 #[cfg(feature = "impersonate")]
-impl wreq::dns::Resolve for PublicOnlyResolver {
+impl wreq::dns::Resolve for FilteringResolver {
     fn resolve(&self, name: wreq::dns::Name) -> wreq::dns::Resolving {
         let host = name.as_str().to_string();
+        let refused = Arc::clone(&self.0);
         Box::pin(async move {
-            let addrs = resolve_public(&host).await?;
+            let addrs = resolve_except(&host, |ip| refused(ip)).await?;
             Ok(Box::new(addrs.into_iter()) as wreq::dns::Addrs)
         })
     }
@@ -131,6 +213,52 @@ impl wreq::dns::Resolve for PublicOnlyResolver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A metadata address is refused where private ones are let through. Both are
+    /// literals, which resolve without a query.
+    #[tokio::test]
+    async fn only_a_metadata_address_is_refused_when_private_ones_are_allowed() {
+        let resolve = |host| resolve_except(host, is_metadata);
+        assert!(resolve("169.254.169.254").await.is_err());
+        assert!(resolve("100.100.100.200").await.is_err());
+        let loopback = resolve("127.0.0.1").await.unwrap();
+        assert_eq!(loopback[0].ip().to_string(), "127.0.0.1");
+    }
+
+    /// An exclusion takes in an address however a lookup gives it: as itself, or inside an
+    /// IPv6 one that leads to it. One written with a port holds on that port alone.
+    #[test]
+    fn an_excluded_address_is_named_by_the_exclusion_that_takes_it_in() {
+        let (scope, _) = cfx_scope::parse(&[
+            "*.example.test".to_string(),
+            "!203.0.113.0/24".to_string(),
+            "!198.51.100.7:22".to_string(),
+            "!2001:db8::/32".to_string(),
+        ]);
+        let ex = |ip: &str, port| excluding(&scope, &ip.parse().unwrap(), port);
+        for ip in [
+            "203.0.113.9",
+            "::ffff:203.0.113.9",
+            "64:ff9b::203.0.113.9",
+            "64:ff9b:1::203.0.113.9",
+            "2002:cb00:7109::1",
+        ] {
+            assert_eq!(ex(ip, Some(80)).as_deref(), Some("!203.0.113.0/24"), "{ip}");
+            assert_eq!(ex(ip, None).as_deref(), Some("!203.0.113.0/24"), "{ip}");
+        }
+        assert_eq!(
+            ex("2001:db8::1", Some(80)).as_deref(),
+            Some("!2001:db8::/32")
+        );
+        assert_eq!(
+            ex("198.51.100.7", Some(22)).as_deref(),
+            Some("!198.51.100.7:22")
+        );
+        assert_eq!(ex("198.51.100.7", Some(80)), None);
+        assert_eq!(ex("198.51.100.7", None), None);
+        assert_eq!(ex("93.184.216.34", Some(80)), None);
+        assert_eq!(ex("::ffff:93.184.216.34", Some(80)), None);
+    }
 
     #[tokio::test]
     async fn a_name_resolving_only_inward_is_refused() {
@@ -147,6 +275,60 @@ mod tests {
             assert!(!e.contains("127.0.0.1"), "error leaked the address: {e}");
             assert!(!e.contains("::1"), "error leaked the address: {e}");
         }
+    }
+
+    #[test]
+    fn metadata_addresses() {
+        for a in [
+            "169.254.169.254",
+            "100.100.100.200",
+            "fd00:ec2::254",
+            "::ffff:169.254.169.254",
+        ] {
+            assert!(is_metadata(&a.parse().unwrap()), "{a}");
+        }
+        assert!(!is_metadata(&"169.254.1.1".parse().unwrap()));
+    }
+
+    fn metadata(a: &str) -> bool {
+        is_metadata(&a.parse().unwrap())
+    }
+
+    /// NAT64's well-known prefix, which a translator on the path dials as the IPv4
+    /// address it carries.
+    #[test]
+    fn a_metadata_address_behind_nat64_is_one() {
+        assert!(metadata("64:ff9b::a9fe:a9fe"));
+        assert!(metadata("64:ff9b::100.100.100.200"));
+        assert!(!metadata("64:ff9b::808:808"));
+    }
+
+    /// NAT64's local-use prefix, at each place RFC 6052 may put the IPv4 address.
+    #[test]
+    fn a_metadata_address_behind_local_nat64_is_one() {
+        for a in [
+            "64:ff9b:1::a9fe:a9fe",       // /96
+            "64:ff9b:1:0:a9:fea9:fe00:0", // /64
+            "64:ff9b:1:a9:fe:a9fe::",     // /56
+            "64:ff9b:1:a9fe:a9:fe00::",   // /48
+        ] {
+            assert!(metadata(a), "{a}");
+        }
+        assert!(!metadata("64:ff9b:1::808:808"));
+    }
+
+    #[test]
+    fn a_metadata_address_in_6to4_is_one() {
+        assert!(metadata("2002:a9fe:a9fe::"));
+        assert!(metadata("2002:a9fe:a9fe:1::1"));
+        assert!(!metadata("2002:808:808::"));
+    }
+
+    #[test]
+    fn a_metadata_address_written_ipv4_compatible_is_one() {
+        assert!(metadata("::a9fe:a9fe"));
+        assert!(metadata("::100.100.100.200"));
+        assert!(!metadata("::808:808"));
     }
 }
 

@@ -17,6 +17,15 @@ use std::net::Ipv6Addr;
 /// How many skipped URLs a note names before it only counts the rest.
 const NAMED: usize = 5;
 
+/// What the operator is told of a credential that could not be used. The op goes on, and
+/// what it finds is what anyone sees of the target without signing in.
+pub fn signed_out(e: &str) -> String {
+    format!(
+        "The credential attached to this scan could not be used, so it runs signed out and \
+         does not cover what needs a sign-in: {e}"
+    )
+}
+
 /// `entry` reduced to the bare host the platform compares.
 fn bare(entry: &str) -> String {
     let v = entry.trim().to_ascii_lowercase();

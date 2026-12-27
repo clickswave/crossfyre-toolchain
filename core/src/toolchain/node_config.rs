@@ -144,7 +144,7 @@ pub fn purge_root_network_dirs() -> io::Result<Option<PathBuf>> {
 /// 755. One that root does not own is refused: whoever owns it could swap a node's
 /// network dir for one of their own, and root runs the tunnel config it finds there.
 #[cfg(unix)]
-fn secure_state_dir(dir: &Path) -> io::Result<()> {
+pub(super) fn secure_state_dir(dir: &Path) -> io::Result<()> {
     super::root_fs::create_dir_all(dir, None)?;
     super::root_fs::set_dir_mode(dir, 0o755).map_err(|e| {
         io::Error::new(
@@ -157,6 +157,9 @@ fn secure_state_dir(dir: &Path) -> io::Result<()> {
         )
     })
 }
+
+#[cfg(all(test, target_os = "linux"))]
+pub(super) use imp::trust_self;
 
 #[cfg(unix)]
 mod imp {
@@ -202,10 +205,10 @@ mod imp {
     /// Makes `trusted_owner` this test's own account until dropped, so a test can see
     /// a config accepted without being root.
     #[cfg(test)]
-    pub(super) struct TrustSelf;
+    pub(in crate::toolchain) struct TrustSelf;
 
     #[cfg(test)]
-    pub(super) fn trust_self() -> TrustSelf {
+    pub(in crate::toolchain) fn trust_self() -> TrustSelf {
         let own = unsafe { (libc::geteuid(), libc::getegid()) };
         OWNER.with(|c| c.set(Some(own)));
         TrustSelf

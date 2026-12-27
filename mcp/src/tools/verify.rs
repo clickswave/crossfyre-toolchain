@@ -3,7 +3,7 @@
 //! run. The proof's origin is held to the scope file like any other destination, and a
 //! proof whose requests can change the target is sent only with test_writes and a yes.
 
-use super::http::{described, overriding_write, safe};
+use super::http::{described, graphql_write, overriding_write, safe};
 use super::{in_range, parse_args};
 use crate::confirm::{AskKind, WriteAsk};
 use crate::core::{CallNote, Done, Intent, Mcp, Reason, Refusal, TrafficRequest};
@@ -58,8 +58,9 @@ fn requests(proof: &Value) -> Vec<Request> {
 }
 
 /// How a write question names the first of `reqs` that can change the target, or None
-/// when none can: a method other than GET, HEAD or OPTIONS, or one that asks for another
-/// method by override.
+/// when none can: a method other than GET, HEAD or OPTIONS, one that asks for another
+/// method by override, or a GET, HEAD or OPTIONS that carries a GraphQL write in its
+/// query string or its body.
 fn first_write(reqs: &[Request]) -> Option<String> {
     reqs.iter().find_map(|r| {
         let overridden = if safe(&r.method) {
@@ -67,8 +68,9 @@ fn first_write(reqs: &[Request]) -> Option<String> {
         } else {
             None
         };
-        (!safe(&r.method) || overridden.is_some())
-            .then(|| described(&r.method, overridden.as_ref()))
+        let carried = graphql_write(&r.method, &r.url, &r.headers, r.body.as_deref());
+        (!safe(&r.method) || overridden.is_some() || carried.is_some())
+            .then(|| described(&r.method, overridden.as_ref(), carried))
     })
 }
 
@@ -153,6 +155,7 @@ pub(crate) async fn run(
             },
             point: Point::Request,
             pace: true,
+            requests: reqs.len(),
             scan_start: false,
         })
         .await?;

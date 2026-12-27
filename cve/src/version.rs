@@ -105,6 +105,20 @@ impl Version {
     pub fn distro(&self) -> bool {
         self.distro
     }
+
+    /// Whether `longer` is this version with more numbers after it, as 10.4.10 is of 10:
+    /// read off a product that shows only the start of its version, this may be `longer`,
+    /// or one before or after it.
+    pub(crate) fn starts(&self, longer: &Version) -> bool {
+        let n = self.pieces.len();
+        self.pieces.iter().all(|p| matches!(p, Piece::Number(_)))
+            && matches!(longer.pieces.get(n), Some(Piece::Number(_)))
+            && self
+                .pieces
+                .iter()
+                .zip(&longer.pieces)
+                .all(|(a, b)| key(Some(a)) == key(Some(b)))
+    }
 }
 
 /// Whether `suffix`, what follows a version's release, is a distribution's build:
@@ -352,6 +366,29 @@ mod tests {
             "1.2.3+build.5",
         ] {
             assert!(!v(upstream).distro(), "{upstream}");
+        }
+    }
+
+    #[test]
+    fn a_version_starts_the_longer_ones_with_its_numbers() {
+        for (short, longer) in [
+            ("10", "10.4.10"),
+            ("10", "10.0"),
+            ("2.4", "2.4.60"),
+            ("13.1", "13.1-49.13"),
+        ] {
+            assert!(v(short).starts(&v(longer)), "{short} {longer}");
+        }
+        for (short, longer) in [
+            ("10", "10"),
+            ("10", "11.0"),
+            ("2.4.49", "2.4"),
+            ("8.5", "8.5p1"),
+            ("1.1.1", "1.1.1w"),
+            ("1.2", "1.2-rc.1"),
+            ("8.9p1", "8.9p1.2"),
+        ] {
+            assert!(!v(short).starts(&v(longer)), "{short} {longer}");
         }
     }
 

@@ -10,7 +10,7 @@
 
 use cfx_tui::{Cell, Column, Dashboard, Level, Logs, Progress, Stat, View};
 use serde_json::Value;
-use tokio::sync::mpsc;
+use tokio::sync::mpsc::{self, error::TryRecvError};
 
 const FINDINGS: char = 'f';
 const VIEWS: &[View] = &[View::new(FINDINGS, "Findings")];
@@ -49,6 +49,27 @@ impl Toolmark {
             logs: Logs::new(),
             done: false,
         }
+    }
+
+    /// Take in every event that has come, and say whether any did. The run is over when no
+    /// more can come, whether or not its `done` did.
+    fn take(&mut self, rx: &mut mpsc::UnboundedReceiver<Value>) -> bool {
+        let mut came = false;
+        loop {
+            match rx.try_recv() {
+                Ok(event) => self.apply(event),
+                Err(TryRecvError::Disconnected) if !self.done => {
+                    self.fail(dguard::BROKEN_OFF.to_string());
+                }
+                Err(_) => return came,
+            }
+            came = true;
+        }
+    }
+
+    fn fail(&mut self, why: String) {
+        self.done = true;
+        self.logs.push(Level::Error, why);
     }
 
     fn apply(&mut self, event: Value) {
@@ -111,13 +132,7 @@ impl Toolmark {
                     detail,
                 });
             }
-            "error" => {
-                self.done = true;
-                self.logs.push(
-                    Level::Error,
-                    event["message"].as_str().unwrap_or("failed").to_string(),
-                );
-            }
+            "error" => self.fail(event["message"].as_str().unwrap_or("failed").to_string()),
             "done" => {
                 self.done = true;
                 self.logs.info(format!(
@@ -191,14 +206,7 @@ pub async fn run(rx: mpsc::UnboundedReceiver<Value>, target: String) -> std::io:
     tokio::task::spawn_blocking(move || {
         let mut app = Toolmark::new(target);
         let mut rx = rx;
-        cfx_tui::run(&mut app, 50, |app| {
-            let mut came = false;
-            while let Ok(event) = rx.try_recv() {
-                app.apply(event);
-                came = true;
-            }
-            came
-        })
+        cfx_tui::run(&mut app, 50, |app| app.take(&mut rx))
     })
     .await
     .map_err(|e| std::io::Error::other(e.to_string()))?
@@ -315,5 +323,24 @@ mod tests {
             ]
         );
         assert_eq!(view.services, 0);
+    }
+
+    /// A fingerprint whose daemon goes away is over on the dashboard, with a line in its log, and one
+    /// that is done says nothing more when the connection then closes.
+    #[test]
+    fn a_run_whose_daemon_goes_away_is_over() {
+        for last in [None, Some("done"), Some("error")] {
+            let mut app = Toolmark::new("lab.test".to_string());
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            assert!(!app.take(&mut rx) && !app.finished());
+            if let Some(kind) = last {
+                tx.send(json!({"type": kind})).unwrap();
+            }
+            drop(tx);
+            assert!(app.take(&mut rx), "{last:?}");
+            assert!(app.finished(), "{last:?}");
+            assert_eq!(app.logs.len(), 1, "{last:?}");
+            assert!(!app.take(&mut rx), "{last:?}");
+        }
     }
 }

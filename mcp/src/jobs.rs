@@ -120,17 +120,11 @@ pub(crate) struct JobMeta {
     /// before it existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<Value>,
+    /// Whether this server started it as a scan, through `start_scan`, which is what
+    /// counts toward `max_scan_starts_per_hour`.
+    #[serde(skip)]
+    pub scan_start: bool,
 }
-
-/// The tools whose scans count toward `max_scan_starts_per_hour`.
-pub(crate) const SCAN_TOOLS: [&str; 6] = [
-    "test_injection",
-    "workbench_test_injection",
-    "scan_templates",
-    "find_subdomains",
-    "scan_ports",
-    "discover_content",
-];
 
 pub(crate) struct NewJob<'a> {
     /// The id the engine kept the scan as, here (see `kept::scan_id`).
@@ -172,6 +166,7 @@ impl JobMeta {
             cancellable: n.cancellable,
             test_writes: n.test_writes,
             source: None,
+            scan_start: true,
         }
     }
 
@@ -188,14 +183,10 @@ impl JobMeta {
     }
 
     pub(crate) fn note(&mut self, n: String) {
-        self.notes.push(n);
-        let excess = self
-            .notes
-            .len()
-            .saturating_sub(crate::untrusted::NOTES_KEPT);
-        if excess > 0 {
-            self.notes.drain(..excess);
+        if self.notes.len() == crate::untrusted::NOTES_KEPT {
+            self.notes.remove(crate::untrusted::FIRST_NOTES_KEPT);
         }
+        self.notes.push(n);
     }
 
     pub(crate) fn count(&mut self, severity: &str) {

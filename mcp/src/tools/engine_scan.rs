@@ -219,6 +219,12 @@ pub(crate) async fn start_scan(
     // the handshake for the host would be sent the session.
     let options: &[&str] = match &plan.run {
         Run::Engine(r) => r.options,
+        Run::Templates { .. } => &[
+            "follow_redirects",
+            "resolve",
+            "rate_cap",
+            "challenge_solver",
+        ],
         _ if has_auth => &["follow_redirects", "resolve", "verify_certs", "rate_cap"],
         _ => &["follow_redirects", "resolve", "rate_cap"],
     };
@@ -237,7 +243,9 @@ pub(crate) async fn start_scan(
     // sees, and dials a name only at the address the guard cleared for it. Its
     // internal-address filter is on as well, for anything else it connects to.
     let block_internal = clearance.block_internal(mcp.scope.allow_private);
-    let mut op = json!({"operation": operation, "response": "stream"});
+    // A scan asked for again is a new one: a stopped one taken up would keep the time and
+    // the stamp it was first kept with, and no cap would count it.
+    let mut op = json!({"operation": operation, "response": "stream", "fresh_start": true});
     if !matches!(plan.run, Run::Engine(_)) {
         op["target"] = json!(plan.target);
         op["test_writes"] = json!(plan.test_writes);
@@ -272,6 +280,9 @@ pub(crate) async fn start_scan(
                 op[k] = v;
             }
             op["rate_cap"] = mcp.scope.rate_cap();
+            // The challenge solver's browser looks names up and follows a page wherever it
+            // leads, and none of this server's address rules would hold for it.
+            op["challenge_solver"] = json!(false);
             leads_to = to;
         }
         Run::Engine(run) => {
@@ -284,6 +295,7 @@ pub(crate) async fn start_scan(
                     "block_internal" => json!(block_internal),
                     "follow_redirects" => json!(false),
                     "scope" => json!(mcp.scope.fence()),
+                    "allow_private" => json!(mcp.scope.allow_private),
                     "rate_cap" => mcp.scope.rate_cap(),
                     _ => continue,
                 };
@@ -296,8 +308,11 @@ pub(crate) async fn start_scan(
     }
     // What this server says of the scan, which the engine keeps with it and gives back to
     // whoever reads it: which tool, which server and scope file, and where it came from.
+    // `scan_start` is what counts it toward max_scan_starts_per_hour, whatever the tool: a
+    // one-URL fingerprint is kept by toolmark too, and does not count.
     op["mcp"] = json!({
         "tool": plan.tool,
+        "scan_start": true,
         "process": mcp.session,
         "pid": std::process::id(),
         "scope_sha256": mcp.scope.sha256,
@@ -524,6 +539,11 @@ async fn pump(
                             Some("open" | "found")
                         );
                         let tested = v.get("tested").and_then(|t| t.as_u64());
+                        // A result is info unless its engine graded it.
+                        let sev = findings::severity(
+                            v.get("severity").and_then(|s| s.as_str()).unwrap_or("info"),
+                        )
+                        .to_string();
                         let m = update(&mut |m| {
                             match counting {
                                 Counting::Tested => {
@@ -535,7 +555,7 @@ async fn pump(
                                 Counting::Progress => {}
                             }
                             if found {
-                                m.count("info");
+                                m.count(&sev);
                             }
                         });
                         tx.send_replace(snap_of(&m));

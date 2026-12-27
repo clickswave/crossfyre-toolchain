@@ -2,7 +2,7 @@
 //! (probe + recursive batch modes), streaming found endpoints as results.
 //!
 //! Extracted verbatim from the run_operation() dispatcher in lib.rs.
-use super::OpEnv;
+use super::{OpEnv, Relay};
 use crate::*;
 
 pub async fn handle(env: OpEnv) {
@@ -20,6 +20,15 @@ pub async fn handle(env: OpEnv) {
         egress,
     } = env;
     let lease = egress.as_deref();
+    let relay = Relay {
+        pubc: &pub_clone,
+        status_subj: &status_subj,
+        result_subj: &result_subj,
+        op_id: &op_id,
+        workflow_id: &workflow_id,
+        node_id: &node_id,
+        egress: lease,
+    };
 
     let mode = data["mode"].as_str().unwrap_or("batch");
 
@@ -57,49 +66,56 @@ pub async fn handle(env: OpEnv) {
 
         // Bound the wait. If ambulo connects but never answers (target stopped
         // responding, or ambulo wedged on this URL), don't deadlock the op forever:
-        // time out and fall through to the completion ack below so the scan
-        // advances. A proxied op's answer is read while the request is opened, to
-        // see whether ambulo took the wrapper, so the bound covers that too.
+        // time out, and say the path was not tested. A proxied op's answer is read
+        // while the request is opened, to see whether ambulo took the wrapper, so the
+        // bound covers that too.
         let bound = std::time::Duration::from_secs(30);
         let answer = tokio::time::timeout(bound, async {
             let (mut lines, _writer) = super::open_engine("ambulo", &ambulo_req, lease).await?;
-            Ok::<_, super::EngineOpen>(lines.next_line().await)
+            Ok::<_, super::EngineOpen>(lines.hear("ambulo", &workflow_id).await)
         })
         .await;
         match answer {
-            Err(_) => {}
-            Ok(Ok(read)) => {
-                if let Ok(Some(line)) = read
-                    && let Ok(resp) = serde_json::from_str::<serde_json::Value>(&line)
-                {
-                    let status = resp["status"].as_str().unwrap_or("");
+            Err(_) => {
+                let why = format!("ambulo gave no answer within {} seconds", bound.as_secs());
+                relay.fail(&why).await;
+                return;
+            }
+            Ok(Ok(super::Heard::Cancelled)) => return,
+            Ok(Ok(super::Heard::Failed(why))) => {
+                relay.fail(&why).await;
+                return;
+            }
+            Ok(Ok(super::Heard::Event(resp))) => match resp["status"].as_str() {
+                Some("found") => {
                     let code = resp["code"].as_i64().unwrap_or(0);
                     let body_len = resp["body_length"].as_i64().unwrap_or(0);
-
-                    if status == "found" {
-                        let result_msg = serde_json::json!({
-                            "type": "result",
-                            "job_id": format!("{}-{}", workflow_id, op_id),
-                            "workflow_id": workflow_id,
-                            "data": {
-                                "target": probe_url,
-                                "type": "endpoint",
-                                "status_code": code,
-                                "body_length": body_len,
-                                "source": "ambulo",
-                                "operation_id": op_id,
-                                "word": data["word"].as_str().unwrap_or(""),
-                            }
-                        });
-                        let _ = pub_clone
-                            .publish(result_subj.clone(), result_msg.to_string().into())
-                            .await;
-                        println!("[op] OK FOUND {probe_url} [{code}]");
-                    } else {
-                        // Not found - no result published
-                    }
+                    let result_msg = serde_json::json!({
+                        "type": "result",
+                        "job_id": format!("{}-{}", workflow_id, op_id),
+                        "workflow_id": workflow_id,
+                        "data": {
+                            "target": probe_url,
+                            "type": "endpoint",
+                            "status_code": code,
+                            "body_length": body_len,
+                            "source": "ambulo",
+                            "operation_id": op_id,
+                            "word": data["word"].as_str().unwrap_or(""),
+                        }
+                    });
+                    let _ = pub_clone
+                        .publish(result_subj.clone(), result_msg.to_string().into())
+                        .await;
+                    println!("[op] OK FOUND {probe_url} [{code}]");
                 }
-            }
+                // Not found - no result published
+                Some("not_found") => {}
+                _ => {
+                    relay.fail(&super::reported("ambulo", &resp)).await;
+                    return;
+                }
+            },
             Ok(Err(super::EngineOpen::Refused(why))) => {
                 eprintln!("[op] {op_id} not run: {why}");
                 super::publish_refused(
@@ -183,69 +199,37 @@ pub async fn handle(env: OpEnv) {
     // One input: "wordlist_url" (single presigned chunk URL)
     // Or: "wordlists" array with [{ id, url }]
     // Downloaded lists are handed to ambulo in a directory of this op's own, removed
-    // when the op ends. A list that was downloaded but could not be written fails the op.
+    // when the op ends. An op whose list cannot be had fails, and tries nothing else.
     let mut handoff = None;
     let mut wordlist_path = String::new();
-    let mut handoff_failed = None;
-
-    if let Some(wl_url) = data["wordlist_url"].as_str() {
-        // single chunk URL
-        if !wl_url.is_empty() {
-            println!("[op] Downloading wordlist chunk...");
-            if let Ok(resp) = reqwest::get(wl_url).await
-                && let Ok(body) = resp.text().await
-            {
-                let name = format!("cfx-wl-chunk-{op_id}.txt");
-                match super::handoff::put(&mut handoff, &name, body.as_bytes()) {
-                    Ok(path) => {
-                        wordlist_path = path;
-                        let lines = body.lines().count();
-                        println!(
-                            "[op] OK Chunk downloaded ({} lines, {} bytes)",
-                            lines,
-                            body.len()
-                        );
-                    }
-                    Err(e) => handoff_failed = Some(e),
-                }
+    let sent = if let Some(url) = data["wordlist_url"].as_str() {
+        // The words this op was sent as having are those of its chunk.
+        let words = data["wordlist_lines"].as_u64().unwrap_or(0) as usize;
+        Some((url, words, format!("cfx-wl-chunk-{op_id}.txt")))
+    } else {
+        data["wordlists"].get(0).map(|first| {
+            let id = first["id"].as_str().unwrap_or("wordlist");
+            let url = first["url"].as_str().unwrap_or("");
+            (url, 0, format!("cfx-wl-{id}.txt"))
+        })
+    };
+    if let Some((url, words, name)) = sent.filter(|(url, ..)| !url.is_empty()) {
+        println!("[op] Downloading wordlist...");
+        let list = super::handoff::Wordlist {
+            what: "wordlist",
+            url,
+            words,
+        };
+        match super::handoff::fetch(&mut handoff, list, &name, "ambulo").await {
+            Ok((path, words)) => {
+                wordlist_path = path;
+                println!("[op] OK Wordlist downloaded ({words} words)");
+            }
+            Err(why) => {
+                relay.fail(&why).await;
+                return;
             }
         }
-    } else if let Some(wls) = data["wordlists"].as_array() {
-        // array of wordlists
-        if let Some(first) = wls.first() {
-            let dl_url = first["url"].as_str().unwrap_or("");
-            if !dl_url.is_empty() {
-                let wl_id = first["id"].as_str().unwrap_or("wordlist");
-                println!("[op] Downloading wordlist: {wl_id}");
-                if let Ok(resp) = reqwest::get(dl_url).await
-                    && let Ok(body) = resp.text().await
-                {
-                    let name = format!("cfx-wl-{wl_id}.txt");
-                    match super::handoff::put(&mut handoff, &name, body.as_bytes()) {
-                        Ok(path) => {
-                            wordlist_path = path;
-                            println!("[op] OK Wordlist downloaded ({} bytes)", body.len());
-                        }
-                        Err(e) => handoff_failed = Some(e),
-                    }
-                }
-            }
-        }
-    }
-
-    if let Some(e) = handoff_failed {
-        let why = format!("the wordlist could not be written for ambulo: {e}");
-        eprintln!("[op] FAIL {why}");
-        super::publish_failed(
-            &pub_clone,
-            &result_subj,
-            &op_id,
-            &workflow_id,
-            &node_id,
-            &why,
-        )
-        .await;
-        return;
     }
 
     if wordlist_path.is_empty() {
@@ -253,19 +237,9 @@ pub async fn handle(env: OpEnv) {
         wordlist_path = "/opt/crossfyre/wordlists/common.txt".to_string();
         if !std::path::Path::new(&wordlist_path).exists() {
             let why = format!(
-                "no wordlist: the scan's wordlist could not be downloaded and {wordlist_path} \
-                 does not exist"
+                "no wordlist: the scan was sent without one and {wordlist_path} does not exist"
             );
-            eprintln!("[op] FAIL {why}");
-            super::publish_failed(
-                &pub_clone,
-                &result_subj,
-                &op_id,
-                &workflow_id,
-                &node_id,
-                &why,
-            )
-            .await;
+            relay.fail(&why).await;
             return;
         }
     }
@@ -344,28 +318,21 @@ pub async fn handle(env: OpEnv) {
     if recurse
         && let Some(rw_url) = data["recurse_wordlist_url"].as_str()
         && !rw_url.is_empty()
-        && let Ok(resp) = reqwest::get(rw_url).await
-        && let Ok(body) = resp.text().await
     {
+        let list = super::handoff::Wordlist {
+            what: "recursion wordlist",
+            url: rw_url,
+            words: 0,
+        };
         let name = format!("cfx-wl-recurse-{op_id}.txt");
-        match super::handoff::put(&mut handoff, &name, body.as_bytes()) {
-            Ok(path) => {
+        match super::handoff::fetch(&mut handoff, list, &name, "ambulo").await {
+            Ok((path, words)) => {
                 recurse_wordlist_path = path;
-                recurse_wl_lines = body.lines().filter(|l| !l.trim().is_empty()).count() as i64;
-                println!("[op] recursion wordlist downloaded ({recurse_wl_lines} lines)");
+                recurse_wl_lines = words as i64;
+                println!("[op] recursion wordlist downloaded ({recurse_wl_lines} words)");
             }
-            Err(e) => {
-                let why = format!("the recursion wordlist could not be written for ambulo: {e}");
-                eprintln!("[op] FAIL {why}");
-                super::publish_failed(
-                    &pub_clone,
-                    &result_subj,
-                    &op_id,
-                    &workflow_id,
-                    &node_id,
-                    &why,
-                )
-                .await;
+            Err(why) => {
+                relay.fail(&why).await;
                 return;
             }
         }
@@ -393,8 +360,8 @@ pub async fn handle(env: OpEnv) {
     // (host is fixed for this op) into request auth ambulo applies to every
     // probe. Resolved here rather than per recursion level so the credential
     // is fetched a single time and every level of the crawl is authenticated
-    // the same way. A resolve failure logs and falls through to an
-    // unauthenticated scan rather than aborting the op.
+    // the same way. A resolve failure is told to the operator and falls through
+    // to an unauthenticated scan rather than aborting the op.
     let cd_auth: Option<serde_json::Value> =
         match data["credential_id"].as_str().filter(|s| !s.is_empty()) {
             Some(cid) => {
@@ -402,7 +369,9 @@ pub async fn handle(env: OpEnv) {
                 match creds::resolve_auth(&http, &api_url, &api_key, cid, &host, lease).await {
                     Ok(auth) => Some(auth),
                     Err(e) => {
-                        eprintln!("[op] content-discovery credential resolve failed ({cid}): {e}");
+                        let note = super::cred_scope::signed_out(&e);
+                        eprintln!("[op] {op_id}: {note}");
+                        relay.publish_note(&note).await;
                         None
                     }
                 }
@@ -411,7 +380,6 @@ pub async fn handle(env: OpEnv) {
         };
 
     let mut found_count = 0;
-    let mut cancelled = false;
 
     while let Some((base, depth)) = frontier.pop_front() {
         // Build the ambulo endpoint for this level.
@@ -461,144 +429,134 @@ pub async fn handle(env: OpEnv) {
         }
 
         match super::open_engine("ambulo", &ambulo_req, lease).await {
-            Ok((mut lines, writer)) => {
-                while let Ok(Some(line)) = lines.next_line().await {
-                    // Honor pause / halt / delete promptly (checked per probe event).
-                    if !workflow_id.is_empty() && is_workflow_cancelled(&workflow_id) {
-                        println!(
-                            "[op] content-discovery cancelled (workflow paused/deleted) - stopping ambulo stream"
-                        );
-                        cancelled = true;
-                        break;
+            Ok((mut lines, _writer)) => {
+                loop {
+                    let event = match lines.hear("ambulo", &workflow_id).await {
+                        super::Heard::Event(e) => e,
+                        // Honor pause / halt / delete promptly. The op is not marked
+                        // done: a resume re-dispatches it.
+                        super::Heard::Cancelled => {
+                            println!(
+                                "[op] content-discovery cancelled (workflow paused/deleted) - stopping ambulo stream"
+                            );
+                            return;
+                        }
+                        super::Heard::Failed(why) => {
+                            relay.fail(&why).await;
+                            return;
+                        }
+                    };
+                    let evt_type = event["type"].as_str().unwrap_or("");
+                    if evt_type == "result" {
+                        probes_done += 1;
                     }
-                    if line.trim().is_empty() {
-                        continue;
+                    if let Some(t) = event["tested"].as_i64() {
+                        probes_tested = t.max(probes_tested);
                     }
-                    if let Ok(event) = serde_json::from_str::<serde_json::Value>(&line) {
-                        let evt_type = event["type"].as_str().unwrap_or("");
-                        if evt_type == "result" {
-                            probes_done += 1;
-                        }
-                        if let Some(t) = event["tested"].as_i64() {
-                            probes_tested = t.max(probes_tested);
-                        }
-                        // ambulo's "ack" carries the real entry count it will probe.
-                        // Seed the total from it when the op didn't pre-set
-                        // wordlist_lines, so the progress
-                        // bar shows real probes instead of a 0/1 op fallback.
-                        if evt_type == "ack"
-                            && let Some(t) = event["total"].as_i64()
-                            && t > probes_total
-                        {
-                            probes_total = t;
-                        }
+                    // ambulo's "ack" carries the real entry count it will probe.
+                    // Seed the total from it when the op didn't pre-set
+                    // wordlist_lines, so the progress
+                    // bar shows real probes instead of a 0/1 op fallback.
+                    if evt_type == "ack"
+                        && let Some(t) = event["total"].as_i64()
+                        && t > probes_total
+                    {
+                        probes_total = t;
+                    }
 
-                        // Feed the shared pace from each probe. A probe that
-                        // needed retries hit raw stress even if it finally
-                        // recovered - that's the signal the final status/code
-                        // hides, and the one that must drive the backoff.
-                        if let Some(ref p) = pace
-                            && evt_type == "result"
-                        {
-                            let st = event["status"].as_str().unwrap_or("");
-                            let cd = event["code"].as_i64().unwrap_or(0);
-                            let retried = event["retries"].as_i64().unwrap_or(0) > 0;
-                            let class = if retried {
-                                adaptive::ProbeClass::RateLimited
-                            } else {
-                                classify_event(st, cd)
-                            };
-                            p.observe(class);
-                        }
+                    // Feed the shared pace from each probe. A probe that
+                    // needed retries hit raw stress even if it finally
+                    // recovered - that's the signal the final status/code
+                    // hides, and the one that must drive the backoff.
+                    if let Some(ref p) = pace
+                        && evt_type == "result"
+                    {
+                        let st = event["status"].as_str().unwrap_or("");
+                        let cd = event["code"].as_i64().unwrap_or(0);
+                        let retried = event["retries"].as_i64().unwrap_or(0) > 0;
+                        let class = if retried {
+                            adaptive::ProbeClass::RateLimited
+                        } else {
+                            classify_event(st, cd)
+                        };
+                        p.observe(class);
+                    }
 
-                        match evt_type {
-                            "result" if event["status"].as_str() == Some("found") => {
-                                found_count += 1;
-                                let found_url = event["url"].as_str().unwrap_or(url).to_string();
-                                let code = event["code"].as_i64().unwrap_or(0);
-                                // Present only when ambulo followed a redirect
-                                // to a different URL; carried through so the UI
-                                // can show "requested -> final".
-                                let final_url = event["final_url"].as_str();
-                                let result_msg = serde_json::json!({
-                                    "type": "result",
-                                    "job_id": format!("{}-{}", workflow_id, op_id),
-                                    "workflow_id": workflow_id,
-                                    "data": {
-                                        "target": found_url.clone(),
-                                        "type": "endpoint",
-                                        "status_code": event["code"],
-                                        "body_length": event["body_length"],
-                                        "final_url": final_url,
-                                        "source": "ambulo",
-                                        "operation_id": op_id,
-                                    }
-                                });
-                                let _ = pub_clone
-                                    .publish(result_subj.clone(), result_msg.to_string().into())
-                                    .await;
+                    match evt_type {
+                        "result" if event["status"].as_str() == Some("found") => {
+                            found_count += 1;
+                            let found_url = event["url"].as_str().unwrap_or(url).to_string();
+                            let code = event["code"].as_i64().unwrap_or(0);
+                            // Present only when ambulo followed a redirect
+                            // to a different URL; carried through so the UI
+                            // can show "requested -> final".
+                            let final_url = event["final_url"].as_str();
+                            let result_msg = serde_json::json!({
+                                "type": "result",
+                                "job_id": format!("{}-{}", workflow_id, op_id),
+                                "workflow_id": workflow_id,
+                                "data": {
+                                    "target": found_url.clone(),
+                                    "type": "endpoint",
+                                    "status_code": event["code"],
+                                    "body_length": event["body_length"],
+                                    "final_url": final_url,
+                                    "source": "ambulo",
+                                    "operation_id": op_id,
+                                }
+                            });
+                            let _ = pub_clone
+                                .publish(result_subj.clone(), result_msg.to_string().into())
+                                .await;
 
-                                // Queue directory-like finds for the next level.
-                                if recurse
-                                    && depth < recurse_depth
-                                    && looks_like_directory(&found_url, code)
+                            // Queue directory-like finds for the next level.
+                            if recurse
+                                && depth < recurse_depth
+                                && looks_like_directory(&found_url, code)
+                            {
+                                let next = found_url.trim_end_matches('/').to_string();
+                                if !next.is_empty()
+                                    && !next.contains("::FUZZ::")
+                                    && visited.insert(next.clone())
                                 {
-                                    let next = found_url.trim_end_matches('/').to_string();
-                                    if !next.is_empty()
-                                        && !next.contains("::FUZZ::")
-                                        && visited.insert(next.clone())
-                                    {
-                                        // This directory will be probed with the
-                                        // full recurse wordlist, so grow the total.
-                                        probes_total += recurse_wl_lines;
-                                        if depth_first {
-                                            frontier.push_front((next, depth + 1));
-                                        } else {
-                                            frontier.push_back((next, depth + 1));
-                                        }
+                                    // This directory will be probed with the
+                                    // full recurse wordlist, so grow the total.
+                                    probes_total += recurse_wl_lines;
+                                    if depth_first {
+                                        frontier.push_front((next, depth + 1));
+                                    } else {
+                                        frontier.push_back((next, depth + 1));
                                     }
                                 }
                             }
-                            "done" => {
-                                println!(
-                                    "[op] OK Scan level complete (depth {depth}): {found_count} found so far"
-                                );
-                                break;
-                            }
-                            "error" => {
-                                let msg = event["message"].as_str().unwrap_or("unknown error");
-                                eprintln!("[op] FAIL ambulo error: {msg}");
-                                break;
-                            }
-                            _ => {} // ack, progress, not_found - skip
                         }
-
-                        // Live probe progress. `probes_total` grows as new
-                        // directories are queued, so the bar keeps moving
-                        // through recursion instead of sitting at a fixed 99%.
-                        if last_prog.elapsed() >= std::time::Duration::from_millis(800) {
-                            let prog = serde_json::json!({
-                                "type": "operation_progress",
-                                "operation_id": op_id,
-                                "workflow_id": workflow_id,
-                                "processed": probes_done,
-                                "total": probes_total,
-                                "tested": probes_tested,
-                                "node_id": node_id,
-                            });
-                            let _ = pub_clone
-                                .publish(status_subj.clone(), prog.to_string().into())
-                                .await;
-                            last_prog = std::time::Instant::now();
+                        "done" => {
+                            println!(
+                                "[op] OK Scan level complete (depth {depth}): {found_count} found so far"
+                            );
+                            break;
                         }
+                        _ => {} // ack, progress, not_found - skip
                     }
-                }
 
-                if cancelled {
-                    // Stop probing; do NOT mark done (resume re-dispatches it).
-                    drop(lines);
-                    drop(writer);
-                    return;
+                    // Live probe progress. `probes_total` grows as new
+                    // directories are queued, so the bar keeps moving
+                    // through recursion instead of sitting at a fixed 99%.
+                    if last_prog.elapsed() >= std::time::Duration::from_millis(800) {
+                        let prog = serde_json::json!({
+                            "type": "operation_progress",
+                            "operation_id": op_id,
+                            "workflow_id": workflow_id,
+                            "processed": probes_done,
+                            "total": probes_total,
+                            "tested": probes_tested,
+                            "node_id": node_id,
+                        });
+                        let _ = pub_clone
+                            .publish(status_subj.clone(), prog.to_string().into())
+                            .await;
+                        last_prog = std::time::Instant::now();
+                    }
                 }
 
                 // Push current cumulative progress at the end of each level

@@ -24,6 +24,19 @@ pub struct ScanResultTotals {
     pub entries: usize,
 }
 
+impl ScanResultTotals {
+    /// An error with how many requests have no outcome, when some have none.
+    fn all_sent(&self) -> Result<(), String> {
+        match self
+            .entries
+            .saturating_sub(self.found + self.not_found + self.error)
+        {
+            0 => Ok(()),
+            left => Err(format!("the workers ended with requests not sent: {left}")),
+        }
+    }
+}
+
 /// What a scan found, and how many of its requests found something, found nothing and
 /// failed.
 #[derive(Debug)]
@@ -100,51 +113,9 @@ impl<S: Store> Scanner<S> {
         }
     }
 
-    /// Run scan headlessly (no TUI) - used by daemon mode.
-    /// Blocks until all work is exhausted, then returns the final results.
-    pub async fn run_headless(&self) -> Result<ScanResults, String> {
-        let mut join_set = tokio::task::JoinSet::new();
-        // Held until the scan ends, calibration included.
-        let _cap = self.config.rate_cap.clone().map(transport::limit::hold);
-
-        let arc_config = Arc::new(self.config.clone());
-        let arc_throttle = Arc::new(AtomicU64::new(0));
-        let arc_tested = Arc::new(AtomicU64::new(0));
-
-        let arc_prober = match crate::prober::Prober::new(&self.config).await {
-            Ok(mut prober) => {
-                prober.calibrate().await;
-                Arc::new(prober)
-            }
-            Err(e) => {
-                eprintln!("Failed to create prober: {e:?}");
-                let why = format!("Failed to create prober: {e:?}");
-                self.store.log("error", &why).await;
-                return Err(why);
-            }
-        };
-
-        for _ in 0..self.config.tasks {
-            join_set.spawn(task_handle(
-                Arc::clone(&arc_config),
-                Arc::clone(&self.store),
-                Arc::clone(&arc_prober),
-                Arc::clone(&arc_throttle),
-                Arc::clone(&arc_tested),
-                None,
-            ));
-        }
-
-        while let Some(result) = join_set.join_next().await {
-            if let Err(e) = result {
-                eprintln!("Task failed: {e:?}");
-                self.store
-                    .log("error", &format!("Task failed: {e:?}"))
-                    .await;
-            }
-        }
-
-        self.store.results().await
+    /// The cap every request of the scan is held to, when it was given one.
+    pub fn rate_cap(&self) -> Option<&transport::limit::Cap> {
+        self.config.rate_cap.as_ref()
     }
 
     /// Run scan headlessly, streaming per-result events through `tx`.
@@ -170,9 +141,7 @@ impl<S: Store> Scanner<S> {
                 Arc::new(prober)
             }
             Err(e) => {
-                let why = format!("Failed to create prober: {e:?}");
-                self.store.log("error", &why).await;
-                return Err(why);
+                return Err(format!("Failed to create prober: {e:?}"));
             }
         };
 
@@ -211,7 +180,7 @@ impl<S: Store> Scanner<S> {
                 caps,
                 self.config.interval,
                 Arc::clone(&stop),
-                Some(Arc::clone(&arc_tx)),
+                Arc::clone(&arc_tx),
             ));
             for i in 0..max_conc {
                 join_set.spawn(adaptive_task_handle(
@@ -221,7 +190,7 @@ impl<S: Store> Scanner<S> {
                     Arc::clone(&arc_tested),
                     Arc::clone(&shared),
                     i,
-                    Some(Arc::clone(&arc_tx)),
+                    Arc::clone(&arc_tx),
                 ));
             }
             let msg = format!(
@@ -242,7 +211,7 @@ impl<S: Store> Scanner<S> {
                     Arc::clone(&arc_prober),
                     Arc::clone(&arc_throttle),
                     Arc::clone(&arc_tested),
-                    Some(Arc::clone(&arc_tx)),
+                    Arc::clone(&arc_tx),
                 ));
             }
             None
@@ -263,6 +232,10 @@ impl<S: Store> Scanner<S> {
         }
 
         let results = self.store.results().await?;
+        // The workers end once every request is sent, or when nobody reads the scan.
+        if !arc_tx.is_closed() {
+            results.totals.all_sent()?;
+        }
 
         let _ = arc_tx.send(StreamEvent {
             kind: "done".to_string(),
@@ -309,6 +282,20 @@ fn parse_retry_after(headers: &Option<Vec<String>>) -> Option<u64> {
     None
 }
 
+/// What the target answers `work` with, or `None` once nobody reads the scan's results
+/// any more: a probe still waiting then ends, and gives back its place under a rate cap.
+async fn probe_while_read(
+    prober: &crate::prober::Prober,
+    work: &Work,
+    random_agent: bool,
+    event_tx: &mpsc::UnboundedSender<StreamEvent>,
+) -> Option<Result<crate::prober::ProbeResult, crate::prober::ProbeError>> {
+    tokio::select! {
+        answer = prober.probe_url(work, random_agent) => Some(answer),
+        () = event_tx.closed() => None,
+    }
+}
+
 // Worker entry point: every argument is a distinct channel, budget or shared
 // handle. Bundling them hides which parts a task actually touches.
 #[allow(clippy::too_many_arguments)]
@@ -321,7 +308,7 @@ async fn task_handle<S: Store>(
     throttle: Arc<AtomicU64>,
     // Shared count of requests actually sent (each attempt, incl. 429 retries).
     tested: Arc<AtomicU64>,
-    event_tx: Option<Arc<mpsc::UnboundedSender<StreamEvent>>>,
+    event_tx: Arc<mpsc::UnboundedSender<StreamEvent>>,
 ) {
     loop {
         let wait_ms = config.interval + throttle.load(Ordering::Relaxed);
@@ -335,9 +322,7 @@ async fn task_handle<S: Store>(
         // it receives cancel_workflow, so this is the engine-side half of
         // honoring cancellation. Checked before fetching work, so no further
         // probe is issued once the consumer is gone.
-        if let Some(ref tx) = event_tx
-            && tx.is_closed()
-        {
+        if event_tx.is_closed() {
             store
                 .log(
                     "info",
@@ -363,9 +348,10 @@ async fn task_handle<S: Store>(
         };
 
         tested.fetch_add(1, Ordering::Relaxed);
-        let mut probe = prober
-            .probe_url(&work, config.random_user_agent_request)
-            .await;
+        let agent = config.random_user_agent_request;
+        let Some(mut probe) = probe_while_read(&prober, &work, agent, &event_tx).await else {
+            return;
+        };
         // Rate-limit handling: a 429 usually means the path exists but the target
         // is throttling us. Treating it as "not found" silently loses findings, so
         // back off (Retry-After or exponential) and re-probe, while bumping the
@@ -392,15 +378,14 @@ async fn task_handle<S: Store>(
                 ),
             );
             sleep(Duration::from_millis(backoff)).await;
-            if let Some(ref tx) = event_tx
-                && tx.is_closed()
-            {
+            if event_tx.is_closed() {
                 return;
             }
             tested.fetch_add(1, Ordering::Relaxed);
-            probe = prober
-                .probe_url(&work, config.random_user_agent_request)
-                .await;
+            probe = match probe_while_read(&prober, &work, agent, &event_tx).await {
+                Some(answer) => answer,
+                None => return,
+            };
         }
         // Decay the throttle on any non-429 outcome so the scan speeds back up
         // once the target stops limiting.
@@ -417,7 +402,7 @@ async fn task_handle<S: Store>(
 /// record results identically.
 async fn record_outcome(
     store: &impl Store,
-    event_tx: &Option<Arc<mpsc::UnboundedSender<StreamEvent>>>,
+    event_tx: &mpsc::UnboundedSender<StreamEvent>,
     tested: &AtomicU64,
     work: &Work,
     probe: Result<crate::prober::ProbeResult, crate::prober::ProbeError>,
@@ -454,33 +439,31 @@ async fn record_outcome(
                 ),
             );
 
-            if let Some(tx) = event_tx {
-                let _ = tx.send(StreamEvent {
-                    kind: "result".to_string(),
-                    tested: Some(tested.load(Ordering::Relaxed) as usize),
-                    retries: Some(retries),
-                    url: Some(work.url.clone()),
-                    status: Some(result.status.clone()),
-                    code: Some(result.response.status.to_string()),
-                    body_length: Some(result.response.body_length),
-                    headers_length: Some(result.response.headers_length),
-                    operation_id: None,
-                    total: None,
-                    found: None,
-                    not_found: None,
-                    error: None,
-                    log_level: None,
-                    message: None,
-                    concurrency: None,
-                    delay_ms: None,
-                    posture: None,
-                    score: None,
-                    // Only when the response came back from a different URL than we
-                    // asked for, i.e. redirects were followed to somewhere else.
-                    final_url: (result.response.final_url != work.url)
-                        .then(|| result.response.final_url.clone()),
-                });
-            }
+            let _ = event_tx.send(StreamEvent {
+                kind: "result".to_string(),
+                tested: Some(tested.load(Ordering::Relaxed) as usize),
+                retries: Some(retries),
+                url: Some(work.url.clone()),
+                status: Some(result.status.clone()),
+                code: Some(result.response.status.to_string()),
+                body_length: Some(result.response.body_length),
+                headers_length: Some(result.response.headers_length),
+                operation_id: None,
+                total: None,
+                found: None,
+                not_found: None,
+                error: None,
+                log_level: None,
+                message: None,
+                concurrency: None,
+                delay_ms: None,
+                posture: None,
+                score: None,
+                // Only when the response came back from a different URL than we
+                // asked for, i.e. redirects were followed to somewhere else.
+                final_url: (result.response.final_url != work.url)
+                    .then(|| result.response.final_url.clone()),
+            });
         }
         Err(e) => {
             let err_msg = e.to_string();
@@ -506,59 +489,55 @@ async fn record_outcome(
                 emit_log(event_tx, "error", &msg);
                 let _ = store.release(work.entry_id).await;
             }
-            if let Some(tx) = event_tx {
-                let _ = tx.send(StreamEvent {
-                    kind: "result".to_string(),
-                    tested: Some(tested.load(Ordering::Relaxed) as usize),
-                    retries: Some(retries),
-                    url: Some(work.url.clone()),
-                    status: Some("error".to_string()),
-                    code: Some(code.to_string()),
-                    body_length: Some(0),
-                    headers_length: Some(0),
-                    operation_id: None,
-                    total: None,
-                    found: None,
-                    not_found: None,
-                    error: None,
-                    log_level: None,
-                    message: None,
-                    concurrency: None,
-                    delay_ms: None,
-                    posture: None,
-                    score: None,
-                    final_url: None,
-                });
-            }
+            let _ = event_tx.send(StreamEvent {
+                kind: "result".to_string(),
+                tested: Some(tested.load(Ordering::Relaxed) as usize),
+                retries: Some(retries),
+                url: Some(work.url.clone()),
+                status: Some("error".to_string()),
+                code: Some(code.to_string()),
+                body_length: Some(0),
+                headers_length: Some(0),
+                operation_id: None,
+                total: None,
+                found: None,
+                not_found: None,
+                error: None,
+                log_level: None,
+                message: None,
+                concurrency: None,
+                delay_ms: None,
+                posture: None,
+                score: None,
+                final_url: None,
+            });
         }
     }
 }
 
-fn emit_log(event_tx: &Option<Arc<mpsc::UnboundedSender<StreamEvent>>>, level: &str, msg: &str) {
-    if let Some(tx) = event_tx {
-        let _ = tx.send(StreamEvent {
-            kind: "log".to_string(),
-            tested: None,
-            retries: None,
-            log_level: Some(level.to_string()),
-            message: Some(msg.to_string()),
-            operation_id: None,
-            total: None,
-            url: None,
-            status: None,
-            code: None,
-            body_length: None,
-            headers_length: None,
-            found: None,
-            not_found: None,
-            error: None,
-            concurrency: None,
-            delay_ms: None,
-            posture: None,
-            score: None,
-            final_url: None,
-        });
-    }
+fn emit_log(event_tx: &mpsc::UnboundedSender<StreamEvent>, level: &str, msg: &str) {
+    let _ = event_tx.send(StreamEvent {
+        kind: "log".to_string(),
+        tested: None,
+        retries: None,
+        log_level: Some(level.to_string()),
+        message: Some(msg.to_string()),
+        operation_id: None,
+        total: None,
+        url: None,
+        status: None,
+        code: None,
+        body_length: None,
+        headers_length: None,
+        found: None,
+        not_found: None,
+        error: None,
+        concurrency: None,
+        delay_ms: None,
+        posture: None,
+        score: None,
+        final_url: None,
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -628,7 +607,7 @@ async fn controller_tick(
     // Used only by the tuning build to stream the operating point to the
     // dashboard. Threaded unconditionally so the signature does not fork
     // between builds; the default build simply never reads it.
-    event_tx: Option<Arc<mpsc::UnboundedSender<StreamEvent>>>,
+    event_tx: Arc<mpsc::UnboundedSender<StreamEvent>>,
 ) {
     let _ = &event_tx;
     // Optimistic start: begin at full concurrency and back off multiplicatively
@@ -660,10 +639,8 @@ async fn controller_tick(
         #[cfg(feature = "tuning")]
         {
             ticks += 1;
-            if ticks % 4 == 0
-                && let Some(tx) = &event_tx
-            {
-                let _ = tx.send(StreamEvent {
+            if ticks % 4 == 0 {
+                let _ = event_tx.send(StreamEvent {
                     kind: "governor".to_string(),
                     concurrency: Some(dir.concurrency),
                     delay_ms: Some(dir.delay_ms),
@@ -690,7 +667,7 @@ async fn adaptive_task_handle<S: Store>(
     tested: Arc<AtomicU64>,
     shared: Arc<AdaptiveShared>,
     worker_index: u64,
-    event_tx: Option<Arc<mpsc::UnboundedSender<StreamEvent>>>,
+    event_tx: Arc<mpsc::UnboundedSender<StreamEvent>>,
 ) {
     loop {
         // Concurrency gate: park while this worker sits above the current target.
@@ -701,9 +678,7 @@ async fn adaptive_task_handle<S: Store>(
                 if shared.drained.load(Ordering::Relaxed) {
                     return;
                 }
-                if let Some(ref tx) = event_tx
-                    && tx.is_closed()
-                {
+                if event_tx.is_closed() {
                     return;
                 }
                 sleep(Duration::from_millis(80)).await;
@@ -720,9 +695,7 @@ async fn adaptive_task_handle<S: Store>(
             sleep(Duration::from_millis(delay)).await;
         }
 
-        if let Some(ref tx) = event_tx
-            && tx.is_closed()
-        {
+        if event_tx.is_closed() {
             store
                 .log(
                     "info",
@@ -754,9 +727,10 @@ async fn adaptive_task_handle<S: Store>(
         let final_probe = loop {
             tested.fetch_add(1, Ordering::Relaxed);
             let t0 = Instant::now();
-            let probe = prober
-                .probe_url(&work, config.random_user_agent_request)
-                .await;
+            let agent = config.random_user_agent_request;
+            let Some(probe) = probe_while_read(&prober, &work, agent, &event_tx).await else {
+                return;
+            };
             let rtt_ms = t0.elapsed().as_millis() as u64;
             let class = classify(&probe);
             {
@@ -795,9 +769,7 @@ async fn adaptive_task_handle<S: Store>(
                     if d.backoff_ms > 0 {
                         sleep(Duration::from_millis(d.backoff_ms)).await;
                     }
-                    if let Some(ref tx) = event_tx
-                        && tx.is_closed()
-                    {
+                    if event_tx.is_closed() {
                         return;
                     }
                     continue;
@@ -807,6 +779,57 @@ async fn adaptive_task_handle<S: Store>(
         };
 
         record_outcome(&*store, &event_tx, &tested, &work, final_probe, attempt).await;
+    }
+}
+
+#[cfg(test)]
+mod ending_tests {
+    use super::*;
+
+    /// Three requests to send, one with an outcome, whose workers fail as they take one.
+    struct Failing;
+
+    impl Store for Failing {
+        async fn claim(&self) -> Result<Option<Work>, String> {
+            panic!("a worker failed, as the test asks")
+        }
+        async fn record(&self, _: i64, _: Outcome<'_>) -> Result<(), String> {
+            Ok(())
+        }
+        async fn release(&self, _: i64) -> Result<(), String> {
+            Ok(())
+        }
+        async fn results(&self) -> Result<ScanResults, String> {
+            Ok(ScanResults {
+                found: Vec::new(),
+                totals: ScanResultTotals {
+                    found: 0,
+                    not_found: 1,
+                    error: 0,
+                    entries: 3,
+                },
+            })
+        }
+        async fn log(&self, _: &str, _: &str) {}
+    }
+
+    /// A scan whose workers all ended before its last request is an error that says how many
+    /// were left, and sends no `done`.
+    #[tokio::test]
+    async fn a_scan_whose_workers_all_failed_is_not_done() {
+        let why = "the workers ended with requests not sent: 2";
+        for adaptive_rate in [false, true] {
+            let mut config = crate::libs::cli_args::defaults_for_tests();
+            // Nothing listens there, so calibration is refused at once.
+            config.url = vec!["http://127.0.0.1:9/::FUZZ::".to_string()];
+            (config.evasive, config.tasks) = (false, 1);
+            config.adaptive_rate = adaptive_rate;
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let ran = Scanner::new(config, Failing).run_headless_stream(tx).await;
+            assert_eq!(ran.err().as_deref(), Some(why));
+            let sent: Vec<StreamEvent> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+            assert!(sent.iter().all(|e| e.kind != "done"), "{sent:?}");
+        }
     }
 }
 
@@ -910,7 +933,9 @@ mod rate_cap_tests {
             next: Mutex::new(0),
             n: 12,
         };
-        Scanner::new(config, store).run_headless().await.unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let scanner = Scanner::new(config, store);
+        scanner.run_headless_stream(tx).await.unwrap();
         let seen = starts.lock().unwrap().clone();
         let at = seen.iter().map(|(t, _)| *t).collect();
         let said = seen
@@ -937,11 +962,7 @@ mod rate_cap_tests {
         assert_eq!(starts.len(), 15);
         assert!(most <= 2, "{most} open at once");
         starts.sort();
-        let closest = starts.windows(2).map(|w| w[1] - w[0]).min().unwrap();
-        assert!(
-            closest >= Duration::from_millis(80),
-            "two requests {closest:?} apart"
-        );
+        spaced(&starts, Duration::from_millis(100));
 
         let (starts, most, said) = scan("127.0.0.12", None).await;
         assert!(said.iter().all(|s| !s.contains("x-research")), "{said:?}");
@@ -950,5 +971,91 @@ mod rate_cap_tests {
             most > 2,
             "uncapped, the scan overlaps more than two: {most}"
         );
+    }
+
+    /// Nobody reads a capped scan any more while its requests wait on a target that
+    /// never answers: the scan ends long before their timeout, and the next scan of the
+    /// host is not kept waiting for its place.
+    async fn left_waiting(ip: &str, adaptive_resilience: bool) {
+        let listener = TcpListener::bind((ip, 0)).await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let asked = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&asked);
+        tokio::spawn(async move {
+            let mut open = Vec::new();
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 8192];
+                let _ = sock.read(&mut buf).await;
+                // The three calibration requests are answered.
+                if count.fetch_add(1, Ordering::SeqCst) < 3 {
+                    let reply = b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\
+                                  Connection: close\r\n\r\n";
+                    let _ = sock.write_all(reply).await;
+                } else {
+                    open.push(sock);
+                }
+            }
+        });
+        let mut config = crate::libs::cli_args::defaults_for_tests();
+        config.url = vec![format!("{base}/::FUZZ::")];
+        config.tasks = 4;
+        config.evasive = false;
+        config.timeout = 60_000;
+        config.adaptive_resilience = adaptive_resilience;
+        config.rate_cap = Some(transport::limit::Cap::new(1000, 1, &[ip.to_string()]).unwrap());
+        // A second hold of the cap, so it holds the host after the scan ends too.
+        let _held = config.rate_cap.clone().map(transport::limit::hold);
+        let store = Paths {
+            base: base.clone(),
+            next: Mutex::new(0),
+            n: 12,
+        };
+        let (tx, rx) = mpsc::unbounded_channel();
+        let scan =
+            tokio::spawn(async move { Scanner::new(config, store).run_headless_stream(tx).await });
+        while asked.load(Ordering::SeqCst) < 4 {
+            sleep(Duration::from_millis(10)).await;
+        }
+        drop(rx);
+        tokio::time::timeout(Duration::from_secs(5), scan)
+            .await
+            .expect("the scan nobody reads still waits on its target")
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), transport::limit::admit_url(&base))
+            .await
+            .expect("the scan kept its place at the host")
+            .expect("the cap holds the host");
+        assert_eq!(asked.load(Ordering::SeqCst), 4, "no request went after it");
+    }
+
+    #[tokio::test]
+    async fn a_scan_nobody_reads_does_not_wait_for_a_silent_target() {
+        left_waiting("127.0.0.13", false).await;
+    }
+
+    #[tokio::test]
+    async fn nor_does_one_that_adapts_its_retries() {
+        left_waiting("127.0.0.14", true).await;
+    }
+
+    /// Arrival times, sorted, of requests a cap let go `every` apart. The cap spaces
+    /// them where they leave, and one can then spend longer on its connection than
+    /// the next, so two may arrive a little closer than `every`. What has to hold is
+    /// the rate across the run, which that jitter moves by at most half a step at its
+    /// ends, and that no two arrive anywhere near together.
+    fn spaced<T: Copy + Ord + std::ops::Sub<Output = std::time::Duration>>(
+        at: &[T],
+        every: std::time::Duration,
+    ) {
+        let span = *at.last().unwrap() - at[0];
+        let least = every * (at.len() as u32 - 1) - every / 2;
+        assert!(
+            span >= least,
+            "{} requests in {span:?}, under {least:?}",
+            at.len()
+        );
+        let closest = at.windows(2).map(|w| w[1] - w[0]).min().unwrap();
+        assert!(closest >= every * 2 / 5, "two requests {closest:?} apart");
     }
 }

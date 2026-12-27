@@ -132,7 +132,7 @@ pub(crate) async fn ready_in(dir: PathBuf, engine: &Engine) -> Result<PgPool, No
     PgPoolOptions::new()
         .connect_with(
             settings
-                .options(database)
+                .options(Some(&path), database)
                 .options([("search_path", engine.schema)]),
         )
         .await
@@ -156,7 +156,7 @@ async fn connect(
 ) -> Result<PgConnection, NotReady> {
     tokio::time::timeout(
         ANSWER_WITHIN,
-        PgConnection::connect_with(&settings.options(database)),
+        PgConnection::connect_with(&settings.options(config, database)),
     )
     .await
     .map_err(|_| {
@@ -201,10 +201,26 @@ async fn make_if_missing(server: &mut PgConnection, name: &str) -> Result<(), sq
     Ok(())
 }
 
+/// Whether `e` says that no server listens: on its port, or on a socket, which a server
+/// takes away as it stops.
+fn nobody_there(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{ConnectionRefused, NotFound};
+    matches!(e.kind(), ConnectionRefused | NotFound)
+}
+
+/// What a server on another machine that could not be reached over TLS is said to need.
+fn no_tls(at: &str, e: &dyn std::fmt::Display) -> String {
+    format!(
+        "cannot reach the database on {at} over TLS: {e}. The password is sent to another \
+         machine over TLS alone. Turn TLS on in that server, or set PGSSLMODE=disable for \
+         crossfyre and the engines to send it in the clear"
+    )
+}
+
 /// Why the server `settings` names could not be used, from what connecting to it said.
 /// `config` is the config.toml the settings were read from, or None for settings given
 /// that are in no file yet.
-fn not_reached(settings: &Settings, config: Option<&Path>, e: sqlx::Error) -> NotReady {
+pub(crate) fn not_reached(settings: &Settings, config: Option<&Path>, e: sqlx::Error) -> NotReady {
     let at = settings.address();
     let Some(config) = config.map(Path::display) else {
         return not_reached_given(settings, e);
@@ -219,7 +235,7 @@ fn not_reached(settings: &Settings, config: Option<&Path>, e: sqlx::Error) -> No
         )),
     };
     match &e {
-        sqlx::Error::Io(io) if io.kind() == std::io::ErrorKind::ConnectionRefused => match record {
+        sqlx::Error::Io(io) if nobody_there(io) => match record {
             None => NotReady::new(
                 format!("nothing is listening on {at}, where the local database should be"),
                 Some(DB_UP),
@@ -262,6 +278,7 @@ fn not_reached(settings: &Settings, config: Option<&Path>, e: sqlx::Error) -> No
                 None,
             ),
         },
+        sqlx::Error::Tls(e) => NotReady::new(no_tls(&at, e), None),
         _ => NotReady::new(format!("cannot reach the database on {at}: {e}"), None),
     }
 }
@@ -270,7 +287,7 @@ fn not_reached(settings: &Settings, config: Option<&Path>, e: sqlx::Error) -> No
 fn not_reached_given(settings: &Settings, e: sqlx::Error) -> NotReady {
     let at = settings.address();
     let problem = match &e {
-        sqlx::Error::Io(io) if io.kind() == std::io::ErrorKind::ConnectionRefused => {
+        sqlx::Error::Io(io) if nobody_there(io) => {
             format!("nothing is listening on {at}")
         }
         sqlx::Error::Database(db) => match db.code().as_deref() {
@@ -288,6 +305,7 @@ fn not_reached_given(settings: &Settings, e: sqlx::Error) -> NotReady {
                 db.message()
             ),
         },
+        sqlx::Error::Tls(e) => no_tls(&at, e),
         _ => format!("cannot reach the database on {at}: {e}"),
     };
     NotReady::new(problem, None)
@@ -298,7 +316,8 @@ pub(crate) mod tests {
     use super::*;
     use crate::testing::{closed_port, free_port, local_on, toolchain_with};
     use crate::toolchain::{Stop, Up};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
     fn external_on(port: u16) -> Settings {
         Settings {
@@ -321,49 +340,86 @@ pub(crate) mod tests {
         }
     }
 
-    /// A server that turns every connection away as Postgres does a wrong password: with
-    /// an ErrorResponse carrying SQLSTATE 28P01 in answer to the startup message. A
-    /// request for TLS before it is declined.
-    async fn refusing_server() -> u16 {
+    /// What a server was sent after it answered the startup message, over every connection.
+    type Sent = Arc<Mutex<Vec<u8>>>;
+
+    /// Decline TLS where it is asked for, answer the startup message with `answer`, and
+    /// keep what comes after it.
+    async fn talk<S: AsyncRead + AsyncWrite + Unpin>(mut sock: S, answer: &[u8], sent: &Sent) {
         const SSL_REQUEST: u32 = 80877103;
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
+        loop {
+            let mut len = [0u8; 4];
+            if sock.read_exact(&mut len).await.is_err() {
+                return;
+            }
+            let mut body = vec![0u8; (u32::from_be_bytes(len) as usize).saturating_sub(4)];
+            if sock.read_exact(&mut body).await.is_err() {
+                return;
+            }
+            if !body.starts_with(&SSL_REQUEST.to_be_bytes()) {
+                break;
+            }
+            let _ = sock.write_all(b"N").await;
+        }
+        let _ = sock.write_all(answer).await;
+        let mut buf = [0u8; 1024];
+        while let Ok(n @ 1..) = sock.read(&mut buf).await {
+            sent.lock().unwrap().extend_from_slice(&buf[..n]);
+        }
+    }
+
+    /// A server on `listener` that answers every startup message with `answer`.
+    fn serve(listener: tokio::net::TcpListener, answer: Vec<u8>) -> Sent {
+        let sent = Sent::default();
+        let kept = sent.clone();
         tokio::spawn(async move {
-            while let Ok((mut sock, _)) = listener.accept().await {
-                loop {
-                    let mut len = [0u8; 4];
-                    if sock.read_exact(&mut len).await.is_err() {
-                        break;
-                    }
-                    let mut body = vec![0u8; (u32::from_be_bytes(len) as usize).saturating_sub(4)];
-                    if sock.read_exact(&mut body).await.is_err() {
-                        break;
-                    }
-                    if body.starts_with(&SSL_REQUEST.to_be_bytes()) {
-                        let _ = sock.write_all(b"N").await;
-                        continue;
-                    }
-                    let mut fields = Vec::new();
-                    for (kind, value) in [
-                        (b'S', "FATAL"),
-                        (b'V', "FATAL"),
-                        (b'C', "28P01"),
-                        (b'M', "password authentication failed for user \"postgres\""),
-                    ] {
-                        fields.push(kind);
-                        fields.extend_from_slice(value.as_bytes());
-                        fields.push(0);
-                    }
-                    fields.push(0);
-                    let mut reply = vec![b'E'];
-                    reply.extend_from_slice(&(fields.len() as u32 + 4).to_be_bytes());
-                    reply.extend_from_slice(&fields);
-                    let _ = sock.write_all(&reply).await;
-                    break;
-                }
+            while let Ok((sock, _)) = listener.accept().await {
+                let (answer, kept) = (answer.clone(), kept.clone());
+                tokio::spawn(async move { talk(sock, &answer, &kept).await });
             }
         });
+        sent
+    }
+
+    /// What Postgres answers a wrong password with: an ErrorResponse carrying SQLSTATE
+    /// 28P01.
+    fn refusal() -> Vec<u8> {
+        let mut fields = Vec::new();
+        for (kind, value) in [
+            (b'S', "FATAL"),
+            (b'V', "FATAL"),
+            (b'C', "28P01"),
+            (b'M', "password authentication failed for user \"postgres\""),
+        ] {
+            fields.push(kind);
+            fields.extend_from_slice(value.as_bytes());
+            fields.push(0);
+        }
+        fields.push(0);
+        let mut reply = vec![b'E'];
+        reply.extend_from_slice(&(fields.len() as u32 + 4).to_be_bytes());
+        reply.extend_from_slice(&fields);
+        reply
+    }
+
+    /// AuthenticationCleartextPassword: the password is asked for as it is.
+    #[cfg(unix)]
+    fn asks_for_the_password() -> Vec<u8> {
+        vec![b'R', 0, 0, 0, 8, 0, 0, 0, 3]
+    }
+
+    /// A server that turns every connection away as Postgres does a wrong password.
+    async fn refusing_server() -> u16 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        serve(listener, refusal());
         port
+    }
+
+    /// Whether `sent` has the password every test's settings have.
+    #[cfg(unix)]
+    fn has_password(sent: &Sent) -> bool {
+        sent.lock().unwrap().windows(2).any(|w| w == b"pw")
     }
 
     #[test]
@@ -427,17 +483,32 @@ pub(crate) mod tests {
         assert_eq!(e.fix(), None);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn the_local_database_refusing_its_password_says_config_changed() {
-        let port = refusing_server().await;
-        let path = Path::new("/t/config.toml");
-        let e = connect(&local_on(port), Some(path), MAINTENANCE_DB)
+        let settings = local_on(closed_port().0);
+        let (_dir, toolchain) = toolchain_with(&settings);
+        let data = toolchain.join("postgres");
+        std::fs::create_dir_all(&data).unwrap();
+        let listener =
+            tokio::net::UnixListener::bind(data.join(format!(".s.PGSQL.{}", settings.port)))
+                .unwrap();
+        tokio::spawn(async move {
+            while let Ok((sock, _)) = listener.accept().await {
+                talk(sock, &refusal(), &Sent::default()).await;
+            }
+        });
+        let path = toolchain.join(CONFIG_FILE);
+        let e = connect(&settings, Some(&path), MAINTENANCE_DB)
             .await
             .unwrap_err();
         assert_eq!(
             e.problem(),
-            "the local database refused the password in /t/config.toml, which is not the one \
-             it was made with"
+            format!(
+                "the local database refused the password in {}, which is not the one it was \
+                 made with",
+                path.display()
+            )
         );
         assert_eq!(e.fix(), None);
     }
@@ -453,6 +524,51 @@ pub(crate) mod tests {
             format!("nothing is listening on 127.0.0.1:{port}, where the local database should be")
         );
         assert_eq!(e.fix(), Some("crossfyre db up"));
+    }
+
+    /// While the local database is stopped any user of the machine can listen on its port.
+    /// Neither an engine that goes on running nor `crossfyre db status` gives them the
+    /// password, which is the database superuser's.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn whoever_takes_the_local_databases_port_is_not_given_its_password() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let settings = local_on(listener.local_addr().unwrap().port());
+        let sent = serve(listener, asks_for_the_password());
+        let (_dir, toolchain) = toolchain_with(&settings);
+        let path = toolchain.join(CONFIG_FILE);
+        let pool = PgPoolOptions::new()
+            .acquire_timeout(Duration::from_secs(2))
+            .connect_lazy_with(settings.options(Some(&path), &settings.db_name));
+        assert!(pool.acquire().await.is_err());
+        assert!(!has_password(&sent), "the pool sent the password");
+        let e = crate::held(&settings, &path).await.unwrap_err();
+        assert_eq!(e.fix(), Some(DB_UP), "{e}");
+        assert!(!has_password(&sent), "db status sent the password");
+    }
+
+    /// A server on another machine that has no TLS is not logged in to: what it is sent is
+    /// the question alone. 0.0.0.0 stands for one, as it leads here and is not loopback.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_database_on_another_machine_without_tls_is_not_given_the_password() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let sent = serve(listener, asks_for_the_password());
+        let settings = Settings {
+            backend: Backend::External {
+                host: "0.0.0.0".to_string(),
+            },
+            ..external_on(port)
+        };
+        for config in [None, Some(Path::new("/t/config.toml"))] {
+            let e = check(&settings, config).await.unwrap_err();
+            assert!(!has_password(&sent), "sent the password");
+            assert!(
+                e.problem().contains("over TLS") && e.problem().contains("PGSSLMODE=disable"),
+                "{e}"
+            );
+        }
     }
 
     /// A Postgres server in Docker, removed with its data when dropped.
@@ -563,7 +679,7 @@ pub(crate) mod tests {
         let listens: String = {
             let mut c = connect(
                 &tc.settings().unwrap(),
-                Some(Path::new("c")),
+                Some(&toolchain.join(CONFIG_FILE)),
                 MAINTENANCE_DB,
             )
             .await
@@ -575,6 +691,14 @@ pub(crate) mod tests {
         };
         assert_eq!(listens, "127.0.0.1");
         assert_eq!(tc.up().unwrap().1, Up::Running);
+        // Running without the socket, as an older crossfyre started it: started again.
+        #[cfg(unix)]
+        {
+            let port = tc.settings().unwrap().port;
+            std::fs::remove_file(tc.cluster_dir().join(format!(".s.PGSQL.{port}"))).unwrap();
+            assert_eq!(tc.up().unwrap().1, Up::Started);
+            assert_eq!(tc.up().unwrap().1, Up::Running);
+        }
 
         assert_eq!(tc.stop().unwrap(), Stop::Stopped);
         assert_eq!(tc.stop().unwrap(), Stop::NotRunning);
@@ -590,6 +714,44 @@ pub(crate) mod tests {
         assert_eq!(n, 7, "the data did not survive a stop and a start");
         again.close().await;
         assert!(tc.status().unwrap().unwrap().running);
+        assert_eq!(tc.stop().unwrap(), Stop::Stopped);
+    }
+
+    /// An engine that runs on through a `crossfyre db stop` has its pool reach for the
+    /// database again with its next query, and finds it again once it is back.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[ignore = "needs PostgreSQL's programs"]
+    async fn a_pool_outlives_its_database_without_giving_the_password_to_its_port() {
+        let port = free_port();
+        let (_dir, toolchain) = toolchain_with(&local_on(port));
+        let pool = ready_in(toolchain.clone(), &engine("cfx_db_test"))
+            .await
+            .unwrap();
+        let account = ThisAccount::new().unwrap();
+        let tc = Toolchain::new(toolchain, &account);
+        assert_eq!(tc.stop().unwrap(), Stop::Stopped);
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let sent = Sent::default();
+        let impostor = async {
+            while let Ok((sock, _)) = listener.accept().await {
+                talk(sock, &asks_for_the_password(), &sent).await;
+            }
+        };
+        tokio::select! {
+            r = sqlx::query("SELECT 1").execute(&pool) => assert!(r.is_err()),
+            () = impostor => {}
+            () = tokio::time::sleep(Duration::from_secs(3)) => {}
+        }
+        assert!(!has_password(&sent), "the pool sent the password");
+        drop(listener);
+
+        assert_eq!(tc.up().unwrap().1, Up::Started);
+        sqlx::query("SELECT 1").execute(&pool).await.unwrap();
+        pool.close().await;
         assert_eq!(tc.stop().unwrap(), Stop::Stopped);
     }
 

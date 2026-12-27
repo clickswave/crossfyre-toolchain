@@ -1,6 +1,6 @@
 [package]
 name = "voyage"
-version = "0.0.22"
+version = "0.0.26"
 edition = "2024"
 license.workspace = true
 publish.workspace = true
@@ -30,7 +30,7 @@ cfx_db = { path = "../db" }
 adaptive = { path = "../adaptive" }
 cfx_pacing = { path = "../pacing" }
 transport = { path = "../transport" }
-tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "net", "io-util", "time"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "net", "io-util", "time", "sync"] }
 clap = { version = "4", features = ["derive"] }
 clap_complete = "4.6.9"
 clap_mangen = "0.3.3"
@@ -41,6 +41,7 @@ sqlx = { version = "0.8", features = ["postgres"] }
 hickory-resolver = "0.26"
 hickory-proto = "0.26"
 ipnet = "2"
+futures-util = { version = "0.3.34", default-features = false, features = ["alloc"] }
 cfx_tui = { path = "../tui" }
 sha2 = "0.10"
 uuid = { version = "1", features = ["v4"] }
@@ -49,5 +50,8 @@ dialoguer = "0.11"
 [dev-dependencies]
 # A database of a test's own, for what the engine keeps.
 cfx_db = { path = "../db", features = ["testing"] }
+dguard = { path = "../dguard", features = ["testing"] }
+# Draws the dashboard's table into a buffer.
+ratatui = "0.30.0-alpha.5"
 # A recording SOCKS5 proxy and counting listeners for the egress tests.
 cfx_tunnel = { path = "../tunnel", features = ["recorder"] }

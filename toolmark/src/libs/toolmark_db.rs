@@ -80,13 +80,10 @@ impl ToolmarkDb {
         }
     }
 
-    /// What scan `scan` should keep of `event`: a product it found on a web host, a CVE
-    /// lead it reported, or a service it found listening.
-    pub async fn event(&self, scan: Option<&str>, event: &Value) {
-        if scan.is_none() {
-            return;
-        }
-        let kept = match (event["type"].as_str(), event["data"]["type"].as_str()) {
+    /// What a scan that is kept should keep of `event` in the inventory: a product it found
+    /// on a web host, a CVE lead it reported, or a service it found listening.
+    pub async fn event(&self, event: &Value) -> Result<(), sqlx::Error> {
+        match (event["type"].as_str(), event["data"]["type"].as_str()) {
             (Some("finding"), Some("technology")) => self.fingerprint(&event["data"]).await,
             (Some("finding"), Some("vulnerability"))
                 if event["data"]["source"] == "toolmark-cve" =>
@@ -95,9 +92,6 @@ impl ToolmarkDb {
             }
             (Some("service"), _) => self.service(event).await,
             _ => Ok(()),
-        };
-        if let Err(e) = kept {
-            eprintln!("[toolmark] could not keep a finding: {e}");
         }
     }
 
@@ -611,6 +605,8 @@ fn kept_headers(headers: &[(String, String)]) -> Vec<Value> {
                 Value::String(format!("{}=", cookie.trim()))
             } else if cfx_db::scans::secret_name(name) {
                 Value::Null
+            } else if matches!(name.as_str(), "location" | "content-location") {
+                Value::String(cfx_db::scans::safe_reference(value))
             } else {
                 Value::String(cfx_db::scans::safe_text(value))
             };
@@ -686,11 +682,9 @@ mod tests {
         ] {
             let params = serde_json::json!({"target": "https://app.test/"});
             let scan = db.start("fingerprint", "https://app.test/", &params).await;
-            db.event(
-                scan.as_ref().map(|s| s.id.as_str()),
-                &found("app.test", "Nginx", version, cpe),
-            )
-            .await;
+            db.event(&found("app.test", "Nginx", version, cpe))
+                .await
+                .expect("kept");
             db.finish(scan, Status::Completed).await;
             seen.push(database_now(&db).await);
             tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
@@ -742,11 +736,9 @@ mod tests {
             let params = serde_json::json!({"target": "https://app.test/"});
             let scan = db.start("fingerprint", "https://app.test/", &params).await;
             let cpe = format!("cpe:2.3:a:apache:http_server:{version}:*:*:*:*:*:*:*");
-            db.event(
-                scan.as_ref().map(|s| s.id.as_str()),
-                &found("app.test", "Apache HTTP Server", version, &cpe),
-            )
-            .await;
+            db.event(&found("app.test", "Apache HTTP Server", version, &cpe))
+                .await
+                .expect("kept");
             db.finish(scan, Status::Completed).await;
         };
         scan_of("2.4.49").await;
@@ -876,9 +868,11 @@ mod tests {
     fn a_header_keeps_no_credential_and_no_url_that_carried_one() {
         let seen = [
             ("location", "https://app.example/callback?code=c-1&state=s"),
+            ("location", "home.php?session_id=s-1"),
             ("refresh", "0; url=https://app.example/?token=t-1"),
             ("link", "<https://app.example/next?sig=g-1>; rel=\"next\""),
             ("content-location", "https://u:p-1@app.example/a"),
+            ("content-location", "a?token=t-1"),
             ("set-cookie", "sid=k-1; Path=/; HttpOnly"),
             ("authorization", "Bearer b-1"),
             ("server", "Apache/2.4.49 (Debian)"),
@@ -888,9 +882,11 @@ mod tests {
             Value::Array(kept_headers(&seen)),
             serde_json::json!([
                 ["location", "https://app.example/callback?code=&state=s"],
+                ["location", "home.php?session_id="],
                 ["refresh", "0; url=https://app.example/?token="],
                 ["link", "<https://app.example/next?sig=>; rel=\"next\""],
                 ["content-location", "https://app.example/a"],
+                ["content-location", "a?token="],
                 ["set-cookie", "sid="],
                 ["authorization", null],
                 ["server", "Apache/2.4.49 (Debian)"],

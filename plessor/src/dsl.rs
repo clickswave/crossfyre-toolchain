@@ -5,8 +5,8 @@
 //!
 //! This is deliberately self-contained (its own tokenizer + recursive-descent
 //! parser + evaluator) so plessor gains DSL coverage without a scripting-engine
-//! dependency. Unknown identifiers/functions evaluate to a safe empty value so a
-//! template using an unsupported helper simply fails to match rather than erroring.
+//! dependency. A template that uses an identifier or a function it does not have is not
+//! loaded (see `unknown`); evaluated anyway, as a proof handed in can be, it is empty.
 
 use regex::Regex;
 
@@ -34,6 +34,44 @@ pub fn eval_bool(expr: &str, ctx: &Ctx) -> bool {
     }
 }
 
+/// Why `expr` cannot be evaluated: it does not parse, is past a limit on its size, or uses a
+/// name, a function or a pattern plessor does not have. None when it can.
+pub fn unknown(expr: &str) -> Option<String> {
+    let node = match parse(expr) {
+        Ok(node) => node,
+        Err(why) => return Some(why),
+    };
+    let nothing = Ctx {
+        status_code: 0,
+        body: "",
+        headers: "",
+        content_length: 0,
+    };
+    unknown_in(&node, &nothing)
+}
+
+fn unknown_in(node: &Node, ctx: &Ctx) -> Option<String> {
+    match node {
+        Node::Num(_) | Node::Str(_) | Node::Bool(_) => None,
+        Node::Var(name) => {
+            (var(name, ctx).is_none()).then(|| format!("plessor has no value {name:?}"))
+        }
+        Node::Unary(_, inner) => unknown_in(inner, ctx),
+        Node::Binary(_, l, r) => unknown_in(l, ctx).or_else(|| unknown_in(r, ctx)),
+        Node::Call(name, args) => {
+            if call(name, &[], ctx).is_none() {
+                return Some(format!("plessor has no function {name:?}"));
+            }
+            if let ("regex", Some(Node::Str(pattern))) = (name.as_str(), args.first())
+                && let Err(e) = Regex::new(pattern)
+            {
+                return Some(format!("pattern {pattern:?} does not compile: {e}"));
+            }
+            args.iter().find_map(|a| unknown_in(a, ctx))
+        }
+    }
+}
+
 /// Evaluate an expression to its string form (the extractor use), or None.
 #[allow(dead_code)] // DSL helper, no current caller
 pub fn eval_string(expr: &str, ctx: &Ctx) -> Option<String> {
@@ -41,13 +79,37 @@ pub fn eval_string(expr: &str, ctx: &Ctx) -> Option<String> {
 }
 
 fn eval_value(expr: &str, ctx: &Ctx) -> Option<Val> {
-    let toks = tokenize(expr)?;
-    let mut p = Parser { toks, pos: 0 };
-    let node = p.parse_or()?;
-    if p.pos != p.toks.len() {
-        return None; // trailing garbage
+    Some(eval(&parse(expr).ok()?, ctx))
+}
+
+/// The most names, values and operators in one expression. A chain of them is a tree as deep
+/// as it is long, which is walked by recursion.
+const TOKENS_AT_MOST: usize = 2000;
+
+/// The most brackets, calls, `!` and `-` inside one another, which are parsed by recursion.
+const NESTED_AT_MOST: usize = 100;
+
+/// `expr` as a tree, or why there is none. An expression comes from a template file, and one
+/// past these limits could take more stack than there is, which ends the process.
+fn parse(expr: &str) -> Result<Node, String> {
+    let no = || "it does not parse".to_string();
+    let toks = tokenize(expr).ok_or_else(no)?;
+    if toks.len() > TOKENS_AT_MOST {
+        return Err(format!(
+            "it has more than {TOKENS_AT_MOST} names, values and operators"
+        ));
     }
-    Some(eval(&node, ctx))
+    let mut p = Parser {
+        toks,
+        pos: 0,
+        nested: 0,
+    };
+    let node = p.parse_or();
+    if p.nested > NESTED_AT_MOST {
+        return Err(format!("it is nested more than {NESTED_AT_MOST} deep"));
+    }
+    // What is left over is no part of it.
+    node.filter(|_| p.pos == p.toks.len()).ok_or_else(no)
 }
 
 // ---------------------------------------------------------------------------
@@ -218,6 +280,8 @@ enum Node {
 struct Parser {
     toks: Vec<Tok>,
     pos: usize,
+    /// How deep in brackets, calls, `!` and `-` it is. Past [`NESTED_AT_MOST`] it stops.
+    nested: usize,
 }
 
 impl Parser {
@@ -238,6 +302,17 @@ impl Parser {
         } else {
             None
         }
+    }
+
+    /// What `parse` reads, one level deeper.
+    fn deeper(&mut self, parse: fn(&mut Self) -> Option<Node>) -> Option<Node> {
+        self.nested += 1;
+        if self.nested > NESTED_AT_MOST {
+            return None;
+        }
+        let node = parse(self)?;
+        self.nested -= 1;
+        Some(node)
     }
 
     fn parse_or(&mut self) -> Option<Node> {
@@ -261,7 +336,7 @@ impl Parser {
     fn parse_not(&mut self) -> Option<Node> {
         if self.peek() == Some(&Tok::Bang) {
             self.eat();
-            let inner = self.parse_not()?;
+            let inner = self.deeper(Self::parse_not)?;
             return Some(Node::Unary(Tok::Bang, Box::new(inner)));
         }
         self.parse_cmp()
@@ -309,7 +384,7 @@ impl Parser {
     fn parse_unary(&mut self) -> Option<Node> {
         if self.peek() == Some(&Tok::Minus) {
             self.eat();
-            let inner = self.parse_unary()?;
+            let inner = self.deeper(Self::parse_unary)?;
             return Some(Node::Unary(Tok::Minus, Box::new(inner)));
         }
         self.parse_primary()
@@ -319,7 +394,7 @@ impl Parser {
             Tok::Num(n) => Some(Node::Num(n)),
             Tok::Str(s) => Some(Node::Str(s)),
             Tok::LParen => {
-                let e = self.parse_or()?;
+                let e = self.deeper(Self::parse_or)?;
                 self.expect(&Tok::RParen)?;
                 Some(e)
             }
@@ -329,7 +404,7 @@ impl Parser {
                     let mut args = Vec::new();
                     if self.peek() != Some(&Tok::RParen) {
                         loop {
-                            args.push(self.parse_or()?);
+                            args.push(self.deeper(Self::parse_or)?);
                             match self.peek() {
                                 Some(&Tok::Comma) => {
                                     self.eat();
@@ -357,18 +432,23 @@ impl Parser {
 // Evaluator
 // ---------------------------------------------------------------------------
 
+/// The response's value `name`, or None when there is no such value.
+fn var(name: &str, ctx: &Ctx) -> Option<Val> {
+    Some(match name {
+        "status_code" | "status" => Val::Num(ctx.status_code as f64),
+        "body" => Val::Str(ctx.body.to_string()),
+        "header" | "all_headers" | "headers" => Val::Str(ctx.headers.to_string()),
+        "content_length" => Val::Num(ctx.content_length as f64),
+        _ => return None,
+    })
+}
+
 fn eval(node: &Node, ctx: &Ctx) -> Val {
     match node {
         Node::Num(n) => Val::Num(*n),
         Node::Str(s) => Val::Str(s.clone()),
         Node::Bool(b) => Val::Bool(*b),
-        Node::Var(name) => match name.as_str() {
-            "status_code" | "status" => Val::Num(ctx.status_code as f64),
-            "body" => Val::Str(ctx.body.to_string()),
-            "header" | "all_headers" | "headers" => Val::Str(ctx.headers.to_string()),
-            "content_length" => Val::Num(ctx.content_length as f64),
-            _ => Val::Str(String::new()),
-        },
+        Node::Var(name) => var(name, ctx).unwrap_or(Val::Str(String::new())),
         Node::Unary(op, inner) => {
             let v = eval(inner, ctx);
             match op {
@@ -378,7 +458,10 @@ fn eval(node: &Node, ctx: &Ctx) -> Val {
             }
         }
         Node::Binary(op, l, r) => eval_binary(op, l, r, ctx),
-        Node::Call(name, args) => eval_call(name, args, ctx),
+        Node::Call(name, args) => {
+            let args: Vec<Val> = args.iter().map(|n| eval(n, ctx)).collect();
+            call(name, &args, ctx).unwrap_or(Val::Str(String::new()))
+        }
     }
 }
 
@@ -416,10 +499,10 @@ fn eval_binary(op: &Tok, l: &Node, r: &Node, ctx: &Ctx) -> Val {
     }
 }
 
-fn eval_call(name: &str, args: &[Node], ctx: &Ctx) -> Val {
-    let a: Vec<Val> = args.iter().map(|n| eval(n, ctx)).collect();
+/// What the function `name` gives for `a`, or None when there is no such function.
+fn call(name: &str, a: &[Val], ctx: &Ctx) -> Option<Val> {
     let s = |i: usize| a.get(i).map(to_str).unwrap_or_default();
-    match name {
+    Some(match name {
         "contains" => Val::Bool(s(0).contains(&s(1))),
         "icontains" => Val::Bool(s(0).to_lowercase().contains(&s(1).to_lowercase())),
         "startswith" => Val::Bool(s(0).starts_with(&s(1))),
@@ -444,8 +527,8 @@ fn eval_call(name: &str, args: &[Node], ctx: &Ctx) -> Val {
             }
         }
         "status_code" => Val::Num(ctx.status_code as f64),
-        _ => Val::Str(String::new()),
-    }
+        _ => return None,
+    })
 }
 
 fn values_eq(l: &Val, r: &Val) -> bool {
@@ -519,5 +602,78 @@ mod tests {
         assert!(eval_bool("!contains(body, \"missing\")", &c));
         assert!(eval_bool("status_code >= 200 && status_code < 300", &c));
         assert!(eval_bool("contains_all(body, \"hello\", \"admin\")", &c));
+    }
+
+    /// Why an expression cannot be evaluated is found wherever in it the reason is, also
+    /// behind an operator that would not get to it.
+    #[test]
+    fn what_an_expression_needs_and_plessor_does_not_have_is_named() {
+        for fine in [
+            "status_code == 200 && contains(tolower(all_headers), 'x')",
+            "!regex('a+', body) || content_length > 5 - -1",
+        ] {
+            assert_eq!(unknown(fine), None, "{fine}");
+        }
+        for (expr, why) in [
+            ("status_code ==", "does not parse"),
+            ("body =~ 'x'", "does not parse"),
+            (
+                "status_code == 200 && contains(body_2, 'x')",
+                "value \"body_2\"",
+            ),
+            ("true || !contains(body, version)", "value \"version\""),
+            (
+                "compare_versions(body, '< 2')",
+                "function \"compare_versions\"",
+            ),
+            ("len(md5(body)) == 32", "function \"md5\""),
+            ("regex('(x', body)", "does not compile"),
+        ] {
+            let said = unknown(expr).unwrap_or_default();
+            assert!(said.contains(why), "{expr}: {said}");
+        }
+    }
+
+    /// An expression as deep as a file can make it is refused, and one at the limits is
+    /// parsed, looked through, evaluated and dropped on the stack a thread of the daemon has.
+    #[test]
+    fn an_expression_past_the_limits_is_refused_and_one_at_them_is_not() {
+        let nested =
+            |open: &str, close: &str, n: usize| format!("{}1{}", open.repeat(n), close.repeat(n));
+        let within = [
+            nested("!", "", NESTED_AT_MOST),
+            nested("-", "", NESTED_AT_MOST),
+            nested("(", ")", NESTED_AT_MOST),
+            nested("len(", ")", NESTED_AT_MOST),
+            format!("1{}", "+1".repeat(TOKENS_AT_MOST / 2 - 1)),
+            format!("1{}", "&&1".repeat(TOKENS_AT_MOST / 2 - 1)),
+        ];
+        const FAR: usize = 300_000;
+        let past = [
+            nested("!", "", FAR),
+            nested("(", ")", FAR),
+            format!("1{}", "||1".repeat(FAR)),
+            nested("!", "", NESTED_AT_MOST + 1),
+            nested("-", "", NESTED_AT_MOST + 1),
+            nested("(", ")", NESTED_AT_MOST + 1),
+            nested("len(", ")", NESTED_AT_MOST + 1),
+            format!("1{}", "+1".repeat(TOKENS_AT_MOST / 2)),
+        ];
+        let checked = std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(move || {
+                let c = ctx(200, "", "");
+                for expr in within {
+                    assert_eq!(unknown(&expr), None, "{expr}");
+                    eval_bool(&expr, &c);
+                }
+                for expr in past {
+                    let said = unknown(&expr).unwrap_or_default();
+                    assert!(said.contains("more than"), "{} long: {said}", expr.len());
+                    assert!(!eval_bool(&expr, &c));
+                }
+            })
+            .expect("a thread");
+        checked.join().expect("no failure");
     }
 }

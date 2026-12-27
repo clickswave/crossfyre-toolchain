@@ -3,6 +3,7 @@
 // it changes is a pid file naming a process that is gone, which it removes.
 
 use super::config::is_extension_installed;
+use super::engine_health::{self, Health};
 use super::{ENGINES, service, sudo_user};
 use std::path::Path;
 
@@ -20,7 +21,7 @@ pub async fn overview(base: &Path) -> Result<(), Box<dyn std::error::Error>> {
     // The same header every other command prints, in place of a ruled line of its own.
     super::ui::title("Crossfyre status", "");
     nodes(base)?;
-    extensions()?;
+    extensions().await?;
     db().await?;
     Ok(())
 }
@@ -154,7 +155,7 @@ pub fn nodes(base: &Path) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 /// `crossfyre status extensions` - per-extension install + daemon health.
-pub fn extensions() -> Result<(), Box<dyn std::error::Error>> {
+pub async fn extensions() -> Result<(), Box<dyn std::error::Error>> {
     use super::ui::*;
 
     title(
@@ -163,33 +164,23 @@ pub fn extensions() -> Result<(), Box<dyn std::error::Error>> {
     );
     section("Extensions");
     for e in ENGINES {
-        let (ext, port) = (e.name, &e.port);
-        let installed = is_extension_installed(ext);
-        let daemon = if installed {
-            service::daemon_status(ext)
-        } else {
-            "-".to_string()
-        };
-        let listening = if installed {
-            if port_open(*port) { "yes" } else { "no" }
-        } else {
-            "-"
-        };
-
-        let mid = dim(&format!("port {port}"));
-        let (sym, status) = if !installed {
+        let mid = dim(&format!("port {}", super::config::engine_port(e.name)));
+        let (sym, status) = if !is_extension_installed(e.name) {
             (dot(), dim(e.not_installed()))
         } else {
-            let listen_note = if listening == "yes" {
-                dim("listening")
-            } else {
-                dim("not listening")
-            };
-            match daemon.as_str() {
-                "running" => (check(), format!("{GREEN}running{RESET}  {listen_note}")),
-                "failed" => (bang(), format!("{YELLOW}failed{RESET}  {listen_note}")),
-                "stopped" => (dot(), format!("{}  {}", dim("stopped"), listen_note)),
-                other => (dot(), format!("{}  {}", dim(other), listen_note)),
+            match engine_health::check(e.name).await {
+                Health::Works => (
+                    check(),
+                    format!("{GREEN}running{RESET}  {}", dim("answers")),
+                ),
+                Health::Waits(why) => (
+                    cross(),
+                    format!("{YELLOW}not working{RESET}  {}", dim(&why)),
+                ),
+                Health::Down(state) if state == "failed" => {
+                    (bang(), format!("{YELLOW}failed{RESET}"))
+                }
+                Health::Down(state) => (dot(), dim(&state)),
             }
         };
         println!("{}", row(&sym, e.name, &mid, &status));
@@ -285,7 +276,7 @@ pub async fn db() -> Result<(), Box<dyn std::error::Error>> {
 /// its tables take.
 async fn held(settings: &cfx_db::Settings) {
     use super::ui::*;
-    match cfx_db::held(settings).await {
+    match cfx_db::held(settings, &super::config::get_config_path()).await {
         Err(e) => println!("{}", row(&cross(), "engines", "", &e.to_string())),
         Ok(engines) if engines.is_empty() => {
             println!("{}", row(&dot(), "engines", "", &dim("nothing kept yet")))

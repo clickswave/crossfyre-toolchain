@@ -197,6 +197,88 @@ pub(crate) fn put(slot: &mut Option<Handoff>, name: &str, body: &[u8]) -> io::Re
     handoff.write(name, body)
 }
 
+/// The largest wordlist a node downloads, which it holds in memory on the way.
+const MAX_WORDLIST: usize = 2 << 30;
+
+/// How long the storage may send nothing before a download is given up.
+const SILENT_FOR: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// A wordlist an op is sent the link of.
+pub(crate) struct Wordlist<'a> {
+    /// What the op calls it, in the reason an op without it fails with.
+    pub what: &'a str,
+    pub url: &'a str,
+    /// The words it was sent as having, where the op says, which are lines of its bytes
+    /// as [`lines_sent`] counts them. One that comes with fewer is not the list, or not
+    /// all of it.
+    pub words: usize,
+}
+
+/// Download `list` into the op's directory held in `slot` as `name`, for engine `ext`: the
+/// path the engine is given, and how many words the list has. An error is why there is no
+/// list, and the op fails with it: a storage that no longer takes the link answers with
+/// an error page, and an engine that read that as its list tried none of the words.
+pub(crate) async fn fetch(
+    slot: &mut Option<Handoff>,
+    list: Wordlist<'_>,
+    name: &str,
+    ext: &str,
+) -> Result<(String, usize), String> {
+    let Wordlist { what, url, words } = list;
+    let (body, sent) = download(url, MAX_WORDLIST)
+        .await
+        .map_err(|e| format!("the {what} could not be downloaded: {e}"))?;
+    if sent < words {
+        return Err(format!("the {what} came with {sent} of its {words} words"));
+    }
+    let got = body.lines().filter(|l| !l.trim().is_empty()).count();
+    let path = put(slot, name, body.as_bytes())
+        .map_err(|e| format!("the {what} could not be written for {ext}: {e}"))?;
+    Ok((path, got))
+}
+
+/// How many lines of `body` hold more than space, whatever text the bytes are. In UTF-16
+/// the other half of a line's end is on the line after it, so a list that ends with one has
+/// a line more here than it has words, and an empty line counts.
+fn lines_sent(body: &[u8]) -> usize {
+    body.split(|b| *b == b'\n')
+        .filter(|line| !line.trim_ascii().is_empty())
+        .count()
+}
+
+/// The text at `url`, of at most `max` bytes, without the byte order mark a list saved on
+/// Windows can start with, which says whether it is UTF-16, and the [`lines_sent`] of its
+/// bytes. The link is signed, so no error names it.
+async fn download(url: &str, max: usize) -> Result<(String, usize), String> {
+    let said = |e: reqwest::Error| match e.is_timeout() {
+        true => "the storage did not answer in time".to_string(),
+        false => e.without_url().to_string(),
+    };
+    let mut resp = reqwest::Client::builder()
+        .connect_timeout(SILENT_FOR)
+        .read_timeout(SILENT_FOR)
+        .build()
+        .map_err(said)?
+        .get(url)
+        .send()
+        .await
+        .map_err(said)?;
+    if !resp.status().is_success() {
+        return Err(format!("the storage answered {}", resp.status()));
+    }
+    let headers = resp.headers().clone();
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(said)? {
+        if body.len() + chunk.len() > max {
+            return Err(format!("it is larger than {} MB", max >> 20));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    let sent = lines_sent(&body);
+    let text = crate::body_text(headers, body).await.map_err(said)?;
+    Ok((text, sent))
+}
+
 /// `name` with anything but letters, digits, `-`, `_` and `.` replaced by `_`, and a
 /// name made only of dots replaced whole.
 fn file_name(name: &str) -> String {
@@ -243,7 +325,7 @@ fn open_dir(path: &Path) -> io::Result<std::fs::File> {
 /// operator the same way, acts for. The engines run as that account.
 #[cfg(unix)]
 fn operator() -> Option<(u32, u32)> {
-    crate::toolchain::sudo_user::sudo_user_info().map(|(uid, gid, ..)| (uid, gid))
+    crate::toolchain::sudo_user::operator().map(|(uid, gid, ..)| (uid, gid))
 }
 
 #[cfg(all(test, unix))]
@@ -325,6 +407,76 @@ mod tests {
             assert_eq!(PathBuf::from(&path).parent(), Some(handoff.dir()), "{name}");
         }
         assert!(!base.path().join("escape.txt").exists());
+    }
+
+    // A download that fails says why without the link, which is signed, and a list past
+    // the limit is refused rather than held.
+    #[tokio::test]
+    async fn a_download_that_fails_does_not_name_its_link() {
+        let platform = crate::egress::testkit::FakePlatform::start(|_, _| {
+            (200, serde_json::json!("0123456789"))
+        })
+        .await;
+        let url = format!("{}/wl?X-Amz-Signature=abc", platform.url);
+        assert_eq!(download(&url, 12).await.unwrap().0, "\"0123456789\"");
+        let why = download(&url, 11).await.unwrap_err();
+        assert!(why.starts_with("it is larger than"), "{why}");
+
+        let (_held, port) = crate::egress::testkit::refusing_port();
+        let url = format!("http://127.0.0.1:{port}/wl?X-Amz-Signature=abc");
+        let why = download(&url, 12).await.unwrap_err();
+        assert!(!why.contains("Signature"), "{why}");
+    }
+
+    // A list saved on Windows starts with a byte order mark and is often UTF-16. The engine
+    // is given its words, and not the mark or the bytes between the letters. It is sent as
+    // having the lines of its bytes, or its words, and with more than either it is cut short.
+    #[tokio::test]
+    async fn a_list_is_written_as_the_words_its_encoding_spells() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let words = "admin\r\ncaf\u{e9}\r\n\r\nlogin\r\n";
+        let marked = format!("\u{feff}{words}");
+        let utf16 = |bytes: fn(u16) -> [u8; 2]| marked.encode_utf16().flat_map(bytes).collect();
+        let latin1 = words.chars().map(|c| c as u8).collect();
+        let lists: [(&str, &str, Vec<u8>, usize); 5] = [
+            ("UTF-16LE", "text/plain", utf16(u16::to_le_bytes), 5),
+            ("UTF-16BE", "text/plain", utf16(u16::to_be_bytes), 4),
+            ("UTF-8 with a mark", "text/plain", marked.clone().into(), 3),
+            ("UTF-8", "text/plain", words.into(), 3),
+            ("Latin-1", "text/plain; charset=iso-8859-1", latin1, 3),
+        ];
+        for (encoding, content_type, body, lines) in lists {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/wl", l.local_addr().unwrap());
+            tokio::spawn(async move {
+                while let Ok((mut s, _)) = l.accept().await {
+                    let _ = s.read(&mut [0u8; 4096]).await;
+                    let len = body.len();
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {len}\r\n\r\n"
+                    );
+                    let _ = s.write_all(&[head.as_bytes(), &body].concat()).await;
+                }
+            });
+            let list = |words| Wordlist {
+                what: "wordlist",
+                url: &url,
+                words,
+            };
+            for sent_as in [3, lines] {
+                let mut slot = None;
+                let (path, got) = fetch(&mut slot, list(sent_as), "wl.txt", "ambulo")
+                    .await
+                    .unwrap_or_else(|why| panic!("{encoding}: {why}"));
+                let written = String::from_utf8(std::fs::read(&path).unwrap());
+                assert_eq!(written.as_deref(), Ok(words), "{encoding}");
+                assert_eq!(got, 3, "{encoding}");
+            }
+            let short = fetch(&mut None, list(lines + 1), "wl.txt", "ambulo").await;
+            let more = lines + 1;
+            let why = format!("the wordlist came with {lines} of its {more} words");
+            assert_eq!(short, Err(why), "{encoding}");
+        }
     }
 
     // The engines still accept the file: the path they are given opens under their own

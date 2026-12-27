@@ -49,6 +49,7 @@
 //! lying about its coverage.
 
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -534,9 +535,13 @@ pub struct Cdp {
     /// address, during the current visit.
     block_internal: bool,
     /// Names the browser was launched to dial at a pin, which are not looked up.
-    pinned: std::collections::HashSet<String>,
+    pinned: HashSet<String>,
     /// What each name a page asked for resolved to, internal or not, in this visit.
     resolved: std::collections::HashMap<String, bool>,
+    /// See [`Cdp::sign_in`].
+    login: Option<transport::Url>,
+    /// The requests of the current visit whose challenge the login was given to.
+    signed: HashSet<String>,
 }
 
 impl Cdp {
@@ -550,7 +555,66 @@ impl Cdp {
             block_internal: false,
             pinned: std::collections::HashSet::new(),
             resolved: std::collections::HashMap::new(),
+            login: None,
+            signed: HashSet::new(),
         }
+    }
+
+    /// Give the user and password of `login` to every page of its origin that asks for
+    /// them, in the visits after this, and of the https one when it is on http. A page opened at an address that has them reads
+    /// them back in its own links, and its scripts' requests fail.
+    pub fn sign_in(&mut self, login: transport::Url) {
+        self.login = Some(login);
+    }
+
+    /// Answer a server's challenge for a user and password if `v` is one: with the login,
+    /// when a page [`Cdp::sign_in`] names asks, and once for a request, as a login refused is asked
+    /// for again without end. Any other gets none, and the page is what came with the
+    /// challenge. Returns whether `v` was a challenge.
+    async fn answer_challenge(&mut self, v: &Value) -> bool {
+        if v.get("method").and_then(|m| m.as_str()) != Some("Fetch.authRequired") {
+            return false;
+        }
+        let Some(request_id) = v.pointer("/params/requestId").and_then(|x| x.as_str()) else {
+            return true;
+        };
+        let asking = v
+            .pointer("/params/authChallenge/origin")
+            .and_then(|x| x.as_str())
+            .and_then(|o| transport::Url::parse(o).ok());
+        let plain = |s: &str| {
+            percent_encoding::percent_decode_str(s)
+                .decode_utf8_lossy()
+                .into_owned()
+        };
+        let answer = match (&self.login, asking) {
+            (Some(login), Some(asking))
+                if transport::keeps_origin(login, &asking)
+                    && self.signed.insert(request_id.to_string()) =>
+            {
+                json!({
+                    "response": "ProvideCredentials",
+                    "username": plain(login.username()),
+                    "password": plain(login.password().unwrap_or_default()),
+                })
+            }
+            _ => json!({"response": "CancelAuth"}),
+        };
+        let params = json!({"requestId": request_id, "authChallengeResponse": answer});
+        self.answer(v, "Fetch.continueWithAuth", params).await;
+        true
+    }
+
+    /// Send the answer to the event `v`, without waiting for its reply. Nothing is waiting
+    /// on that id, so the reply is read and dropped like any other stray.
+    async fn answer(&mut self, v: &Value, method: &str, params: Value) {
+        let id = self.next_id;
+        self.next_id += 1;
+        let mut msg = json!({"id": id, "method": method, "params": params});
+        if let Some(s) = v.get("sessionId") {
+            msg["sessionId"] = s.clone();
+        }
+        let _ = self.wire.send(msg.to_string()).await;
     }
 
     /// Whether a request the page makes itself may go out of the scope: it is http or
@@ -600,9 +664,6 @@ impl Cdp {
     /// too, or out of the scope when [`Cdp::may_leave_scope`] lets it: a site's own CDN
     /// loads, an internal address does not. With `block_internal`, what the gate allows
     /// is held to [`Cdp::may_dial`] as well. Returns whether `v` was a paused request.
-    ///
-    /// The answer is sent without waiting for its reply. Nothing is waiting on
-    /// that id, so the reply is read and dropped like any other stray.
     async fn answer_paused(&mut self, v: &Value) -> bool {
         if v.get("method").and_then(|m| m.as_str()) != Some("Fetch.requestPaused") {
             return false;
@@ -635,13 +696,7 @@ impl Cdp {
                 json!({"requestId": request_id, "errorReason": "BlockedByClient"}),
             )
         };
-        let id = self.next_id;
-        self.next_id += 1;
-        let mut msg = json!({"id": id, "method": method, "params": params});
-        if let Some(s) = v.get("sessionId") {
-            msg["sessionId"] = s.clone();
-        }
-        let _ = self.wire.send(msg.to_string()).await;
+        self.answer(v, method, params).await;
         true
     }
 
@@ -713,7 +768,7 @@ impl Cdp {
                 }
                 return Ok(v.get("result").cloned().unwrap_or(json!({})));
             }
-            if self.answer_paused(&v).await {
+            if self.answer_paused(&v).await || self.answer_challenge(&v).await {
                 continue;
             }
             if v.get("method").is_some() {
@@ -755,7 +810,7 @@ impl Cdp {
             let Ok(v) = serde_json::from_str::<Value>(&t) else {
                 continue;
             };
-            if self.answer_paused(&v).await {
+            if self.answer_paused(&v).await || self.answer_challenge(&v).await {
                 continue;
             }
             if v.get("method").and_then(|x| x.as_str()) == Some("Page.loadEventFired") {
@@ -780,6 +835,7 @@ pub fn ws_authority(ws_url: &str) -> Option<String> {
 /// Every (method, url) a batch of CDP events says the page requested.
 pub fn requests_from(events: &[Value]) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
+    let mut seen = HashSet::new();
     for e in events {
         if e.get("method").and_then(|m| m.as_str()) != Some("Network.requestWillBeSent") {
             continue;
@@ -799,7 +855,7 @@ pub fn requests_from(events: &[Value]) -> Vec<(String, String)> {
             .to_uppercase();
         // A URL fragment is a client-side concern and never reaches the server.
         let url = url.split('#').next().unwrap_or(url).to_string();
-        if !out.iter().any(|(m, u)| m == &method && u == &url) {
+        if seen.insert((method.clone(), url.clone())) {
             out.push((method, url));
         }
     }
@@ -830,6 +886,7 @@ pub async fn visit(
     cdp.block_internal = block_internal;
     cdp.resolved.clear();
     cdp.refused.clear();
+    cdp.signed.clear();
     let out = visit_gated(cdp, url).await;
     cdp.gate = None;
     let refused = std::mem::take(&mut cdp.refused);
@@ -877,7 +934,10 @@ async fn visit_gated(cdp: &mut Cdp, url: &str) -> Result<Visit, String> {
     let gated = cdp
         .call(
             "Fetch.enable",
-            json!({"patterns": [{"urlPattern": "*", "requestStage": "Request"}]}),
+            json!({
+                "patterns": [{"urlPattern": "*", "requestStage": "Request"}],
+                "handleAuthRequests": cdp.login.is_some(),
+            }),
             s,
             NAV_TIMEOUT,
         )
@@ -1331,6 +1391,48 @@ mod tests {
         assert!(local.ip().is_loopback());
     }
 
+    /// A login on http is given to the same host's https page, where a site that moves there
+    /// asks for it, and to no other port or host.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_login_is_given_on_https_too_and_nowhere_else() {
+        use tokio::net::unix::pipe::{Receiver, Sender};
+        let (commands_r, commands_w) = std::io::pipe().unwrap();
+        let (replies_r, _replies_w) = std::io::pipe().unwrap();
+        let mut cdp = Cdp::new(Wire::Pipe {
+            tx: Sender::from_owned_fd(commands_w.into()).unwrap(),
+            rx: BufReader::new(Receiver::from_owned_fd(replies_r.into()).unwrap()),
+            partial: Vec::new(),
+        });
+        cdp.sign_in(transport::Url::parse("http://u:p%40ss@app.test/").unwrap());
+        let mut commands = std::io::BufReader::new(commands_r);
+        for (n, (origin, given)) in [
+            ("http://app.test", true),
+            ("https://app.test", true),
+            ("https://app.test:8443", false),
+            ("http://app.test:8080", false),
+            ("https://other.test", false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let asks = json!({"method": "Fetch.authRequired", "params": {
+                "requestId": n.to_string(), "authChallenge": {"origin": origin}}});
+            assert!(cdp.answer_challenge(&asks).await);
+            let mut said = Vec::new();
+            std::io::BufRead::read_until(&mut commands, 0, &mut said).unwrap();
+            said.pop();
+            let said: Value = serde_json::from_slice(&said).unwrap();
+            let answer = &said["params"]["authChallengeResponse"];
+            assert_eq!(
+                answer["response"] == "ProvideCredentials",
+                given,
+                "{origin}"
+            );
+            assert_eq!(answer["password"] == "p@ss", given, "{origin}");
+        }
+    }
+
     #[test]
     fn requests_are_deduplicated_and_fragments_dropped() {
         let ev = vec![
@@ -1355,6 +1457,22 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn a_page_that_never_repeats_a_request_is_recorded_in_time() {
+        let events: Vec<Value> = (0..100_000)
+            .map(|n| {
+                json!({"method":"Network.requestWillBeSent",
+                       "params":{"request":{"url":format!("https://app.test/{n}"),"method":"GET"}}})
+            })
+            .collect();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(requests_from(&events)));
+        let got = rx
+            .recv_timeout(Duration::from_secs(20))
+            .expect("recording takes longer the more a page asks for");
+        assert_eq!(got.len(), 100_000);
     }
 
     #[test]

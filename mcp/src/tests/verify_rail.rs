@@ -234,12 +234,49 @@ async fn a_proof_that_writes_needs_test_writes_allow_writes_and_a_yes() {
             )]),
         ),
     );
+    let mutation = seeded(
+        &plessor,
+        "http://app.test/",
+        template_finding(
+            "http://app.test/graphql",
+            proof(&[(
+                "GET",
+                "http://app.test/graphql?query=mutation%7BdeleteAll%7D",
+                json!([]),
+            )]),
+        ),
+    );
+    let options_mutation = seeded(
+        &plessor,
+        "http://app.test/",
+        template_finding(
+            "http://app.test/graphql",
+            proof(&[(
+                "OPTIONS",
+                "http://app.test/graphql?query=mutation%7BdeleteAll%7D",
+                json!([]),
+            )]),
+        ),
+    );
+    let mut in_body = proof(&[("GET", "http://app.test/api", json!([]))]);
+    in_body["requests"][0]["body"] = json!("{\"query\":\"mutation{deleteAll}\"}");
+    let body_mutation = seeded(
+        &plessor,
+        "http://app.test/",
+        template_finding("http://app.test/api", in_body),
+    );
     let t = scope(&["app.test".into()], "")
         .resolver(names())
         .plessor(plessor.port)
         .build();
     let peer = FakePeer::new(Elicit::Accept);
-    for id in [&deletes, &overridden] {
+    for id in [
+        &deletes,
+        &overridden,
+        &mutation,
+        &options_mutation,
+        &body_mutation,
+    ] {
         let r = t
             .call(&peer, "verify_finding", json!({"finding_id": id}))
             .await;
@@ -324,4 +361,34 @@ async fn a_plessor_that_cannot_pin_a_verify_is_not_used() {
         .await;
     assert_eq!(reason(&r), "engine_unavailable", "{}", r.text);
     assert!(plessor.ops().is_empty());
+}
+
+/// Each request of the proof counts against the scope file's budget, and a proof that
+/// does not fit in what is left is not sent at all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_request_of_the_proof_counts_against_the_budget() {
+    let plessor = stub_engine(StubOpts::default()).await;
+    let toolmark = stub_engine(StubOpts::default()).await;
+    let one = ("GET", "http://app.test/about", json!([]));
+    let id = seeded(
+        &plessor,
+        "http://app.test/",
+        template_finding(
+            "http://app.test/about",
+            proof(&[one.clone(), one.clone(), one]),
+        ),
+    );
+    let t = scope(&["app.test".into()], "max_requests_total = 5")
+        .resolver(names())
+        .plessor(plessor.port)
+        .toolmark(toolmark.port)
+        .build();
+    let peer = FakePeer::new(Elicit::None);
+    let args = json!({"finding_id": id});
+    ok(&t.call(&peer, "verify_finding", args.clone()).await);
+    let s = t.call(&peer, "get_scope", json!({})).await;
+    assert_eq!(ok(&s)["requests_counted"]["total"], 3, "{}", s.text);
+    let r = t.call(&peer, "verify_finding", args).await;
+    assert_eq!(reason(&r), "budget_spent", "{}", r.text);
+    assert_eq!(plessor.ops().len(), 1);
 }

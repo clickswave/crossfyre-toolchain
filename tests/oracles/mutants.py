@@ -142,8 +142,8 @@ MUTATIONS = [
         # failed to find.
         "inject-submits-credential-change-forms",
         "plessor/src/inject.rs",
-        "        if let Some(which) = changes_a_credential(&names) {",
-        "        if let Some(which) = None::<String> {",
+        "    if !changes_a_credential(names) {",
+        "    if true {",
         ["login-is-tested-change-form-is-not"],
         "submitting a form that sets a credential instead of testing one",
     ),
@@ -153,23 +153,25 @@ MUTATIONS = [
         # link is used.
         "crawler-follows-action-links",
         "ambulo/src/crawler.rs",
-        """                if let Some(verb) = changes_state(&child) {""",
+        """                if let Some(verb) = cfx_surface::action::in_url(child.as_str()) {""",
         "                if let Some(verb) = None::<String> {",
         ["crawl-does-not-press-the-settings"],
         "following a link that changes the application",
     ),
     (
-        # The control that the DVWA false positives cost us. Without it the
+        # The controls that the DVWA false positives cost us. Without them the
         # oracle has only the true/false pair and the baseline, and an
         # application that varies its own length between two requests looks
         # exactly like one evaluating the payload.
-        "sqli-boolean-drops-the-inert-control",
+        "sqli-boolean-drops-its-controls",
         "plessor/src/inject.rs",
-        """                    if boolean_differential(baseline, &a2, &b2, min_diff)
-                        && !inert_splits_the_same_way(client, site, base, t, f, baseline, min_diff)
-                            .await
-                    {""",
-        "                    if boolean_differential(baseline, &a2, &b2, min_diff) {",
+        """    boolean_differential(normal, &t, &f)?;
+    while normal.samples < NORMAL_SAMPLES {""",
+        """    boolean_differential(normal, &t, &f)?;
+    if true {
+        return Some((t, f));
+    }
+    while normal.samples < NORMAL_SAMPLES {""",
         ["sqli-negative-drifting-page"],
         "calling a page that changes on its own a SQL injection",
     ),

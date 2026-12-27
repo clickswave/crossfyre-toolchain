@@ -137,7 +137,7 @@ impl DaemonExtension {
             .and_then(|mut stream| {
                 use std::io::{BufRead, Write};
                 stream.set_nodelay(true)?;
-                let mut req_str = serde_json::to_string(&value).unwrap();
+                let mut req_str = cfx_core::engine_link::encode(&value);
                 req_str.push('\n');
                 stream.write_all(req_str.as_bytes())?;
                 stream.flush()?;
@@ -211,7 +211,7 @@ impl DaemonExtension {
             .and_then(|mut stream| {
                 use std::io::{BufRead, Write};
                 stream.set_nodelay(true)?;
-                let mut req_str = serde_json::to_string(&value).unwrap();
+                let mut req_str = cfx_core::engine_link::encode(&value);
                 req_str.push('\n');
                 stream.write_all(req_str.as_bytes())?;
                 stream.flush()?;
@@ -312,7 +312,7 @@ impl DaemonExtension {
             .and_then(|mut stream| {
                 use std::io::{BufRead, Write};
                 stream.set_nodelay(true)?;
-                let mut req_str = dguard::encode(&payload);
+                let mut req_str = cfx_core::engine_link::encode(&payload);
                 req_str.push('\n');
                 stream.write_all(req_str.as_bytes())?;
                 stream.flush()?;
@@ -516,6 +516,43 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// The engines take no request without the token kept in their toolchain directory.
+    #[test]
+    fn what_a_script_sends_an_engine_carries_its_token() {
+        let dir = std::env::temp_dir().join(format!("cfx-script-token-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let token = "5a".repeat(32);
+        std::fs::write(dir.join("daemon.token"), &token).unwrap();
+        cfx_core::toolchain::config::set_toolchain_dir(dir.clone());
+        for how in ["send", "stream", "probe"] {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let ext = DaemonExtension {
+                name: "ambulo".into(),
+                port: l.local_addr().unwrap().port(),
+            };
+            let engine = std::thread::spawn(move || {
+                let (mut s, _) = l.accept().unwrap();
+                let mut line = String::new();
+                let mut reader = std::io::BufReader::new(s.try_clone().unwrap());
+                std::io::BufRead::read_line(&mut reader, &mut line).unwrap();
+                s.write_all(b"{\"type\":\"done\"}\n").unwrap();
+                serde_json::from_str::<serde_json::Value>(&line).unwrap()
+            });
+            Python::attach(|py| {
+                let d = PyDict::new(py);
+                d.set_item("operation", "probe")?;
+                match how {
+                    "send" => ext.send(py, d),
+                    "stream" => ext.stream(py, d),
+                    _ => ext.probe(py, "https://example.com/", "GET", None, 0),
+                }
+            })
+            .unwrap();
+            assert_eq!(engine.join().unwrap()["token"], token, "{how}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

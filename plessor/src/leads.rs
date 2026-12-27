@@ -1,7 +1,7 @@
 //! The CVE leads a scan was given, toolmark's for its target, and what the scan's
 //! templates said of each. Only a template's finding confirms a lead. A template that ran
 //! and found nothing says the lead was checked and not found, which is not proof the host
-//! is safe, and one that did not run says why.
+//! is safe, and one that did not run, or got no answer, says why.
 
 use crate::template::Template;
 use cfx_cve::inventory::{Answer, HostLead, LeadAnswer, NOT_PROOF};
@@ -14,7 +14,7 @@ pub enum Outcome {
     Found,
     /// It ran and found nothing.
     Ran,
-    /// It did not run, for this reason.
+    /// It did not run, or not to an answer, for this reason.
     NotRun(String),
 }
 

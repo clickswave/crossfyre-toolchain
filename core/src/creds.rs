@@ -66,6 +66,37 @@ impl AuthContext {
         })
     }
 
+    /// The context as a request can carry it, without the space around each name and value.
+    /// The engines leave out a header no request can hold, so one is an error here, which
+    /// names it and not what it holds. So is a header with nothing in it, or a context
+    /// with no header and no cookie: sent, either is a request that is signed out.
+    fn sendable(self) -> Result<Self, String> {
+        use reqwest::header::{HeaderName, HeaderValue};
+        let held = |name: &str, value: &str| match HeaderValue::from_str(value.trim()) {
+            Ok(_) => Ok(value.trim().to_string()),
+            Err(_) => Err(format!(
+                "its {name} header holds a character no request header can, such as a line break"
+            )),
+        };
+        let mut headers = Vec::new();
+        for (name, value) in &self.headers {
+            let name = name.trim();
+            HeaderName::from_bytes(name.as_bytes())
+                .map_err(|_| format!("{name:?} is not a header name"))?;
+            let value = held(name, value)?;
+            if value.is_empty() {
+                return Err(format!("its {name} header is blank"));
+            }
+            headers.push((name.to_string(), value));
+        }
+        let cookies = self.cookies.map(|c| held("Cookie", &c)).transpose()?;
+        let sent = Self { headers, cookies };
+        if sent.is_empty() {
+            return Err("it holds no header and no cookie".into());
+        }
+        Ok(sent)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.headers.is_empty() && self.cookies.as_deref().unwrap_or("").is_empty()
     }
@@ -255,7 +286,7 @@ pub async fn build_context(
 ) -> Result<AuthContext, String> {
     match cred.auth_type.as_str() {
         "bearer" => {
-            let token = cred.secret["token"].as_str().unwrap_or("");
+            let token = cred.secret["token"].as_str().unwrap_or("").trim();
             if token.is_empty() {
                 return Err("bearer credential has no token".into());
             }
@@ -276,7 +307,7 @@ pub async fn build_context(
             })
         }
         "cookie" => {
-            let cookie = cred.secret["cookie"].as_str().unwrap_or("");
+            let cookie = cred.secret["cookie"].as_str().unwrap_or("").trim();
             if cookie.is_empty() {
                 return Err("cookie credential has no cookie".into());
             }
@@ -483,7 +514,8 @@ async fn login_flow(
     let resp = rb
         .send()
         .await
-        .map_err(|e| format!("login request failed: {e}"))?;
+        // Without the address, which a redirect can have put the secret in.
+        .map_err(|e| format!("login request failed: {}", e.without_url()))?;
     let status = resp.status();
     let resp_headers = resp.headers().clone();
     let final_url = resp.url().clone();
@@ -522,7 +554,7 @@ async fn login_flow(
             "cookie" => cookie_value(&resp_headers, reff),
             _ => None,
         };
-        if let Some(tok) = token.filter(|t| !t.is_empty()) {
+        if let Some(tok) = token.filter(|t| !t.trim().is_empty()) {
             let header_name = cfg["token_extract"]["header"]
                 .as_str()
                 .unwrap_or("Authorization");
@@ -634,17 +666,20 @@ async fn oauth2_token(
         .body(body)
         .send()
         .await
-        .map_err(|e| format!("token request failed: {e}"))?;
+        // Without the address, as for a login.
+        .map_err(|e| format!("token request failed: {}", e.without_url()))?;
     let status = resp.status();
     let text = resp.text().await.unwrap_or_default();
     if !status.is_success() {
-        let snippet: String = text.chars().take(200).collect();
+        let code = token_error(&text).map(|c| format!(" ({c})"));
         return Err(format!(
-            "token endpoint returned {} ({snippet})",
-            status.as_u16()
+            "token endpoint returned {}{}",
+            status.as_u16(),
+            code.unwrap_or_default()
         ));
     }
     let token = extract_json_path(&text, "access_token")
+        .filter(|t| !t.trim().is_empty())
         .ok_or_else(|| "token response had no access_token".to_string())?;
     let token_type = extract_json_path(&text, "token_type").unwrap_or_else(|| "Bearer".into());
     let scheme = if token_type.eq_ignore_ascii_case("bearer") {
@@ -661,11 +696,11 @@ async fn oauth2_token(
 /// Resolve an identity matrix (each `{role, credential_id?}`) into the plessor
 /// `identities` shape: `[{"role":.., "auth":{headers,cookies}}]`. An entry with
 /// no `credential_id` is treated as the anonymous identity (empty auth). Entries
-/// whose credential fails to resolve are skipped (logged) so a partial matrix
-/// still runs.
+/// whose credential fails to resolve are skipped so a partial matrix still runs.
 ///
 /// Also returns the hosts of each credential that resolved, since every identity's
-/// auth goes to every endpoint of the pass.
+/// auth goes to every endpoint of the pass, and for the operator a line on each
+/// identity skipped, as nothing the pass finds covers it.
 pub async fn resolve_identities(
     http: &reqwest::Client,
     api_url: &str,
@@ -673,9 +708,10 @@ pub async fn resolve_identities(
     identities: &[Value],
     host: &str,
     egress: Option<&Lease>,
-) -> (Vec<Value>, Vec<Vec<String>>) {
+) -> (Vec<Value>, Vec<Vec<String>>, Vec<String>) {
     let mut out = Vec::new();
     let mut scopes = Vec::new();
+    let mut left_out = Vec::new();
     for ident in identities {
         let role = ident["role"].as_str().unwrap_or("").trim().to_string();
         if role.is_empty() {
@@ -690,7 +726,10 @@ pub async fn resolve_identities(
                         a.auth
                     }
                     Err(e) => {
-                        eprintln!("[op] authz identity '{role}' resolve failed ({id}): {e}");
+                        left_out.push(format!(
+                            "The identity '{role}' was not tested, as its credential could not \
+                             be used: {e}"
+                        ));
                         continue;
                     }
                 }
@@ -699,7 +738,7 @@ pub async fn resolve_identities(
         };
         out.push(json!({ "role": role, "auth": auth }));
     }
-    (out, scopes)
+    (out, scopes, left_out)
 }
 
 /// Resolve + build + cache in one call. Returns the `auth` JSON object to inject
@@ -749,7 +788,8 @@ pub async fn resolve_auth_pool(
     }
     let mut out = vec![first];
     for _ in 1..want {
-        match build_context(http, &cred, egress).await {
+        let ctx = build_context(http, &cred, egress).await;
+        match ctx.and_then(AuthContext::sendable) {
             Ok(ctx) => out.push(ctx.to_json()),
             // A login that fails the second time is not fatal: the pass runs on
             // the sessions it has. Silence would be, so it is reported.
@@ -791,13 +831,15 @@ pub async fn resolve_auth_scoped(
     let cred = resolve(http, api_url, node_api_key, credential_id, host).await?;
     // Browser-brokered types (sso / oauth2 authcode) come back pre-resolved.
     let ctx = if let Some(ra) = &cred.resolved_auth {
-        auth_context_from_json(ra)
+        auth_context_from_json(ra).sendable()?
     } else {
         let built_from = material(&cred);
         match cache_get(credential_id, built_from) {
             Some(ctx) => ctx,
             None => {
-                let ctx = build_context(http, &cred, egress).await?;
+                let ctx = build_context(http, &cred, egress)
+                    .await
+                    .and_then(AuthContext::sendable)?;
                 cache_put(credential_id, built_from, &ctx);
                 ctx
             }
@@ -810,6 +852,23 @@ pub async fn resolve_auth_scoped(
 }
 
 // --- helpers ---------------------------------------------------------------
+
+/// The error code of a token endpoint's answer, when it is one RFC 6749 section 5.2 names.
+/// Nothing else of the answer is shown to whoever reads the scan, as a server can say
+/// back what it was sent, the secret included, in any form.
+fn token_error(answer: &str) -> Option<&'static str> {
+    let said = extract_json_path(answer, "error")?;
+    [
+        "invalid_request",
+        "invalid_client",
+        "invalid_grant",
+        "unauthorized_client",
+        "unsupported_grant_type",
+        "invalid_scope",
+    ]
+    .into_iter()
+    .find(|code| *code == said)
+}
 
 /// Minimal application/x-www-form-urlencoded value encoder.
 fn form_urlencode(s: &str) -> String {
@@ -1095,7 +1154,7 @@ mod cache_tests {
         );
         let other = resolve_auth_scoped(&http, &api, "key", id, "attacker.example", None).await;
         assert!(other.is_err(), "{other:?}");
-        let (ids, _) = resolve_identities(
+        let (ids, _, left_out) = resolve_identities(
             &http,
             &api,
             "key",
@@ -1105,6 +1164,8 @@ mod cache_tests {
         )
         .await;
         assert!(ids.is_empty(), "{ids:?}");
+        assert_eq!(left_out.len(), 1, "{left_out:?}");
+        assert!(left_out[0].contains("identity 'user'"), "{left_out:?}");
         let pool = resolve_auth_pool(&http, &api, "key", id, "attacker.example", 1, None).await;
         assert!(pool.is_err(), "{pool:?}");
     }
@@ -1121,6 +1182,205 @@ mod cache_tests {
             )
         });
         (format!("http://127.0.0.1:{port}/login"), seen)
+    }
+
+    /// What resolving a credential of the platform's answer `data` fails with.
+    async fn refused(id: &str, data: Value) -> String {
+        let (api, _) = listener_with("127.0.0.1", move |_| {
+            reply_json(&json!({"status": 200, "data": data}))
+        });
+        let api = format!("http://127.0.0.1:{api}");
+        resolve_auth(
+            &reqwest::Client::new(),
+            &api,
+            "key",
+            id,
+            "app.victim.example",
+            None,
+        )
+        .await
+        .unwrap_err()
+    }
+
+    /// An oauth2 credential whose token comes from `token_url`.
+    fn oauth2(token_url: String, secret: &str) -> Value {
+        json!({
+            "name": "app", "auth_type": "oauth2", "scope_hosts": [],
+            "config": {"token_url": token_url, "client_id": "app"},
+            "secret": {"client_secret": secret},
+        })
+    }
+
+    /// Why a credential could not be used is shown to whoever reads the scan, and a token
+    /// server can answer with what it was sent, in a form of its own. Of its answer only a
+    /// code the standard names is shown.
+    #[tokio::test]
+    async fn a_failed_sign_in_says_why_without_the_secret() {
+        let secret = "s3cret/of the \"app";
+        for (n, (answer, shown)) in [
+            (
+                r#"{"error":"invalid_client","error_description":"no s3cret\/of the \"app"}"#,
+                "token endpoint returned 401 (invalid_client)",
+            ),
+            (r#"{"error":"s3cret"}"#, "token endpoint returned 401"),
+            (
+                "bad client s3cret%2fof%20the%20%22app",
+                "token endpoint returned 401",
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (port, _) = listener_with("127.0.0.1", move |_| {
+                format!(
+                    "HTTP/1.1 401 Unauthorized\r\nContent-Length: {}\r\n\
+                     Connection: close\r\n\r\n{answer}",
+                    answer.len()
+                )
+            });
+            let data = oauth2(format!("http://127.0.0.1:{port}/token"), secret);
+            assert_eq!(refused(&format!("cred-says-why-{n}"), data).await, shown);
+        }
+    }
+
+    /// Nor is the secret shown when a sign-in's server puts it in the address of a
+    /// redirect, and the sign-in fails there, here as the redirects do not end.
+    #[tokio::test]
+    async fn a_sign_in_that_is_sent_on_for_ever_says_nothing_of_where() {
+        let (port, _) = listener_with("127.0.0.1", move |_| {
+            "HTTP/1.1 303 See Other\r\nLocation: /?was=s3cret%2fapp\r\n\
+             Content-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_string()
+        });
+        let url = format!("http://127.0.0.1:{port}/sign-in");
+        let form = json!({
+            "name": "app", "auth_type": "login_flow", "scope_hosts": [],
+            "config": {"login_url": url}, "secret": {"username": "a", "password": "s3cret/app"},
+        });
+        for (id, data) in [
+            ("cred-sent-on-token", oauth2(url.clone(), "s3cret/app")),
+            ("cred-sent-on-login", form),
+        ] {
+            let why = refused(id, data).await;
+            assert!(why.contains("request failed"), "{why}");
+            assert!(!why.contains("s3cret"), "{why}");
+        }
+    }
+
+    /// A credential is sent without the space around it. One that a request's header could
+    /// not hold is an error that names the header and not the value, wherever it came from:
+    /// the engines leave such a header out, and would run signed out without a word.
+    #[tokio::test]
+    async fn a_credential_no_header_can_hold_is_an_error_not_left_out() {
+        let saved = |auth_type: &str, secret: Value| {
+            json!({
+                "name": "app", "auth_type": auth_type, "scope_hosts": [],
+                "config": {"header_name": "X-Key"}, "secret": secret,
+            })
+        };
+        let mut brokered = saved("sso", json!({}));
+        brokered["resolved_auth"] = json!({"headers": {"X-Session": "s3cret\nb"}});
+        let with_nothing = |auth: Value| {
+            let mut data = saved("sso", json!({}));
+            data["resolved_auth"] = auth;
+            data
+        };
+        let (port, _) = listener_with("127.0.0.1", |_| {
+            let answer = r#"{"access_token":" ","token_type":"Bearer"}"#;
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+                answer.len()
+            )
+        });
+        for (id, data, says) in [
+            (
+                "bearer",
+                saved("bearer", json!({"token": "s3cret\nb"})),
+                "Authorization",
+            ),
+            (
+                "header",
+                saved("header", json!({"header_value": "s3cret\u{7f}"})),
+                "X-Key",
+            ),
+            (
+                "cookie",
+                saved("cookie", json!({"cookie": "sid=s3cret\r\nb"})),
+                "Cookie",
+            ),
+            (
+                "blank",
+                saved("bearer", json!({"token": " \n"})),
+                "no token",
+            ),
+            ("brokered", brokered, "X-Session"),
+            (
+                "no-value",
+                saved("header", json!({})),
+                "X-Key header is blank",
+            ),
+            (
+                "line-break",
+                saved("header", json!({"header_value": "\n"})),
+                "X-Key header is blank",
+            ),
+            (
+                "nothing",
+                with_nothing(json!({})),
+                "no header and no cookie",
+            ),
+            (
+                "empty",
+                with_nothing(json!({"headers": {}, "cookies": " "})),
+                "no header and no cookie",
+            ),
+            (
+                "oauth2",
+                oauth2(format!("http://127.0.0.1:{port}/token"), "s3cret"),
+                "no access_token",
+            ),
+        ] {
+            let why = refused(&format!("cred-unsendable-{id}"), data).await;
+            assert!(why.contains(says), "{id}: {why}");
+            assert!(!why.contains("s3cret"), "{id}: {why}");
+        }
+
+        for (id, data, header, cookies) in [
+            (
+                "bearer",
+                saved("bearer", json!({"token": " tok\n"})),
+                Some(("Authorization", "Bearer tok")),
+                "",
+            ),
+            (
+                "header",
+                saved("header", json!({"header_value": "key\r\n"})),
+                Some(("X-Key", "key")),
+                "",
+            ),
+            (
+                "cookie",
+                saved("cookie", json!({"cookie": "sid=1\n"})),
+                None,
+                "sid=1",
+            ),
+        ] {
+            let (api, _) = control_plane("app.victim.example", Arc::new(Mutex::new(data)));
+            let id = format!("cred-trimmed-{id}");
+            let http = reqwest::Client::new();
+            let auth = resolve_auth(&http, &api, "key", &id, "app.victim.example", None)
+                .await
+                .unwrap();
+            let headers: serde_json::Map<String, Value> = header
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), json!(v)))
+                .collect();
+            assert_eq!(
+                auth,
+                json!({"headers": headers, "cookies": cookies}),
+                "{id}"
+            );
+        }
     }
 
     #[tokio::test]

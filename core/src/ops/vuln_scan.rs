@@ -4,6 +4,54 @@
 use super::{OpEnv, Relay};
 use crate::*;
 
+/// What plessor is asked to do for a template scan of `target`.
+fn scan_request(data: &serde_json::Value, target: &str) -> serde_json::Value {
+    serde_json::json!({
+        "operation": "scan",
+        "response": "stream",
+        "target": target,
+        // An op is a run of its own: one stopped before it, with the same settings, is not
+        // carried on, or what that one found would be reported as found by this one.
+        "fresh_start": !data["resume"].as_bool().unwrap_or(false),
+        "timeout_ms": data["timeout_ms"].as_i64().unwrap_or(10000),
+        "follow_redirects": data["follow_redirects"].as_bool().unwrap_or(true),
+        "severity": data["severity"].as_array().cloned().unwrap_or_default(),
+        "templates_dir": data["templates_dir"].clone(),
+        // The template pack, crossfyre-templates' plessor folder as `crossfyre update`
+        // last brought it or the release compiled it in, beside the built-in checks.
+        // A workflow asks for it; absent is built-in checks only, as every workflow
+        // before it got.
+        "pack": data["pack"].as_bool().unwrap_or(false),
+        // Template-id allowlist. Empty/absent = every template the severity
+        // filter admits, which is the behaviour every existing workflow got.
+        // The public free tools set it so a checker that advertises one thing
+        // cannot fire an unrelated probe at a stranger's host.
+        // `as_array().unwrap_or_default()` rather than a bare clone: an absent
+        // key clones to JSON null, and serde's `default` only fills a MISSING
+        // field, so null would fail to deserialize into Vec<String>.
+        "only": data["only"].as_array().cloned().unwrap_or_default(),
+        // Passive header checks only, no template requests at all.
+        "passive_only": data["passive_only"].as_bool().unwrap_or(false),
+        // Announce ourselves under this exact User-Agent instead of
+        // presenting as a browser, and drop emulation with it. Empty leaves
+        // the engine's own posture, which is what every existing workflow
+        // gets. The public free tools set it.
+        "user_agent": data["user_agent"].as_str().unwrap_or(""),
+        // Refuse private / reserved destinations at connect time. Absent =
+        // false, which is the behaviour every existing workflow gets.
+        "block_internal": data["block_internal"].as_bool().unwrap_or(false),
+    })
+}
+
+/// Put on `request`, what plessor is asked to do in `mode`, whether the op allows tests that
+/// change the target, where plessor asks. Absent is no, for a caller to set only behind a
+/// confirmation of its own.
+fn allow_writes(mode: &str, data: &serde_json::Value, request: &mut serde_json::Value) {
+    if matches!(mode, "inject" | "fuzz" | "discover" | "graphql") {
+        request["test_writes"] = data["test_writes"].as_bool().unwrap_or(false).into();
+    }
+}
+
 pub async fn handle(env: OpEnv) {
     let OpEnv {
         op_id,
@@ -29,7 +77,6 @@ pub async fn handle(env: OpEnv) {
         .or_else(|| data["seed"].as_str())
         .unwrap_or("")
         .to_string();
-    let sev_arr = data["severity"].as_array().cloned().unwrap_or_default();
 
     let host = target_host(&target);
     let mode = data["mode"].as_str().unwrap_or("scan");
@@ -42,9 +89,10 @@ pub async fn handle(env: OpEnv) {
         // Authorization testing (BOLA/BFLA): resolve the identity
         // matrix and hand plessor the endpoints + identities.
         let idents = data["identities"].as_array().cloned().unwrap_or_default();
-        let (resolved, scopes) =
+        let (resolved, scopes, left_out) =
             creds::resolve_identities(&http, &api_url, &api_key, &idents, &host, lease).await;
         cred_scopes = scopes;
+        notes.extend(left_out);
         serde_json::json!({
             "operation": "authz",
             "response": "stream",
@@ -94,8 +142,9 @@ pub async fn handle(env: OpEnv) {
             "steps": data["steps"].clone(),
             // The same flow as a second user, when one was marked.
             "other_steps": data["other_steps"].clone(),
-            "evasive": data["evasive"].clone(),
-            "identify": data["identify"].clone(),
+            // Destinations beyond the target the OPERATOR authorised. Never
+            // widened by anything a scan discovers.
+            "scope": data["scope"].clone(),
             "block_internal": data["block_internal"].as_bool().unwrap_or(false),
         })
     } else if mode == "fuzz" {
@@ -140,40 +189,9 @@ pub async fn handle(env: OpEnv) {
             "block_internal": data["block_internal"].as_bool().unwrap_or(false),
         })
     } else {
-        // Standard vuln scan (templates).
-        serde_json::json!({
-            "operation": "scan",
-            "response": "stream",
-            "target": target,
-            "timeout_ms": data["timeout_ms"].as_i64().unwrap_or(10000),
-            "follow_redirects": data["follow_redirects"].as_bool().unwrap_or(true),
-            "severity": sev_arr,
-            "templates_dir": data["templates_dir"].clone(),
-            // The template pack, crossfyre-templates' plessor folder as `crossfyre update`
-            // last brought it or the release compiled it in, beside the built-in checks.
-            // A workflow asks for it; absent is built-in checks only, as every workflow
-            // before it got.
-            "pack": data["pack"].as_bool().unwrap_or(false),
-            // Template-id allowlist. Empty/absent = every template the severity
-            // filter admits, which is the behaviour every existing workflow got.
-            // The public free tools set it so a checker that advertises one thing
-            // cannot fire an unrelated probe at a stranger's host.
-            // `as_array().unwrap_or_default()` rather than a bare clone: an absent
-            // key clones to JSON null, and serde's `default` only fills a MISSING
-            // field, so null would fail to deserialize into Vec<String>.
-            "only": data["only"].as_array().cloned().unwrap_or_default(),
-            // Passive header checks only, no template requests at all.
-            "passive_only": data["passive_only"].as_bool().unwrap_or(false),
-            // Announce ourselves under this exact User-Agent instead of
-            // presenting as a browser, and drop emulation with it. Empty leaves
-            // the engine's own posture, which is what every existing workflow
-            // gets. The public free tools set it.
-            "user_agent": data["user_agent"].as_str().unwrap_or(""),
-            // Refuse private / reserved destinations at connect time. Absent =
-            // false, which is the behaviour every existing workflow gets.
-            "block_internal": data["block_internal"].as_bool().unwrap_or(false),
-        })
+        scan_request(&data, &target)
     };
+    allow_writes(mode, &data, &mut plessor_req);
 
     // Both the template scan and the injection engine reach the target directly, so both may need
     // an attached credential (authed testing) and an OAST endpoint (blind/OOB confirmation). Authz
@@ -204,7 +222,7 @@ pub async fn handle(env: OpEnv) {
                     }
                 }
                 Ok(_) => {}
-                Err(e) => eprintln!("[op] vuln-scan credential resolve failed ({cid}): {e}"),
+                Err(e) => notes.push(super::cred_scope::signed_out(&e)),
             }
         }
         // OAST endpoint for out-of-band (blind) confirmation. Default ("" / "managed") resolves to
@@ -297,83 +315,70 @@ pub async fn handle(env: OpEnv) {
         "plessor"
     };
     match super::open_engine(engine, &plessor_req, lease).await {
-        Ok((mut lines, writer)) => {
-            while let Ok(Some(line)) = lines.next_line().await {
-                if !workflow_id.is_empty() && is_workflow_cancelled(&workflow_id) {
-                    drop(lines);
-                    drop(writer);
+        Ok((mut lines, _writer)) => loop {
+            let event = match lines.hear(engine, &workflow_id).await {
+                super::Heard::Event(e) => e,
+                super::Heard::Cancelled => return,
+                super::Heard::Failed(why) => {
+                    relay.fail(&why).await;
                     return;
                 }
-                if line.trim().is_empty() {
-                    continue;
-                }
-                let event = match serde_json::from_str::<serde_json::Value>(&line) {
-                    Ok(e) => e,
-                    Err(_) => continue,
-                };
-                match event["type"].as_str() {
-                    Some("ack") => scan_id = event["scan"].as_str().map(str::to_string),
-                    Some("lead_answers") => answered = Some(event.clone()),
-                    _ => {}
-                }
-                match event["type"].as_str().unwrap_or("") {
-                    "finding" => {
-                        found_count += 1;
-                        let mut fdata = event["data"].clone();
-                        if let Some(obj) = fdata.as_object_mut() {
-                            obj.insert("operation_id".to_string(), serde_json::json!(op_id));
-                        }
-                        let result_msg = serde_json::json!({
-                            "type": "result",
-                            "job_id": format!("{}-{}", workflow_id, op_id),
-                            "workflow_id": workflow_id,
-                            "data": fdata,
-                        });
-                        let _ = pub_clone
-                            .publish(result_subj.clone(), result_msg.to_string().into())
-                            .await;
+            };
+            match event["type"].as_str() {
+                Some("ack") => scan_id = event["scan"].as_str().map(str::to_string),
+                Some("lead_answers") => answered = Some(event.clone()),
+                _ => {}
+            }
+            match event["type"].as_str().unwrap_or("") {
+                "finding" => {
+                    found_count += 1;
+                    let mut fdata = event["data"].clone();
+                    if let Some(obj) = fdata.as_object_mut() {
+                        obj.insert("operation_id".to_string(), serde_json::json!(op_id));
                     }
-                    "progress" => {
-                        if let Some(p) = event["processed"].as_i64() {
-                            processed = p;
-                        }
-                        if let Some(t) = event["total"].as_i64()
-                            && t > total
-                        {
-                            total = t;
-                        }
-                    }
-                    "done" => break,
-                    "error" => {
-                        eprintln!(
-                            "[op] FAIL {engine} error: {}",
-                            event["message"].as_str().unwrap_or("unknown")
-                        );
-                        break;
-                    }
-                    _ => {
-                        if let Some(m) = coverage_note(&event) {
-                            relay.publish_note(m).await;
-                        }
-                    }
-                }
-
-                if last_prog.elapsed() >= std::time::Duration::from_millis(800) {
-                    let prog = serde_json::json!({
-                        "type": "operation_progress",
-                        "operation_id": op_id,
+                    let result_msg = serde_json::json!({
+                        "type": "result",
+                        "job_id": format!("{}-{}", workflow_id, op_id),
                         "workflow_id": workflow_id,
-                        "processed": processed,
-                        "total": total.max(processed),
-                        "node_id": node_id,
+                        "data": fdata,
                     });
                     let _ = pub_clone
-                        .publish(status_subj.clone(), prog.to_string().into())
+                        .publish(result_subj.clone(), result_msg.to_string().into())
                         .await;
-                    last_prog = std::time::Instant::now();
+                }
+                "progress" => {
+                    if let Some(p) = event["processed"].as_i64() {
+                        processed = p;
+                    }
+                    if let Some(t) = event["total"].as_i64()
+                        && t > total
+                    {
+                        total = t;
+                    }
+                }
+                "done" => break,
+                _ => {
+                    if let Some(m) = coverage_note(&event) {
+                        relay.publish_note(m).await;
+                    }
                 }
             }
-        }
+
+            if last_prog.elapsed() >= std::time::Duration::from_millis(800) {
+                let prog = serde_json::json!({
+                    "type": "operation_progress",
+                    "operation_id": op_id,
+                    "workflow_id": workflow_id,
+                    "processed": processed,
+                    "total": total.max(processed),
+                    "node_id": node_id,
+                });
+                let _ = pub_clone
+                    .publish(status_subj.clone(), prog.to_string().into())
+                    .await;
+                last_prog = std::time::Instant::now();
+            }
+        },
         Err(super::EngineOpen::Refused(why)) => {
             relay.refuse(&why).await;
             return;
@@ -453,6 +458,44 @@ async fn toolmark_inventory() -> Option<serde_json::Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A template scan the node runs starts afresh, so that an earlier run's findings are
+    /// not reported as this one's, unless the op says to carry on.
+    #[test]
+    fn a_template_scan_is_a_fresh_one_unless_the_op_resumes() {
+        for (data, fresh) in [
+            (serde_json::json!({"severity": ["high"]}), true),
+            (serde_json::json!({"resume": true}), false),
+        ] {
+            let req = scan_request(&data, "http://app.test/");
+            assert_eq!(req["operation"], "scan");
+            assert_eq!(req["target"], "http://app.test/");
+            assert_eq!(req["fresh_start"], fresh, "{data}");
+        }
+    }
+
+    /// Writes are tested only when the op says so in as many words, and in the modes that
+    /// have something to hold back.
+    #[test]
+    fn an_op_allows_writes_only_by_saying_so() {
+        let asked = |mode: &str, data: serde_json::Value| {
+            let mut request = serde_json::json!({"operation": mode});
+            allow_writes(mode, &data, &mut request);
+            request["test_writes"].clone()
+        };
+        for mode in ["inject", "fuzz", "discover", "graphql"] {
+            assert_eq!(asked(mode, serde_json::json!({})), false, "{mode}");
+            assert_eq!(
+                asked(mode, serde_json::json!({"test_writes": "yes"})),
+                false
+            );
+            assert_eq!(asked(mode, serde_json::json!({"test_writes": true})), true);
+        }
+        for mode in ["scan", "authz", "flow"] {
+            let request = asked(mode, serde_json::json!({"test_writes": true}));
+            assert!(request.is_null(), "{mode}");
+        }
+    }
 
     /// A log line, the templates a scan held back and its answers to the leads reach the
     /// workflow as notes; a finding is not one.

@@ -22,12 +22,29 @@
 mod takeover;
 
 #[allow(dead_code)]
-#[path = "../src/libs/dns.rs"]
-mod dns;
+#[path = "../src/delegation.rs"]
+mod delegation;
+
+#[allow(dead_code)]
+#[path = "../src/libs"]
+mod libs {
+    pub mod dns;
+}
+use libs::dns;
 
 async fn no_fetch(_host: String) -> Option<String> {
     // DNS-only: these cases must be decided without an HTTP request at all.
     None
+}
+
+/// Name servers asked on port 53, directly, as a node with no proxy asks them.
+fn probe() -> delegation::Probe {
+    delegation::Probe::new(
+        53,
+        std::time::Duration::from_secs(2),
+        transport::Egress::Direct,
+        false,
+    )
 }
 
 #[tokio::test]
@@ -38,7 +55,7 @@ async fn healthy_hosts_are_not_flagged() {
     // Live, well-maintained hosts. Any finding here is a false positive, which
     // is the failure mode that matters most for a public tool.
     for host in ["www.google.com", "github.com", "www.cloudflare.com"] {
-        let r = takeover::check(&resolver, host, no_fetch).await;
+        let r = takeover::check(&resolver, &probe(), host, no_fetch).await;
         assert!(
             !r.is_finding(),
             "false positive on {host}: {:?} / {}",
@@ -58,6 +75,7 @@ async fn a_name_that_does_not_exist_is_not_reported_as_dangling() {
     // form as a takeover.
     let r = takeover::check(
         &resolver,
+        &probe(),
         "this-name-should-never-exist-cfx-test.example.com",
         no_fetch,
     )
@@ -78,7 +96,7 @@ async fn a_cname_to_a_live_provider_is_claimed_not_dangling() {
     // docs.github.com CNAMEs into GitHub's own infrastructure and is very much
     // being served. It must not read as a takeover just because the chain ends
     // at a recognised provider.
-    let r = takeover::check(&resolver, "docs.github.com", no_fetch).await;
+    let r = takeover::check(&resolver, &probe(), "docs.github.com", no_fetch).await;
     assert_ne!(
         r.verdict,
         takeover::Verdict::DanglingNxdomain,

@@ -58,6 +58,8 @@ mod leads;
 mod ledger;
 #[cfg(feature = "daemon")]
 pub mod libs;
+#[cfg(feature = "daemon")]
+mod listen;
 #[cfg(feature = "oast-client")]
 pub mod oast;
 #[cfg(feature = "daemon")]
@@ -87,6 +89,9 @@ mod template;
 #[cfg(test)]
 #[cfg(feature = "daemon")]
 mod action_rail;
+#[cfg(test)]
+#[cfg(feature = "daemon")]
+mod evidence_rail;
 #[cfg(test)]
 #[cfg(feature = "daemon")]
 mod scope_rail;
@@ -183,6 +188,7 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 args.cookie.as_deref(),
                 &args.headers,
                 args.data.as_deref(),
+                args.test_writes,
             )?;
             for (origin, req) in batches {
                 send_stream(&daemon, req, cfx_tui::wanted(cli.no_tui), origin).await?;
@@ -358,6 +364,7 @@ fn scan_request(
         "target": args.target,
         "pack": true,
         "all_templates": args.all_templates,
+        "fresh_start": args.fresh_start,
     });
     if let Some(products) = &args.products {
         req["products"] = serde_json::json!(products);
@@ -488,6 +495,7 @@ fn inject_requests(
     cookie: Option<&str>,
     headers: &[String],
     data: Option<&str>,
+    test_writes: bool,
 ) -> Result<Vec<(String, serde_json::Value)>, String> {
     let header_map = header_map(headers)?;
     // Decoded as a form is, so `a=b+c` tests the value "b c".
@@ -531,6 +539,7 @@ fn inject_requests(
                 "response": "stream",
                 "target": origin,
                 "endpoints": endpoints,
+                "test_writes": test_writes,
             });
             if cookie.is_some() || !header_map.is_empty() {
                 req["auth"] = serde_json::json!({
@@ -590,53 +599,35 @@ async fn send_stream(
     writer.write_all(s.as_bytes()).await?;
 
     let mut lines = BufReader::new(reader).lines();
-    // Set when the daemon reports an error, so the exit code can carry it.
-    let mut failed = false;
     let mut ran = Ran::default();
 
     // Only take over the terminal when there is one. Under the node stdout is
     // a pipe, and drawing into it would put escape sequences in a log file.
-    if tui {
+    let done = if tui {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let dashboard = tokio::spawn(client_tui::run(rx, target));
-
-        while let Some(line) = lines.next_line().await? {
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
-                let t = v["type"].as_str().unwrap_or("").to_string();
+        let done = dguard::follow(&mut lines, |line| {
+            if let Ok(v) = serde_json::from_str(line) {
                 ran.saw(&v);
                 let _ = tx.send(v);
-                if t == "error" {
-                    failed = true;
-                }
-                if t == "done" || t == "error" {
-                    break;
-                }
             }
-        }
+        })
+        .await;
         drop(tx);
         dashboard.await??;
-        if failed {
-            std::process::exit(1);
-        }
-        return Ok(ran);
-    }
-
-    while let Some(line) = lines.next_line().await? {
-        println!("{line}");
-        if dguard::is_error(&line) {
-            failed = true;
-            break;
-        }
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
-            ran.saw(&v);
-            if v["type"].as_str() == Some("done") {
-                break;
+        done
+    } else {
+        dguard::follow(&mut lines, |line| {
+            println!("{line}");
+            if let Ok(v) = serde_json::from_str(line) {
+                ran.saw(&v);
             }
-        }
-    }
+        })
+        .await
+    };
     // Exit non-zero without a second message: the error line is already on
     // stdout, and the caller should be able to read `$?` instead of parsing it.
-    if failed {
+    if !done? {
         std::process::exit(1);
     }
     Ok(ran)
@@ -677,6 +668,9 @@ mod tests {
             "with no products, every template runs"
         );
         assert_eq!(req["all_templates"], false);
+        assert_eq!(req["fresh_start"], false);
+        let req = scan_request(&scan(&["http://h", "--fresh-start"]), None).unwrap();
+        assert_eq!(req["fresh_start"], true);
     }
 
     /// The products toolmark names go to the daemon with where they came from, and
@@ -832,6 +826,7 @@ mod tests {
             None,
             &[],
             None,
+            false,
         )
         .unwrap();
         assert_eq!(batches.len(), 2);
@@ -854,13 +849,21 @@ mod tests {
             Some("PHPSESSID=abc; security=low"),
             &["X-Api-Key: k1".to_string()],
             None,
+            false,
         )
         .unwrap();
         let auth = &batches[0].1["auth"];
         assert_eq!(auth["cookies"], "PHPSESSID=abc; security=low");
         assert_eq!(auth["headers"]["X-Api-Key"], "k1");
         assert!(
-            inject_requests(&urls(&["http://a.test/"]), None, &["nocolon".into()], None).is_err()
+            inject_requests(
+                &urls(&["http://a.test/"]),
+                None,
+                &["nocolon".into()],
+                None,
+                false
+            )
+            .is_err()
         );
     }
 
@@ -872,6 +875,7 @@ mod tests {
             None,
             &[],
             Some("user=gordon+b&pass=a%26b"),
+            false,
         )
         .unwrap();
         let ep = &batches[0].1["endpoints"][0];
@@ -882,10 +886,54 @@ mod tests {
         assert_eq!(ep["body"][1]["value"], "a&b");
     }
 
+    /// `plessor inject --test-writes` asks the daemon for what a POST is not sent otherwise.
+    #[test]
+    fn inject_tests_writes_only_when_told_to() {
+        for (argv, writes) in [
+            (vec!["http://a.test/x", "-d", "id=5"], false),
+            (vec!["--test-writes", "http://a.test/x", "-d", "id=5"], true),
+        ] {
+            let parsed = Cli::try_parse_from(["plessor", "inject"].iter().chain(&argv)).unwrap();
+            let Some(Commands::Inject(args)) = parsed.command else {
+                unreachable!("an inject was parsed")
+            };
+            let data = args.data.as_deref();
+            let batches = inject_requests(&args.urls, None, &[], data, args.test_writes).unwrap();
+            assert_eq!(batches[0].1["test_writes"], writes, "{argv:?}");
+        }
+    }
+
     #[test]
     fn only_web_urls_are_accepted() {
-        assert!(inject_requests(&urls(&["ftp://a.test/x"]), None, &[], None).is_err());
-        assert!(inject_requests(&urls(&["not a url"]), None, &[], None).is_err());
-        assert!(inject_requests(&[], None, &[], None).is_err());
+        assert!(inject_requests(&urls(&["ftp://a.test/x"]), None, &[], None, false).is_err());
+        assert!(inject_requests(&urls(&["not a url"]), None, &[], None, false).is_err());
+        assert!(inject_requests(&[], None, &[], None, false).is_err());
+    }
+}
+
+#[cfg(test)]
+#[cfg(feature = "daemon")]
+mod broken_off_tests {
+    use super::*;
+
+    /// A command whose daemon goes away before it says it is done fails with that, and not
+    /// one whose daemon goes away after.
+    #[tokio::test]
+    async fn a_command_whose_daemon_goes_away_fails() {
+        for (said, ended) in [
+            (
+                "{\"type\":\"ack\",\"total\":2}\n{\"type\":\"result\"}\n",
+                Err(dguard::BROKEN_OFF.to_string()),
+            ),
+            (
+                "{\"type\":\"ack\",\"total\":2}\n{\"type\":\"done\"}\n",
+                Ok(()),
+            ),
+        ] {
+            let daemon = dguard::testing::daemon_saying(said).await;
+            let request = serde_json::json!({"operation": "scan"});
+            let ran = send_stream(&daemon, request, false, "t".to_string()).await;
+            assert_eq!(ran.map(|_| ()).map_err(|e| e.to_string()), ended);
+        }
     }
 }

@@ -15,6 +15,7 @@ pub mod data_manifest;
 pub mod data_update;
 pub mod db;
 pub mod doctor;
+pub mod engine_health;
 pub mod install;
 #[cfg(target_os = "linux")]
 pub mod linger;
@@ -26,10 +27,13 @@ pub mod release_http;
 pub mod release_sig;
 #[cfg(unix)]
 pub mod root_fs;
+mod scratch;
 pub mod service;
+pub mod service_account;
 pub mod status;
 pub mod sudo_user;
 pub mod trace;
+mod trace_outbox;
 pub mod trace_proxy;
 pub mod ui;
 pub mod uninstall;

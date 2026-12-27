@@ -55,10 +55,21 @@ up again. The root [README](../#how-the-engines-run) has the details.
 - `-t, --tasks` concurrency, `-i, --interval` delay between requests (ms)
 - `--http-probing-port` / `--https-probing-port` where to probe for a live host
 - `--active-random-user-agent`
+- `--resolve-names` look up each name found and show its answer and its A, AAAA and
+  CNAME records; a name whose CNAMEs end in a name that does not exist is graded low.
+  The names the passive sources found are looked up for at most 10 minutes, and any left
+  then are shown without records
 
 `voyage scan --help` has the rest.
 
 ## Notes
+
+Where a zone has a wildcard record, every word of a list resolves. voyage asks for a few
+made-up names beside a word that resolves, and leaves the word out when it gets the same
+answer as they do; the log says which wildcard it was and how many names it left out. A
+real name whose records say exactly what the wildcard's do is left out with them, unless a
+passive source lists it. When the lookups of made-up names fail, or a wildcard gives more
+than 50 different answers, a word is listed without the check, and the log counts those.
 
 Passive sources vary in quality and rate limits, so results differ run to run. Keep
 your scope to domains you own or are authorized to test.

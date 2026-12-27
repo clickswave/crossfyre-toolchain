@@ -20,7 +20,7 @@ serde_json = "1"
 # The one place the engines' sqlx gets its runtime and its TLS. Each engine's own sqlx
 # dependency names only the features its queries use.
 sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio-rustls", "postgres"] }
-tokio = { version = "1", features = ["rt", "time"] }
+tokio = { version = "1", features = ["rt", "sync", "time"] }
 toml = "1.0.3"
 tempfile = { version = "3", optional = true }
 

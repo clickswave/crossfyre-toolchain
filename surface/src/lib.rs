@@ -34,6 +34,8 @@
 //! a browser cannot call a Rust crate without a compile step that does not exist here
 //! yet. It is written down so the next person knows there are two and not one.
 
+pub mod action;
+
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 

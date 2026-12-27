@@ -111,8 +111,9 @@ impl<'a> Toolchain<'a> {
     }
 
     /// Make the database usable: config.toml first when there is none, and then with the
-    /// local backend the cluster when it is missing, started when it is not running. What
-    /// is there is never replaced or emptied.
+    /// local backend the cluster when it is missing, started when it is not running, and
+    /// again when it runs without the socket it is reached on. What is there is never
+    /// replaced or emptied.
     pub fn up(&self) -> Result<(Settings, Up), NotReady> {
         let settings = self.settings()?;
         if let Backend::External { .. } = settings.backend {
@@ -128,8 +129,10 @@ impl<'a> Toolchain<'a> {
                 None,
             ));
         }
-        let _lock = Lock::hold(self.account, &self.dir)?;
         let cluster = Cluster::in_toolchain(&self.dir);
+        #[cfg(unix)]
+        cluster.socket_fits(settings.port)?;
+        let _lock = Lock::hold(self.account, &self.dir)?;
         // A cluster made on a port something else holds could not start, so a held port
         // makes nothing.
         if !cluster.exists() && answers(settings.port) {
@@ -140,7 +143,10 @@ impl<'a> Toolchain<'a> {
         if made {
             cluster.make(&pg, &settings, self.account)?;
         } else if cluster.running(&pg, self.account)? {
-            return Ok((settings, Up::Running));
+            if cluster.has_socket(settings.port) {
+                return Ok((settings, Up::Running));
+            }
+            cluster.stop(&pg, self.account)?;
         }
         cluster.start(&pg, settings.port, self.account)?;
         Ok((settings, if made { Up::Made } else { Up::Started }))
@@ -365,6 +371,51 @@ mod tests {
         let e = toolchain.up().unwrap_err();
         assert!(e.problem().contains("something else is listening"), "{e}");
         assert!(!toolchain.cluster_dir().exists(), "made a cluster");
+    }
+
+    /// A socket can be made at the longest path let through, and at one byte more none can
+    /// and no cluster is made. A server the user runs is not on that path.
+    #[cfg(unix)]
+    #[test]
+    fn a_toolchain_directory_too_long_for_a_socket_makes_no_cluster() {
+        // A held port, so that no cluster is made here either way.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let root = tempfile::tempdir().unwrap();
+        let account = ThisAccount::new().unwrap();
+        let socket = |dir: &Path| dir.join(format!("postgres/.s.PGSQL.{port}"));
+        let room = |dir: &Path| std::os::unix::net::SocketAddr::from_pathname(socket(dir)).is_ok();
+        // The longest directory whose socket this system takes, and one byte more.
+        let longest = (1..200)
+            .map(|n| root.path().join("d".repeat(n)))
+            .take_while(|dir| room(dir))
+            .last()
+            .unwrap();
+        let over = PathBuf::from(format!("{}d", longest.display()));
+        let fits = |dir: &Path| Cluster::in_toolchain(dir).socket_fits(port);
+        assert_eq!(fits(&longest), Ok(()));
+
+        std::fs::create_dir(&over).unwrap();
+        let local = Settings {
+            port,
+            password: Some("pw".to_string()),
+            ..Settings::default()
+        };
+        std::fs::write(over.join(CONFIG_FILE), local.to_file()).unwrap();
+        let toolchain = Toolchain::new(over.clone(), &account);
+        let e = toolchain.up().unwrap_err();
+        assert!(e.problem().contains("too long by 1 bytes"), "{e}");
+        assert!(e.problem().contains("CROSSFYRE_TOOLCHAIN_DIR"), "{e}");
+        assert!(!toolchain.cluster_dir().exists(), "made a cluster");
+
+        let external = Settings {
+            backend: Backend::External {
+                host: "db.internal".to_string(),
+            },
+            ..Settings::default()
+        };
+        std::fs::write(over.join(CONFIG_FILE), external.to_file()).unwrap();
+        assert_eq!(toolchain.up().unwrap().1, Up::External);
     }
 
     #[test]

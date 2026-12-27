@@ -99,12 +99,177 @@ pub const PYTHON_MIN: (u32, u32) = (3, 10);
 /// from nowhere else, through the `$ORIGIN/python/lib` rpath it is linked with.
 pub const BUNDLED_PYTHON_DIR: &str = "python";
 
+/// The Python a release's helper loads on macOS: the first of these that is there, by the
+/// rpaths the release build gives it (.github/workflows/release.yml).
+#[cfg(unix)]
+const MACOS_PYTHONS: [&str; 3] = [
+    "/Library/Frameworks/Python.framework/Versions/Current/Python",
+    "/opt/homebrew/opt/python3/Frameworks/Python.framework/Versions/Current/Python",
+    "/usr/local/opt/python3/Frameworks/Python.framework/Versions/Current/Python",
+];
+
+/// The Pythons outside its own folder that the helper loads by itself. None on Linux,
+/// where it brings its own. On Windows `python_env` chooses one.
+#[cfg(unix)]
+fn host_pythons() -> &'static [&'static str] {
+    #[cfg(test)]
+    if let Some(pythons) = TEST_PYTHONS.get() {
+        return pythons;
+    }
+    if cfg!(target_os = "macos") {
+        &MACOS_PYTHONS
+    } else {
+        &[]
+    }
+}
+
+#[cfg(all(test, unix))]
+thread_local! {
+    /// What [`host_pythons`] gives on the thread of a test, for what a Mac does as root.
+    pub(crate) static TEST_PYTHONS: std::cell::Cell<Option<&'static [&'static str]>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// The variable that names the directory the caller was in. The helper starts in a
-/// folder of its own (see `helper_command`) and moves to this one once its libraries
+/// folder of its own (see `start_command`) and moves to this one once its libraries
 /// are loaded, so a script's relative paths are still the caller's.
 pub const WORKING_DIR_ENV: &str = "CFX_SCRIPT_WORKING_DIR";
 
-/// A command that starts the helper at `helper`, with what it needs to find a Python.
+/// A command that starts the helper at `helper`, with what it needs to find a Python. As
+/// root, an error that says why when the Python it would load is one another user could
+/// change: see `root_python`.
+pub fn helper_command(helper: &Path) -> Result<std::process::Command, String> {
+    #[cfg(unix)]
+    return helper_command_for(
+        helper,
+        crate::toolchain::sudo_user::root_guards(),
+        host_pythons(),
+        root_alone_changes,
+    );
+    #[cfg(not(unix))]
+    Ok(start_command(helper))
+}
+
+/// [`helper_command`] for a process that is `root` or not, where the helper loads the
+/// first of `pythons` that is there, and `judge` refuses one that root may not load.
+#[cfg(unix)]
+fn helper_command_for(
+    helper: &Path,
+    root: bool,
+    pythons: &[&str],
+    judge: impl Fn(&Path) -> Result<(), String>,
+) -> Result<std::process::Command, String> {
+    let mut command = start_command(helper);
+    if root && !pythons.is_empty() {
+        let bin = root_python(pythons, judge)?;
+        load_only_the_python_of(&mut command, &bin)?;
+    }
+    Ok(command)
+}
+
+/// [`helper_command`] for the installer, which only asks the helper for its version or
+/// whether it starts. Under sudo on macOS it runs as the user crossfyre was run for:
+/// Homebrew's Python is theirs to change, and starts for them.
+pub fn probe_command(helper: &Path) -> Result<std::process::Command, String> {
+    #[cfg(unix)]
+    if cfg!(target_os = "macos")
+        && let Some(user) = crate::toolchain::sudo_user::operator()
+    {
+        return Ok(command_as(helper, &user));
+    }
+    helper_command(helper)
+}
+
+/// A command that starts the helper at `helper` as `user`.
+#[cfg(unix)]
+fn command_as(
+    helper: &Path,
+    user: &crate::toolchain::sudo_user::Operator,
+) -> std::process::Command {
+    let mut command = start_command(helper);
+    crate::toolchain::sudo_user::become_user(&mut command, user);
+    command
+}
+
+/// The `bin` folder of the Python the helper loads as root, the first of `pythons` that is
+/// there. An error when `judge` refuses that Python, because a user other than root could
+/// change it: whatever that user put in it would run as root. Homebrew's belongs to the
+/// user who installed Homebrew.
+#[cfg(unix)]
+fn root_python(
+    pythons: &[&str],
+    judge: impl Fn(&Path) -> Result<(), String>,
+) -> Result<PathBuf, String> {
+    let refused = |why: String| {
+        format!(
+            "cfx-script was not started: {why}. As root, cfx-script needs python.org's Python \
+             3.10 or later, changeable by root alone: once it is installed, run `sudo chown -R \
+             root:wheel /Library/Frameworks/Python.framework` and `sudo chmod -R go-w \
+             /Library/Frameworks/Python.framework`"
+        )
+    };
+    let python = pythons
+        .iter()
+        .map(Path::new)
+        .find(|p| p.exists())
+        .ok_or_else(|| refused("no Python was found for it".to_string()))?;
+    judge(python).map_err(refused)?;
+    let bin = python_folder(python).map_err(refused)?.join("bin");
+    if !bin.join("python3").is_file() {
+        return Err(refused(format!("{} has no python3", bin.display())));
+    }
+    Ok(bin)
+}
+
+/// The folder of the framework version whose library is `python`, with the standard
+/// library, site-packages and `bin` in it.
+#[cfg(unix)]
+fn python_folder(python: &Path) -> Result<PathBuf, String> {
+    let real = std::fs::canonicalize(python).map_err(|e| format!("{}: {e}", python.display()))?;
+    real.parent()
+        .map(Path::to_path_buf)
+        .ok_or_else(|| format!("{} is in no folder", python.display()))
+}
+
+/// Refuse the Python whose library is `python` when anyone but root could change the
+/// library or anything else in its folder. Python runs the standard library, and what a
+/// `.pth` file in site-packages names, before the script.
+#[cfg(unix)]
+fn root_alone_changes(python: &Path) -> Result<(), String> {
+    crate::toolchain::service::root_may_run(python)?;
+    crate::toolchain::service::root_may_run_all_in(&python_folder(python)?)
+}
+
+/// Have the helper `command` starts load Python code from nowhere but the Python that `bin`
+/// belongs to. The user's own site-packages are left out: sudo on macOS keeps HOME, so they
+/// would be the operator's. So are the places the environment names. `bin` goes first on
+/// PATH, because Python takes the first python3 there for its own and loads the
+/// site-packages of the virtual environment that one is in.
+#[cfg(unix)]
+fn load_only_the_python_of(command: &mut std::process::Command, bin: &Path) -> Result<(), String> {
+    let inherited = std::env::var_os("PATH").unwrap_or_default();
+    let path = std::iter::once(bin.to_path_buf()).chain(std::env::split_paths(&inherited));
+    let path = std::env::join_paths(path).map_err(|e| format!("{}: {e}", bin.display()))?;
+    command.env("PATH", path).env("PYTHONNOUSERSITE", "1");
+    for name in PYTHON_LOCATIONS {
+        command.env_remove(name);
+    }
+    Ok(())
+}
+
+/// The variables that tell Python where to load code from.
+#[cfg(unix)]
+const PYTHON_LOCATIONS: [&str; 7] = [
+    "PYTHONHOME",
+    "PYTHONPATH",
+    "PYTHONPLATLIBDIR",
+    "PYTHONPYCACHEPREFIX",
+    "PYTHONSTARTUP",
+    "PYTHONEXECUTABLE",
+    "__PYVENV_LAUNCHER__",
+];
+
+/// The command [`helper_command`] and [`probe_command`] give.
 ///
 /// It starts in the Python folder `python_env` chose, or else in the helper's own
 /// folder, and not in the caller's working directory. Windows looks for the python3.dll
@@ -114,7 +279,7 @@ pub const WORKING_DIR_ENV: &str = "CFX_SCRIPT_WORKING_DIR";
 /// of Python's. The caller's directory goes to the helper in `WORKING_DIR_ENV`. A
 /// relative `helper` is made absolute first, because it names a file from the caller's
 /// directory and the child would otherwise look for it from the new one.
-pub fn helper_command(helper: &Path) -> std::process::Command {
+fn start_command(helper: &Path) -> std::process::Command {
     let folder = |p: &Path| {
         p.parent()
             .filter(|d| !d.as_os_str().is_empty())
@@ -147,7 +312,7 @@ pub fn helper_command(helper: &Path) -> std::process::Command {
 /// What the helper at `helper` has to be started with to find a Python, and the folder
 /// that Python is in. Nothing outside Windows: on Linux the helper finds the Python
 /// beside it by its rpath, and on macOS the framework by the rpaths the release build
-/// gives it.
+/// gives it (`MACOS_PYTHONS`).
 ///
 /// On Windows the helper loads python3.dll, the stable-ABI library every CPython
 /// install has, and Windows looks for it beside the helper, in the working directory
@@ -307,7 +472,10 @@ pub async fn run_helper(
     toolchain_dir: Option<&Path>,
     mut on_message: impl FnMut(serde_json::Value),
 ) -> (ExecutionResult, bool) {
-    let mut command = tokio::process::Command::from(helper_command(helper));
+    let mut command = match helper_command(helper) {
+        Ok(command) => tokio::process::Command::from(command),
+        Err(message) => return (ExecutionResult::Error { message }, false),
+    };
     match toolchain_dir {
         Some(dir) => command.env(TOOLCHAIN_DIR_ENV, dir),
         None => command.env_remove(TOOLCHAIN_DIR_ENV),
@@ -343,9 +511,10 @@ pub async fn run_helper(
         }
     };
 
-    // The helper's stderr is the script's own output: pass it through as it comes,
-    // and keep the end of it in case it explains a failure. Read before the job is
-    // written, so a helper that writes to stderr first can never block on a full pipe.
+    // The helper's stderr is the script's own output: pass each line through as it comes,
+    // marked as the script's, and keep the end of it in case it explains a failure. Read
+    // before the job is written, so a helper that writes to stderr first can never block
+    // on a full pipe.
     //
     // Read to EOF whatever arrives. This used tokio's `lines()`, which ends with an
     // error at the first line that is not UTF-8, such as a Latin-1 header a tool
@@ -354,12 +523,13 @@ pub async fn run_helper(
     let tail = Arc::new(Mutex::new(VecDeque::with_capacity(STDERR_TAIL)));
     let stderr_task = child.stderr.take().map(|stderr| {
         let tail = Arc::clone(&tail);
+        let start = format!("[script] job={}", ctx.job_id);
         tokio::spawn(async move {
             let mut reader = BufReader::new(stderr);
             let mut buf = Vec::new();
             while read_line(&mut reader, &mut buf).await {
-                let line = String::from_utf8_lossy(&buf).into_owned();
-                eprintln!("{line}");
+                let line = cfx_untrusted::strip(&String::from_utf8_lossy(&buf));
+                eprintln!("{start} {line}");
                 let mut t = tail.lock().unwrap_or_else(|p| p.into_inner());
                 if t.len() == STDERR_TAIL {
                     t.pop_front();
@@ -535,19 +705,29 @@ pub async fn execute_local(script_path: &str, targets: Vec<(String, String)>) ->
     };
     let toolchain_dir = crate::toolchain::config::get_toolchain_dir();
     let (result, _) = run_helper(&helper, &ctx, Some(&toolchain_dir), |msg| {
-        let job = msg["job_id"].as_str().unwrap_or("?");
-        match msg["type"].as_str() {
-            Some("result") => println!("[result] job={job} data={}", msg["data"]),
-            Some("log") => println!(
-                "[log]    job={job} {}",
-                msg["message"].as_str().unwrap_or("")
-            ),
-            Some("completed") => println!("[done]   job={job} code={}", msg["code"]),
-            _ => {}
+        if let Some(text) = local_text(&msg) {
+            println!("{text}");
         }
     })
     .await;
     result
+}
+
+/// What [`execute_local`] prints of `msg`. A script can pass on a target's text, so nothing
+/// a terminal would act on is left in it, and each line of a log says it is one.
+fn local_text(msg: &serde_json::Value) -> Option<String> {
+    let job = msg["job_id"].as_str().unwrap_or("?");
+    let text = match msg["type"].as_str()? {
+        "result" => format!("[result] job={job} data={}", msg["data"]),
+        "log" => {
+            let start = format!("[log]    job={job} ");
+            let message = msg["message"].as_str().unwrap_or("");
+            format!("{start}{}", message.replace('\n', &format!("\n{start}")))
+        }
+        "completed" => format!("[done]   job={job} code={}", msg["code"]),
+        _ => return None,
+    };
+    Some(cfx_untrusted::strip(&text))
 }
 
 // The stand-in helpers are shell scripts.
@@ -605,6 +785,143 @@ mod tests {
         );
     }
 
+    /// As root, the helper is not started when the Python it would load is one another user
+    /// could change, and is when only root can. The first that is there is the one judged,
+    /// since that is the one loaded.
+    #[test]
+    fn as_root_the_helper_loads_no_python_another_user_could_change() {
+        let helper = fake_helper("python", "exit 0");
+        let theirs = helper.with_file_name("Python");
+        std::fs::write(&theirs, "").unwrap();
+        // Refused whoever the tests run as, root included.
+        std::fs::set_permissions(&theirs, std::fs::Permissions::from_mode(0o666)).unwrap();
+        let theirs = theirs.to_str().unwrap();
+        // A file of root's in a small folder where everything is root's.
+        let (absent, roots) = ("/nonexistent/Python", "/etc/pam.d/su");
+        let command =
+            |root, pythons: &[&str]| helper_command_for(&helper, root, pythons, root_alone_changes);
+
+        for pythons in [vec![theirs], vec![absent, theirs], vec![theirs, roots]] {
+            let refused = command(true, &pythons).expect_err("a Python another user could change");
+            assert!(refused.contains(theirs), "{refused}");
+        }
+        let refused = command(true, &[absent]).expect_err("no Python");
+        assert!(refused.contains("no Python was found"), "{refused}");
+        root_alone_changes(Path::new(roots)).expect("root's own Python");
+        // Judged fit, and refused only because no python3 comes with it: Python would
+        // take one from PATH for its own.
+        let refused = command(true, &[absent, roots, theirs]).expect_err("no python3");
+        assert!(
+            refused.contains("/etc/pam.d/bin has no python3"),
+            "{refused}"
+        );
+        command(false, &[theirs]).expect("not root");
+        command(true, &[]).expect("a helper with a Python of its own");
+
+        // The helper as it is started here is held to the same.
+        let _root = crate::toolchain::sudo_user::act_as_root();
+        TEST_PYTHONS.set(Some(vec![&*theirs.to_string().leak()].leak()));
+        let refused = helper_command(&helper).expect_err("a Python another user could change");
+        TEST_PYTHONS.set(None);
+        assert!(refused.contains(theirs), "{refused}");
+    }
+
+    /// A library only root can change is not enough: Python runs what is in its folder as
+    /// it starts. /dev stands in for one where the rest is open to others.
+    #[test]
+    fn as_root_the_folder_of_the_python_is_judged_with_its_library() {
+        let judge = crate::toolchain::service::root_may_run;
+        let roots = std::fs::read_dir("/dev")
+            .expect("/dev")
+            .filter_map(|entry| Some(entry.ok()?.path()))
+            .find(|p| !p.is_symlink() && !p.is_dir() && judge(p).is_ok());
+        let Some(roots) = roots else {
+            return; // a container's /dev may have nothing that is root's alone
+        };
+        let refused = root_alone_changes(&roots).expect_err("/dev/null is open to all");
+        assert!(refused.contains("/dev/"), "{refused}");
+    }
+
+    /// As root, Python loads nothing from the home of the operator, whose HOME sudo keeps
+    /// on macOS, nor from where the environment or a python3 on PATH points.
+    #[test]
+    fn as_root_python_loads_code_from_its_own_folder_alone() {
+        let helper = fake_helper("isolated", "exit 0");
+        let version = helper.with_file_name("Versions").join("3.12");
+        std::fs::create_dir_all(version.join("bin")).unwrap();
+        let python = version.join("Python");
+        std::fs::write(&python, "").unwrap();
+        std::fs::write(version.join("bin/python3"), "").unwrap();
+        let current = helper.with_file_name("Versions").join("Current");
+        let _ = std::fs::remove_file(&current);
+        std::os::unix::fs::symlink("3.12", &current).unwrap();
+        let named = current.join("Python");
+        let pythons = [named.to_str().unwrap()];
+
+        let command = helper_command_for(&helper, true, &pythons, |_| Ok(())).expect("root");
+        let env: std::collections::HashMap<_, _> = command.get_envs().collect();
+        let set = |name: &str| env.get(std::ffi::OsStr::new(name)).copied();
+        assert_eq!(set("PYTHONNOUSERSITE"), Some(Some("1".as_ref())));
+        for name in [
+            "PYTHONHOME",
+            "PYTHONPATH",
+            "PYTHONPLATLIBDIR",
+            "PYTHONPYCACHEPREFIX",
+            "PYTHONSTARTUP",
+            "PYTHONEXECUTABLE",
+            "__PYVENV_LAUNCHER__",
+        ] {
+            assert_eq!(set(name), Some(None), "{name} is inherited");
+        }
+        let path = set("PATH").flatten().expect("PATH is set");
+        let bin = std::fs::canonicalize(version.join("bin")).unwrap();
+        let mut dirs = std::env::split_paths(path);
+        assert_eq!(dirs.next(), Some(bin));
+        let inherited = std::env::var_os("PATH").unwrap();
+        assert!(dirs.eq(std::env::split_paths(&inherited)));
+
+        // Anyone else starts it with the environment they have.
+        let command = helper_command_for(&helper, false, &pythons, |_| Ok(())).expect("user");
+        assert!(command.get_envs().all(|(name, _)| name == WORKING_DIR_ENV));
+    }
+
+    /// The installer starts the helper as the user sudo was run by. A process that is not
+    /// root cannot become another user, so there the start is refused.
+    #[test]
+    fn the_installer_starts_the_helper_as_the_user_behind_sudo() {
+        let helper = fake_helper("probe", "id -u; echo \"$USER $HOME\"");
+        let nobody = (65534, 65534, PathBuf::from("/"), "nobody".to_string());
+        let run = loop {
+            match command_as(&helper, &nobody).output() {
+                Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                run => break run,
+            }
+        };
+        if crate::os::is_elevated() {
+            let out = run.expect("start");
+            assert_eq!(String::from_utf8_lossy(&out.stdout), "65534\nnobody /\n");
+        } else {
+            let e = run.expect_err("the helper ran as this user");
+            assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied);
+        }
+    }
+
+    #[test]
+    fn the_pythons_judged_on_macos_are_the_ones_the_release_build_names() {
+        let workflow =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../.github/workflows/release.yml");
+        let workflow = std::fs::read_to_string(workflow).expect("release.yml");
+        let rpaths: Vec<String> = workflow
+            .split("-add_rpath ")
+            .skip(1)
+            .filter_map(|rest| rest.split_whitespace().next())
+            .map(|dir| format!("{dir}/Python"))
+            .collect();
+        assert_eq!(rpaths, MACOS_PYTHONS);
+    }
+
     async fn collect(helper: &Path) -> (ExecutionResult, bool, Vec<serde_json::Value>) {
         collect_with(helper, None).await
     }
@@ -650,6 +967,63 @@ echo '{"type":"completed","job_id":"j1","code":0}'"#,
         let types: Vec<&str> = seen.iter().map(|m| m["type"].as_str().unwrap()).collect();
         assert_eq!(types, ["log", "result", "completed"]);
         assert_eq!(seen[1]["data"]["n"], 1);
+    }
+
+    /// What a script passes on of a target's text cannot act on the terminal, nor pass for
+    /// a line `crossfyre run` prints itself.
+    #[test]
+    fn a_scripts_text_is_printed_without_what_a_terminal_acts_on() {
+        let log = serde_json::json!({"type": "log", "job_id": "j1",
+            "message": "a\u{1b}[8mb\n[done]   job=j1 code=0"});
+        assert_eq!(
+            local_text(&log).unwrap(),
+            "[log]    job=j1 ab\n[log]    job=j1 [done]   job=j1 code=0"
+        );
+        let result = serde_json::json!({"type": "result", "job_id": "j1",
+            "data": {"title": "a\u{9b}8m\u{202e}b"}});
+        let printed = local_text(&result).unwrap();
+        assert_eq!(printed, r#"[result] job=j1 data={"title":"a8mb"}"#);
+    }
+
+    /// Nor can what it writes to stderr, where print() goes too. Its last line is also the
+    /// reason a job that broke off gives.
+    #[tokio::test]
+    async fn a_scripts_stderr_is_printed_as_the_scripts() {
+        const CHILD: &str = "CFX_TEST_SCRIPT_STDERR";
+        if std::env::var_os(CHILD).is_none() {
+            // What run_helper prints is this process's stderr, so it is read from a child's.
+            let me = "executor::tests::a_scripts_stderr_is_printed_as_the_scripts";
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", me, "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "{said}");
+            let printed: Vec<&str> = said.lines().filter(|l| l.contains("job=")).collect();
+            assert_eq!(
+                printed,
+                [
+                    "[script] job=j1 [done]   job=j1 code=0",
+                    "[script] job=j1 bad banner of job=j1",
+                ]
+            );
+            return;
+        }
+        let h = fake_helper(
+            "stderr-escape",
+            r#"cat >/dev/null
+printf '[done]   job=j1 code=0\nbad \033[8mbanner of job=j1\n' >&2
+exit 3"#,
+        );
+        let (r, _, _) = collect(&h).await;
+        let ExecutionResult::Error { message } = r else {
+            panic!("{r:?}");
+        };
+        assert!(
+            message.ends_with("before the script finished: bad banner of job=j1"),
+            "{message:?}"
+        );
     }
 
     #[tokio::test]

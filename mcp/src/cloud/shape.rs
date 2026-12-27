@@ -112,6 +112,21 @@ pub(crate) fn target(raw: &str) -> Option<String> {
     (host.len() <= HOST_MAX && (is_hostname(host) || host.parse::<IpAddr>().is_ok())).then_some(s)
 }
 
+/// [`target`] for a question that lists several: a URL over 120 characters is shown as its
+/// origin, the first 40 characters after it and how long it is, so the query of one does
+/// not take the place of the others.
+pub(crate) fn target_in_brief(raw: &str) -> Option<String> {
+    let s = target(raw)?;
+    let long = s.chars().count();
+    if long <= 120 || !s.contains("://") {
+        return Some(s);
+    }
+    let u = transport::Url::parse(&s).ok()?;
+    let origin = u.origin().ascii_serialization();
+    let rest: String = u.as_str().strip_prefix(&origin)?.chars().take(40).collect();
+    Some(format!("{origin}{rest}... (shortened, {long} characters)"))
+}
+
 /// A word from a fixed set, or `other`; the raw text is returned too when it was not.
 fn from_set(raw: Option<&str>, set: &[&str]) -> (Value, Option<String>) {
     match raw {
@@ -214,10 +229,9 @@ pub(crate) fn mask(v: &mut Value) {
         Value::Array(a) => a.iter_mut().for_each(mask),
         Value::Object(o) => {
             for (k, x) in o.iter_mut() {
-                if redact::sensitive_name(k) && x.is_string() {
-                    *x = json!(redact::MASK);
-                } else {
-                    mask(x);
+                match x.as_str() {
+                    Some(s) if redact::sensitive_name(k) => *x = json!(redact::hidden_under(k, s)),
+                    _ => mask(x),
                 }
             }
         }

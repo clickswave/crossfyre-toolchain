@@ -7,6 +7,7 @@
 //! asset graph. OAST-backed blind detection, the full DSL, and the generative
 //! API mode are the documented next milestones (docs/tier1-engines-plan.md).
 
+use crate::inject::WITH_WRITES;
 use crate::template;
 use cfx_finding::Finding;
 use serde::Deserialize;
@@ -103,6 +104,11 @@ pub struct ScanParams {
     /// asked when there are any, since it would look the name up itself.
     #[serde(default)]
     pub resolve: Vec<(String, std::net::SocketAddr)>,
+    /// Whether the challenge solver may be asked to clear the target. Its browser looks
+    /// names up itself and goes wherever the page sends it, held to no address rule, so a
+    /// caller with one, as crossfyre mcp is, turns it off.
+    #[serde(default = "d_true")]
+    pub challenge_solver: bool,
     /// Template-id allowlist. Empty = every template the severity filter admits.
     ///
     /// The severity filter alone cannot express "run the exposure pack and
@@ -195,13 +201,27 @@ pub(crate) fn announce_as(ident: &mut adaptive::identity::Identity, ua: Option<&
 }
 
 /// Why the challenge solver is not asked to clear this scan's target, or None when it
-/// may be: the scan's egress rules it out, or the scan dials only the addresses its names
-/// were pinned to, and the solver's browser would look them up again itself.
+/// may be: the scan's egress rules it out, its caller did, it refuses internal addresses,
+/// or it dials only the addresses its names were pinned to. The solver's browser looks
+/// names up again itself and follows the page wherever it leads, redirects and scripts
+/// included, so none of those would hold for it.
 fn solver_not_used(params: &ScanParams) -> Option<&'static str> {
-    crate::solver::not_used(&params.egress).or_else(|| {
-        (!params.resolve.is_empty())
-            .then_some("challenge solver not used: this op dials only the addresses it was given")
-    })
+    crate::solver::not_used(&params.egress)
+        .or_else(|| {
+            (!params.challenge_solver)
+                .then_some("challenge solver not used: the op's caller ruled it out")
+        })
+        .or_else(|| {
+            params.block_internal.then_some(
+                "challenge solver not used: this op refuses internal addresses, and the \
+                 solver's browser would not",
+            )
+        })
+        .or_else(|| {
+            (!params.resolve.is_empty()).then_some(
+                "challenge solver not used: this op dials only the addresses it was given",
+            )
+        })
 }
 
 /// Whether this scan should present a browser TLS/HTTP2 fingerprint.
@@ -241,10 +261,12 @@ pub async fn run<L: crate::ledger::Ledger>(
     let mode = adaptive::identity::Mode::from_flags(params.evasive, params.identify.clone());
 
     // Builds an outbound client for a resolved identity, again with a rotated one when a
-    // challenge retry asks.
-    let build_client = |ident: &adaptive::identity::Identity,
+    // challenge retry asks, and without the scan's credential when a template asks.
+    let auth = params.auth.as_ref().filter(|a| a.is_meaningful());
+    let build_client = |auth: Option<&AuthSpec>,
+                        ident: &adaptive::identity::Identity,
                         clearance: Option<&crate::solver::Solved>| {
-        scan_client(&params, &mode, ident, clearance)
+        scan_client(&params, auth, &mode, ident, clearance)
     };
 
     let _ = tx.send(json!({"type":"ack","target": base}));
@@ -272,7 +294,7 @@ pub async fn run<L: crate::ledger::Ledger>(
     // Set once the challenge solver returns a clearance cookie; every subsequent
     // client build then rides that cookie + the solver's UA.
     let mut clearance: Option<crate::solver::Solved> = None;
-    let (client, base_resp) = loop {
+    let (client, ident, base_resp) = loop {
         let seed = if rotations == 0 {
             params.target.clone()
         } else {
@@ -280,7 +302,7 @@ pub async fn run<L: crate::ledger::Ledger>(
         };
         let mut ident = adaptive::identity::resolve(&mode, Some(seed.as_str()));
         announce_as(&mut ident, params.user_agent.as_deref());
-        let client = match build_client(&ident, clearance.as_ref()) {
+        let client = match build_client(auth, &ident, clearance.as_ref()) {
             Ok(c) => c,
             Err(e) => {
                 let _ =
@@ -377,18 +399,18 @@ pub async fn run<L: crate::ledger::Ledger>(
                         }
                         blocked = true;
                         block_label = ch.label();
-                        break (client, base_resp);
+                        break (client, ident, base_resp);
                     }
                     adaptive::challenge::Reaction::Abort => {
                         blocked = true;
                         block_label = ch.label();
-                        break (client, base_resp);
+                        break (client, ident, base_resp);
                     }
                     adaptive::challenge::Reaction::Proceed => {}
                 }
             }
         }
-        break (client, base_resp);
+        break (client, ident, base_resp);
     };
 
     // A persistent WAF challenge on the base is itself reportable and a reason to
@@ -420,7 +442,7 @@ pub async fn run<L: crate::ledger::Ledger>(
     let mut found: i64 = 0;
     // Each finding is kept with its proof, which names the slots the scan's credential
     // fills and never what is in them.
-    let proof_ctx = crate::proof::Ctx::new(params.auth.as_ref());
+    let proof_ctx = crate::proof::Ctx::new(auth);
 
     // --- Passive header checks on the base response (deterministic) ---
     // fetch_base returns None only on a transport-level failure (connection
@@ -448,6 +470,9 @@ pub async fn run<L: crate::ledger::Ledger>(
         }
         true
     } else {
+        let _ = tx.send(json!({"type": "log", "message": format!(
+            "{base} did not answer, so nothing on it was checked"
+        )}));
         false
     };
 
@@ -457,10 +482,22 @@ pub async fn run<L: crate::ledger::Ledger>(
             .templates_dir
             .clone()
             .or_else(|| std::env::var("PLESSOR_TEMPLATES_DIR").ok());
-        let external = ext_dir
+        let (external, left_out) = ext_dir
             .as_deref()
             .map(template::load_dir)
             .unwrap_or_default();
+        if !left_out.is_empty() {
+            // A folder of nuclei's own templates leaves out thousands, so a few are named.
+            const NAMED: usize = 5;
+            let more = left_out.len().saturating_sub(NAMED);
+            let _ = tx.send(json!({"type": "log", "message": format!(
+                "{} file(s) in the templates folder hold no template plessor runs, so what they \
+                 check is untested: {}{}",
+                left_out.len(),
+                left_out[..left_out.len() - more].join("; "),
+                if more > 0 { format!("; and {more} more") } else { String::new() },
+            )}));
+        }
         // Which pack it is, as the proofs of its templates name it.
         let pack_named = pack.named.as_str();
         // A directory template with a pack template's id replaces it, so a copy
@@ -569,6 +606,17 @@ pub async fn run<L: crate::ledger::Ledger>(
                 "the templates this scan started with are gone, so it was planned again and \
                  starts over"}));
         }
+        if let Some(started) = &planning.started
+            && !planning.done.is_empty()
+        {
+            let _ = tx.send(json!({"type":"log","message": format!(
+                "this carries on a scan started {started} UTC that stopped part way: the {} \
+                 template(s) it ran are not run again, and the {} finding(s) they made are \
+                 reported again as they were then",
+                planning.done.len(),
+                planning.found.len()
+            )}));
+        }
         for data in &planning.found {
             found += 1;
             let _ = tx.send(json!({"type":"finding","data": data}));
@@ -580,7 +628,8 @@ pub async fn run<L: crate::ledger::Ledger>(
             .oast
             .as_ref()
             .and_then(|s| crate::oast::OastClient::from_spec(s.domains.clone(), &s.api_url))
-            .or_else(crate::oast::OastClient::from_env);
+            .or_else(crate::oast::OastClient::from_env)
+            .map(std::sync::Arc::new);
         // The out-of-band API gets a client of its own, so the session the scan carries
         // for the target does not go there.
         let oast_http = oast.as_ref().and_then(|_| {
@@ -596,27 +645,22 @@ pub async fn run<L: crate::ledger::Ledger>(
                 &tx,
             )
         });
-        // One correlation for the scan's out-of-band templates, polled once at
-        // the end rather than six seconds per template.
-        let mut oob_reg = None;
-        if let (Some(oc), Some(http)) = (oast.as_ref(), oast_http.as_ref()) {
-            for attempt in 0..3 {
-                if let Some(r) = oc.register(http).await {
-                    oob_reg = Some(r);
-                    break;
+        // One correlation for the scan's out-of-band templates, rather than one and six
+        // seconds of waiting per template.
+        let listening = match (&oast, &oast_http) {
+            (Some(oc), Some(http)) => {
+                let listening = crate::listen::Listening::start(oc, http).await;
+                if listening.is_none() {
+                    let _ = tx.send(json!({
+                        "type": "log",
+                        "message": "out-of-band callbacks are UNAVAILABLE (registration failed); \
+                                    out-of-band templates cannot be confirmed in this run."
+                    }));
                 }
-                if attempt < 2 {
-                    tokio::time::sleep(Duration::from_millis(500 << attempt)).await;
-                }
+                listening
             }
-            if oob_reg.is_none() {
-                let _ = tx.send(json!({
-                    "type": "log",
-                    "message": "out-of-band callbacks are UNAVAILABLE (registration failed); \
-                                out-of-band templates cannot be confirmed in this run."
-                }));
-            }
-        }
+            _ => None,
+        };
         let oob_queue: crate::inject::OobQueue = Default::default();
         // `unsafe` templates go out over raw sockets, the same way as everything else.
         let raw = crate::rawhttp::Route {
@@ -627,6 +671,13 @@ pub async fn run<L: crate::ledger::Ledger>(
         // Templates held back because their method changes the target. Named
         // rather than dropped, so a shorter run is not mistaken for a clean one.
         let mut write_templates: Vec<String> = Vec::new();
+        // Templates that found nothing in a run that says nothing of the target, with why,
+        // named for the same reason.
+        let mut unsettled: Vec<(String, Unsettled)> = Vec::new();
+        // Templates that matched an answer, which no missing callback takes back.
+        let mut matched: std::collections::HashSet<&str> = Default::default();
+        // How many were sent without the scan's credential.
+        let mut as_anyone = 0usize;
 
         for tmpl in template::BUILTIN
             .iter()
@@ -687,20 +738,43 @@ pub async fn run<L: crate::ledger::Ledger>(
                 } else {
                     "a templates folder"
                 };
-                for m in template::eval_template(
-                    &client,
+                let fence = template::Fence::to(&base);
+                // One that reports what anyone can reach is sent as anyone, by a client of
+                // its own: with the scan's credential, or a session another template was
+                // given, it would report what that is let see. Its proof needs none either.
+                let anyone = match auth {
+                    Some(_) if tmpl.reports_what_anyone_reaches() => {
+                        match build_client(None, &ident, clearance.as_ref()) {
+                            Ok(c) => Some((c, crate::proof::Ctx::new(None))),
+                            Err(e) => {
+                                let _ = tx.send(json!({"type":"error","message":format!(
+                                    "client build failed: {e}"
+                                )}));
+                                return;
+                            }
+                        }
+                    }
+                    _ => None,
+                };
+                as_anyone += usize::from(anyone.is_some());
+                let (client, proof_ctx) = anyone
+                    .as_ref()
+                    .map_or((&client, &proof_ctx), |(client, ctx)| (client, ctx));
+                let ran = template::eval_template(
+                    client,
                     &base,
+                    &fence,
                     tmpl,
-                    oast.as_ref(),
-                    oob_reg.as_ref(),
+                    oast.as_deref(),
+                    listening.as_ref().map(|l| &*l.reg),
                     Some(&oob_queue),
                     params.evasive,
                     &raw,
-                    &proof_ctx,
+                    proof_ctx,
                     origin,
                 )
-                .await
-                {
+                .await;
+                for m in ran.matches {
                     found += 1;
                     confirmed = true;
                     let mut event =
@@ -711,24 +785,55 @@ pub async fn run<L: crate::ledger::Ledger>(
                     event["data"]["proof"] = json!(m.proof);
                     let _ = tx.send(event);
                 }
+                if let Some(url) = fence.refused() {
+                    let _ = tx.send(json!({"type": "log", "message": format!(
+                        "template {} would have sent a request to {url}, which is not the scan \
+                         target ({base}), so that request was not sent",
+                        tmpl.id
+                    )}));
+                }
                 let pending = oob_queue.lock().map(|q| q.len()).unwrap_or_default();
+                // What it checks by a callback was not sent.
+                let no_callbacks = tmpl.needs_oob() && listening.is_none();
+                let open = if ran.unanswered {
+                    Some(Unsettled::Unanswered)
+                } else {
+                    ran.cut_short.then_some(Unsettled::CutShort)
+                };
                 let state = if confirmed {
                     State::Confirmed
                 } else if pending > pending_before {
                     State::Matched
+                } else if fence.refused().is_some() {
+                    State::Skipped
+                } else if no_callbacks || open.is_some() {
+                    // Left for a scan taken up again to run.
+                    State::Queued
                 } else {
                     State::Sent
                 };
                 ledger.state(&tmpl.id, state).await;
+                if let Some(why) = open.filter(|_| !confirmed && fence.refused().is_none()) {
+                    unsettled.push((tmpl.id.clone(), why));
+                }
+                if confirmed {
+                    matched.insert(&tmpl.id);
+                }
                 // One waiting on a callback ran; the callbacks say at the end if it found.
                 leads.record(
                     tmpl,
                     if confirmed {
                         crate::leads::Outcome::Found
-                    } else if tmpl.needs_oob() && oob_reg.is_none() {
+                    } else if fence.refused().is_some() {
+                        crate::leads::Outcome::NotRun(
+                            "a request of it would have left the target".into(),
+                        )
+                    } else if no_callbacks {
                         crate::leads::Outcome::NotRun(
                             "out-of-band callbacks were unavailable".into(),
                         )
+                    } else if let Some(why) = open {
+                        crate::leads::Outcome::NotRun(why.of_a_lead().into())
                     } else {
                         crate::leads::Outcome::Ran
                     },
@@ -742,6 +847,12 @@ pub async fn run<L: crate::ledger::Ledger>(
             done += 1;
             let _ = tx.send(json!({"type":"progress","processed": done, "total": total}));
         }
+        if as_anyone > 0 {
+            let _ = tx.send(json!({"type": "log", "message": format!(
+                "{as_anyone} template(s) report what anyone can reach, so they were sent without \
+                 the scan's credential"
+            )}));
+        }
         if !write_templates.is_empty() {
             write_templates.sort();
             write_templates.dedup();
@@ -753,7 +864,7 @@ pub async fn run<L: crate::ledger::Ledger>(
                     "{} template(s) were NOT run: {}. Each one uses a method that overwrites or \
                      destroys the resource, so sending it IS the change rather than a test of \
                      whether it is possible. Whatever they check is untested here, not clean. \
-                     Re-run with writes enabled against a target you are willing to change.",
+                     {WITH_WRITES}",
                     write_templates.len(),
                     write_templates.join(", ")
                 ),
@@ -761,51 +872,61 @@ pub async fn run<L: crate::ledger::Ledger>(
             }));
         }
 
-        // Out-of-band template callbacks, collected once for the whole scan.
-        if let (Some(oc), Some(reg), Some(http)) =
-            (oast.as_ref(), oob_reg.as_ref(), oast_http.as_ref())
-        {
+        // Out-of-band template callbacks, for the whole scan.
+        if let Some(listening) = listening {
             let pending: Vec<crate::inject::PendingOob> = oob_queue
                 .lock()
                 .map(|mut v| std::mem::take(&mut *v))
                 .unwrap_or_default();
-            if !pending.is_empty() {
-                let mut hosts: Vec<String> = Vec::new();
-                for wait in [0u64, 2000, 4000] {
-                    if wait > 0 {
-                        tokio::time::sleep(Duration::from_millis(wait)).await;
-                    }
-                    hosts = oc.poll_hosts(http, reg).await;
-                    if !hosts.is_empty() {
-                        break;
-                    }
+            let heard = listening.collect(&pending, &tx).await;
+            // Each template waited on: confirmed when an answer to it matched or one of its
+            // callbacks came, and only sent when neither did. When a callback can be missing
+            // it is left as waiting, and when its run was not settled it is queued, for a
+            // scan taken up again to run.
+            let mut waited: std::collections::BTreeMap<String, bool> = Default::default();
+            for p in &pending {
+                let proven = p.proven(&heard.callbacks);
+                if let Some(id) = p.finding["template"].as_str() {
+                    *waited
+                        .entry(id.to_string())
+                        .or_insert_with(|| matched.contains(id)) |= proven.is_some();
                 }
-                // Each template waited on: confirmed when one of its callbacks came, and
-                // only sent when none did.
-                let mut waited: std::collections::BTreeMap<String, bool> = Default::default();
-                for p in pending {
-                    let called_back = hosts.iter().any(|h| h.contains(&p.marker));
-                    if let Some(id) = p.finding["template"].as_str() {
-                        *waited.entry(id.to_string()).or_default() |= called_back;
-                    }
-                    if called_back {
-                        found += 1;
-                        let _ = tx.send(json!({"type":"finding","data": p.finding}));
-                    }
-                }
-                for (id, called_back) in waited {
-                    let state = if called_back {
-                        State::Confirmed
-                    } else {
-                        State::Sent
-                    };
-                    ledger.state(&id, state).await;
-                    if called_back {
-                        leads.update(&id, crate::leads::Outcome::Found);
-                    }
+                if let Some(proven) = proven {
+                    found += 1;
+                    let _ = tx.send(json!({"type":"finding","data": proven}));
                 }
             }
-            oc.deregister(http, reg).await;
+            for (id, confirmed) in waited {
+                if confirmed {
+                    ledger.state(&id, State::Confirmed).await;
+                    leads.update(&id, crate::leads::Outcome::Found);
+                    unsettled.retain(|(t, _)| *t != id);
+                } else if heard.missed {
+                    leads.update(
+                        &id,
+                        crate::leads::Outcome::NotRun(
+                            "not every out-of-band callback could be read".into(),
+                        ),
+                    );
+                } else if unsettled.iter().any(|(t, _)| *t == id) {
+                    ledger.state(&id, State::Queued).await;
+                } else {
+                    ledger.state(&id, State::Sent).await;
+                }
+            }
+        }
+        for why in [Unsettled::Unanswered, Unsettled::CutShort] {
+            let of_it = unsettled.iter().filter(|(_, w)| *w == why);
+            let ids: Vec<&str> = of_it.map(|(id, _)| id.as_str()).collect();
+            if ids.is_empty() {
+                continue;
+            }
+            let _ = tx.send(json!({"type": "log", "message": format!(
+                "{} template(s) found nothing and {}, so what they check is not settled: {}",
+                ids.len(),
+                why.of_templates(),
+                ids.join(", ")
+            )}));
         }
     }
 
@@ -825,11 +946,12 @@ pub async fn run<L: crate::ledger::Ledger>(
 }
 
 /// The outbound client of a scan asked for with `params`, for the identity `ident` of
-/// posture `mode` and any challenge `clearance`: the scan's credential on every request,
-/// its timeout, redirects and refusal of internal addresses, through its egress. A replay
-/// of a finding's proof goes through the same client.
+/// posture `mode` and any challenge `clearance`: the credential `auth` on every request,
+/// the scan's timeout, redirects and refusal of internal addresses, through its egress. A
+/// replay of a finding's proof goes through the same client.
 pub(crate) fn scan_client(
     params: &ScanParams,
+    auth: Option<&AuthSpec>,
     mode: &adaptive::identity::Mode,
     ident: &adaptive::identity::Identity,
     clearance: Option<&crate::solver::Solved>,
@@ -844,7 +966,7 @@ pub(crate) fn scan_client(
         }
     }
     let mut extra_headers = transport::HeaderMap::new();
-    if let Some(auth) = params.auth.as_ref().filter(|a| a.is_meaningful()) {
+    if let Some(auth) = auth.filter(|a| a.is_meaningful()) {
         for (k, v) in auth.to_header_map().iter() {
             extra_headers.insert(k.clone(), v.clone());
         }
@@ -857,11 +979,16 @@ pub(crate) fn scan_client(
         }
     }
     // Challenge clearance (from the solver): the cf_clearance cookie must ride
-    // on every request, and the UA must match the solver's browser or the
-    // cookie is rejected - so adopt the solver's UA for the fingerprint too.
+    // on every request, beside the credential's own cookies, and the UA must
+    // match the solver's browser or the cookie is rejected - so adopt the
+    // solver's UA for the fingerprint too.
     let mut ua = ident.user_agent.clone();
     if let Some(sol) = clearance {
-        if let Ok(val) = transport::HeaderValue::from_str(&sol.cookie_header) {
+        let own = extra_headers
+            .get(transport::header::COOKIE)
+            .and_then(|v| std::str::from_utf8(v.as_bytes()).ok())
+            .unwrap_or_default();
+        if let Ok(val) = transport::HeaderValue::from_str(&sol.cookies_beside(own)) {
             extra_headers.insert(transport::header::COOKIE, val);
         }
         if let Some(sua) = &sol.user_agent {
@@ -886,6 +1013,8 @@ pub(crate) fn scan_client(
             emulate: should_emulate(params.user_agent.as_deref(), mode),
             resolve: params.resolve.clone(),
             block_internal: params.block_internal,
+            block_metadata: false,
+            keep_out: None,
             // A template request goes to the target. Off its origin a 307 or
             // 308 would carry the payload to a host nobody listed, and the
             // matchers would read that host's answer as the target's.
@@ -926,6 +1055,33 @@ fn header_proof(
         resp.status,
         &resp.body_prefix,
     )
+}
+
+/// Why finding nothing with a template that ran leaves what it checks open.
+#[derive(Clone, Copy, PartialEq)]
+enum Unsettled {
+    /// See [`template::Ran::unanswered`].
+    Unanswered,
+    /// See [`template::Ran::cut_short`].
+    CutShort,
+}
+
+impl Unsettled {
+    /// As the reason a lead was not checked.
+    fn of_a_lead(self) -> &'static str {
+        match self {
+            Self::Unanswered => "the target refused or did not answer a request of it",
+            Self::CutShort => "not every request its payloads make was sent",
+        }
+    }
+
+    /// As what is said of the templates that found nothing.
+    fn of_templates(self) -> &'static str {
+        match self {
+            Self::Unanswered => "had a request the target refused or did not answer",
+            Self::CutShort => "have payloads for more requests than are sent of one path",
+        }
+    }
 }
 
 /// Does running this template change the target rather than test it?
@@ -991,22 +1147,9 @@ pub(crate) fn header_checks(
 pub const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 
 /// Read a response body but stop after `MAX_BODY_BYTES` of decoded output.
-pub async fn read_body_capped(mut resp: transport::Response) -> String {
-    let mut buf: Vec<u8> = Vec::new();
-    while buf.len() < MAX_BODY_BYTES {
-        match resp.chunk().await {
-            Ok(Some(chunk)) => {
-                let room = MAX_BODY_BYTES - buf.len();
-                let take = chunk.len().min(room);
-                buf.extend_from_slice(&chunk[..take]);
-                if take < chunk.len() {
-                    break;
-                }
-            }
-            _ => break,
-        }
-    }
-    String::from_utf8_lossy(&buf).into_owned()
+pub async fn read_body_capped(resp: transport::Response) -> String {
+    let (body, _) = transport::read_capped(resp, MAX_BODY_BYTES).await;
+    String::from_utf8_lossy(&body).into_owned()
 }
 
 pub(crate) async fn fetch_base(client: &Client, base: &str) -> Option<BaseResp> {
@@ -1061,6 +1204,22 @@ mod tests {
             super::solver_not_used(&scan(serde_json::json!({"target": "http://h"}))),
             None
         );
+    }
+
+    /// An address literal needs no pin, so a scan of one has none, and its page could
+    /// send the solver's browser to loopback, a private address or cloud metadata. The
+    /// solver is not asked for a scan that refuses internal addresses, nor for one whose
+    /// caller turned it off.
+    #[test]
+    fn the_solver_is_not_asked_for_a_scan_held_to_an_address_rule() {
+        let scan =
+            |v: serde_json::Value| -> super::ScanParams { serde_json::from_value(v).unwrap() };
+        let blocked = scan(serde_json::json!({"target": "http://203.0.113.7/",
+                                              "block_internal": true}));
+        assert!(super::solver_not_used(&blocked).is_some_and(|w| w.contains("internal")));
+        let ruled_out = scan(serde_json::json!({"target": "http://203.0.113.7/",
+                                                "challenge_solver": false}));
+        assert!(super::solver_not_used(&ruled_out).is_some_and(|w| w.contains("ruled it out")));
     }
 
     /// The node's scans do not name `pack`, and must keep running exactly the
@@ -1247,6 +1406,8 @@ mod ledger_tests {
         /// what they found.
         done: Vec<String>,
         found: Vec<Value>,
+        /// When that scan was started.
+        started: Option<String>,
     }
 
     impl Ledger for Kept {
@@ -1260,6 +1421,7 @@ mod ledger_tests {
                 done: self.done.iter().cloned().collect(),
                 found: self.found.clone(),
                 replanned: false,
+                started: self.started.clone(),
             }
         }
         async fn state(&self, id: &str, state: State) {
@@ -1292,6 +1454,160 @@ mod ledger_tests {
             }
         });
         (port, hits)
+    }
+
+    /// What a target of [`answering`] answers: the status, any headers after it, and the
+    /// body. None hangs up.
+    type Answer = Option<(&'static str, &'static str)>;
+
+    /// A target that answers 404 to its root and, to anything else, what `answer` gives for
+    /// the path and how many times that path was asked for before.
+    async fn answering(answer: impl Fn(&str, usize) -> Answer + Send + Sync + 'static) -> u16 {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let shared = Arc::new((answer, Mutex::new(Vec::<String>::new())));
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let shared = shared.clone();
+                tokio::spawn(async move {
+                    let (answer, asked) = &*shared;
+                    let mut buf = vec![0u8; 8192];
+                    while let Ok(n) = s.read(&mut buf).await {
+                        let head = String::from_utf8_lossy(&buf[..n]).into_owned();
+                        let Some(path) = head.split(' ').nth(1) else {
+                            return;
+                        };
+                        let before = {
+                            let mut asked = asked.lock().unwrap();
+                            asked.push(path.to_string());
+                            asked.iter().filter(|p| *p == path).count() - 1
+                        };
+                        let answer = match path {
+                            "/" => Some(("404 Not Found", "")),
+                            _ => answer(path, before),
+                        };
+                        let Some((status, body)) = answer else {
+                            return;
+                        };
+                        let answer = format!(
+                            "HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = s.write_all(answer.as_bytes()).await;
+                    }
+                });
+            }
+        });
+        port
+    }
+
+    /// The Cookie header a scan's client sends with the credential `auth` and a clearance
+    /// of the cookies `solved`.
+    async fn cookies_sent(auth: Value, solved: &str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let asked = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let n = s.read(&mut buf).await.unwrap();
+            let ok = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            s.write_all(ok).await.unwrap();
+            String::from_utf8_lossy(&buf[..n]).into_owned()
+        });
+        let params = ScanParams {
+            egress: transport::Egress::Direct,
+            ..serde_json::from_value(json!({"target": url, "auth": auth})).unwrap()
+        };
+        let mode = adaptive::identity::Mode::from_flags(false, None);
+        let ident = adaptive::identity::resolve(&mode, Some(url.as_str()));
+        let clearance = crate::solver::Solved {
+            cookie_header: solved.to_string(),
+            user_agent: Some("UA".to_string()),
+        };
+        let client = scan_client(
+            &params,
+            params.auth.as_ref(),
+            &mode,
+            &ident,
+            Some(&clearance),
+        )
+        .unwrap();
+        client.get(&url).send().await.unwrap();
+        let head = asked.await.unwrap();
+        let cookies: Vec<&str> = head
+            .lines()
+            .filter_map(|l| l.split_once(": "))
+            .filter(|(name, _)| name.eq_ignore_ascii_case("cookie"))
+            .map(|(_, value)| value)
+            .collect();
+        cookies.join(" | ")
+    }
+
+    /// The scan stays signed in once a challenge is cleared: the session goes beside the
+    /// clearance, and is not taken over by the one the solver's browser was given.
+    #[tokio::test]
+    async fn a_cleared_challenge_leaves_the_credential_in_place() {
+        let solved = "cf_clearance=c; session=anon; lang=en";
+        let session = json!({"cookies": "session=s1; cf_clearance=old; theme=dark"});
+        let sent = cookies_sent(session, solved).await;
+        assert_eq!(sent, "session=s1; theme=dark; cf_clearance=c; lang=en");
+        let as_a_header = json!({"headers": {"Cookie": "session=s1"}});
+        let sent = cookies_sent(as_a_header, solved).await;
+        assert_eq!(sent, "session=s1; cf_clearance=c; lang=en");
+        let beyond_ascii = json!({"cookies": "session=s1; name=José"});
+        let sent = cookies_sent(beyond_ascii, solved).await;
+        assert_eq!(sent, "session=s1; name=José; cf_clearance=c; lang=en");
+        // Without a cookie in the credential the solver's go as they are.
+        assert_eq!(cookies_sent(Value::Null, solved).await, solved);
+        let bearer = json!({"headers": {"Authorization": "Bearer t"}});
+        assert_eq!(cookies_sent(bearer, solved).await, solved);
+    }
+
+    /// The `log` lines of what a scan said.
+    fn logged(said: &[Value]) -> Vec<&str> {
+        said.iter()
+            .filter(|e| e["type"] == "log")
+            .filter_map(|e| e["message"].as_str())
+            .collect()
+    }
+
+    /// A scan whose target never answers says so before it is done, so that finding
+    /// nothing is not read as a clean target.
+    #[tokio::test]
+    async fn a_target_that_never_answers_is_said() {
+        let (port, _held) = cfx_db::testing::closed_port();
+        for asked in [json!({ "only": ASKED }), json!({ "passive_only": true })] {
+            let said = scan_with(port, asked, Arc::default()).await;
+            assert_eq!(
+                logged(&said),
+                [format!(
+                    "http://127.0.0.1:{port} did not answer, so nothing on it was checked"
+                )]
+            );
+            assert_eq!(said.last(), Some(&json!({"type": "done", "found": 0})));
+        }
+    }
+
+    /// A template whose request got no answer is left for the scan to run when it is taken
+    /// up again, and is named as not settled.
+    #[tokio::test]
+    async fn a_template_that_got_no_answer_is_not_kept_as_run() {
+        let port = answering(|_, _| None).await;
+        let kept = Arc::new(Kept::default());
+        let said = scan(port, kept.clone()).await;
+        assert_eq!(
+            *kept.states.lock().unwrap(),
+            ASKED.map(|id| (id.to_string(), State::Queued))
+        );
+        assert_eq!(
+            logged(&said),
+            [
+                "2 template(s) found nothing and had a request the target refused or did not \
+                 answer, so what they check is not settled: git-config-exposure, dotenv-exposure"
+            ]
+        );
     }
 
     /// A scan of the target on `port` for the templates [`ASKED`], and what it said.
@@ -1359,9 +1675,18 @@ mod ledger_tests {
         let again = Arc::new(Kept {
             done: vec![ASKED[0].to_string()],
             found: vec![earlier.clone()],
+            started: Some("2026-12-24 09:30".into()),
             ..Kept::default()
         });
         let said = scan(port, again.clone()).await;
+        assert_eq!(
+            logged(&said),
+            [
+                "this carries on a scan started 2026-12-24 09:30 UTC that stopped part way: the \
+                 1 template(s) it ran are not run again, and the 1 finding(s) they made are \
+                 reported again as they were then"
+            ]
+        );
         assert_eq!(
             *again.states.lock().unwrap(),
             [(ASKED[1].to_string(), State::Sent)],
@@ -1393,6 +1718,426 @@ http:
         words:
           - "WORD"
 "#;
+
+    /// An application that shows its settings and its admin account to the session `s1` and
+    /// refuses anyone else, gives that session to whoever logs in, and shows its search to
+    /// the session alone.
+    async fn application() -> u16 {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    while let Ok(n) = s.read(&mut buf).await {
+                        if n == 0 {
+                            return;
+                        }
+                        let asked = String::from_utf8_lossy(&buf[..n]).to_lowercase();
+                        let signed_in = asked.contains("session=s1");
+                        let (status, body) = match asked.split(' ').nth(1).unwrap_or_default() {
+                            "/login" => ("200 OK", r#"{"message":"Logged in"}"#),
+                            _ if !signed_in => ("401 Unauthorized", ""),
+                            "/actuator/env" => ("200 OK", r#"{"propertySources":[]}"#),
+                            "/api/v1/account" => ("200 OK", r#"{"role":"admin"}"#),
+                            "/p/t1" => ("200 OK", "WORD"),
+                            _ => ("404 Not Found", ""),
+                        };
+                        let answer = format!(
+                            "HTTP/1.1 {status}\r\nSet-Cookie: {}\r\n\
+                             Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                            if asked.contains(" /login ") {
+                                "session=s1; Path=/"
+                            } else {
+                                "seen=1"
+                            },
+                            body.len()
+                        );
+                        let _ = s.write_all(answer.as_bytes()).await;
+                    }
+                });
+            }
+        });
+        port
+    }
+
+    /// A template that reports what anyone can reach is sent without the scan's session,
+    /// nor one that another template's login was given, so what only a session is let see
+    /// is not reported as open to anyone. Any other template keeps the session, and the
+    /// proof of each names a credential only where one went.
+    #[tokio::test]
+    async fn what_only_the_scans_session_reaches_is_not_reported_as_open() {
+        let port = application().await;
+        let dir = std::env::temp_dir().join(format!("plessor-anyone-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("t1.yaml"), T1).unwrap();
+        let asked = json!({
+            "pack": true,
+            "templates_dir": dir.to_string_lossy(),
+            "only": ["grafana-default-admin", "spring-actuator-env-exposure", "jwt-alg-none-signature-bypass", "t1"],
+            "auth": {"cookies": "session=s1"},
+        });
+        let said = scan_with(port, asked, Arc::default()).await;
+        let _ = std::fs::remove_dir_all(&dir);
+        let found: Vec<(&str, &Value)> = said
+            .iter()
+            .filter(|e| e["type"] == "finding")
+            .map(|e| {
+                (
+                    e["data"]["template"].as_str().unwrap(),
+                    &e["data"]["proof"]["slots"],
+                )
+            })
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("grafana-default-admin", &Value::Null),
+                ("t1", &json!(["auth.cookie"]))
+            ]
+        );
+        assert_eq!(
+            logged(&said),
+            [
+                "3 template(s) report what anyone can reach, so they were sent without the scan's \
+              credential"
+            ]
+        );
+    }
+
+    /// [`T1`] in a folder of its own named for `test`, with `edit` made to it and a CVE that
+    /// a lead names, and the settings of a scan for it.
+    fn asked_for_t1(test: &str, edit: impl Fn(String) -> String) -> (std::path::PathBuf, Value) {
+        let dir = std::env::temp_dir().join(format!("plessor-{test}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let checks = "  classification:\n    cve-id: CVE-2099-0003\nhttp:";
+        let text = edit(T1.replace("http:", checks));
+        std::fs::write(dir.join("t1.yaml"), text).unwrap();
+        let asked = json!({
+            "templates_dir": dir.to_string_lossy(),
+            "only": ["t1"],
+            "leads": [{"cve": "CVE-2099-0003", "product": "Widget", "severity": "high"}],
+        });
+        (dir, asked)
+    }
+
+    /// [`T1`] made to wait on a callback to a URL it sends.
+    fn blind(text: String) -> String {
+        text.replace("/p/t1", "/?u=http://{{interactsh-url}}/")
+            .replace(
+                "type: word",
+                "type: word\n        part: interactsh_protocol",
+            )
+            .replace("WORD", "http")
+    }
+
+    /// [`T1`] with a second request, which waits on a callback to a URL it sends.
+    fn matched_and_blind(text: String) -> String {
+        let request = T1.split_once("http:\n").unwrap().1;
+        text + &blind(request.to_string())
+    }
+
+    /// The answer a scan gave its one lead, and why.
+    fn answer_of(said: &[Value]) -> (&str, &str) {
+        let event = said.iter().find(|e| e["type"] == "lead_answers").unwrap();
+        let answer = &event["answers"][0];
+        let text = |v| Value::as_str(v).unwrap_or_default();
+        (text(&answer["answer"]), text(&answer["reason"]))
+    }
+
+    /// A template whose requests were throttled, met an outage or were blocked before the
+    /// application, or that got no answer to one of them, is not settled: it is left to run
+    /// again and its lead is not checked. One the application answered is.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_template_the_target_refused_is_not_kept_as_run() {
+        const THROTTLED: Answer = Some(("429 Too Many Requests\r\nRetry-After: 0", "slow"));
+        const OUT: Answer = Some(("503 Service Unavailable\r\nRetry-After: 0", "down"));
+        const BLOCKED: Answer = Some(("403 Forbidden", "<h1>Access Denied</h1>"));
+        const FOUND: Answer = Some(("200 OK", "WORD"));
+        const NOT_FOUND: Answer = Some(("404 Not Found", "nothing"));
+        type Case = (&'static str, bool, &'static str, fn(&str, usize) -> Answer);
+        let plain = "/p/t1";
+        let traversal = "/p/t1?f=../../x";
+        let unsettled: [Case; 10] = [
+            ("throttled", false, plain, |_, _| THROTTLED),
+            ("throttled, raw", false, "raw", |_, _| THROTTLED),
+            ("out", false, plain, |_, _| OUT),
+            ("blocked", false, plain, |_, _| BLOCKED),
+            ("no answer to the second request", false, plain, |_, n| {
+                if n == 0 { FOUND } else { None }
+            }),
+            ("throttled at the second request", false, plain, |_, n| {
+                if n == 0 { FOUND } else { THROTTLED }
+            }),
+            ("blocked however it is written", true, traversal, |_, _| {
+                BLOCKED
+            }),
+            (
+                "no answer when written otherwise",
+                true,
+                traversal,
+                |p, _| {
+                    if p.contains("../") { BLOCKED } else { None }
+                },
+            ),
+            // Only the form that is another request to a target that decodes once gets past.
+            ("answered when encoded twice", true, traversal, |p, _| {
+                if p.contains("%252") {
+                    NOT_FOUND
+                } else {
+                    BLOCKED
+                }
+            }),
+            (
+                "answered when written otherwise",
+                true,
+                traversal,
+                |p, _| {
+                    if p.contains("../") {
+                        BLOCKED
+                    } else {
+                        NOT_FOUND
+                    }
+                },
+            ),
+        ];
+        let settled: [Case; 1] = [("answered", false, plain, |_, _| NOT_FOUND)];
+        let not_checked = (
+            "not checked",
+            "the target refused or did not answer a request of it",
+        );
+        let unsettled = unsettled.map(|c| (c, State::Queued, not_checked));
+        let settled = settled.map(|c| (c, State::Sent, ("checked, not found", "")));
+        for ((name, evasive, path, answer), state, lead) in unsettled.into_iter().chain(settled) {
+            let port = answering(answer).await;
+            let (dir, mut asked) = asked_for_t1("refused", |t| match path {
+                "raw" => t.replace("    path:", "    unsafe: true\n    path:"),
+                _ => t.replace(plain, path),
+            });
+            asked["evasive"] = json!(evasive);
+            let kept = Arc::new(Kept::default());
+            let said = scan_with(port, asked, kept.clone()).await;
+            let _ = std::fs::remove_dir_all(&dir);
+            let last = kept.states.lock().unwrap().last().cloned();
+            assert_eq!(last, Some(("t1".to_string(), state)), "{name}: {said:?}");
+            assert_eq!(answer_of(&said), lead, "{name}");
+            let named = logged(&said).iter().any(|m| m.contains("not settled: t1"));
+            assert_eq!(named, state == State::Queued, "{name}: {said:?}");
+        }
+    }
+
+    /// A template whose payloads make more requests than are sent of it is not settled by
+    /// the ones that were, and is by one that matched.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_template_cut_short_is_not_kept_as_run() {
+        let many = (0..300)
+            .map(|n| format!("v{n}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        for (path, answer, state, lead) in [
+            (
+                "/p/{{p}}",
+                Some(("404 Not Found", "nothing")),
+                State::Queued,
+                (
+                    "not checked",
+                    "not every request its payloads make was sent",
+                ),
+            ),
+            (
+                "/p/{{p}}",
+                Some(("200 OK", "WORD")),
+                State::Confirmed,
+                ("confirmed", ""),
+            ),
+        ] {
+            let port = answering(move |_, _| answer).await;
+            let (dir, asked) = asked_for_t1("cut-short", |t| {
+                t.replace("/p/t1", path).replace(
+                    "    matchers:",
+                    &format!("    payloads: {{p: [{many}]}}\n    matchers:"),
+                )
+            });
+            let kept = Arc::new(Kept::default());
+            let said = scan_with(port, asked, kept.clone()).await;
+            let _ = std::fs::remove_dir_all(&dir);
+            let last = kept.states.lock().unwrap().last().cloned();
+            assert_eq!(last, Some(("t1".to_string(), state)));
+            assert_eq!(answer_of(&said), lead);
+            let named = logged(&said).iter().any(|m| {
+                m.contains("more requests than are sent of one path") && m.contains("settled: t1")
+            });
+            assert_eq!(named, state == State::Queued, "{:?}", logged(&said));
+        }
+    }
+
+    /// A template that waits on a callback sends nothing when there are none to be had, so
+    /// it is left to run, and taken up again its lead is still not checked.
+    #[tokio::test]
+    async fn a_template_that_had_no_callbacks_to_wait_on_is_not_kept_as_run() {
+        let (port, _) = target().await;
+        let (dir, asked) = asked_for_t1("no-callbacks", blind);
+        let first = Arc::new(Kept::default());
+        scan_with(port, asked.clone(), first.clone()).await;
+        let states = first.states.lock().unwrap().clone();
+        let ran = |s: &State| matches!(s, State::Sent | State::Confirmed);
+        let done = states.iter().filter(|(_, s)| ran(s));
+        let again = Arc::new(Kept {
+            done: done.map(|(id, _)| id.clone()).collect(),
+            ..Kept::default()
+        });
+        let said = scan_with(port, asked, again).await;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(states, [("t1".to_string(), State::Queued)]);
+        assert_eq!(
+            answer_of(&said),
+            ("not checked", "out-of-band callbacks were unavailable")
+        );
+    }
+
+    /// A template that waits on a callback and had no answer to its request, or a block for
+    /// one, is left to run when no callback came. When one came it is confirmed, and is not
+    /// named as unsettled.
+    #[tokio::test]
+    async fn a_callback_settles_a_request_that_had_no_answer() {
+        for (answer, calls_back, state, lead) in [
+            (None, false, State::Queued, "not checked"),
+            (
+                Some(("403 Forbidden", "Access Denied")),
+                false,
+                State::Queued,
+                "not checked",
+            ),
+            (None, true, State::Confirmed, "confirmed"),
+        ] {
+            let api = crate::oast::fake::Api::default();
+            let calls = api.calls.clone();
+            let port = answering(move |path, _| {
+                if let Some(host) = path.strip_prefix("/?u=http://")
+                    && calls_back
+                {
+                    let host = host.trim_end_matches('/').to_string();
+                    calls.lock().unwrap().push((0, "http", host));
+                }
+                answer
+            })
+            .await;
+            let (dir, mut asked) = asked_for_t1("called-back", blind);
+            asked["oast"] = json!({"domains": ["oast.example"], "api_url": api.serve()});
+            let kept = Arc::new(Kept::default());
+            let said = scan_with(port, asked, kept.clone()).await;
+            let _ = std::fs::remove_dir_all(&dir);
+            let last = kept.states.lock().unwrap().last().cloned();
+            assert_eq!(last, Some(("t1".to_string(), state)), "{said:?}");
+            assert_eq!(answer_of(&said).0, lead);
+            let named = logged(&said).iter().any(|m| m.contains("not settled"));
+            assert_eq!(named, !calls_back, "{said:?}");
+        }
+    }
+
+    /// A template waiting on a callback, when the callbacks could not all be read, is left
+    /// waiting for a scan taken up again to run, its lead is not checked, and the scan says
+    /// its out-of-band results are incomplete. With every read answered it ran.
+    #[tokio::test]
+    async fn a_template_whose_callback_can_be_missing_is_not_kept_as_run() {
+        let (port, _) = target().await;
+        let (dir, mut asked) = asked_for_t1("missed", blind);
+        for (lost, state, answer) in [
+            (true, State::Matched, "not checked"),
+            (false, State::Sent, "checked, not found"),
+        ] {
+            let api = crate::oast::fake::Api::default();
+            api.lost.store(lost, Ordering::SeqCst);
+            asked["oast"] = json!({"domains": ["oast.example"], "api_url": api.serve()});
+            let kept = Arc::new(Kept::default());
+            let said = scan_with(port, asked.clone(), kept.clone()).await;
+            let last = kept.states.lock().unwrap().last().cloned();
+            assert_eq!(last, Some(("t1".to_string(), state)), "{said:?}");
+            assert_eq!(answer_of(&said).0, answer);
+            let incomplete = logged(&said).iter().any(|m| m.contains("INCOMPLETE"));
+            assert_eq!(incomplete, lost, "{said:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A template that matched an answer to one request and waits on a callback for another
+    /// stays confirmed when no callback came, whether or not every one could be read.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_template_that_matched_stays_confirmed_without_its_callback() {
+        let port = answering(|path, _| match path {
+            "/p/t1" => Some(("200 OK", "WORD")),
+            _ => Some(("404 Not Found", "nothing here")),
+        })
+        .await;
+        let (dir, mut asked) = asked_for_t1("matched-and-blind", matched_and_blind);
+        for lost in [true, false] {
+            let api = crate::oast::fake::Api::default();
+            api.lost.store(lost, Ordering::SeqCst);
+            asked["oast"] = json!({"domains": ["oast.example"], "api_url": api.serve()});
+            let kept = Arc::new(Kept::default());
+            let said = scan_with(port, asked.clone(), kept.clone()).await;
+            let incomplete = logged(&said).iter().any(|m| m.contains("INCOMPLETE"));
+            assert_eq!(incomplete, lost, "a callback was waited on: {said:?}");
+            let last = kept.states.lock().unwrap().last().cloned();
+            assert_eq!(last, Some(("t1".to_string(), State::Confirmed)), "{lost}");
+            assert_eq!(answer_of(&said), ("confirmed", ""), "{lost}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A lead is checked and not found only by a template that was answered. One whose
+    /// requests got no answer, and one in a form plessor does not send, leave it not
+    /// checked, and the second is named with why.
+    #[tokio::test]
+    async fn a_lead_nothing_was_answered_about_is_not_checked() {
+        let quiet = answering(|_, _| None).await;
+        let (answering, _) = target().await;
+        let dir = std::env::temp_dir().join(format!("plessor-unasked-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cve = |id: &str| format!("  classification:\n    cve-id: {id}\nhttp:");
+        let asks = T1.replace("http:", &cve("CVE-2099-0001"));
+        std::fs::write(dir.join("asks.yaml"), asks).unwrap();
+        let raw = T1
+            .replace("id: t1", "id: t2")
+            .replace("http:", &cve("CVE-2099-0002"))
+            .replace("path:", "raw:");
+        std::fs::write(dir.join("raw.yaml"), raw).unwrap();
+        let lead = |cve: &str| json!({"cve": cve, "product": "Widget", "severity": "high"});
+        let asked = json!({
+            "templates_dir": dir.to_string_lossy(),
+            "only": ["t1", "t2"],
+            "leads": [lead("CVE-2099-0001"), lead("CVE-2099-0002")],
+        });
+        let answers = |said: &[Value]| -> Vec<(String, String)> {
+            let event = said.iter().find(|e| e["type"] == "lead_answers").unwrap();
+            let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
+            (event["answers"].as_array().unwrap().iter())
+                .map(|a| (text(&a["answer"]), text(&a["reason"])))
+                .collect()
+        };
+        let pair = |answer: &str, reason: &str| (answer.to_string(), reason.to_string());
+        let unasked = pair("not checked", "no template checks it");
+        let said = scan_with(quiet, asked.clone(), Arc::default()).await;
+        assert_eq!(
+            answers(&said),
+            [
+                pair(
+                    "not checked",
+                    "the target refused or did not answer a request of it"
+                ),
+                unasked.clone()
+            ]
+        );
+        let said = scan_with(answering, asked, Arc::default()).await;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(answers(&said), [pair("checked, not found", ""), unasked]);
+        let left_out = logged(&said);
+        assert!(
+            left_out.len() == 1 && left_out[0].contains("raw.yaml: a request of it has no `path`"),
+            "{left_out:?}"
+        );
+    }
 
     #[tokio::test]
     async fn a_template_edited_under_the_same_id_makes_another_pack() {

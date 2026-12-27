@@ -12,6 +12,7 @@ pub mod creds;
 mod egress;
 pub mod executor;
 mod init_summary;
+mod nats_login;
 pub mod oast;
 mod ops;
 pub mod policy;
@@ -21,7 +22,7 @@ pub mod policy;
 /// is sent to it.
 pub mod engine_link {
     pub use crate::ops::listener::{
-        connect_blocking as connect, connect_blocking_trusting as connect_trusting, trusted,
+        connect_blocking as connect, connect_blocking_trusting as connect_trusting, encode, trusted,
     };
 }
 pub mod os;
@@ -361,6 +362,7 @@ mod target_host_tests {
 /// its subjects, node identity, and the HTTP client for claim/completion
 /// callbacks. Bundled so both dispatch arms
 /// hand an op to run_operation() the same way.
+#[derive(Clone)]
 struct OpCtx {
     pub_clone: async_nats::Client,
     status_subj: String,
@@ -373,6 +375,28 @@ struct OpCtx {
     api_key: String,
     // Where this node's ops leave from, and the gateway a proxied op is leased.
     egress: Arc<egress::state::EgressState>,
+}
+
+impl OpCtx {
+    /// Answer the platform's command `command_id` on the node's status subject, the only
+    /// channel a node's credentials may publish to. The platform matches the answer to
+    /// its command by the id. An answer the broker does not take is replaced by one that
+    /// says so.
+    async fn reply(&self, kind: &str, command_id: &str, resp: serde_json::Value) {
+        let publish = async |mut resp: serde_json::Value| {
+            resp["type"] = serde_json::json!(kind);
+            resp["command_id"] = serde_json::json!(command_id);
+            resp["node_id"] = serde_json::json!(self.node_id);
+            self.pub_clone
+                .publish(self.status_subj.clone(), resp.to_string().into())
+                .await
+        };
+        if let Err(e) = publish(resp).await {
+            eprintln!("[{kind}] {command_id} could not be answered: {e}");
+            let why = format!("the node could not send its answer: {e}");
+            let _ = publish(serde_json::json!({ "ok": false, "error": why })).await;
+        }
+    }
 }
 
 /// Execute one dispatched operation to completion: gate on the per-workflow
@@ -802,12 +826,13 @@ pub fn default_nats_url() -> String {
 /// Resolve the data directory for this invocation: `--data-dir <PATH>` when given,
 /// otherwise the toolchain directory (see [`toolchain::config::default_toolchain_dir`]),
 /// which under sudo is the invoking user's, so their data stays theirs when they
-/// `sudo crossfyre node up`.
+/// `sudo crossfyre node up`. Root's own directory, given for an install made before the
+/// engines had an account there, is the one it was moved to.
 pub fn resolve_data_dir(
     cli_arg: Option<&std::path::Path>,
 ) -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
     if let Some(p) = cli_arg {
-        return Ok(p.to_path_buf());
+        return Ok(toolchain::service_account::moved(p));
     }
     Ok(toolchain::config::default_toolchain_dir().ok_or("Could not resolve config directory")?)
 }
@@ -831,19 +856,17 @@ pub fn chown_tree_to_sudo_user(dir: &std::path::Path) {
 /// up an isolated network namespace + VPN tunnel needs the kernel's
 /// CAP_NET_ADMIN. We solve that by accepting `sudo` invocations and
 /// dropping back to $SUDO_USER for anything user-state (configs, the
-/// toolchain database, extensions). Plain-root invocations get a soft
-/// warning - things still work, but on-disk artifacts end up owned by root.
+/// toolchain database, extensions). For root itself a system account takes
+/// that place (see [`toolchain::service_account`]), and where there can be none,
+/// as on macOS, the warning says so.
 ///
 /// Windows has no sudo: an elevated prompt runs as the person themselves, so there is
 /// no plain-root case to warn about, only a missing elevation.
 pub fn print_privilege_banner(needs_root: bool) {
     let elevated = os::is_elevated();
-    let sudo_user = std::env::var("SUDO_USER")
-        .ok()
-        .filter(|s| !s.is_empty() && s != "root");
-    if elevated && sudo_user.is_none() && cfg!(unix) {
+    if elevated && toolchain::sudo_user::operator().is_none() && cfg!(unix) {
         eprintln!(
-            "[security] WARNING: launched as plain root, so the config and the engines go to root's account. Run crossfyre from your own account: it uses sudo where it needs root."
+            "[security] WARNING: launched as plain root, as which the engines and their database do not run. Run crossfyre from your own account: it uses sudo where it needs root."
         );
     } else if !elevated && needs_root {
         if cfg!(windows) {
@@ -1125,6 +1148,9 @@ pub fn spawn_node_daemon(
     // Pin children to the same config root so a custom --data-dir propagates
     // (resolve_data_dir would otherwise re-derive it).
     cmd.arg("--data-dir").arg(base);
+    // What the supervisor was started again with is for it alone, not for a supervisor
+    // that someone starts from the node's shell.
+    cmd.env_remove(RAN_BEFORE_ENV);
     os::make_stoppable(&mut cmd);
     match cmd.spawn() {
         Ok(child) => {
@@ -1138,12 +1164,88 @@ pub fn spawn_node_daemon(
     }
 }
 
+/// The status a node daemon exits with once the dashboard's update replaced a binary it
+/// runs from. The supervisor is the same binary, so it answers by starting itself again
+/// (see [`run_boot`]) and not the one daemon.
+const UPDATED_EXIT: i32 = 7;
+
+/// The status a node daemon exits with when it could not start for a reason that can pass
+/// without a change here: the platform was out of reach for all of [`START_RETRY_WINDOW`],
+/// or it refuses the node, as while its owner is suspended.
+const TRY_LATER_EXIT: i32 = 8;
+
+/// How long the supervisor waits to start a node again that exited with
+/// [`TRY_LATER_EXIT`].
+const TRY_LATER: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// The nodes that ran under a supervisor until an update had it start itself again, by
+/// id with a comma between them, for the supervisor that takes its place.
+const RAN_BEFORE_ENV: &str = "CFX_NODES_RAN_BEFORE_UPDATE";
+
+/// Why the supervisor's loop ended.
+#[derive(Debug, PartialEq, Eq)]
+enum Ended {
+    /// It was asked to stop.
+    Asked,
+    /// A node was updated, and everything here is to run the new version. These nodes ran
+    /// until then, the updated ones among them.
+    Updated(Vec<String>),
+}
+
+/// Start this supervisor again from `exe`, which an update replaced, and tell the new one
+/// which nodes `ran` under this one. On Unix the new one takes this process's place, so
+/// it goes on under a service manager and in a terminal alike, and this returns only when
+/// it could not. On Windows it returns the error this process ends with, on which the
+/// service manager starts the service again, and the new one is not told.
+fn start_again(exe: &std::path::Path, ran: &[String]) -> Box<dyn std::error::Error> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let err = std::process::Command::new(exe)
+            .args(std::env::args_os().skip(1))
+            .env(RAN_BEFORE_ENV, ran.join(","))
+            .exec();
+        format!("could not start {} again: {err}", exe.display()).into()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = ran;
+        format!(
+            "{} was updated and has to be started again (in a console, with `crossfyre node up`)",
+            exe.display()
+        )
+        .into()
+    }
+}
+
+/// Start the daemon of each node in `ids`, with `--force` where `force` asks for it or the
+/// node is in `ran_before`, the nodes a supervisor stopped to start itself again as this
+/// one. One of those that was busy was killed before it could say it was ending, so the
+/// platform still has it as online, and without `--force` refuses it as running
+/// elsewhere. A node that did not run here is not taken from where it may be running.
+fn start_nodes(
+    exe: &std::path::Path,
+    base: &std::path::Path,
+    ids: &[String],
+    force: bool,
+    ran_before: &[String],
+) -> std::collections::HashMap<String, std::process::Child> {
+    ids.iter()
+        .filter_map(|id| {
+            let child = spawn_node_daemon(exe, base, id, force || ran_before.contains(id))?;
+            Some((id.clone(), child))
+        })
+        .collect()
+}
+
 /// Validate the crossfyre config layout, then keep every registered node
 /// online. `up` re-scans `nodes.d` every couple of seconds, so a node
 /// registered in another terminal (`crossfyre node init`) is picked up
 /// and started without restarting the supervisor - and a node whose `.toml`
 /// is removed is stopped. A SIGINT/SIGTERM to the supervisor is forwarded to
 /// every child so the whole fleet tears down (tunnels and isolation) together.
+/// A node that the dashboard updated stops them all too, and the supervisor and
+/// every node start again as the new version.
 pub async fn run_boot(
     force: bool,
     base: &std::path::Path,
@@ -1188,33 +1290,52 @@ pub async fn run_boot(
     println!("Found {} node(s): {}", node_ids.len(), node_ids.join(", "));
 
     let exe = std::env::current_exe()?;
+    let ran_before: Vec<String> = std::env::var(RAN_BEFORE_ENV)
+        .map(|ids| ids.split(',').map(str::to_string).collect())
+        .unwrap_or_default();
     // node-id -> running daemon child.
-    let mut children: std::collections::HashMap<String, std::process::Child> =
-        std::collections::HashMap::new();
-    // Nodes whose daemon exited on its own (crashed / evicted / duplicate
-    // already running). We hold these back from an immediate respawn so a
-    // node that fails to start doesn't hot-loop. The hold is cleared once the
-    // node's `.toml` disappears, so removing+re-adding it (or restarting boot)
-    // gives it a fresh attempt.
-    let mut dead: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut children = std::collections::HashMap::new();
 
     // An offline machine runs no node: the supervisor waits, and starts them once the
     // machine leaves offline.
-    let mut offline = offline_stops_nodes(base);
+    let offline = offline_stops_nodes(base);
     if let Some(why) = &offline {
         println!("[boot] {why}");
     } else {
-        for id in &node_ids {
-            if let Some(child) = spawn_node_daemon(&exe, base, id, force) {
-                children.insert(id.clone(), child);
-            }
-        }
+        children = start_nodes(&exe, base, &node_ids, force, &ran_before);
         if children.is_empty() {
             return Err("no node daemons could be started".into());
         }
     }
 
     let mut engines = toolchain::node_engines::NodeEngines::start();
+    let ended = supervise(&exe, base, force, children, offline, || engines.tend()).await;
+    engines.stop();
+    match ended {
+        Ended::Asked => Ok(()),
+        Ended::Updated(ran) => Err(start_again(&exe, &ran)),
+    }
+}
+
+/// Keep `children`, the daemons of `exe` running by node id, in step with `nodes.d`
+/// until a stop is asked for or one of them was updated, and then stop them all.
+/// `offline` is why none runs now, and `tend` looks after the engines on every tick.
+async fn supervise(
+    exe: &std::path::Path,
+    base: &std::path::Path,
+    force: bool,
+    mut children: std::collections::HashMap<String, std::process::Child>,
+    mut offline: Option<String>,
+    mut tend: impl FnMut(),
+) -> Ended {
+    // Nodes whose daemon exited on its own (crashed / evicted / duplicate
+    // already running). We hold these back from an immediate respawn so a
+    // node that fails to start doesn't hot-loop. The hold is cleared once the
+    // node's `.toml` disappears, so removing+re-adding it (or restarting boot)
+    // gives it a fresh attempt. One that said to try later is held until the
+    // time kept with it.
+    let mut dead: std::collections::HashMap<String, Option<tokio::time::Instant>> =
+        std::collections::HashMap::new();
 
     let mut sigterm = os::StopSignal::new().expect("failed to install SIGTERM handler");
     let mut rescan = tokio::time::interval(BOOT_RESCAN_INTERVAL);
@@ -1228,15 +1349,15 @@ pub async fn run_boot(
 
     // Supervise loop: reconcile running children against nodes.d on every
     // tick until a shutdown signal arrives.
-    loop {
+    let ended = loop {
         tokio::select! {
             // A stop first: the Ctrl+C that ends this ends the engines it runs as well,
             // which are not to be started again.
             biased;
-            _ = tokio::signal::ctrl_c() => { println!("\n[boot] Ctrl+C received - stopping all nodes..."); break; }
-            _ = sigterm.recv() => { println!("\n[boot] {} received - stopping all nodes...", os::STOP_SIGNAL_NAME); break; }
+            _ = tokio::signal::ctrl_c() => { println!("\n[boot] Ctrl+C received - stopping all nodes..."); break Ended::Asked; }
+            _ = sigterm.recv() => { println!("\n[boot] {} received - stopping all nodes...", os::STOP_SIGNAL_NAME); break Ended::Asked; }
             _ = rescan.tick() => {
-                engines.tend();
+                tend();
 
                 // 0. Offline: every node stops, and none starts until the machine
                 //    leaves offline, when each gets a fresh start.
@@ -1259,18 +1380,32 @@ pub async fn run_boot(
 
                 // 1. Reap children that exited on their own; park them in
                 //    `dead` so we don't respawn a flapping node every tick.
-                let exited: Vec<String> = children.iter_mut()
+                let mut updated = Vec::new();
+                let exited: Vec<(String, Option<tokio::time::Instant>)> = children.iter_mut()
                     .filter_map(|(id, child)| match child.try_wait() {
+                        Ok(Some(status)) if status.code() == Some(UPDATED_EXIT) => {
+                            println!("[boot] Node {id} was updated. Starting everything here again as the new version...");
+                            updated.push(id.clone());
+                            Some((id.clone(), None))
+                        }
+                        Ok(Some(status)) if status.code() == Some(TRY_LATER_EXIT) => {
+                            println!("[boot] Node {id} could not start. Trying again in {} minutes.", TRY_LATER.as_secs() / 60);
+                            Some((id.clone(), Some(tokio::time::Instant::now() + TRY_LATER)))
+                        }
                         Ok(Some(status)) => {
                             println!("[boot] Node {id} exited ({status}). Holding until its config changes.");
-                            Some(id.clone())
+                            Some((id.clone(), None))
                         }
                         _ => None,
                     })
                     .collect();
-                for id in exited {
+                for (id, until) in exited {
                     children.remove(&id);
-                    dead.insert(id);
+                    dead.insert(id, until);
+                }
+                if !updated.is_empty() {
+                    updated.extend(children.keys().cloned());
+                    break Ended::Updated(updated);
                 }
 
                 // 2. Re-scan nodes.d. A read error (e.g. nodes.d briefly gone)
@@ -1281,11 +1416,13 @@ pub async fn run_boot(
                 };
                 let current_set: std::collections::HashSet<&String> = current.iter().collect();
 
-                // 3. Start nodes that appeared and aren't already running/held.
+                // 3. Start nodes that appeared and aren't already running/held, and
+                //    those whose hold is over.
+                dead.retain(|_, until| until.is_none_or(|at| at > tokio::time::Instant::now()));
                 for id in &current {
-                    if !children.contains_key(id) && !dead.contains(id) {
-                        println!("[boot] New node detected: {id}");
-                        if let Some(child) = spawn_node_daemon(&exe, base, id, force) {
+                    if !children.contains_key(id) && !dead.contains_key(id) {
+                        println!("[boot] Starting node {id}");
+                        if let Some(child) = spawn_node_daemon(exe, base, id, force) {
                             children.insert(id.clone(), child);
                         }
                     }
@@ -1306,10 +1443,10 @@ pub async fn run_boot(
                         let _ = child.try_wait();
                     }
                 }
-                dead.retain(|id| current_set.contains(id));
+                dead.retain(|id, _| current_set.contains(id));
             }
         }
-    }
+    };
 
     // Shutdown: forward SIGTERM to every child so their egress teardown
     // (Drop guards) runs, give the fleet a moment, then hard-reap. On Windows the
@@ -1329,9 +1466,7 @@ pub async fn run_boot(
         let _ = child.wait();
         println!("[boot] Node {id} stopped.");
     }
-    engines.stop();
-
-    Ok(())
+    ended
 }
 
 /// Prompt the operator to paste their node API key (created in the dashboard).
@@ -1356,17 +1491,36 @@ pub fn prompt_node_key(no_prompt: bool) -> Result<String, Box<dyn std::error::Er
     Ok(key)
 }
 
-/// Marker error: the control plane doesn't recognise this node's API key
-/// (deleted in the dashboard, or the key was revoked). The daemon treats this
-/// as terminal - it stops instead of retrying a key that will never work.
+/// An answer of the controller's that gives a starting node no state.
 #[derive(Debug)]
-pub struct NodeDeleted;
-impl std::fmt::Display for NodeDeleted {
+enum NoState {
+    /// It does not know the node's key: the node was deleted, or its key revoked.
+    Deleted,
+    /// It has the node as running, elsewhere or here until it notices that one has ended.
+    Running {
+        node_name: String,
+        last_seen: String,
+    },
+    /// Any other status, as while it is being deployed or the node's owner is suspended.
+    Answered(reqwest::StatusCode),
+}
+
+impl std::fmt::Display for NoState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "node not found on the server (deleted or key revoked)")
+        match self {
+            Self::Deleted => write!(f, "node not found on the server (deleted or key revoked)"),
+            Self::Running {
+                node_name,
+                last_seen,
+            } => write!(
+                f,
+                "node '{node_name}' is already running elsewhere (last heartbeat {last_seen})"
+            ),
+            Self::Answered(status) => write!(f, "authorize-node returned {status}"),
+        }
     }
 }
-impl std::error::Error for NodeDeleted {}
+impl std::error::Error for NoState {}
 
 /// Delete a node's on-disk registration: config + pid lock + network dir.
 ///
@@ -2050,13 +2204,25 @@ pub async fn run_init(
     chown_tree_to_sudo_user(&config_dir);
 
     // The true state, last: what runs, and how to start what does not.
-    let mut parts: Vec<init_summary::Part> =
-        selected_extensions.iter().map(|e| engine_part(e)).collect();
+    let engines: Vec<&str> = selected_extensions.iter().map(String::as_str).collect();
+    // Where no service manager runs, `crossfyre node up` starts them, later.
+    let wait = if toolchain::service::user_manager_runs() {
+        toolchain::engine_health::START_WAIT
+    } else {
+        std::time::Duration::ZERO
+    };
+    let health = toolchain::engine_health::settled(&engines, wait).await;
+    let mut parts: Vec<init_summary::Part> = engines
+        .iter()
+        .zip(health)
+        .map(|(e, h)| engine_part(e, h))
+        .collect();
     if let Some(running) = database {
         parts.push(init_summary::Part {
             name: "database".to_string(),
             running,
             start: "crossfyre db up".to_string(),
+            why: None,
         });
     }
     end();
@@ -2068,12 +2234,17 @@ pub async fn run_init(
     Ok(())
 }
 
-/// How `node init` left engine `ext`, with the command that starts it when it is not
-/// running (see [`init_summary::engine_start`]).
-fn engine_part(ext: &str) -> init_summary::Part {
+/// How `node init` left engine `ext`, which is `health`, with the command that starts it
+/// when it is not running (see [`init_summary::engine_start`]).
+fn engine_part(ext: &str, health: toolchain::engine_health::Health) -> init_summary::Part {
+    use toolchain::engine_health::Health;
     init_summary::Part {
         name: ext.to_string(),
-        running: toolchain::service::daemon_status(ext) == "running",
+        running: health == Health::Works,
+        why: match health {
+            Health::Waits(why) => Some(why),
+            _ => None,
+        },
         start: init_summary::engine_start(
             ext,
             toolchain::config::is_extension_installed(ext),
@@ -2090,11 +2261,70 @@ fn engine_part(ext: &str) -> init_summary::Part {
 /// host nobody checked. The 3xx and its `Location` go back to the person instead,
 /// as a repeater's do, and the next hop is a send of its own.
 fn bench_client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
+    bench_builder()
         .build()
         // Only fails where `Client::new()` would panic too: no TLS backend.
         .expect("the Bench client builds")
+}
+
+/// What the Bench's client on a direct node and the one for a lease have in common.
+fn bench_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(std::time::Duration::from_secs(10))
+}
+
+/// How long a Bench send may take, the response's body included. The platform waits 30
+/// seconds for the node's answer, so nothing that comes later is read by anyone.
+const BENCH_WITHIN: std::time::Duration = std::time::Duration::from_secs(28);
+
+/// How large a Bench reply may be as JSON. The broker takes no message over 1 MiB, and
+/// the ids the reply is sent with come on top.
+const BENCH_REPLY_MAX: usize = 1_000_000;
+
+/// Answer one Bench request in a task of its own: the server it goes to decides how long
+/// that takes, and the node's heartbeat and commands do not wait for it.
+///
+/// `within` counts from here, so fetching the node's proxy settings first, when it knows
+/// they are behind, takes from the time the send has. With none left nothing is sent.
+fn spawn_bench(
+    cmd: serde_json::Value,
+    ctx: OpCtx,
+    client: reqwest::Client,
+    within: std::time::Duration,
+) {
+    let asked = std::time::Instant::now();
+    tokio::spawn(async move {
+        let command_id = cmd["command_id"].as_str().unwrap_or("");
+        let fetch = egress::state::Fetch {
+            http: &ctx.http,
+            api_url: &ctx.api_url,
+            api_key: &ctx.api_key,
+        };
+        // Through the proxy the node is set to use, or not at all.
+        let lease = ctx.egress.for_bench(&cmd, &fetch).await;
+        let left = within.saturating_sub(asked.elapsed());
+        let lease = match lease {
+            Ok(_) if left.is_zero() => {
+                Err("this node's proxy settings took too long to fetch".to_string())
+            }
+            lease => lease,
+        };
+        let resp = match lease {
+            Ok(lease) => bench_send(&client, &cmd, lease.as_ref(), left).await,
+            Err(why) => {
+                eprintln!("[bench] {command_id} not sent: {why}");
+                let now = ctx.egress.current();
+                serde_json::json!({
+                    "ok": false,
+                    "error": why,
+                    "redirects": "not_followed",
+                    "egress": {"mode": now.mode(), "proxy_id": now.proxy_id()},
+                })
+            }
+        };
+        ctx.reply("repeater_result", command_id, resp).await;
+    });
 }
 
 /// Send one Bench repeater request from this node and describe the response.
@@ -2105,10 +2335,14 @@ fn bench_client() -> reqwest::Client {
 /// `lease` is the send's lease on the egress gateway when this node sends through a
 /// proxy. The request then goes through it on a client of its own, which does not
 /// follow redirects either, and never on `client`.
+///
+/// It ends after `within`. A response still coming then, or larger than a reply can
+/// carry, is given as far as it came, with `body_truncated` true.
 async fn bench_send(
     client: &reqwest::Client,
     cmd: &serde_json::Value,
     lease: Option<&egress::gateway::Lease>,
+    within: std::time::Duration,
 ) -> serde_json::Value {
     let sent_as = egress::state::EgressState::describe(lease);
     let leased;
@@ -2118,9 +2352,8 @@ async fn bench_send(
             let built = reqwest::Proxy::all(l.proxy_url())
                 .map_err(|_| "the egress gateway's address could not be used".to_string())
                 .and_then(|p| {
-                    reqwest::Client::builder()
+                    bench_builder()
                         .proxy(p)
-                        .redirect(reqwest::redirect::Policy::none())
                         .build()
                         .map_err(|e| format!("the Bench client could not be built: {e}"))
                 });
@@ -2156,7 +2389,7 @@ async fn bench_send(
         .unwrap_or_default();
     let started = std::time::Instant::now();
     let m = reqwest::Method::from_bytes(method.as_bytes()).unwrap_or(reqwest::Method::GET);
-    let mut rb = client.request(m, url);
+    let mut rb = client.request(m, url).timeout(within);
     for (k, v) in &headers {
         // Skip hop-by-hop / auto-managed headers reqwest sets itself.
         let kl = k.to_ascii_lowercase();
@@ -2176,24 +2409,32 @@ async fn bench_send(
                 .iter()
                 .map(|(k, v)| [k.to_string(), v.to_str().unwrap_or("").to_string()])
                 .collect();
-            let text = r.text().await.unwrap_or_default();
-            serde_json::json!({
+            let (text, mut truncated) = bench_body(r).await;
+            let mut resp = serde_json::json!({
                 "ok": true,
                 "status": status,
                 "headers": resp_headers,
-                "body": text,
                 "duration_ms": started.elapsed().as_millis() as u64,
                 // Tells the platform this node returns redirects; an older node
                 // follows them and says nothing.
                 "redirects": "not_followed",
                 "egress": sent_as,
-            })
+            });
+            let room = BENCH_REPLY_MAX.saturating_sub(resp.to_string().len());
+            let fits = json_prefix(&text, room);
+            truncated |= fits.len() < text.len();
+            resp["body"] = serde_json::json!(fits);
+            resp["body_truncated"] = serde_json::json!(truncated);
+            resp
         }
         Err(e) => {
             // Through the gateway, its reason is the useful one: the destination was
             // refused, or the proxy failed.
             let error = match lease.and_then(|l| l.last_error()) {
                 Some(why) => format!("not sent through this node's proxy: {why}"),
+                None if e.is_timeout() => {
+                    format!("the server did not answer in time: {e}")
+                }
                 None => e.to_string(),
             };
             serde_json::json!({
@@ -2201,6 +2442,57 @@ async fn bench_send(
             })
         }
     }
+}
+
+/// The text of a Bench response's body, and whether more of it was to come: it is read
+/// until it ends, breaks off, runs out of the send's time, or is all a reply can carry.
+async fn bench_body(mut r: reqwest::Response) -> (String, bool) {
+    let headers = r.headers().clone();
+    let mut body = Vec::new();
+    let truncated = loop {
+        match r.chunk().await {
+            Ok(Some(more)) => {
+                let room = BENCH_REPLY_MAX - body.len();
+                body.extend_from_slice(&more[..more.len().min(room)]);
+                if more.len() > room {
+                    break true;
+                }
+            }
+            Ok(None) => break false,
+            Err(_) => break true,
+        }
+    };
+    (
+        body_text(headers, body).await.unwrap_or_default(),
+        truncated,
+    )
+}
+
+/// A response's `body` as text: read by the byte order mark it starts with, which is not
+/// part of the text, or else by the charset its Content-Type names, or else as UTF-8.
+pub(crate) async fn body_text(
+    headers: reqwest::header::HeaderMap,
+    body: Vec<u8>,
+) -> reqwest::Result<String> {
+    let mut whole = hyper::Response::new(body);
+    *whole.headers_mut() = headers;
+    reqwest::Response::from(whole).text().await
+}
+
+/// The longest start of `s` that takes at most `room` bytes inside a JSON string.
+fn json_prefix(s: &str, room: usize) -> &str {
+    let mut taken = 0;
+    for (at, c) in s.char_indices() {
+        taken += match c {
+            '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
+            c if c < ' ' => 6,
+            c => c.len_utf8(),
+        };
+        if taken > room {
+            return &s[..at];
+        }
+    }
+    s
 }
 
 /// The command that runs `command` in the system shell: `sh -c` on Unix, and on Windows
@@ -2223,14 +2515,116 @@ fn shell_command(command: &str) -> std::process::Command {
     }
 }
 
+/// How long a dashboard shell command may run before it is stopped. The platform waits 30
+/// seconds for its output; this only ends what would run for good.
+const SHELL_WITHIN: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// Run `command` in the system shell for at most `within`, and describe how it went. At
+/// the limit it is stopped with everything it started.
+async fn shell_run(command: &str, within: std::time::Duration) -> serde_json::Value {
+    use std::process::Stdio;
+    let mut cmd = tokio::process::Command::from(shell_command(command));
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    // A group of its own, so that what the shell started can be stopped with it.
+    #[cfg(unix)]
+    cmd.process_group(0);
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => return serde_json::json!({ "ok": false, "error": e.to_string() }),
+    };
+    let stdout = ShellOutput::read(child.stdout.take());
+    let stderr = ShellOutput::read(child.stderr.take());
+    let status = match tokio::time::timeout(within, child.wait()).await {
+        Ok(Ok(status)) => status,
+        Ok(Err(e)) => return serde_json::json!({ "ok": false, "error": e.to_string() }),
+        Err(_) => {
+            stop_shell(&mut child).await;
+            return serde_json::json!({
+                "ok": false,
+                "error": format!(
+                    "the command was still running after {} seconds, so it was stopped",
+                    within.as_secs()
+                ),
+            });
+        }
+    };
+    serde_json::json!({
+        "ok": true,
+        "stdout": shell_cap(stdout.text().await),
+        "stderr": shell_cap(stderr.text().await),
+        "exit_code": status.code(),
+    })
+}
+
+/// Stop a shell and what it started.
+async fn stop_shell(child: &mut tokio::process::Child) {
+    if let Some(pid) = child.id() {
+        // SAFETY: the shell has not been waited for, so its pid, and the group it leads,
+        // are still its own.
+        #[cfg(unix)]
+        unsafe {
+            libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+        }
+        #[cfg(windows)]
+        let _ = tokio::process::Command::new("taskkill.exe")
+            .args(["/T", "/F", "/PID", &pid.to_string()])
+            .output()
+            .await;
+    }
+    let _ = child.kill().await;
+}
+
+/// One of a shell command's output pipes, read to its end so that the command is never
+/// held up on it, with no more kept than [`shell_cap`] passes on.
+struct ShellOutput {
+    kept: Arc<std::sync::Mutex<Vec<u8>>>,
+    reader: tokio::task::JoinHandle<()>,
+}
+
+impl ShellOutput {
+    fn read(pipe: Option<impl tokio::io::AsyncRead + Unpin + Send + 'static>) -> Self {
+        // A character takes at most four bytes, and one more says there was more.
+        const KEEP: usize = 4 * SHELL_CAP + 1;
+        let kept = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let into = Arc::clone(&kept);
+        let reader = tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+            let Some(mut pipe) = pipe else { return };
+            let mut buf = vec![0u8; 8192];
+            while let Ok(n) = pipe.read(&mut buf).await
+                && n > 0
+            {
+                let mut kept = into.lock().unwrap_or_else(|p| p.into_inner());
+                let room = KEEP - kept.len();
+                kept.extend_from_slice(&buf[..n.min(room)]);
+            }
+        });
+        Self { kept, reader }
+    }
+
+    /// What the command wrote. A process it left in the background keeps the pipe open
+    /// for as long as it runs, so the end of it is waited for only a moment; the reader
+    /// goes on by itself.
+    async fn text(self) -> String {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(1), self.reader).await;
+        let kept = self.kept.lock().unwrap_or_else(|p| p.into_inner());
+        String::from_utf8_lossy(&kept).into_owned()
+    }
+}
+
+/// How many characters of a shell command's output are passed on.
+const SHELL_CAP: usize = 60_000;
+
 /// Cap shell output at a char boundary so a huge dump can't blow past NATS's
 /// max message size. Appends a marker when truncated.
 fn shell_cap(s: String) -> String {
-    const CAP: usize = 60_000;
-    if s.len() <= CAP {
+    if s.len() <= SHELL_CAP {
         return s;
     }
-    let mut t: String = s.chars().take(CAP).collect();
+    let mut t: String = s.chars().take(SHELL_CAP).collect();
     t.push_str("\n...[output truncated]");
     t
 }
@@ -2260,7 +2654,7 @@ pub fn which_binary(name: &str) -> Option<std::path::PathBuf> {
 /// piece is refreshed in-place so dashboard edits take effect on the next
 /// daemon restart without needing the operator to re-run --init. The egress
 /// proxy also changes while the daemon runs, when the platform announces it.
-pub async fn refresh_node_state(
+async fn refresh_node_state(
     config: &mut Config,
     config_path: &std::path::Path,
     net_dir: &std::path::Path,
@@ -2274,14 +2668,11 @@ pub async fn refresh_node_state(
         .send_api()
         .await?;
 
-    // 401 = the server doesn't know this api_key (node deleted / key revoked).
-    // Surface it as a terminal NodeDeleted error so the daemon stops cleanly
-    // instead of retrying a key that will never authorize.
     if res.status() == reqwest::StatusCode::UNAUTHORIZED {
-        return Err(Box::new(NodeDeleted));
+        return Err(Box::new(NoState::Deleted));
     }
     if !res.status().is_success() {
-        return Err(format!("authorize-node returned {}", res.status()).into());
+        return Err(Box::new(NoState::Answered(res.status())));
     }
 
     let json_resp: serde_json::Value = res.json().await?;
@@ -2290,12 +2681,11 @@ pub async fn refresh_node_state(
         // Server says this api_key already has a live node elsewhere - the
         // daemon caller must surface this so the operator knows another
         // instance is still holding the slot.
-        let node_name = json_resp["node_name"].as_str().unwrap_or("unknown");
-        let last_seen = json_resp["last_seen"].as_str().unwrap_or("unknown");
-        return Err(format!(
-            "node '{node_name}' is already running elsewhere (last heartbeat {last_seen}). Use --force to take over."
-        )
-        .into());
+        let said = |key: &str| json_resp[key].as_str().unwrap_or("unknown").to_string();
+        return Err(Box::new(NoState::Running {
+            node_name: said("node_name"),
+            last_seen: said("last_seen"),
+        }));
     }
 
     if let Some(jwt) = json_resp["nats_user_jwt"].as_str() {
@@ -2482,6 +2872,20 @@ fn engine_listening(port: u16) -> bool {
     .is_ok()
 }
 
+/// The process id of the daemon of `node_id` that the PID file at `path` names, while it
+/// runs. The number alone does not say that: a node that was killed leaves its file, and
+/// its number goes to another process, which can be the one asking.
+fn running_daemon(path: &std::path::Path, node_id: &str) -> Option<u32> {
+    let pid: u32 = toolchain::sudo_user::read_to_string(path)
+        .ok()?
+        .trim()
+        .parse()
+        .ok()?;
+    let args = os::process_args(pid);
+    let given = |what: &str| args.iter().any(|a| a == what);
+    (pid != std::process::id() && given("daemon") && given(node_id)).then_some(pid)
+}
+
 /// Run the registered node at `paths` until it is stopped. `node_version` is the node
 /// binary's own version, which the heartbeat reports.
 pub async fn run_daemon(
@@ -2510,6 +2914,9 @@ pub async fn run_daemon(
         ),
     }
 
+    // Asked for now: once an update has replaced the file, Linux no longer gives its path.
+    let node_exe = std::env::current_exe()?;
+
     // --- PID lock: scoped to this node-id, so multiple nodes can coexist in
     // the same config root - each holds its own `nodes.d/<node-id>.pid`. ---
     //
@@ -2518,26 +2925,22 @@ pub async fn run_daemon(
     toolchain::sudo_user::create_dir_all_for_invoking_user(&nodes_dir(&paths.base))?;
     let pid_path = paths.pid.clone();
 
-    if pid_path.exists() {
-        let existing_pid_str = toolchain::sudo_user::read_to_string(&pid_path).unwrap_or_default();
-        let existing_pid: u32 = existing_pid_str.trim().parse().unwrap_or(0);
-        if existing_pid > 0 && os::process_alive(existing_pid) {
-            if force {
-                println!("  --force: Terminating existing daemon (PID {existing_pid})...");
-                // SIGTERM the old process
-                os::terminate(existing_pid);
-                // Give it a moment to exit
-                tokio::time::sleep(tokio::time::Duration::from_millis(800)).await;
-            } else {
-                eprintln!(
-                    "\n  A daemon is already running for node {}.",
-                    paths.node_id
-                );
-                eprintln!("  PID            : {existing_pid}");
-                eprintln!("\n  Take it over with:");
-                eprintln!("  crossfyre node daemon {} --force\n", paths.node_id);
-                std::process::exit(1);
-            }
+    if let Some(existing_pid) = running_daemon(&pid_path, &paths.node_id) {
+        if force {
+            println!("  --force: Terminating existing daemon (PID {existing_pid})...");
+            // SIGTERM the old process
+            os::terminate(existing_pid);
+            // Give it a moment to exit
+            tokio::time::sleep(tokio::time::Duration::from_millis(800)).await;
+        } else {
+            eprintln!(
+                "\n  A daemon is already running for node {}.",
+                paths.node_id
+            );
+            eprintln!("  PID            : {existing_pid}");
+            eprintln!("\n  Take it over with:");
+            eprintln!("  crossfyre node daemon {} --force\n", paths.node_id);
+            std::process::exit(1);
         }
     }
     // Write our own PID
@@ -2578,15 +2981,9 @@ pub async fn run_daemon(
     // falling through to a cached config (which would let two daemons race
     // for the same NATS subjects). A controller that is not up yet is waited
     // for (see START_RETRY_WINDOW).
-    let refresh_result = until_reachable(
-        "Crossfyre",
-        async || refresh_node_state(&mut config, &config_path, &paths.network_dir, force).await,
-        |e| controller_unreachable(&**e),
-    )
-    .await;
-
-    if let Err(e) = refresh_result {
-        if e.downcast_ref::<NodeDeleted>().is_some() {
+    if let Err(e) = start_state(&mut config, &config_path, &paths.network_dir, force).await {
+        let answer = e.downcast_ref::<NoState>();
+        if matches!(answer, Some(NoState::Deleted)) {
             eprintln!(
                 "\n  Node {} not found on the server (deleted in the dashboard, or its key was revoked).",
                 paths.node_id
@@ -2598,7 +2995,13 @@ pub async fn run_daemon(
             std::process::exit(1);
         }
         eprintln!("\n  Cannot start daemon: {e}");
-        eprintln!("  crossfyre node up --force   # take over the nodes on this machine");
+        if matches!(answer, Some(NoState::Running { .. })) {
+            eprintln!("  crossfyre node up --force   # take over the nodes on this machine");
+        }
+        if worth_a_later_start(&*e) {
+            drop(_pid_guard);
+            std::process::exit(TRY_LATER_EXIT);
+        }
         std::process::exit(1);
     }
 
@@ -2626,7 +3029,7 @@ pub async fn run_daemon(
 
     // Require JWT credentials - NATS is in operator mode, anonymous connections are rejected
     let (jwt_str, seed_str) = match (&config.nats_user_jwt, &config.nats_nkey_seed) {
-        (Some(j), Some(s)) if !j.is_empty() && !s.is_empty() => (j.clone(), s.clone()),
+        (Some(j), Some(s)) if !j.is_empty() && !s.is_empty() => (j, s),
         _ => {
             eprintln!("ERROR: nats_user_jwt or nats_nkey_seed is missing from this node's config.");
             eprintln!(
@@ -2637,10 +3040,7 @@ pub async fn run_daemon(
     };
 
     println!("Authenticating to Jetstream with dynamically issued User JWT & Seed...");
-    let key_pair = std::sync::Arc::new(
-        nkeys::KeyPair::from_seed(seed_str.as_str())
-            .expect("Invalid nats_nkey_seed in config.toml"),
-    );
+    let login = nats_login::Login::new(jwt_str, seed_str)?;
 
     // rustls needs an explicit CryptoProvider when more than one is compiled in.
     // Both aws-lc-rs and ring are pulled into this workspace (plessor uses one,
@@ -2699,15 +3099,12 @@ pub async fn run_daemon(
                 std::future::ready(())
             }
         };
-        let key_pair = Arc::clone(&key_pair);
-        let opts = async_nats::ConnectOptions::with_jwt(jwt_str.clone(), move |nonce: Vec<u8>| {
-            let kp = key_pair.clone();
-            async move { kp.sign(&nonce).map_err(async_nats::AuthError::new) }
-        })
-        // Increase the subscriber buffer so large bursts (e.g. a 65k-op scan)
-        // don't overflow and drop messages as "slow consumer".
-        .subscription_capacity(1_000_000)
-        .event_callback(on_event);
+        let opts = login
+            .options()
+            // Increase the subscriber buffer so large bursts (e.g. a 65k-op scan)
+            // don't overflow and drop messages as "slow consumer".
+            .subscription_capacity(1_000_000)
+            .event_callback(on_event);
         let opts = with_node_inbox(opts, &config.node_id);
         match &root_certificate {
             Some(ca_path) => opts
@@ -2720,13 +3117,26 @@ pub async fn run_daemon(
     // NATS that is not up yet is waited for, as the controller is (see
     // START_RETRY_WINDOW). Not with async-nats' retry_on_initial_connect: that retries
     // for good in the background while the node looks connected.
-    let nats_client = until_reachable(
+    let connected = until_reachable(
         &format!("NATS at {nats_url}"),
         async || options().connect(nats_url).await,
         nats_unreachable,
     )
-    .await
-    .map_err(|e| format!("could not connect to NATS at {nats_url}: {e}"))?;
+    .await;
+    let nats_client = match connected {
+        Ok(client) => client,
+        Err(e) => {
+            let why = format!("could not connect to NATS at {nats_url}: {e}");
+            if nats_unreachable(&e) {
+                eprintln!("Error: {why}");
+                // An exit runs no drop, so these are let go of first.
+                drop(_egress_guard);
+                drop(_pid_guard);
+                std::process::exit(TRY_LATER_EXIT);
+            }
+            return Err(why.into());
+        }
+    };
 
     // Subscribe to the job/control channel for this node
     let job_subject = format!("cfx.jobs.{}", config.node_id);
@@ -2849,6 +3259,15 @@ pub async fn run_daemon(
         api_key.clone(),
         Arc::clone(&reconnected),
         egress::state::POLL_EVERY,
+    ));
+
+    // The NATS credential runs out while a node that stays up is still running.
+    tokio::spawn(login.keep_fresh(
+        publisher.clone(),
+        http_client.clone(),
+        api_url.clone(),
+        api_key.clone(),
+        nats_login::PACE,
     ));
 
     // Ask the controller to re-publish any operations that were assigned
@@ -3007,13 +3426,7 @@ pub async fn run_daemon(
     let mut heartbeat_interval = tokio::time::interval(tokio::time::Duration::from_secs(5));
     // Skip the first tick since we already sent the initial status above
     heartbeat_interval.tick().await;
-    let mut first_tick = false; // already sent full host_status above, don't duplicate it
-
-    // Proactive credential refresh - fire every 6 days (JWT has a 7-day TTL).
-    // If the daemon runs long enough, this prevents silent NATS disconnects.
-    let mut refresh_interval =
-        tokio::time::interval(tokio::time::Duration::from_secs(6 * 24 * 3600));
-    refresh_interval.tick().await; // skip immediate first tick
+    let mut reach = nats_login::Reach::default();
 
     // Catch SIGTERM (the default `kill` signal) so the egress teardown
     // path runs - without this, `kill <pid>` would bypass the Drop guard.
@@ -3025,6 +3438,9 @@ pub async fn run_daemon(
     // whole fleet during a deploy). So only evict after several CONSECUTIVE 401s; any success resets.
     let mut consecutive_401 = 0u32;
     const EVICT_AFTER_401: u32 = 4; // ~20s of sustained auth failure at the 5s interval
+
+    // Set when the dashboard's update replaced what this daemon runs from.
+    let mut run_new_version = false;
 
     // Whether each running engine sends a wrapped op through the proxy it names, by
     // engine name. Asked once an engine is seen running, again after it is installed,
@@ -3040,6 +3456,18 @@ pub async fn run_daemon(
         Default::default();
     let data_running = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut data_interval = tokio::time::interval(tokio::time::Duration::from_secs(24 * 3600));
+
+    // What an op, a Bench send or a shell command answers with, each in its own task.
+    let op_ctx = OpCtx {
+        pub_clone: publisher.clone(),
+        status_subj: status_subject.clone(),
+        result_subj: format!("cfx.results.{node_id}"),
+        node_id: node_id.clone(),
+        http: http_client.clone(),
+        api_url: api_url.clone(),
+        api_key: api_key.clone(),
+        egress: Arc::clone(&egress_state),
+    };
 
     loop {
         tokio::select! {
@@ -3061,18 +3489,6 @@ pub async fn run_daemon(
                         running.store(false, std::sync::atomic::Ordering::SeqCst);
                     });
                 }
-            }
-            // Credential refresh (every 6 days)
-            _ = refresh_interval.tick() => {
-                println!("[refresh] Proactively refreshing NATS credentials...");
-                match refresh_node_state(&mut config, &config_path, &paths.network_dir, false).await {
-                    Ok(()) => println!("[refresh] Done. New JWT will take effect on next daemon restart."),
-                    Err(e) => eprintln!("[refresh] Warning: credential refresh failed: {e}. JWT still valid for ~1 day."),
-                }
-                // we don't reconnect NATS in-flight - the current connection uses the
-                // old JWT which is still valid for ~1 more day. The refresh just ensures the
-                // *saved* config is fresh so a restart works cleanly. A full reconnect would
-                // require rebuilding subscriptions and is deferred for a future release.
             }
             // Heartbeat tick
             _ = heartbeat_interval.tick() => {
@@ -3156,40 +3572,34 @@ pub async fn run_daemon(
                     ext_status.as_object().into_iter().flat_map(|m| m.keys()),
                 );
 
-                let host_status = if first_tick {
-                    first_tick = false;
-                    serde_json::json!({
-                        "cpu": cpu_usage,
-                        "ram_used": ram_used,
-                        "ram_available": ram_avail,
-                        "ram_total": ram_total,
-                        "net_rx": 0,
-                        "net_tx": 0,
-                        "hostname": hostname,
-                        "ip": ip,
-                        "os": os_name,
-                        "arch": arch,
-                        "extension_status": ext_status,
-                        "toolchain_status": toolchain_status
-                    })
-                } else {
-                    serde_json::json!({
-                        "cpu": cpu,
-                        "ram_used": r_used,
-                        "ram_available": r_avail,
-                        "ram_total": ram_total,
-                        "net_rx": net_rx,
-                        "net_tx": net_tx,
-                        "host_seed": host_seed_str.clone(),
-                        "extension_status": ext_status,
-                        "toolchain_status": toolchain_status
-                    })
-                };
+                let connected =
+                    publisher.connection_state() == async_nats::connection::State::Connected;
+                toolchain_status["nats"] = serde_json::json!({ "connected": connected });
+
+                // Whole each time: the platform keeps all of the first heartbeat after a node
+                // was offline in place of what it had, and only what changes of the others.
+                let host_status = serde_json::json!({
+                    "cpu": cpu,
+                    "ram_used": r_used,
+                    "ram_available": r_avail,
+                    "ram_total": ram_total,
+                    "net_rx": net_rx,
+                    "net_tx": net_tx,
+                    "hostname": hostname,
+                    "ip": ip,
+                    "os": os_name,
+                    "arch": arch,
+                    "kernel": kernel,
+                    "cpu_cores": cpu_cores,
+                    "host_seed": host_seed_str,
+                    "extension_status": ext_status,
+                    "toolchain_status": toolchain_status
+                });
 
                 let status_res = http_client.post(format!("{api_url}/api/v1/node-status"))
                     .json(&serde_json::json!({
                         "api_key": &api_key,
-                        "status": "online",
+                        "status": reach.status(connected, std::time::Instant::now()),
                         "event": "heartbeat",
                         "message": serde_json::Value::Null,
                         "host_status": host_status
@@ -3211,7 +3621,7 @@ pub async fn run_daemon(
                                 "reason": "api_key_revoked",
                                 "node_id": &node_id
                             });
-                            let _ = publisher.publish(status_subject.clone(), msg.to_string().into()).await;
+                            say_last(&publisher, &status_subject, &msg).await;
                             break;
                         }
                         eprintln!(
@@ -3232,7 +3642,7 @@ pub async fn run_daemon(
                     "reason": reason,
                     "node_id": &node_id
                 });
-                let _ = publisher.publish(status_subject.clone(), msg.to_string().into()).await;
+                say_last(&publisher, &status_subject, &msg).await;
                 break;
             }
 
@@ -3245,7 +3655,7 @@ pub async fn run_daemon(
                     "reason": reason,
                     "node_id": &node_id
                 });
-                let _ = publisher.publish(status_subject.clone(), msg.to_string().into()).await;
+                say_last(&publisher, &status_subject, &msg).await;
                 break;
             }
 
@@ -3263,7 +3673,7 @@ pub async fn run_daemon(
                                     "reason": reason,
                                     "node_id": &node_id
                                 });
-                                let _ = publisher.publish(status_subject.clone(), msg.to_string().into()).await;
+                                say_last(&publisher, &status_subject, &msg).await;
                                 break;
                             }
                             Some("cancel_workflow") => {
@@ -3307,56 +3717,17 @@ pub async fn run_daemon(
                                     continue;
                                 }
                                 println!("[shell] exec: {command}");
-                                let run = tokio::task::spawn_blocking(move || {
-                                    shell_command(&command).output()
-                                })
-                                .await;
-                                let mut resp = match run {
-                                    Ok(Ok(o)) => serde_json::json!({
-                                        "ok": true,
-                                        "stdout": shell_cap(String::from_utf8_lossy(&o.stdout).into_owned()),
-                                        "stderr": shell_cap(String::from_utf8_lossy(&o.stderr).into_owned()),
-                                        "exit_code": o.status.code(),
-                                    }),
-                                    Ok(Err(e)) => serde_json::json!({ "ok": false, "error": e.to_string() }),
-                                    Err(e) => serde_json::json!({ "ok": false, "error": format!("task join error: {e}") }),
-                                };
-                                // Reply on the node's status subject - the only
-                                // channel node creds may publish to. api_switch
-                                // correlates the result back by command_id.
-                                resp["type"] = serde_json::json!("shell_result");
-                                resp["command_id"] = serde_json::json!(command_id);
-                                resp["node_id"] = serde_json::json!(&node_id);
-                                let _ = publisher.publish(status_subject.clone(), resp.to_string().into()).await;
+                                let ctx = op_ctx.clone();
+                                tokio::spawn(async move {
+                                    let resp = shell_run(&command, SHELL_WITHIN).await;
+                                    ctx.reply("shell_result", &command_id, resp).await;
+                                });
                             }
                             // Bench Repeater: replay/send one HTTP request FROM THE NODE (so egress is
                             // the node's IP, never the browser). Authorized server-side in api_switch;
                             // the node just sends it and replies with the full response by command_id.
                             Some("repeater") => {
-                                let command_id = cmd["command_id"].as_str().unwrap_or("").to_string();
-                                let fetch = egress::state::Fetch {
-                                    http: &http_client,
-                                    api_url: &api_url,
-                                    api_key: &api_key,
-                                };
-                                // Through the proxy the node is set to use, or not at all.
-                                let mut resp = match egress_state.for_bench(&cmd, &fetch).await {
-                                    Ok(lease) => bench_send(&bench_client, &cmd, lease.as_ref()).await,
-                                    Err(why) => {
-                                        eprintln!("[bench] {command_id} not sent: {why}");
-                                        let now = egress_state.current();
-                                        serde_json::json!({
-                                            "ok": false,
-                                            "error": why,
-                                            "redirects": "not_followed",
-                                            "egress": {"mode": now.mode(), "proxy_id": now.proxy_id()},
-                                        })
-                                    }
-                                };
-                                resp["type"] = serde_json::json!("repeater_result");
-                                resp["command_id"] = serde_json::json!(command_id);
-                                resp["node_id"] = serde_json::json!(&node_id);
-                                let _ = publisher.publish(status_subject.clone(), resp.to_string().into()).await;
+                                spawn_bench(cmd, op_ctx.clone(), bench_client.clone(), BENCH_WITHIN);
                             }
                             // The platform changed where this node's scans leave from. The
                             // settings themselves carry a proxy's credentials and never
@@ -3404,18 +3775,7 @@ pub async fn run_daemon(
                             Some("operation") => {
                                 // Hand off to run_operation so the pull path reuses the exact
                                 // same execution as the push path.
-                                let __ctx = OpCtx {
-                                    pub_clone: publisher.clone(),
-                                    status_subj: status_subject.clone(),
-                                    result_subj: format!("cfx.results.{node_id}"),
-                                    node_id: node_id.clone(),
-                                    http: http_client.clone(),
-                                    api_url: api_url.clone(),
-                                    api_key: api_key.clone(),
-                                    egress: Arc::clone(&egress_state),
-                                };
-                                let __cmd = cmd.clone();
-                                tokio::spawn(async move { run_operation(__cmd, __ctx).await; });
+                                tokio::spawn(run_operation(cmd, op_ctx.clone()));
                             }
                             Some("execute") => {
                                 let job_id = cmd["job_id"].as_str().unwrap_or("unknown").to_string();
@@ -3561,12 +3921,11 @@ pub async fn run_daemon(
                             }
                             Some("update_node") => {
                                 // Dashboard-triggered self-update from the release
-                                // manifest. On success the new binary is on disk;
-                                // exit non-zero so the node service's
-                                // Restart=on-failure brings us back up as the new
-                                // version (a clean exit would stay down).
+                                // manifest. With a new binary on disk this daemon
+                                // ends with UPDATED_EXIT, and the supervisor starts
+                                // itself and every node again as the new version.
                                 println!("\n[update] Updating crossfyre from the release manifest...");
-                                let updated = toolchain::install::update_for_dashboard().await;
+                                let updated = toolchain::install::update_for_dashboard(&node_exe, node_version).await;
                                 // An update can replace the engines without this node
                                 // restarting, so ask each again what it reads.
                                 engine_answers.clear();
@@ -3576,35 +3935,18 @@ pub async fn run_daemon(
                                         data_status.lock().unwrap_or_else(|e| e.into_inner());
                                     *held = Some(u.data.clone().after(held.as_ref()));
                                 }
-                                let (success, restarting, managed_by) = match &updated {
-                                    Ok(u) => (true, u.restart, u.cli_managed_by),
-                                    Err(e) => {
-                                        eprintln!("[update] FAIL {e}");
-                                        (false, false, None)
-                                    }
-                                };
-
-                                let mut msg = serde_json::json!({
-                                    "type": "node_updated",
-                                    "success": success,
-                                    "restarting": restarting,
-                                    "node_id": &node_id
-                                });
-                                // A package manager keeps the CLI here, so "already up to
-                                // date" would not be the whole story: say which one.
-                                if let Some(m) = managed_by {
-                                    msg["managed_by"] = serde_json::json!(m.name());
-                                    msg["message"] = serde_json::json!(
-                                        toolchain::packaging::update_note(m)
-                                    );
+                                let restarting = updated.as_ref().is_ok_and(|u| u.restart);
+                                if let Err(e) = &updated {
+                                    eprintln!("[update] FAIL {e}");
                                 }
-                                let _ = publisher.publish(status_subject.clone(), msg.to_string().into()).await;
+                                for msg in node_updated_events(updated.as_ref().ok(), &node_id) {
+                                    say_last(&publisher, &status_subject, &msg).await;
+                                }
 
                                 if restarting {
                                     println!("[update] Restarting to run the new version...");
-                                    // Give the publish a moment to flush.
-                                    tokio::time::sleep(tokio::time::Duration::from_millis(300)).await;
-                                    std::process::exit(7);
+                                    run_new_version = true;
+                                    break;
                                 }
                             }
                             Some("remove_extension") => {
@@ -3731,7 +4073,62 @@ pub async fn run_daemon(
     }
 
     println!("Node daemon stopped.");
+    if run_new_version {
+        // An exit runs no drop, so the egress and the PID file are let go of first.
+        drop(_egress_guard);
+        drop(_pid_guard);
+        std::process::exit(UPDATED_EXIT);
+    }
     Ok(())
+}
+
+/// Publish `event`, which a node says as it ends, and see it sent: publishing only queues
+/// it, and a process that ends takes the queue with it. The wait is short, since with the
+/// connection down it would last until that is back, and the supervisor kills a node 2
+/// seconds after asking it to stop.
+async fn say_last(client: &async_nats::Client, subject: &str, event: &serde_json::Value) {
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        if client
+            .publish(subject.to_string(), event.to_string().into())
+            .await
+            .is_ok()
+        {
+            let _ = client.flush().await;
+        }
+    })
+    .await;
+}
+
+/// What a node publishes once the dashboard's update has run: `update` is what it did, or
+/// none when it failed. A node about to restart also says it is ending, as every other
+/// stop does. Without that the platform still has it as online and refuses the
+/// authorization the new version starts with, as one already running elsewhere.
+fn node_updated_events(
+    update: Option<&toolchain::install::DashboardUpdate>,
+    node_id: &str,
+) -> Vec<serde_json::Value> {
+    let restarting = update.is_some_and(|u| u.restart);
+    let mut updated = serde_json::json!({
+        "type": "node_updated",
+        "success": update.is_some(),
+        "restarting": restarting,
+        "node_id": node_id
+    });
+    // A package manager keeps the CLI here, so "already up to date" would not be the
+    // whole story: say which one.
+    if let Some(m) = update.and_then(|u| u.cli_managed_by) {
+        updated["managed_by"] = serde_json::json!(m.name());
+        updated["message"] = serde_json::json!(toolchain::packaging::update_note(m));
+    }
+    let mut events = vec![updated];
+    if restarting {
+        events.push(serde_json::json!({
+            "type": "terminated",
+            "reason": "updated",
+            "node_id": node_id
+        }));
+    }
+    events
 }
 
 /// Run a .cfx script locally without NATS.  For development / testing.
@@ -3842,19 +4239,26 @@ fn stage_origin_root_cert(dir: Option<&std::path::Path>) -> std::io::Result<std:
 /// reboot silently killed the fleet until a human ran `systemctl restart` by hand, and
 /// the dashboard just said 0 nodes online without saying why.
 ///
-/// Only genuinely transient failures are retried. A deleted node, a revoked key, another
-/// daemon holding the same api_key or a refused NATS login are permanent and still exit
-/// immediately: retrying those would spin forever hiding a real problem.
+/// Only genuinely transient failures are retried. A deleted node, a revoked key or a
+/// refused NATS login is permanent and still exits immediately: retrying those would spin
+/// forever hiding a real problem. Another daemon holding the same api_key is waited for
+/// only as long as [`LET_GO_WINDOW`].
 const START_RETRY_WINDOW: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// How long a starting node goes on asking while the controller has it as running. A node
+/// that could not say it was ending, because it was killed or its NATS connection was
+/// down, is held as running for up to 25 seconds after its last heartbeat, and one started
+/// again in that time is this same node.
+const LET_GO_WINDOW: std::time::Duration = std::time::Duration::from_secs(45);
 
 /// Try `attempt` until it succeeds, until it fails in a way `transient` says waiting
 /// will not mend, or until [`START_RETRY_WINDOW`] has passed since the first try. The
 /// wait after a failure is 2 seconds and then twice the one before, up to 30, and each
-/// one is announced with `what`, the part of the control plane that did not answer.
+/// one is announced with `what`, the part of the control plane that was asked.
 async fn until_reachable<T, E: std::fmt::Display>(
     what: &str,
     mut attempt: impl AsyncFnMut() -> Result<T, E>,
-    transient: impl Fn(&E) -> bool,
+    mut transient: impl FnMut(&E) -> bool,
 ) -> Result<T, E> {
     let started = tokio::time::Instant::now();
     let mut wait = std::time::Duration::from_secs(2);
@@ -3866,20 +4270,48 @@ async fn until_reachable<T, E: std::fmt::Display>(
         if !transient(&e) || started.elapsed() >= START_RETRY_WINDOW {
             return Err(e);
         }
-        eprintln!(
-            "  {what} is not reachable yet ({e}); retrying in {}s",
-            wait.as_secs()
-        );
+        eprintln!("  {what}: {e}; trying again in {}s", wait.as_secs());
         tokio::time::sleep(wait).await;
         wait = (wait * 2).min(std::time::Duration::from_secs(30));
     }
 }
 
-/// Whether a refresh that failed may succeed if tried again: the controller did not
-/// answer, as while it starts. An answer it gave is final.
-fn controller_unreachable(e: &(dyn std::error::Error + 'static)) -> bool {
-    e.downcast_ref::<reqwest::Error>()
-        .is_some_and(|re| re.is_connect() || re.is_timeout() || re.is_request())
+/// [`refresh_node_state`], tried again while what stopped it can pass: see
+/// [`START_RETRY_WINDOW`] and [`LET_GO_WINDOW`].
+async fn start_state(
+    config: &mut Config,
+    config_path: &std::path::Path,
+    net_dir: &std::path::Path,
+    force: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut held_since = None;
+    until_reachable(
+        "Crossfyre",
+        async || refresh_node_state(config, config_path, net_dir, force).await,
+        |e| match e.downcast_ref::<NoState>() {
+            Some(NoState::Running { .. }) => {
+                let since = held_since.get_or_insert_with(tokio::time::Instant::now);
+                since.elapsed() < LET_GO_WINDOW
+            }
+            Some(NoState::Answered(status)) => {
+                status.is_server_error() || *status == reqwest::StatusCode::TOO_MANY_REQUESTS
+            }
+            _ => worth_a_later_start(&**e),
+        },
+    )
+    .await
+}
+
+/// Whether a refresh that failed may succeed later with nothing changed here: the
+/// controller did not answer, as while it starts, something in front of it answered in its
+/// place, or it refused the node without saying that the node is gone or running.
+fn worth_a_later_start(e: &(dyn std::error::Error + 'static)) -> bool {
+    match e.downcast_ref::<NoState>() {
+        Some(answer) => matches!(answer, NoState::Answered(_)),
+        None => e
+            .downcast_ref::<reqwest::Error>()
+            .is_some_and(|re| !re.is_builder()),
+    }
 }
 
 /// Whether a first connection to NATS that failed may succeed if tried again: nothing
@@ -3960,6 +4392,114 @@ mod start_retry_tests {
             "{:?}",
             started.elapsed()
         );
+    }
+
+    const HELD: (u16, &str) = (
+        200,
+        r#"{"valid": false, "error": "already_running", "node_name": "alpha"}"#,
+    );
+    const LET_IN: (u16, &str) = (200, r#"{"valid": true}"#);
+
+    /// Starts a node against a controller that gives each of `answers` in turn, and the
+    /// last of them from then on: how the start ended, how many times it asked, and how
+    /// long it took.
+    async fn start_against(answers: &[(u16, &str)]) -> (Result<(), String>, usize, Duration) {
+        let _toolchain = toolchain::config::TestToolchainDir::new();
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        let mut replies: Vec<String> = answers
+            .iter()
+            .map(|(code, body)| {
+                format!(
+                    "HTTP/1.1 {code} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            })
+            .collect();
+        replies.reverse();
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = Arc::clone(&asked);
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                egress::testkit::read_http_request(&mut s).await.unwrap();
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let reply = match replies.len() {
+                    1 => replies[0].clone(),
+                    _ => replies.pop().unwrap(),
+                };
+                tokio::io::AsyncWriteExt::write_all(&mut s, reply.as_bytes())
+                    .await
+                    .unwrap();
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let mut config: Config = toml::from_str(&format!(
+            "api_key = \"k\"\nnode_id = \"alpha\"\napi_url = \"{url}\"\n"
+        ))
+        .unwrap();
+        let started = tokio::time::Instant::now();
+        let path = dir.path().join("alpha.toml");
+        let ended = start_state(&mut config, &path, dir.path(), false).await;
+        let later =
+            |e: Box<dyn std::error::Error>| format!("{e} later={}", worth_a_later_start(&*e));
+        (
+            ended.map_err(later),
+            asked.load(std::sync::atomic::Ordering::SeqCst),
+            started.elapsed(),
+        )
+    }
+
+    /// While the platform is deployed, what is in front of it answers in its place, with
+    /// a 5xx or a page of its own. The first such answer ended the node for good.
+    #[tokio::test(start_paused = true)]
+    async fn a_node_waits_for_a_platform_that_answers_with_errors() {
+        let page = (200, "<html>back soon</html>");
+        let answers = [(500, "{}"), (502, "bad gateway"), (429, ""), page, LET_IN];
+        let (ended, asked, _) = start_against(&answers).await;
+        assert_eq!((ended, asked), (Ok(()), 5));
+
+        // One that never comes back ends the start, which is worth another one later.
+        let (ended, _, took) = start_against(&[(503, "")]).await;
+        let why = ended.unwrap_err();
+        assert!(why.ends_with("503 Service Unavailable later=true"), "{why}");
+        assert!(took >= START_RETRY_WINDOW, "{took:?}");
+    }
+
+    /// The platform has a node that was killed, or that had lost its NATS connection, as
+    /// running for 20 seconds and until its next look. The same node started again in
+    /// that time was refused, and stayed down.
+    #[tokio::test(start_paused = true)]
+    async fn a_node_waits_for_the_platform_to_let_go_of_the_one_it_replaces() {
+        // Asked at 0, 2, 6, 14 and 30 seconds.
+        let (ended, asked, took) = start_against(&[HELD, HELD, HELD, HELD, LET_IN]).await;
+        assert_eq!((ended, asked), (Ok(()), 5));
+        assert!(took >= Duration::from_secs(25), "{took:?}");
+
+        // The time is counted from when the platform first said so, not from the start.
+        let down = (503, "");
+        let mut answers = vec![down; 7];
+        answers.extend([HELD, HELD, LET_IN]);
+        let (ended, asked, _) = start_against(&answers).await;
+        assert_eq!((ended, asked), (Ok(()), 10));
+
+        // A node that does run elsewhere is reported, and is not tried again later.
+        let (ended, _, took) = start_against(&[HELD]).await;
+        let why = ended.unwrap_err();
+        assert!(why.contains("already running elsewhere"), "{why}");
+        assert!(why.ends_with("later=false"), "{why}");
+        assert!(took <= Duration::from_secs(60), "{took:?}");
+    }
+
+    /// A refusal ends the start at once. Only one of a node the platform still has can
+    /// pass, as when its owner's suspension is lifted.
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_node_is_not_tried_again_at_once() {
+        for (code, later) in [(401, false), (403, true)] {
+            let (ended, asked, _) = start_against(&[(code, "")]).await;
+            let why = ended.unwrap_err();
+            assert_eq!(asked, 1, "{code}");
+            assert!(why.ends_with(&format!("later={later}")), "{code}: {why}");
+        }
     }
 
     #[test]
@@ -4475,6 +5015,7 @@ mod bench_tests {
     use super::*;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     /// A loopback listener that answers every request with `reply` and counts the
@@ -4512,7 +5053,7 @@ mod bench_tests {
         ))
         .await;
         let cmd = serde_json::json!({ "method": "GET", "url": format!("http://127.0.0.1:{first}/start") });
-        let resp = bench_send(&bench_client(), &cmd, None).await;
+        let resp = bench_send(&bench_client(), &cmd, None, BENCH_WITHIN).await;
         assert_eq!(resp["ok"], true, "{resp}");
         assert_eq!(resp["status"], 302, "{resp}");
         assert_eq!(resp["redirects"], "not_followed", "{resp}");
@@ -4536,6 +5077,276 @@ mod bench_tests {
             0,
             "the redirect was followed"
         );
+    }
+
+    /// A listener that writes `start` to each connection, and then `more` every `every`
+    /// for as long as the connection takes it.
+    async fn endless(start: &'static str, more: Vec<u8>, every: Duration) -> u16 {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                let more = more.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = s.read(&mut buf).await;
+                    let mut sent = s.write_all(start.as_bytes()).await;
+                    while sent.is_ok() {
+                        tokio::time::sleep(every).await;
+                        sent = s.write_all(&more).await;
+                    }
+                });
+            }
+        });
+        port
+    }
+
+    const NO_LENGTH: &str = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\n";
+
+    async fn send_to(port: u16, within: Duration) -> serde_json::Value {
+        let cmd = serde_json::json!({ "url": format!("http://127.0.0.1:{port}/") });
+        let send = bench_client();
+        let send = bench_send(&send, &cmd, None, within);
+        tokio::time::timeout(Duration::from_secs(20), send)
+            .await
+            .expect("the send did not end")
+    }
+
+    #[tokio::test]
+    async fn a_bench_send_gives_up_on_a_server_that_never_answers() {
+        let port = endless("", Vec::new(), Duration::from_secs(60)).await;
+        let resp = send_to(port, Duration::from_millis(300)).await;
+        assert_eq!(resp["ok"], false, "{resp}");
+        let error = resp["error"].as_str().unwrap();
+        assert!(error.contains("did not answer in time"), "{resp}");
+    }
+
+    /// The limit is on the whole send, so a body that drips is not waited for either, and
+    /// what came of it is given.
+    #[tokio::test]
+    async fn a_bench_send_gives_what_came_of_a_body_that_drips() {
+        let port = endless(NO_LENGTH, b"x".to_vec(), Duration::from_millis(50)).await;
+        let resp = send_to(port, Duration::from_millis(700)).await;
+        assert_eq!(resp["ok"], true, "{resp}");
+        assert_eq!(resp["body_truncated"], true, "{resp}");
+        assert!(resp["body"].as_str().unwrap().starts_with('x'), "{resp}");
+    }
+
+    /// The broker takes 1 MiB, and a body can grow sixfold on its way into JSON.
+    #[tokio::test]
+    async fn a_bench_reply_is_cut_to_fit_the_broker() {
+        for byte in [b'a', b'"', 1] {
+            let port = endless(NO_LENGTH, vec![byte; 1 << 20], Duration::ZERO).await;
+            let asked = std::time::Instant::now();
+            let resp = send_to(port, Duration::from_secs(15)).await;
+            assert!(asked.elapsed() < Duration::from_secs(12), "read on past it");
+            assert_eq!(resp["ok"], true);
+            assert_eq!(resp["body_truncated"], true);
+            let len = resp.to_string().len();
+            assert!((900_000..=BENCH_REPLY_MAX + 100).contains(&len), "{len}");
+        }
+    }
+
+    /// A body that ends is given whole, read by the charset it names.
+    #[tokio::test]
+    async fn a_bench_reply_has_the_whole_body_in_its_charset() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut s, _) = l.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = s.read(&mut buf).await;
+            let _ = s
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=iso-8859-1\r\n\
+                      Content-Length: 5\r\n\r\ncaf\xe9\n",
+                )
+                .await;
+        });
+        let resp = send_to(port, Duration::from_secs(10)).await;
+        assert_eq!(resp["body"], "caf\u{e9}\n", "{resp}");
+        assert_eq!(resp["body_truncated"], false, "{resp}");
+    }
+
+    #[test]
+    fn a_json_prefix_takes_the_room_it_is_given() {
+        for s in [
+            "plain",
+            "q\"\\\n\r\t\u{8}\u{c}",
+            "\u{0}\u{1f}\u{7f}",
+            "caf\u{e9} \u{1f600}",
+        ] {
+            let quoted = |s: &str| serde_json::json!(s).to_string().len() - 2;
+            assert_eq!(json_prefix(s, quoted(s)), s);
+            for room in 0..quoted(s) {
+                let cut = json_prefix(s, room);
+                assert!(cut.len() < s.len() && s.starts_with(cut));
+                assert!(quoted(cut) <= room, "{cut:?} in {room}");
+            }
+        }
+    }
+
+    async fn ctx(nats: &egress::testkit::FakeNats) -> OpCtx {
+        use egress::testkit::{direct_settings, http, resolver};
+        let egress = egress::state::EgressState::new(resolver(&[]));
+        egress.apply_authorize(&direct_settings(1));
+        OpCtx {
+            pub_clone: nats.client().await,
+            status_subj: "cfx.node.n1.status".into(),
+            result_subj: "cfx.results.n1".into(),
+            node_id: "n1".into(),
+            http: http(),
+            api_url: "http://127.0.0.1:9".into(),
+            api_key: "k".into(),
+            egress,
+        }
+    }
+
+    /// The node's loop goes on at once, whatever the server does, and the answer follows.
+    #[tokio::test]
+    async fn a_bench_send_is_not_waited_for() {
+        let nats = egress::testkit::FakeNats::start().await;
+        let ctx = ctx(&nats).await;
+        let port = endless("", Vec::new(), Duration::from_secs(60)).await;
+        let cmd = serde_json::json!({
+            "type": "repeater", "command_id": "c1", "url": format!("http://127.0.0.1:{port}/"),
+        });
+        let asked = std::time::Instant::now();
+        spawn_bench(cmd, ctx.clone(), bench_client(), Duration::from_secs(1));
+        assert!(asked.elapsed() < Duration::from_millis(500));
+        assert_eq!(nats.first("repeater_result"), None);
+        let resp = nats.wait_for("repeater_result").await.expect("no answer");
+        assert_eq!(resp["command_id"], "c1", "{resp}");
+        assert_eq!(resp["node_id"], "n1", "{resp}");
+        assert_eq!(resp["ok"], false, "{resp}");
+    }
+
+    /// A send by a node that fetches its proxy settings first, which takes a second, to a
+    /// server that never answers: the answer, how long it took, and whether the server was
+    /// connected to.
+    async fn send_after_settings(within: Duration) -> (serde_json::Value, Duration, bool) {
+        use egress::testkit::{FakePlatform, direct_settings, ok};
+        let nats = egress::testkit::FakeNats::start().await;
+        let platform = FakePlatform::start(|_, _| {
+            std::thread::sleep(Duration::from_secs(1));
+            ok(direct_settings(2))
+        })
+        .await;
+        let mut ctx = ctx(&nats).await;
+        ctx.api_url = platform.url.clone();
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cmd = serde_json::json!({
+            "type": "repeater", "command_id": "c1",
+            "url": format!("http://{}/", server.local_addr().unwrap()),
+            "egress_expect": {"mode": "direct", "rev": 2},
+        });
+        let asked = std::time::Instant::now();
+        spawn_bench(cmd, ctx.clone(), bench_client(), within);
+        let resp = nats.wait_for("repeater_result").await.expect("no answer");
+        let took = asked.elapsed();
+        assert_eq!(platform.requests().len(), 1);
+        assert_eq!(resp["ok"], false, "{resp}");
+        let sent = tokio::time::timeout(Duration::from_millis(300), server.accept()).await;
+        (resp, took, sent.is_ok())
+    }
+
+    /// The time the settings took is part of the send's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_bench_send_has_the_time_its_settings_left() {
+        let (resp, took, sent) = send_after_settings(Duration::from_secs(3)).await;
+        let error = resp["error"].as_str().unwrap();
+        assert!(error.contains("did not answer in time"), "{resp}");
+        assert!(sent, "the request was not sent");
+        assert!(took < Duration::from_millis(3700), "took {took:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_bench_send_whose_settings_took_all_its_time_is_not_made() {
+        let (resp, _, sent) = send_after_settings(Duration::from_millis(500)).await;
+        let error = resp["error"].as_str().unwrap();
+        assert!(error.contains("took too long to fetch"), "{resp}");
+        assert!(!sent, "the request was sent");
+    }
+
+    /// An answer over the broker's limit was dropped without a word.
+    #[tokio::test]
+    async fn an_answer_the_broker_does_not_take_is_replaced_by_one_that_says_so() {
+        let nats = egress::testkit::FakeNats::start().await;
+        let ctx = ctx(&nats).await;
+        let big = serde_json::json!({ "ok": true, "headers": "h".repeat(2 << 20) });
+        ctx.reply("repeater_result", "c2", big).await;
+        let resp = nats.wait_for("repeater_result").await.expect("no answer");
+        assert_eq!(resp["command_id"], "c2", "{resp}");
+        assert_eq!(resp["ok"], false, "{resp}");
+        let error = resp["error"].as_str().unwrap();
+        assert!(error.contains("could not send its answer"), "{resp}");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod shell_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[tokio::test]
+    async fn a_shell_command_gives_its_output_and_exit_code() {
+        let resp = shell_run("echo out; echo err >&2; exit 3", Duration::from_secs(20)).await;
+        let want = serde_json::json!({
+            "ok": true, "stdout": "out\n", "stderr": "err\n", "exit_code": 3,
+        });
+        assert_eq!(resp, want);
+    }
+
+    /// The command and what it started are both stopped.
+    #[tokio::test]
+    async fn a_shell_command_that_does_not_end_is_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid = dir.path().join("pid");
+        let command = format!("sleep 60 & echo $! > '{}'; wait", pid.display());
+        let asked = Instant::now();
+        let resp = shell_run(&command, Duration::from_secs(1)).await;
+        assert!(asked.elapsed() < Duration::from_secs(20));
+        assert_eq!(resp["ok"], false, "{resp}");
+        assert!(
+            resp["error"].as_str().unwrap().contains("stopped"),
+            "{resp}"
+        );
+        let pid: libc::pid_t = std::fs::read_to_string(pid)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        // Its new parent reaps it, which may take a moment.
+        for _ in 0..100 {
+            // SAFETY: signal 0 only asks whether the process is there.
+            if unsafe { libc::kill(pid, 0) } == -1 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("what the command started was left running");
+    }
+
+    /// A process left in the background holds the output open.
+    #[tokio::test]
+    async fn a_shell_command_is_answered_when_it_ends_whatever_it_left_running() {
+        let asked = Instant::now();
+        let resp = shell_run("sleep 30 & echo done", Duration::from_secs(20)).await;
+        assert!(asked.elapsed() < Duration::from_secs(15));
+        assert_eq!(resp["stdout"], "done\n", "{resp}");
+        assert_eq!(resp["exit_code"], 0, "{resp}");
+    }
+
+    #[tokio::test]
+    async fn endless_shell_output_is_read_and_not_kept() {
+        let out = ShellOutput::read(Some(tokio::io::AsyncReadExt::take(
+            tokio::io::repeat(b'y'),
+            50 << 20,
+        )));
+        let kept = Arc::clone(&out.kept);
+        let text = shell_cap(out.text().await);
+        assert!(text.ends_with("[output truncated]"));
+        assert!(kept.lock().unwrap().len() < 1 << 20);
     }
 }
 
@@ -4782,6 +5593,34 @@ mod egress_tests {
         assert_eq!(reported, vec![json!(80)], "{:?}", nats.types());
     }
 
+    /// Every port scan comes with a delay, set by the user or not. doorward paces one that
+    /// asks for the governor by name with it all the same, so what the op says is passed on.
+    #[tokio::test]
+    async fn a_port_scan_asks_doorward_for_the_governor_by_name() {
+        let doorward = FakeEngine::start(|_| async { vec![json!({"type": "done"})] }).await;
+        let nats = FakeNats::start().await;
+        let platform = FakePlatform::start(|_, _| (500, json!({}))).await;
+        let st = EgressState::new(resolver(&[]));
+        st.apply_authorize(&direct_settings(1));
+        for adaptive in [true, false] {
+            let data = json!({"targets": ["127.0.0.1"], "ports": [80], "tasks": 2,
+                "delay": 10, "timeout": 2000, "adaptive": adaptive});
+            run(
+                op(&format!("op-pace-{adaptive}"), "network-scan-ds", data),
+                ctx(&nats, &platform, &st).await,
+                &[("doorward", doorward.port)],
+                &nats,
+            )
+            .await;
+        }
+        let asked: Vec<Value> = doorward
+            .seen()
+            .iter()
+            .map(|r| json!([r["tasks"], r["delay"], r["adaptive"]]))
+            .collect();
+        assert_eq!(asked, [json!([2, 10, true]), json!([2, 10, false])]);
+    }
+
     async fn bench_lease(rec: &Recorder) -> egress::gateway::Lease {
         let st = proxied_state(rec);
         let platform = FakePlatform::start(|_, _| (500, json!({}))).await;
@@ -4808,7 +5647,7 @@ mod egress_tests {
         let lease = bench_lease(&rec).await;
         let cmd =
             json!({"method": "GET", "url": format!("http://app.example.test:{}/x", target.port)});
-        let resp = bench_send(&bench_client(), &cmd, Some(&lease)).await;
+        let resp = bench_send(&bench_client(), &cmd, Some(&lease), BENCH_WITHIN).await;
         assert_eq!(resp["ok"], true, "{resp}");
         assert_eq!(resp["status"], 200, "{resp}");
         assert_eq!(resp["body"], "hello");
@@ -4822,7 +5661,7 @@ mod egress_tests {
         // A private destination is refused on the node and never reaches the proxy, and
         // the reply says so without naming the gateway or its credentials.
         let cmd = json!({"method": "GET", "url": format!("http://127.0.0.1:{}/", target.port)});
-        let resp = bench_send(&bench_client(), &cmd, Some(&lease)).await;
+        let resp = bench_send(&bench_client(), &cmd, Some(&lease), BENCH_WITHIN).await;
         assert_eq!(resp["ok"], false, "{resp}");
         assert_eq!(
             resp["error"],
@@ -4862,7 +5701,7 @@ mod egress_tests {
         let rec = Recorder::start(to_loopback).await;
         let lease = bench_lease(&rec).await;
         let cmd = json!({"method": "GET", "url": format!("http://app.example.test:{first}/")});
-        let resp = bench_send(&bench_client(), &cmd, Some(&lease)).await;
+        let resp = bench_send(&bench_client(), &cmd, Some(&lease), BENCH_WITHIN).await;
         assert_eq!(resp["status"], 302, "{resp}");
         assert_eq!(second.connections(), 0, "the redirect was followed");
         assert_eq!(rec.seen().len(), 1);
@@ -5003,6 +5842,64 @@ mod egress_tests {
         );
     }
 
+    /// Stopping a workflow ends the op it is running: the engine's connection is closed,
+    /// which ends the scan behind it, though the engine has said nothing since its ack.
+    /// The op is left for a resume to dispatch again. A port scan never looked for a stop.
+    #[tokio::test]
+    async fn stopping_a_workflow_closes_its_engine_connection() {
+        let target = "http://127.0.0.1:9/";
+        let ports = json!({"targets": ["127.0.0.1"], "ports": "1-65535", "tasks": 1});
+        for (op_type, ext, data) in [
+            ("network-scan-ds", "doorward", ports),
+            ("web-crawl-1", "ambulo", json!({"seed": target})),
+            ("vuln-scan-1", "plessor", json!({"target": target})),
+            ("service-enum-1", "toolmark", json!({"target": target})),
+            ("takeover-1", "voyage", json!({"domain": "example.test"})),
+            (
+                "subdomain-enum-ds",
+                "voyage",
+                json!({"domain": "example.test", "disable_active": true}),
+            ),
+        ] {
+            let nats = FakeNats::start().await;
+            let platform = FakePlatform::start(|_, _| (500, json!({}))).await;
+            let st = EgressState::new(resolver(&[]));
+            st.apply_authorize(&direct_settings(1));
+            let (port, closed, started) = scanning_engine().await;
+            let c = ctx(&nats, &platform, &st).await;
+            let client = c.pub_clone.clone();
+            let op_id = format!("op-stop-{op_type}");
+            let engines = [(ext, port)];
+            let run =
+                ops::test_engines::with(&engines, run_operation(op(&op_id, op_type, data), c));
+            let stop = async {
+                started.notified().await;
+                // Let the op read the ack, so that nothing more is on its way to it.
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                cancel_workflow(&format!("wf-{op_id}"));
+            };
+            let (ran, ()) = tokio::join!(tokio::time::timeout(Duration::from_secs(3), run), stop);
+            assert!(ran.is_ok(), "{op_type} went on after its workflow stopped");
+            for _ in 0..100 {
+                if closed.load(std::sync::atomic::Ordering::SeqCst) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(
+                closed.load(std::sync::atomic::Ordering::SeqCst),
+                "{op_type}: the engine's connection stayed open"
+            );
+            client.flush().await.unwrap();
+            let types = nats.types();
+            assert!(
+                !types.iter().any(|t| t.contains("completed")),
+                "{op_type}: {types:?}"
+            );
+            assert!(!op_is_done(&op_id), "{op_type}");
+        }
+    }
+
     /// The same for a .cfx job: its helper, which asks the engines for ops with no
     /// wrapper, is ended.
     #[cfg(target_os = "linux")]
@@ -5093,12 +5990,14 @@ mod egress_tests {
 /// An op this node cannot run ends with `completed` code 1 on its result subject, as it
 /// always has, now naming the op, the node and the reason, so the scan can say why it
 /// failed. Nothing goes on the status subject: an `operation_completed` there reads as
-/// an op that ran and found nothing.
+/// an op that ran and found nothing. An op its engine did not finish ends the same way.
 #[cfg(test)]
 mod op_failure_tests {
     use super::*;
     use egress::state::EgressState;
-    use egress::testkit::{FakeNats, FakePlatform, direct_settings, http, refusing_port, resolver};
+    use egress::testkit::{
+        FakeEngine, FakeNats, FakePlatform, direct_settings, http, refusing_port, resolver,
+    };
     use serde_json::{Value, json};
 
     const NODE: &str = "node-f";
@@ -5126,10 +6025,31 @@ mod op_failure_tests {
         ext: &str,
         data: Value,
     ) -> (Value, String, Vec<String>, u16) {
+        let (_held, port) = refusing_port();
+        let nats = run_at(platform, op_id, WF, op_type, (ext, port), data).await;
+        let done = nats.wait_for("completed").await.expect("no completed");
+        let subject = nats
+            .published()
+            .into_iter()
+            .find(|(_, v)| v["type"] == "completed")
+            .map(|(s, _)| s)
+            .unwrap();
+        (done, subject, nats.types(), port)
+    }
+
+    /// Runs `op_type` of workflow `wf` on a direct node, with its engine at `place`, and
+    /// returns what it published.
+    async fn run_at(
+        platform: &FakePlatform,
+        op_id: &str,
+        wf: &str,
+        op_type: &str,
+        place: (&str, u16),
+        data: Value,
+    ) -> FakeNats {
         // On Windows an op hands its files over under the toolchain directory, so the
         // test gives it one of its own.
         let _toolchain = crate::toolchain::config::TestToolchainDir::new();
-        let (_held, port) = refusing_port();
         let nats = FakeNats::start().await;
         let st = EgressState::new(resolver(&[]));
         st.apply_authorize(&direct_settings(1));
@@ -5153,26 +6073,19 @@ mod op_failure_tests {
             first["url"] = json!(format!("{}/wl", platform.url));
         }
         let cmd = json!({
-            "type": "operation", "operation_id": op_id, "workflow_id": WF,
+            "type": "operation", "operation_id": op_id, "workflow_id": wf,
             "op_type": op_type, "pre_claimed": true, "data": data,
         });
         let client = ctx.pub_clone.clone();
         // An op that hangs fails the test in a minute, rather than holding up the run.
         tokio::time::timeout(
             std::time::Duration::from_secs(60),
-            ops::test_engines::with(&[(ext, port)], run_operation(cmd, ctx)),
+            ops::test_engines::with(&[place], run_operation(cmd, ctx)),
         )
         .await
         .expect("the op ended within a minute");
         client.flush().await.unwrap();
-        let done = nats.wait_for("completed").await.expect("no completed");
-        let subject = nats
-            .published()
-            .into_iter()
-            .find(|(_, v)| v["type"] == "completed")
-            .map(|(s, _)| s)
-            .unwrap();
-        (done, subject, nats.types(), port)
+        nats
     }
 
     async fn assert_failed_with_reason(op_type: &str, engine: &str, data: Value) {
@@ -5312,6 +6225,141 @@ mod op_failure_tests {
         assert_failed_with_reason("content-discovery-db", "ambulo", data).await;
     }
 
+    /// Every op, its engine, and what that engine answers it with when it finds one thing
+    /// and finishes.
+    fn finished_ops() -> Vec<(&'static str, &'static str, Value, Vec<Value>)> {
+        let target = "http://127.0.0.1:9/";
+        let done = || json!({"type": "done"});
+        let finding = || json!({"type": "finding", "data": {"target": target}});
+        let path = json!({"type": "result", "status": "found", "url": target, "code": 200});
+        let port = json!({"type": "result", "status": "open", "host": "127.0.0.1", "port": 22});
+        let name = json!({"type": "result", "status": "found", "subdomain": "a.example.test"});
+        vec![
+            (
+                "web-crawl-1",
+                "ambulo",
+                json!({"seed": target}),
+                vec![json!({"type": "url", "url": target}), done()],
+            ),
+            (
+                "content-discovery-db",
+                "ambulo",
+                json!({"url": target, "wordlist_url": ""}),
+                vec![path, done()],
+            ),
+            (
+                "content-discovery-ds",
+                "ambulo",
+                json!({"mode": "probe", "probe_url": target}),
+                vec![json!({"status": "found", "code": 200})],
+            ),
+            (
+                "vuln-scan-1",
+                "plessor",
+                json!({"target": target}),
+                vec![finding(), done()],
+            ),
+            (
+                "service-enum-1",
+                "toolmark",
+                json!({"target": target}),
+                vec![finding(), done()],
+            ),
+            (
+                "takeover-1",
+                "voyage",
+                json!({"domain": "example.test"}),
+                vec![finding(), done()],
+            ),
+            (
+                "subdomain-enum-ds",
+                "voyage",
+                json!({"domain": "example.test", "disable_active": true}),
+                vec![name, done()],
+            ),
+            (
+                "origin-discovery-1",
+                "voyage",
+                json!({"domain": "example.test"}),
+                vec![json!({"status": "completed", "results": [{"ip": "192.0.2.1"}]})],
+            ),
+            (
+                "network-scan-ds",
+                "doorward",
+                json!({"targets": ["127.0.0.1"], "ports": [22], "tasks": 1}),
+                vec![port, done()],
+            ),
+        ]
+    }
+
+    /// Runs `op_type` with its engine answering `lines` and closing the connection:
+    /// what the op published of itself, and how many results.
+    async fn run_answered(
+        op_id: &str,
+        op_type: &str,
+        ext: &str,
+        data: Value,
+        lines: Vec<Value>,
+    ) -> (Value, FakeNats, usize) {
+        let engine = FakeEngine::start(move |_| {
+            let lines = lines.clone();
+            async move { lines }
+        })
+        .await;
+        let platform = FakePlatform::start(|_, _| (200, json!("word"))).await;
+        let place = (ext, engine.port);
+        let nats = run_at(&platform, op_id, WF, op_type, place, data).await;
+        let done = nats.wait_for("completed").await.expect("no completed");
+        let results = nats.types().iter().filter(|t| *t == "result").count();
+        (done, nats, results)
+    }
+
+    /// An engine that is killed, or that gives an op up with an error, has not finished
+    /// it. The op used to end as one that ran and found whatever had come by then.
+    #[tokio::test]
+    async fn an_op_its_engine_did_not_finish_fails_and_keeps_what_was_found() {
+        let mut wrong = Vec::new();
+        for (n, (op_type, ext, data, answer)) in finished_ops().into_iter().enumerate() {
+            let (last, found) = answer.split_last().unwrap();
+            // The two that answer in one line say an error there as their status.
+            let gave_up = match last["type"].as_str() {
+                Some(_) => json!({"type": "error", "message": "boom"}),
+                None => json!({"status": "error", "message": "boom"}),
+            };
+            let reported = format!("{ext} reported an error: boom");
+            let cut = format!("{ext} stopped before it finished");
+            let mut endings = vec![(vec![gave_up.clone()], &reported), (Vec::new(), &cut)];
+            if last["type"] == "done" {
+                endings.push((vec![gave_up, last.clone()], &reported));
+            }
+            for (e, (ending, why)) in endings.into_iter().enumerate() {
+                let op_id = format!("op-unfinished-{n}-{e}");
+                let lines = [found, &ending].concat();
+                let (done, nats, results) =
+                    run_answered(&op_id, op_type, ext, data.clone(), lines).await;
+                let failed = done["code"] == 1 && done["error"] == why.as_str();
+                let ended = nats.first("operation_completed").is_some() || op_is_done(&op_id);
+                if !failed || ended || results != found.len() {
+                    wrong.push(format!("{op_type} {e}: {done} {:?}", nats.types()));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    #[tokio::test]
+    async fn an_op_its_engine_finished_completes() {
+        for (n, (op_type, ext, data, answer)) in finished_ops().into_iter().enumerate() {
+            let op_id = format!("op-finished-{n}");
+            let (done, nats, results) = run_answered(&op_id, op_type, ext, data, answer).await;
+            assert_eq!(done["code"], 0, "{op_type}: {done}");
+            assert_eq!(results, 1, "{op_type}: {:?}", nats.types());
+            let said = nats.wait_for("operation_completed").await;
+            assert!(said.is_some(), "{op_type}: {:?}", nats.types());
+            assert!(op_is_done(&op_id), "{op_type}");
+        }
+    }
+
     /// A downloaded wordlist used to be written to a fixed name in /tmp, following
     /// whatever was already there. One planted there as a link to another file must not
     /// have that file overwritten, whichever of the five downloads it is.
@@ -5385,6 +6433,89 @@ mod op_failure_tests {
         }
     }
 
+    /// A link that ran out is answered with an error page. That was the op's wordlist, and
+    /// the op ended as one that had tried every word. It fails with what the storage said,
+    /// and its engine is not asked for anything, whichever of the downloads it is.
+    #[tokio::test]
+    async fn an_op_whose_wordlist_cannot_be_downloaded_fails_and_asks_its_engine_nothing() {
+        let url = "http://127.0.0.1:9/";
+        let refused =
+            |what| format!("the {what} could not be downloaded: the storage answered 403");
+        // The op, what it is sent, how many downloads are answered before one is refused,
+        // and why it fails.
+        let cases = [
+            (
+                "content-discovery-ds",
+                "ambulo",
+                json!({"url": url, "wordlist_url": "", "wordlist_lines": 500}),
+                0,
+                refused("wordlist"),
+            ),
+            (
+                "content-discovery-db",
+                "ambulo",
+                json!({"url": url, "wordlists": [{"id": "common", "url": ""}]}),
+                0,
+                refused("wordlist"),
+            ),
+            (
+                "content-discovery-ds",
+                "ambulo",
+                json!({"url": url, "wordlist_url": "", "recurse": true, "recurse_depth": 1,
+                       "recurse_wordlist_url": ""}),
+                1,
+                refused("recursion wordlist"),
+            ),
+            // One that is answered, with something that is not the whole list.
+            (
+                "content-discovery-ds",
+                "ambulo",
+                json!({"url": url, "wordlist_url": "", "wordlist_lines": 500}),
+                1,
+                "the wordlist came with 1 of its 500 words".to_string(),
+            ),
+            (
+                "subdomain-enum-ds",
+                "voyage",
+                json!({"domain": "example.test", "wordlist_url": ""}),
+                0,
+                refused("wordlist"),
+            ),
+            (
+                "subdomain-enum-ds",
+                "voyage",
+                json!({"domain": "example.test", "wordlists": [{"id": "names", "url": ""}]}),
+                0,
+                refused("wordlist"),
+            ),
+        ];
+        let mut wrong = Vec::new();
+        for (n, (op_type, ext, data, answered, why)) in cases.into_iter().enumerate() {
+            let asked = std::sync::atomic::AtomicUsize::new(0);
+            let platform = FakePlatform::start(move |_, _| {
+                match asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < answered {
+                    true => (200, json!("word")),
+                    false => (403, json!("<Error><Code>ExpiredRequest</Code></Error>")),
+                }
+            })
+            .await;
+            let engine = FakeEngine::start(|_| async { vec![json!({"type": "done"})] }).await;
+            let op_id = format!("op-expired-{n}");
+            let place = (ext, engine.port);
+            let nats = run_at(&platform, &op_id, WF, op_type, place, data).await;
+            let done = nats.wait_for("completed").await.expect("no completed");
+            let said = done["error"].as_str().unwrap_or_default();
+            if done["code"] != 1
+                || !said.starts_with(&why)
+                || engine.connections() != 0
+                || op_is_done(&op_id)
+            {
+                wrong.push(format!("{n} {op_type}: {done}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
     /// A wordlist that downloaded but could not be written fails the op with the reason,
     /// rather than sending the engine a path to a file that is not the list. Here the
     /// recursion list's name is one the op has already written.
@@ -5412,6 +6543,89 @@ mod op_failure_tests {
             !types.iter().any(|t| t == "operation_completed"),
             "{types:?}"
         );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod pid_file_tests {
+    use super::*;
+
+    /// Set for this test's own process when it is started again as a daemon.
+    const AS_DAEMON: &str = "CFX_TEST_AS_DAEMON";
+
+    /// A PID file is left by a node that was killed, and its number can be anything's by
+    /// the next start. The node took any live process for its daemon: it refused to start,
+    /// or with --force ended that process.
+    #[test]
+    fn only_this_node_s_daemon_is_taken_for_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("alpha.pid");
+        let names = |pid: u32| {
+            std::fs::write(&file, pid.to_string()).unwrap();
+            running_daemon(&file, "alpha")
+        };
+        let start = |args: &[&str]| {
+            std::process::Command::new("sh")
+                .args(["-c", "echo; read _", "node"])
+                .args(args)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap()
+        };
+        let mut daemon = start(&["daemon", "alpha", "--data-dir", "/x"]);
+        let mut other_node = start(&["daemon", "beta", "--data-dir", "/x"]);
+        let mut unrelated = start(&["alpha"]);
+        for child in [&mut daemon, &mut other_node, &mut unrelated] {
+            // Its line says it is past the exec, so it has the arguments it was given.
+            let mut line = [0u8; 1];
+            std::io::Read::read_exact(child.stdout.as_mut().unwrap(), &mut line).unwrap();
+        }
+        assert_eq!(names(daemon.id()), Some(daemon.id()));
+        assert_eq!(names(other_node.id()), None, "the daemon of another node");
+        assert_eq!(names(unrelated.id()), None, "an unrelated process");
+
+        daemon.kill().unwrap();
+        // Ended, and not yet waited for.
+        let ended = std::time::Instant::now();
+        while names(daemon.id()).is_some() {
+            assert!(ended.elapsed().as_secs() < 10, "a daemon that has ended");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        for mut child in [daemon, other_node, unrelated] {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        std::fs::write(&file, "x").unwrap();
+        assert_eq!(running_daemon(&file, "alpha"), None);
+        assert_eq!(running_daemon(&dir.path().join("none.pid"), "alpha"), None);
+    }
+
+    /// In a container the new daemon is often given the number the old one had, and after
+    /// a restart one of its threads can have it.
+    #[test]
+    fn a_daemon_does_not_take_itself_for_the_one_before_it() {
+        if std::env::var_os(AS_DAEMON).is_none() {
+            let me = "pid_file_tests::a_daemon_does_not_take_itself_for_the_one_before_it";
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", me, "daemon", "alpha"])
+                .env(AS_DAEMON, "1")
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(said.contains("1 passed"), "{said}");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("alpha.pid");
+        std::fs::write(&file, std::process::id().to_string()).unwrap();
+        assert_eq!(running_daemon(&file, "alpha"), None, "itself");
+        #[cfg(target_os = "linux")]
+        for thread in std::fs::read_dir("/proc/self/task").unwrap() {
+            let id = thread.unwrap().file_name();
+            std::fs::write(&file, id.to_str().unwrap()).unwrap();
+            assert_eq!(running_daemon(&file, "alpha"), None, "its thread {id:?}");
+        }
     }
 }
 
@@ -5736,19 +6950,36 @@ mod credential_scope_tests {
         data: Value,
         hosts: Value,
     ) -> (Value, Vec<String>) {
+        let saved = ok(json!({
+            "name": "app", "auth_type": "bearer", "config": {},
+            "secret": {"token": "saved-token"}, "scope_hosts": hosts,
+        }));
+        engine_request_given(op_type, ext, op_id, data, saved).await
+    }
+
+    /// [`engine_request`], with what the platform answers when asked for the credential.
+    async fn engine_request_given(
+        op_type: &str,
+        ext: &str,
+        op_id: &str,
+        mut data: Value,
+        credential: (u16, Value),
+    ) -> (Value, Vec<String>) {
         let engine = FakeEngine::start(|_| async { vec![json!({"type": "done"})] }).await;
         let nats = FakeNats::start().await;
         let platform = FakePlatform::start(move |path, _| {
             if path == "/api/v1/creds/resolve" {
-                ok(json!({
-                    "name": "app", "auth_type": "bearer", "config": {},
-                    "secret": {"token": "saved-token"}, "scope_hosts": hosts.clone(),
-                }))
+                credential.clone()
+            } else if path == "/wl" {
+                (200, json!("admin"))
             } else {
                 (404, json!({"status": 404, "message": "not here"}))
             }
         })
         .await;
+        if data.get("wordlist_url").is_some() {
+            data["wordlist_url"] = json!(format!("{}/wl", platform.url));
+        }
         let st = EgressState::new(resolver(&[]));
         st.apply_authorize(&direct_settings(1));
         let ctx = OpCtx {
@@ -5804,6 +7035,86 @@ mod credential_scope_tests {
         ])
     }
 
+    /// An op whose credential cannot be used covers less than it was asked to, and says so
+    /// rather than reading as a clean scan of what is behind the sign-in.
+    #[tokio::test]
+    async fn an_op_whose_credential_cannot_be_used_says_it_ran_signed_out() {
+        // A wordlist is handed over by its path on Windows, from a file made in there.
+        let _toolchain = toolchain::config::TestToolchainDir::new();
+        let mut untold = Vec::new();
+        for (op_type, ext, mut data) in [
+            ("web-crawl-1", "ambulo", json!({"seed": TARGET})),
+            (
+                "content-discovery-db",
+                "ambulo",
+                json!({"url": TARGET, "wordlist_url": ""}),
+            ),
+            ("service-enum-1", "toolmark", json!({"target": TARGET})),
+            ("vuln-scan-1", "plessor", json!({"target": TARGET})),
+            (
+                "vuln-scan-1",
+                "plessor",
+                json!({"target": TARGET, "mode": "inject", "endpoints": endpoints()}),
+            ),
+        ] {
+            // One the platform refuses, and one it gives whose token no header can hold.
+            for (cid, answer, why) in [
+                (
+                    "cs-revoked",
+                    (
+                        403,
+                        json!({"status": 403, "message": "credential was revoked"}),
+                    ),
+                    "credential was revoked",
+                ),
+                (
+                    "cs-unsendable",
+                    ok(json!({
+                        "name": "app", "auth_type": "bearer", "config": {},
+                        "secret": {"token": "saved\ntoken"}, "scope_hosts": [],
+                    })),
+                    "its Authorization header holds a character",
+                ),
+            ] {
+                data["credential_id"] = json!(cid);
+                let id = format!("op-{cid}-{op_type}-{}", data["mode"].as_str().unwrap_or(""));
+                let (req, notes) =
+                    engine_request_given(op_type, ext, &id, data.clone(), answer).await;
+                assert!(req["auth"].is_null(), "{id}: {req}");
+                if !notes
+                    .iter()
+                    .any(|n| n.contains("runs signed out") && n.contains(why))
+                {
+                    untold.push(format!("{id}: {notes:?}"));
+                }
+            }
+        }
+        assert!(untold.is_empty(), "{}", untold.join("\n"));
+    }
+
+    /// An identity an authorization test had to leave out is named, as is why.
+    #[tokio::test]
+    async fn an_identity_left_out_of_an_authorization_test_is_named() {
+        let data = json!({
+            "target": TARGET, "mode": "authz", "endpoints": endpoints(),
+            "identities": [{"role": "admin", "credential_id": "cs-revoked"}, {"role": "guest"}],
+        });
+        let refused = (
+            403,
+            json!({"status": 403, "message": "credential was revoked"}),
+        );
+        let (req, notes) =
+            engine_request_given("vuln-scan-1", "plessor", "op-cs-left-out", data, refused).await;
+        assert_eq!(req["identities"].as_array().unwrap().len(), 1, "{req}");
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains("identity 'admin' was not tested")
+                    && n.contains("credential was revoked")),
+            "{notes:?}"
+        );
+    }
+
     /// Injection, structure fuzzing, request-shape discovery and authorization testing
     /// all take a list of endpoints. One on a host the credential was not saved for is
     /// not handed to the engine with the credential, however its URL is written.
@@ -5855,6 +7166,32 @@ mod credential_scope_tests {
                 "{mode}: the operator was not told: {notes:?}"
             );
         }
+    }
+
+    /// The engine holds a recorded flow to the target and the scope list, so it is given
+    /// the list the operation came with. What the workflow did not set, as this one sets no
+    /// posture, is left out of the request: plessor refuses one with a null in its place.
+    #[tokio::test]
+    async fn a_recorded_flow_goes_to_the_engine_with_the_scope_list() {
+        let data = json!({
+            "target": TARGET, "mode": "flow", "scope": ["pay.victim.test"],
+            "flow_name": "checkout", "other_steps": [],
+            "steps": [{"method": "GET", "url": "http://app.victim.test/cart", "status": 200},
+                      {"method": "POST", "url": "https://pay.victim.test/pay", "status": 200}],
+        });
+        let (req, _) =
+            engine_request("vuln-scan-1", "plessor", "op-flow-scope", data, json!([])).await;
+        assert_eq!(req["operation"], "flow", "{req}");
+        assert_eq!(req["steps"].as_array().unwrap().len(), 2, "{req}");
+        assert_eq!(req["scope"], json!(["pay.victim.test"]), "{req}");
+        let nulls: Vec<&String> = req
+            .as_object()
+            .unwrap()
+            .iter()
+            .filter(|(_, v)| v.is_null())
+            .map(|(k, _)| k)
+            .collect();
+        assert!(nulls.is_empty(), "sent as null: {nulls:?}");
     }
 
     /// A credential that records no hosts is not restricted, on the platform or here.
@@ -5955,6 +7292,320 @@ mod credential_scope_tests {
             engine_request("web-crawl-1", "ambulo", "op-cs-crawl-anon", data, json!([])).await;
         assert_eq!(req["follow_external"], true);
         assert_eq!(req["scope_hosts"], json!(["m.attacker.test"]));
+    }
+}
+
+#[cfg(test)]
+mod node_update_tests {
+    use super::*;
+    use crate::toolchain::{install::DashboardUpdate, packaging::Manager};
+
+    fn did(restart: bool, cli_managed_by: Option<Manager>) -> DashboardUpdate {
+        DashboardUpdate {
+            restart,
+            cli_managed_by,
+            data: Default::default(),
+        }
+    }
+
+    /// The platform refuses to authorize a node it has as online, so one that restarts
+    /// says it is ending, after it has said what the update did.
+    #[test]
+    fn a_node_that_restarts_after_an_update_says_it_is_ending() {
+        let events = node_updated_events(Some(&did(true, None)), "alpha");
+        assert_eq!(
+            events,
+            [
+                serde_json::json!({"type": "node_updated", "success": true,
+                    "restarting": true, "node_id": "alpha"}),
+                serde_json::json!({"type": "terminated", "reason": "updated",
+                    "node_id": "alpha"}),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_node_that_stays_up_after_an_update_does_not_say_it_is_ending() {
+        assert_eq!(
+            node_updated_events(Some(&did(false, Some(Manager::Apt))), "alpha"),
+            [serde_json::json!({"type": "node_updated", "success": true,
+                "restarting": false, "node_id": "alpha", "managed_by": "apt",
+                "message": "installed by apt; update it with apt"})]
+        );
+        assert_eq!(
+            node_updated_events(None, "alpha"),
+            [serde_json::json!({"type": "node_updated", "success": false,
+                "restarting": false, "node_id": "alpha"})]
+        );
+    }
+
+    /// An executable shell script at `path`, which can be run once this returns. A process
+    /// that another test forked while the file was open for writing holds it open until it
+    /// execs, and until then the script is busy and does not run.
+    #[cfg(unix)]
+    fn script(path: &std::path::Path, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        let text = format!("#!/bin/sh\n[ \"$1\" = --try ] && exit 0\n{body}\n");
+        fs::write(path, text).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        for _ in 0..500 {
+            match std::process::Command::new(path).arg("--try").status() {
+                Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                tried => return assert!(tried.unwrap().success()),
+            }
+        }
+        panic!("{} stayed busy", path.display());
+    }
+
+    /// A daemon that ends because it was updated ends the supervisor's loop, which stops
+    /// the other nodes, so all of them start again as the new version. It was held as a
+    /// node that had crashed, and stayed offline until someone restarted the service.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_updated_node_ends_the_supervisor_and_the_nodes_beside_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        fs::create_dir_all(nodes_dir(base)).unwrap();
+        for id in ["alpha", "beta"] {
+            fs::write(
+                nodes_dir(base).join(format!("{id}.toml")),
+                format!("api_key = \"k\"\nnode_id = \"{id}\"\napi_url = \"http://127.0.0.1:1\"\n"),
+            )
+            .unwrap();
+        }
+        assert_eq!(discover_nodes(base).unwrap(), ["alpha", "beta"]);
+        // Run as `node daemon <id> --data-dir <base>`.
+        let exe = base.join("node");
+        script(
+            &exe,
+            &format!(
+                "[ \"$2\" = alpha ] && exit {UPDATED_EXIT}\n\
+                 trap 'echo stopped >\"$4/beta\"; exit 0' TERM\n\
+                 while :; do sleep 0.1; done"
+            ),
+        );
+        let children = ["alpha", "beta"]
+            .into_iter()
+            .map(|id| {
+                let child = spawn_node_daemon(&exe, base, id, false).expect("starts");
+                (id.to_string(), child)
+            })
+            .collect();
+        let ended = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            supervise(&exe, base, false, children, None, || ()),
+        )
+        .await
+        .expect("the supervisor goes on with the updated node held");
+        let Ended::Updated(mut ran) = ended else {
+            panic!("{ended:?}");
+        };
+        ran.sort();
+        assert_eq!(ran, ["alpha", "beta"]);
+        assert_eq!(
+            fs::read_to_string(base.join("beta")).unwrap().trim(),
+            "stopped"
+        );
+    }
+
+    /// A node that could not start because the platform was out of reach, or refused it for
+    /// a time, is started again after a while. It was held like one that had crashed, until
+    /// someone restarted the service.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_node_the_platform_did_not_take_is_started_again_later() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        fs::create_dir_all(nodes_dir(base)).unwrap();
+        let ids = ["alpha", "crashed"].map(String::from);
+        for id in &ids {
+            fs::write(
+                nodes_dir(base).join(format!("{id}.toml")),
+                format!("api_key = \"k\"\nnode_id = \"{id}\"\napi_url = \"http://127.0.0.1:1\"\n"),
+            )
+            .unwrap();
+        }
+        // Run as `node daemon <id> --data-dir <base>`. The second start of alpha ends the
+        // supervisor's loop, which nothing else here does.
+        let exe = base.join("node");
+        script(
+            &exe,
+            &format!(
+                "echo started >>\"$4/$2\"\n\
+                 [ \"$2\" = crashed ] && exit 1\n\
+                 [ $(wc -l <\"$4/$2\") = 1 ] && exit {TRY_LATER_EXIT}\n\
+                 exit {UPDATED_EXIT}"
+            ),
+        );
+        let started = tokio::time::Instant::now();
+        let children = start_nodes(&exe, base, &ids, false, &[]);
+        // The clock runs ahead while nothing else happens, so this is seconds in earnest.
+        let ended = tokio::time::timeout(
+            std::time::Duration::from_secs(10 * 24 * 3600),
+            supervise(&exe, base, false, children, None, || ()),
+        )
+        .await
+        .expect("the node stays held");
+        assert_eq!(ended, Ended::Updated(vec!["alpha".to_string()]));
+        assert!(started.elapsed() >= TRY_LATER, "{:?}", started.elapsed());
+        let crashed = fs::read_to_string(base.join("crashed")).unwrap();
+        assert_eq!(crashed.lines().count(), 1, "a crash is not started again");
+    }
+
+    /// A node that is busy when the one beside it updates does not hear that it is to stop,
+    /// and is killed without saying it ends. The platform goes on having it as online, so
+    /// it is started again with --force. Without that it was refused as running elsewhere
+    /// and held. A node that had ended on its own, as one that does run elsewhere does, is
+    /// not taken over.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_node_killed_for_an_update_beside_it_is_started_again_with_force() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        fs::create_dir_all(nodes_dir(base)).unwrap();
+        let ids = ["alpha", "busy", "elsewhere"].map(String::from);
+        for id in &ids {
+            fs::write(
+                nodes_dir(base).join(format!("{id}.toml")),
+                format!("api_key = \"k\"\nnode_id = \"{id}\"\napi_url = \"http://127.0.0.1:1\"\n"),
+            )
+            .unwrap();
+        }
+        // Run as `node daemon <id> [--force] --data-dir <base>`. The updated node ends once
+        // the one that is refused has been held.
+        let old = base.join("old");
+        script(
+            &old,
+            &format!(
+                "case \"$2\" in\n\
+                 elsewhere) exit 1;;\n\
+                 alpha) sleep 3; exit {UPDATED_EXIT};;\n\
+                 esac\n\
+                 trap '' TERM\n\
+                 : >\"$4/busy\"\n\
+                 while :; do sleep 0.1; done"
+            ),
+        );
+        let children = start_nodes(&old, base, &ids, false, &[]);
+        assert_eq!(children.len(), 3);
+        let ended = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            supervise(&old, base, false, children, None, || ()),
+        )
+        .await
+        .expect("ends");
+        assert!(
+            base.join("busy").exists(),
+            "it was not yet ignoring the stop"
+        );
+        let Ended::Updated(ran) = ended else {
+            panic!("{ended:?}");
+        };
+
+        // The supervisor that takes over, with the replaced binary.
+        let new = base.join("new");
+        script(&new, "echo \"$*\" >\"$0.$2\"");
+        let started = start_nodes(&new, base, &ids, false, &ran);
+        assert_eq!(started.len(), 3);
+        for (id, mut child) in started {
+            assert!(child.wait().unwrap().success());
+            let force = if id == "elsewhere" { "" } else { "--force " };
+            assert_eq!(
+                fs::read_to_string(base.join(format!("new.{id}")))
+                    .unwrap()
+                    .trim(),
+                format!("daemon {id} {force}--data-dir {}", base.display())
+            );
+        }
+    }
+
+    /// What a node says as it ends is sent before it ends. It was only queued, and the
+    /// process could end before the connection took it off the queue.
+    #[test]
+    fn what_a_node_says_last_is_sent_before_it_ends() {
+        let platform = tokio::runtime::Runtime::new().unwrap();
+        let nats = platform.block_on(egress::testkit::FakeNats::start());
+        // Nothing of the node's runs once `block_on` returns, as after it ended.
+        let node = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        node.block_on(async {
+            let client = nats.client().await;
+            let event = serde_json::json!({"type": "terminated", "node_id": "alpha"});
+            say_last(&client, "cfx.node.alpha.status", &event).await;
+        });
+        let sent = platform.block_on(nats.wait_for("terminated"));
+        assert_eq!(sent.expect("sent")["node_id"], "alpha");
+    }
+
+    /// A node whose connection is down ends all the same.
+    #[test]
+    fn a_node_with_no_connection_does_not_wait_to_say_it_ends() {
+        let platform = tokio::runtime::Runtime::new().unwrap();
+        let nats = platform.block_on(egress::testkit::FakeNats::start());
+        let node = tokio::runtime::Runtime::new().unwrap();
+        let client = node.block_on(nats.client());
+        platform.shutdown_background();
+        node.block_on(async {
+            while client.connection_state() == async_nats::connection::State::Connected {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            let event = serde_json::json!({"type": "terminated"});
+            tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                say_last(&client, "cfx.node.alpha.status", &event),
+            )
+            .await
+            .expect("it waits for the connection");
+        });
+    }
+
+    /// The new supervisor has the process id and the arguments of the one it replaces, so
+    /// a service manager and a terminal see one that never stopped. It is told which nodes
+    /// ran under that one, and does not pass that on to the daemons it starts.
+    #[cfg(unix)]
+    #[test]
+    fn a_supervisor_started_again_keeps_its_process_id_and_arguments() {
+        const NEW: &str = "CFX_TEST_START_AGAIN";
+        const NAME: &str =
+            "node_update_tests::a_supervisor_started_again_keeps_its_process_id_and_arguments";
+        // This test again, in a process of its own, is the supervisor that is replaced,
+        // which an update before had started again too.
+        if let Some(new) = std::env::var_os(NEW) {
+            let new = std::path::Path::new(&new);
+            let mut daemon = spawn_node_daemon(new, new.parent().unwrap(), "alpha", false).unwrap();
+            assert!(daemon.wait().unwrap().success());
+            let ran = ["alpha", "beta"].map(String::from);
+            panic!("{}", start_again(new, &ran));
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let new = dir.path().join("node");
+        script(
+            &new,
+            &format!("echo \"$$ $* <${RAN_BEFORE_ENV}>\" >\"$0.$1\""),
+        );
+        let mut old = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--nocapture"])
+            .env(NEW, &new)
+            .env(RAN_BEFORE_ENV, "gone")
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        assert!(old.wait().unwrap().success());
+        let ran_as = |first: &str| {
+            let said = fs::read_to_string(dir.path().join(format!("node.{first}"))).unwrap();
+            said.trim().to_string()
+        };
+        assert_eq!(
+            ran_as("--exact"),
+            format!("{} --exact {NAME} --nocapture <alpha,beta>", old.id())
+        );
+        let daemon = ran_as("daemon");
+        let args = format!("daemon alpha --data-dir {} <>", dir.path().display());
+        assert!(daemon.ends_with(&args), "{daemon}");
     }
 }
 

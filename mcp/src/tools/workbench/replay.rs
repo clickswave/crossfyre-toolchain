@@ -13,16 +13,18 @@ use super::{
 use crate::confirm::{AskKind, WriteAsk};
 use crate::core::{CallNote, Done, Intent, Mcp, Reason, Refusal, RefusedDest, TrafficRequest};
 use crate::peer::ClientPeer;
+use crate::tools::graphql::Carried;
+use crate::tools::http::{graphql_write, with_carried};
 use crate::tools::overrides::{self, Asked, Via};
 use crate::tools::parse_args;
 use crate::{guard, untrusted};
 use cfx_bridge::{
-    Call, EDIT_ENTRIES_MAX, Edits, ErrorCode, ExchangeResult, McpRef, Origin, PINS_MAX, Part,
-    ReplayParams, ReplayResult,
+    BODY_BYTES_MAX, Call, EDIT_ENTRIES_MAX, Edits, ErrorCode, ExchangeResult, McpRef, Origin,
+    PINS_MAX, Part, ReplayParams, ReplayResult,
 };
 use cfx_scope::Point;
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
@@ -48,8 +50,8 @@ fn safe(method: &str) -> bool {
 }
 
 /// What the request as it will be sent asks for by override, when that is not a read:
-/// a GET carrying `X-HTTP-Method-Override: DELETE` or `_method=DELETE`. Only a replaced
-/// body is read, since the captured one is not fetched for this.
+/// a GET carrying `X-HTTP-Method-Override: DELETE` or `_method=DELETE`. Of the body,
+/// only what the edits set is read.
 ///
 /// The headers and query are taken as the Workbench will send them, each edit applied
 /// the way it applies one, and then read however a target may spell or split them.
@@ -161,7 +163,21 @@ pub(crate) async fn run(
     } else {
         None
     };
-    let intent = if safe(&method) && overridden.is_none() {
+    // So can a GraphQL server, by a mutation in a GET's query string or body.
+    let carried = if safe(&method) {
+        let url = sent_url(&dest, &stored, &edits);
+        match sent_body(&o, &stored, &edits, ct).await? {
+            // The Workbench sends a `#` in the target as written. Some servers end the
+            // target there and some read on, so it is read both ways.
+            SentBody::Text(b) => [url.replace('#', "%23"), url]
+                .iter()
+                .find_map(|u| graphql_write(&method, u, &sent, Some(&b))),
+            SentBody::Unread => Some(Carried::UNREAD),
+        }
+    } else {
+        None
+    };
+    let intent = if safe(&method) && overridden.is_none() && carried.is_none() {
         Intent::Read
     } else {
         Intent::Write
@@ -173,9 +189,11 @@ pub(crate) async fn run(
             intent,
             point: Point::Repeater,
             pace: true,
+            requests: 1,
             scan_start: false,
         })
-        .await?;
+        .await
+        .map_err(|r| with_carried(r, &method, carried))?;
     // A Host header names a destination too. A virtual host the file does not list is
     // somebody else's site on a shared address. Every one the request will carry is
     // checked: a project with no scope admits whatever the Workbench is asked about, so
@@ -299,18 +317,17 @@ pub(crate) async fn run(
             elsewhere.len()
         )));
     }
-    let asked = match &overridden {
-        Some(a) => a.describe(&untrusted::clean(&method, 32)),
-        None => format!("{} request", untrusted::clean(&method, 32)),
-    };
+    let asked =
+        crate::tools::http::described(&untrusted::clean(&method, 32), overridden.as_ref(), carried);
     // Every entry is printable ASCII and bounded, so this cap never cuts one.
     let under = untrusted::clean(&elsewhere.join(", "), SHOWN_ENTRIES * (SHOWN_MAX + 2));
-    // A yes is remembered for the captured host and the Host values it went out under,
-    // so a yes for one pair never covers another.
+    // A yes is remembered for the project whose captured session goes out, the captured
+    // host and the Host values it went out under, so a yes for one never covers another,
+    // nor does one given to `send_http_request`, which sends no captured session.
     let pair = if keyed.is_empty() {
-        dest.key()
+        format!("{} {}", o.project.uid, dest.key())
     } else {
-        format!("{} with {:?}", dest.key(), keyed)
+        format!("{} {} with {:?}", o.project.uid, dest.key(), keyed)
     };
     let write = if intent == Intent::Write {
         let host_note = if elsewhere.is_empty() {
@@ -322,7 +339,7 @@ pub(crate) async fn run(
             )
         };
         Some(WriteAsk {
-            remember: Some(pair),
+            remember: Some(format!("replay {pair}")),
             message: format!(
                 "workbench_replay will send a {asked} to {} from the Workbench project {}, with \
                  the cookies and headers that were captured, so it acts as the captured user.\
@@ -479,7 +496,7 @@ fn bridge_label(raw: &str) -> String {
 /// Returns the name lowercased (brackets kept) and the port. Anything else, such as a
 /// percent sign, a non-ASCII letter, a slash or a `#`, is `None`: a URL parser and a
 /// front end can read such a value as two different hosts.
-fn plain_host(raw: &str) -> Option<(String, Option<u16>)> {
+pub(crate) fn plain_host(raw: &str) -> Option<(String, Option<u16>)> {
     let t = ows(raw).to_ascii_lowercase();
     let (name, port) = if t.starts_with('[') {
         let end = t.find(']')?;
@@ -518,10 +535,10 @@ fn plain_host(raw: &str) -> Option<(String, Option<u16>)> {
     Some((name.to_string(), port))
 }
 
-/// Whether a Host value, as it goes out, names the host the Workbench dials (or one the
-/// browser sent this request under): the same plain name, with no port or with the
+/// Whether a Host value, as it goes out, names the host the request is dialled at (or one
+/// the browser sent it under): the same plain name, with no port or with the
 /// URL's port or the scheme's default.
-fn names_dest(raw: &str, dest: &guard::Dest, captured: &[String]) -> bool {
+pub(crate) fn names_dest(raw: &str, dest: &guard::Dest, captured: &[String]) -> bool {
     let Some((name, port)) = plain_host(raw) else {
         return false;
     };
@@ -552,6 +569,57 @@ fn sent_headers(stored: &[(String, String)], edits: &cfx_bridge::Pairs) -> Vec<(
         }
     }
     out
+}
+
+/// The URL as the Workbench will send it: the captured or edited target, with the query
+/// after every edit. An edited path is put after the captured origin as text, since a
+/// reference such as `//graphql` would name another host, and it is sent as a path.
+fn sent_url(dest: &guard::Dest, stored: &ExchangeResult, edits: &Edits) -> String {
+    let url = match &edits.path {
+        Some(p) => format!("{}{p}", dest.origin()),
+        None => stored.url.clone(),
+    };
+    let (path, query) = url.split_once('?').unwrap_or((&url, ""));
+    format!("{path}?{}", sent_query(query, &edits.query))
+}
+
+/// The body a replay will send, as far as it can be read here.
+enum SentBody {
+    /// All of it, empty when there is none.
+    Text(String),
+    /// Longer than the Workbench gives out, or not text.
+    Unread,
+}
+
+/// The body as the Workbench will send it: the edits' own, or the captured one with the
+/// form or JSON edits applied. The captured body is asked for only when there is one.
+async fn sent_body(
+    o: &Open,
+    stored: &ExchangeResult,
+    edits: &Edits,
+    ct: &CancellationToken,
+) -> Result<SentBody, Refusal> {
+    if let Some(b) = &edits.body {
+        return Ok(SentBody::Text(b.clone()));
+    }
+    let captured = if stored.req_body.as_ref().is_some_and(|b| b.len > 0) {
+        let x = read_exchange(o, stored.id, vec![Part::Request], BODY_BYTES_MAX, ct).await?;
+        match x.req_body {
+            Some(b) if !b.truncated && b.text.is_some() => b.text.unwrap_or_default(),
+            _ => return Ok(SentBody::Unread),
+        }
+    } else {
+        String::new()
+    };
+    Ok(SentBody::Text(if !edits.form.is_empty() {
+        sent_query(&captured, &edits.form)
+    } else if let Some(j) = &edits.json {
+        let mut members: Map<String, Value> = serde_json::from_str(&captured).unwrap_or_default();
+        members.extend(j.clone());
+        Value::Object(members).to_string()
+    } else {
+        captured
+    }))
 }
 
 /// The raw query the sent request will carry, as the Workbench applies query edits: to
@@ -588,7 +656,7 @@ fn ows(s: &str) -> &str {
 
 /// A value as a question shows it: in quotes, with anything but printable ASCII spelt
 /// out as an escape, so an invisible character is seen rather than dropped.
-fn quoted(raw: &str) -> String {
+pub(crate) fn quoted(raw: &str) -> String {
     let mut out = String::from("\"");
     for c in raw.chars() {
         match c {
@@ -616,18 +684,18 @@ const FORWARDING: [&str; 6] = [
 
 /// The longest host name a forwarding header's entry shows: 253 characters of name,
 /// brackets and a port. A longer one is refused.
-const NAME_MAX: usize = 262;
+pub(crate) const NAME_MAX: usize = 262;
 
 /// The longest one entry of the other-host list may be as shown. A Host value longer
 /// than that, escapes included, is refused.
-const SHOWN_MAX: usize = 300;
+pub(crate) const SHOWN_MAX: usize = 300;
 
 /// The most entries the other-host list shows. A request naming more is refused, so a
 /// yes never covers a name the question left out.
-const SHOWN_ENTRIES: usize = 6;
+pub(crate) const SHOWN_ENTRIES: usize = 6;
 
 /// The forwarding header a name is, ignoring case, with `_` read as `-`.
-pub(super) fn forwarding(name: &str) -> Option<&'static str> {
+pub(crate) fn forwarding(name: &str) -> Option<&'static str> {
     let name = name.trim().replace('_', "-");
     FORWARDING
         .into_iter()
@@ -636,7 +704,7 @@ pub(super) fn forwarding(name: &str) -> Option<&'static str> {
 
 /// The host names a forwarding header's value gives: each item of a list, or each
 /// `host=` parameter of `Forwarded`, unquoted. An empty item names nothing.
-fn forwarded_names(header: &str, value: &str) -> Vec<String> {
+pub(crate) fn forwarded_names(header: &str, value: &str) -> Vec<String> {
     if header != "Forwarded" {
         return value
             .split(',')

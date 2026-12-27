@@ -1,4 +1,62 @@
+use std::net::IpAddr;
+
+use hickory_resolver::proto::ProtoError;
+use hickory_resolver::proto::rr::{IntoName, Label, Name};
 use hickory_resolver::{Resolver, TokioResolver};
+
+/// A name as every lookup asks for it. The resolver's own reading of a string takes a
+/// label outside ASCII in its `xn--` form, and refuses a label that no registry would
+/// sell: one with an underscore past its first character, or a hyphen as its first. A
+/// zone can hold those, so such a label is asked for as it is written.
+pub struct Asked<'a>(pub &'a str);
+
+impl IntoName for Asked<'_> {
+    fn into_name(self) -> Result<Name, ProtoError> {
+        Name::from_utf8(self.0).or_else(|_| {
+            let (name, absolute) = match self.0.strip_suffix('.') {
+                Some(n) => (n, true),
+                None => (self.0, false),
+            };
+            let labels = name
+                .split('.')
+                .map(|l| match is_host_label(l) {
+                    true => Label::from_raw_bytes(l.as_bytes()),
+                    false => Label::from_utf8(l),
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut name = Name::from_labels(labels)?;
+            name.set_fqdn(absolute);
+            Ok(name)
+        })
+    }
+
+    fn to_ip(&self) -> Option<IpAddr> {
+        self.0.parse().ok()
+    }
+}
+
+/// A name from a DNS answer as text that [`Asked`] reads back as the same name, without the
+/// root's dot. Each label is as it was sent, an `xn--` one too. In one that holds anything
+/// but a host's characters, such as a dot or a control character, those are escaped, and
+/// no lookup asks for an `xn--` one of those.
+pub fn written(name: &Name) -> String {
+    let labels: Vec<String> = name
+        .iter()
+        .map(|l| match std::str::from_utf8(l) {
+            Ok(text) if is_host_label(text) => text.to_string(),
+            _ => Label::from_raw_bytes(l).map_or_else(|_| String::new(), |l| l.to_ascii()),
+        })
+        .collect();
+    labels.join(".")
+}
+
+/// Letters, digits, '-' and '_', 1 to 63 of them.
+pub fn is_host_label(label: &str) -> bool {
+    (1..=63).contains(&label.len())
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
 
 /// Build a DNS resolver. With `dns_server = Some("1.1.1.1")` (a non-empty IP) it
 /// queries that server explicitly; otherwise it falls back to the node host's
@@ -66,7 +124,64 @@ pub fn server_addr(spec: &str) -> Option<std::net::SocketAddr> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_server;
+    use super::*;
+
+    /// A host name is asked for label by label as written, whatever a registry would say
+    /// of it, and as an absolute name only when it is written as one.
+    #[test]
+    fn a_label_no_registry_would_sell_is_asked_for_as_written() {
+        for (name, labels) in [
+            ("my_app.corp.test", ["my_app", "corp", "test"]),
+            ("app_.corp.test", ["app_", "corp", "test"]),
+            ("-app.corp.test", ["-app", "corp", "test"]),
+            ("_dmarc.my_app.test", ["_dmarc", "my_app", "test"]),
+            // A label outside ASCII beside one with an underscore.
+            (
+                "my_app.b\u{fc}cher.test",
+                ["my_app", "xn--bcher-kva", "test"],
+            ),
+        ] {
+            for (name, absolute) in [(name.to_string(), false), (format!("{name}."), true)] {
+                let asked = Asked(&name).into_name().expect(&name);
+                let got: Vec<&[u8]> = asked.iter().collect();
+                assert_eq!(got, labels.map(str::as_bytes), "{name}");
+                assert_eq!(asked.is_fqdn(), absolute, "{name}");
+            }
+        }
+        for name in ["a b.corp.test", "my_app..corp.test", "my_app/.corp.test"] {
+            assert!(Asked(name).into_name().is_err(), "{name}");
+        }
+    }
+
+    /// A name a DNS answer gave is written so that a lookup of it asks for the same one.
+    #[test]
+    fn a_name_from_an_answer_is_written_as_it_is_asked_for() {
+        for (labels, text) in [
+            (vec!["-gone", "cdn", "test"], "-gone.cdn.test"),
+            (vec!["my_app", "cdn", "test"], "my_app.cdn.test"),
+            (vec!["xn--bcher-kva", "test"], "xn--bcher-kva.test"),
+            (vec!["a.b", "test"], "a\\.b.test"),
+        ] {
+            let name = Name::from_labels(labels.iter().map(|l| l.as_bytes())).unwrap();
+            assert_eq!(written(&name), text);
+            let asked = Asked(text).into_name().expect(text);
+            assert!(asked.iter().eq(name.iter()), "{text}");
+        }
+    }
+
+    /// Whoever runs the name server picks the bytes of a label, and what follows `xn--` can
+    /// decode to an escape sequence or a line of its own. They are written escaped.
+    #[test]
+    fn a_label_holding_control_characters_is_written_escaped() {
+        for (label, text) in [
+            (&b"xn--\x1b[8m-epa"[..], "xn--\\033\\[8m-epa.test"),
+            (b"xn--\nok.example-lbb", "xn--\\012ok\\.example-lbb.test"),
+            (b"\x1b[8m", "\\033\\[8m.test"),
+        ] {
+            let name = Name::from_labels([label, b"test"]).unwrap();
+            assert_eq!(written(&name), text);
+        }
+    }
 
     #[test]
     fn a_bare_ip_means_port_53() {

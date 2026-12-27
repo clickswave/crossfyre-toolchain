@@ -11,10 +11,10 @@ use crate::tools::{
 use serde_json::Value;
 
 /// sha256 of `tools.json` with CRLF read as LF, so a Windows checkout agrees.
-const PINNED: &str = "5b6d70bd00ec263e006ad18977a05438225ff07b4d94056422ec540143846c6c";
+const PINNED: &str = "1ae55095373662bb528491f3730947b7c67e274c51a25dd9c06fa4bc4f10123a";
 
 /// The same for `tools_workbench.json`.
-const PINNED_WORKBENCH: &str = "ee94f06fe0ae72f9c549b53782503e9b7cad21865b2406cf1d484ce2c29ba073";
+const PINNED_WORKBENCH: &str = "3bbc5b5beddb53ccd474430c3231d2495d39aee022ad95ade972eaf035dfea0d";
 
 #[test]
 fn the_definitions_are_pinned() {
@@ -71,12 +71,19 @@ fn every_tool_is_described_completely() {
     assert_eq!(hints("fingerprint"), (false, false, false, true));
     assert_eq!(hints("test_injection"), (false, true, false, true));
     assert_eq!(hints("scan_templates"), (false, true, false, true));
-    for n in ["find_subdomains", "scan_ports", "discover_content"] {
+    for n in [
+        "find_subdomains",
+        "check_takeover",
+        "scan_ports",
+        "discover_content",
+    ] {
         assert_eq!(hints(n), (false, false, false, true), "{n}");
     }
     assert_eq!(hints("verify_finding"), (false, true, false, true));
     assert_eq!(hints("get_inventory"), (true, false, true, true));
     assert_eq!(hints("send_http_request"), (false, true, false, true));
+    assert_eq!(hints("extract_saved"), (true, false, true, true));
+    assert_eq!(hints("export_findings"), (false, false, false, true));
     assert_eq!(hints("cancel_scan"), (false, false, true, false));
 }
 
@@ -197,7 +204,11 @@ fn a_workbench_and_a_cloud_key_list_their_tools_side_by_side() {
         cloud: Some(Listing::Launch),
     });
     let names: Vec<&str> = both.iter().map(|t| t.name.as_ref()).collect();
-    assert_eq!(names.len(), 36, "{names:?}");
+    let every = NAMES.len()
+        + WORKBENCH_NAMES.len()
+        + crate::cloud::READ_NAMES.len()
+        + crate::cloud::LAUNCH_NAMES.len();
+    assert_eq!(names.len(), every, "{names:?}");
     let mut unique = names.clone();
     unique.sort_unstable();
     unique.dedup();
@@ -208,6 +219,35 @@ fn a_workbench_and_a_cloud_key_list_their_tools_side_by_side() {
     };
     for n in names {
         assert!(crate::tools::known(n, &b), "{n}");
+    }
+}
+
+/// The manual has a row for every tool a client can be shown, and says how many a Cloud
+/// key gives it.
+#[test]
+fn the_manual_lists_every_tool_and_counts_them() {
+    let manual = include_str!("../../../crossfyre/MCP.md");
+    let (read, launch) = (crate::cloud::READ_NAMES, crate::cloud::LAUNCH_NAMES);
+    let rows: Vec<&str> = manual
+        .lines()
+        .filter(|l| l.starts_with('|'))
+        .filter_map(|l| l.split('|').nth(1))
+        .collect();
+    let local = NAMES.iter().chain(WORKBENCH_NAMES.iter());
+    for name in local.chain(read.iter()).chain(launch.iter()) {
+        let named = format!("`{name}`");
+        assert!(rows.iter().any(|r| r.contains(&named)), "{name}");
+    }
+    let with_read = NAMES.len() + read.len();
+    for count in [
+        format!(
+            "{} tools are added to the {} local ones: {with_read} in all",
+            read.len(),
+            NAMES.len()
+        ),
+        format!("adds {} more: {}.", launch.len(), with_read + launch.len()),
+    ] {
+        assert!(manual.contains(&count), "{count}");
     }
 }
 

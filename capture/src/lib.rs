@@ -25,7 +25,7 @@ pub use config::CaptureConfig;
 pub mod sni;
 pub use flow::{FlowOutcome, serve_mitm_flow};
 pub use gate::{Held, LocalGate};
-pub use reduce::{FullExchange, TraceEvent, body_field_names, redact_url};
+pub use reduce::{FullExchange, TraceEvent, body_field_names, decode_field_name, redact_url};
 
 use std::collections::HashMap;
 use std::error::Error;

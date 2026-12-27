@@ -2,6 +2,7 @@
 // in the field: missing PostgreSQL or tar, dead daemons, unreachable control
 // plane.
 
+use super::engine_health::{self, Health};
 use super::packaging::Found;
 use super::ui::{dim, done, error, fail, ok, section, step, title};
 use super::{ENGINES, config};
@@ -23,31 +24,21 @@ fn check(label: &str, is_ok: bool, fix: &str) -> bool {
     is_ok
 }
 
+#[cfg(target_os = "linux")]
 fn has_binary(name: &str) -> bool {
     let Some(path) = std::env::var_os("PATH") else {
         return false;
     };
-    let name = config::file_name(name);
-    std::env::split_paths(&path).any(|dir| dir.join(&name).is_file())
+    std::env::split_paths(&path).any(|dir| dir.join(name).is_file())
 }
 
 /// Can extension downloads be unpacked here: by tar, on Windows by the bsdtar in
 /// System32 (see `install::extract_archive`).
 fn can_unpack() -> bool {
-    if cfg!(windows) {
-        let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
-        Path::new(&root).join("System32").join("tar.exe").is_file()
-    } else {
-        has_binary("tar")
-    }
-}
-
-fn port_open(port: u16) -> bool {
-    std::net::TcpStream::connect_timeout(
-        &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
-        std::time::Duration::from_millis(300),
-    )
-    .is_ok()
+    #[cfg(windows)]
+    return super::win::system_tar().is_ok_and(|tar| tar.is_file());
+    #[cfg(not(windows))]
+    crate::os::system_program("tar").is_some()
 }
 
 pub async fn run(base: &Path) -> Result<(), Box<dyn std::error::Error>> {
@@ -165,12 +156,17 @@ pub async fn run(base: &Path) -> Result<(), Box<dyn std::error::Error>> {
     section("Daemons");
     for e in ENGINES {
         if config::is_extension_installed(e.name) {
-            let label = format!("{} daemon listening on {}", e.name, e.port);
-            if !check(
-                &label,
-                port_open(e.port),
-                &format!("crossfyre extension start {}", e.name),
-            ) {
+            let label = format!(
+                "{} daemon answers on {}",
+                e.name,
+                config::engine_port(e.name)
+            );
+            let health = engine_health::check(e.name).await;
+            let fix = match &health {
+                Health::Waits(why) => why.clone(),
+                _ => format!("crossfyre extension start {}", e.name),
+            };
+            if !check(&label, health == Health::Works, &fix) {
                 failed += 1;
             }
         } else {

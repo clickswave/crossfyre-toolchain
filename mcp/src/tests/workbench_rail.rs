@@ -134,7 +134,7 @@ mod discovery {
             .iter()
             .map(|t| t.name.to_string())
             .collect();
-        assert_eq!(names.len(), 25);
+        assert_eq!(names.len(), crate::tools::NAMES.len() + 6);
         assert!(!names.contains(&"workbench_replay".to_string()));
         assert!(names.contains(&"workbench_get_exchange".to_string()));
     }
@@ -2754,6 +2754,179 @@ mod replay {
         assert_eq!(b.fake.count(Method::Replay), 2);
     }
 
+    /// A yes to a write that carries no session does not cover one that goes out as the
+    /// captured user, which is asked about in its own words, nor the other way round.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_write_yes_for_send_http_request_does_not_cover_a_replay() {
+        let target = listener(Reply::ok("x")).await;
+        let port = target.port;
+        let at = format!("127.0.0.1:{port}");
+        let opts = || {
+            let at = at.clone();
+            WbOpts::default().answer(Method::Exchange, move |c, _| {
+                let Call::Exchange(p) = c else { unreachable!() };
+                let mut x = default_exchange(p.id);
+                x.method = "POST".into();
+                x.url = format!("http://{at}/api/items");
+                x.req_headers = Some(vec![
+                    ("Host".into(), at.clone()),
+                    ("Cookie".into(), "sid=S1-ck".into()),
+                ]);
+                Ok(serde_json::to_value(x).unwrap())
+            })
+        };
+        let send = json!({"method": "POST", "url": format!("http://{at}/x"), "body": "a=1"});
+        let replay = json!({"exchange": handle(UID_A, 1)});
+
+        let b = bench_with(
+            scope(std::slice::from_ref(&at), "allow_writes = true"),
+            opts(),
+        )
+        .await;
+        let peer = FakePeer::new(Elicit::Accept);
+        ok(&b.t.call(&peer, "send_http_request", send.clone()).await);
+        assert_eq!(peer.asked(), 2, "the scope, then the write");
+        let no = FakePeer::new(Elicit::Decline);
+        let r = b.t.call(&no, "workbench_replay", replay.clone()).await;
+        assert_eq!(reason(&r), "declined", "{}", r.text);
+        assert_eq!(b.fake.count(Method::Replay), 0);
+        let q = no.questions.lock().unwrap().last().unwrap().clone();
+        assert!(q.contains("cookies and headers that were captured"), "{q}");
+
+        let b = bench_with(
+            scope(std::slice::from_ref(&at), "allow_writes = true"),
+            opts(),
+        )
+        .await;
+        let peer = FakePeer::new(Elicit::Accept);
+        ok(&b.t.call(&peer, "workbench_replay", replay).await);
+        assert_eq!(peer.asked(), 2, "the scope, then the write");
+        ok(&b.t.call(&peer, "send_http_request", send).await);
+        assert_eq!(peer.asked(), 3, "a write of its own is asked about");
+    }
+
+    /// The question names the project whose captured session goes out, so a yes for one
+    /// project does not cover the session captured in another.
+    #[tokio::test]
+    async fn a_replay_yes_for_one_project_does_not_cover_another() {
+        let b = bench_with(
+            base("allow_writes = true"),
+            stored(
+                "POST",
+                "http://app.example.test/api/items",
+                "app.example.test",
+            ),
+        )
+        .await;
+        let peer = FakePeer::new(Elicit::Accept);
+        let replay = |uid| json!({"exchange": handle(uid, 1)});
+        ok(&b.t.call(&peer, "workbench_replay", replay(UID_A)).await);
+        assert_eq!(peer.asked(), 2, "the scope, then the write");
+        b.fake.switch(Some(project(UID_B, "beta")));
+        let mcp = std::sync::Arc::clone(&b.t.mcp);
+        eventually("the switch", 5, || {
+            mcp.workbench.instances()[0]
+                .project()
+                .is_some_and(|p| p.uid == UID_B)
+        })
+        .await;
+        ok(&b.t.call(&peer, "workbench_replay", replay(UID_B)).await);
+        assert_eq!(peer.asked(), 3, "the write in the other project");
+        let q = peer.questions.lock().unwrap().last().unwrap().clone();
+        assert!(q.contains("beta"), "{q}");
+    }
+
+    /// A captured GET's own body is read before the replay, since a GraphQL server may
+    /// run a mutation in it: with the edits applied, and as a write when it cannot be
+    /// read whole.
+    #[tokio::test]
+    async fn a_captured_get_whose_body_carries_a_mutation_is_a_write() {
+        // As the Workbench answers: no text until bytes of the body are asked for.
+        let with_body = |path: &'static str, body: Body| {
+            WbOpts::default().answer(Method::Exchange, move |c, _| {
+                let Call::Exchange(p) = c else { unreachable!() };
+                let mut x = default_exchange(p.id);
+                x.url = format!("http://app.example.test{path}");
+                x.req_headers = Some(vec![
+                    ("Host".into(), "app.example.test".into()),
+                    ("Content-Type".into(), "application/json".into()),
+                ]);
+                x.req_body = Some(match p.max_body_bytes {
+                    0 => Body::text(String::new(), body.len, true),
+                    _ => body.clone(),
+                });
+                Ok(serde_json::to_value(x).unwrap())
+            })
+        };
+        let text = |t: &str| Body::text(t.into(), t.len() as u64, false);
+        let mutation = "{\"query\":\"mutation{deleteAll}\",\"variables\":{}}";
+        let query = "{\"query\":\"{ me { id } }\"}";
+        let write = "its body carries a GraphQL mutation";
+        for (path, body, edits, says) in [
+            ("/api", text(mutation), json!({}), Some(write)),
+            (
+                "/api",
+                text(mutation),
+                json!({"json": {"variables": {"a": 1}}}),
+                Some(write),
+            ),
+            (
+                "/api",
+                text("a=1&query=mutation{deleteAll}"),
+                json!({"form": {"a": "2"}}),
+                Some(write),
+            ),
+            (
+                "/api",
+                Body::text("{".into(), 40_000, true),
+                json!({}),
+                Some("its body carries data too long, or not text"),
+            ),
+            (
+                "/api",
+                Body::binary(&[0, 1, 2], 3),
+                json!({}),
+                Some("its body carries data too long, or not text"),
+            ),
+            // The edit takes the mutation out, or there was none.
+            (
+                "/graphql",
+                text(mutation),
+                json!({"json": {"query": "{ me { id } }"}}),
+                None,
+            ),
+            ("/graphql", text(mutation), json!({"body": query}), None),
+            ("/graphql", text(query), json!({}), None),
+            (
+                "/search",
+                text("{\"query\":{\"match_all\":{}}}"),
+                json!({}),
+                None,
+            ),
+        ] {
+            let b = bench_with(base(""), with_body(path, body)).await;
+            let peer = FakePeer::new(Elicit::None);
+            let r =
+                b.t.call(
+                    &peer,
+                    "workbench_replay",
+                    json!({"exchange": handle(UID_A, 1), "edits": edits.clone()}),
+                )
+                .await;
+            match says {
+                Some(says) => {
+                    assert_eq!(reason(&r), "writes_not_allowed", "{edits}: {}", r.text);
+                    assert!(r.text.contains(says), "{edits}: {}", r.text);
+                    assert_eq!(b.fake.count(Method::Replay), 0);
+                }
+                None => {
+                    ok(&r);
+                    assert_eq!(b.fake.count(Method::Replay), 1, "{edits}");
+                }
+            }
+        }
+    }
+
     /// The method cannot be edited, but many frameworks take it from a header or a
     /// `_method` field instead. A GET that asks for DELETE that way is a write.
     #[tokio::test]
@@ -2773,6 +2946,22 @@ mod replay {
             json!({"query": {".method": "DELETE"}}),
             json!({"path": "/api/items?a=1;_method=DELETE"}),
             json!({"body": "id=2&%5Fmethod=DELETE"}),
+            // A GraphQL server can run a mutation sent in a GET's query string.
+            json!({"query": {"query": "mutation { deleteAll }"}}),
+            json!({"path": "/graphql?query=mutation%7BdeleteAll%7D"}),
+            // The Workbench sends a # as written, and not every server ends the target
+            // there. One that does reads the path before it.
+            json!({"path": "/api/items?a=1#&query=mutation{deleteAll}"}),
+            json!({"path": "/api/x#", "query": {"query": "mutation{deleteAll}"}}),
+            json!({"path": "/x#/graphql?documentId=deleteAll"}),
+            json!({"path": "/graphql#x", "body": "id=deleteAll"}),
+            // Two slashes start a path here, not a host name.
+            json!({"path": "//graphql?documentId=deleteAll"}),
+            json!({"path": "//graphql", "body": "id=deleteAll"}),
+            // Some read a body on a GET as well.
+            json!({"body": "{\"query\":\"mutation{deleteAll}\"}"}),
+            json!({"form": {"query": "mutation { deleteAll }"}}),
+            json!({"json": {"query": "mutation { deleteAll }"}}),
         ] {
             let r =
                 b.t.call(
@@ -2784,6 +2973,27 @@ mod replay {
             assert_eq!(reason(&r), "writes_not_allowed", "{edits}: {}", r.text);
         }
         assert_eq!(b.fake.count(Method::Replay), 0);
+
+        // So is a captured URL with a # in its query.
+        let captured = bench_with(
+            base(""),
+            stored(
+                "GET",
+                "http://app.example.test/api/items?a=1#&query=mutation{deleteAll}",
+                "app.example.test",
+            ),
+        )
+        .await;
+        let r = captured
+            .t
+            .call(
+                &peer,
+                "workbench_replay",
+                json!({"exchange": handle(UID_A, 1)}),
+            )
+            .await;
+        assert_eq!(reason(&r), "writes_not_allowed", "{}", r.text);
+        assert_eq!(captured.fake.count(Method::Replay), 0);
 
         // Asking for a read that way is still a read.
         let r =
@@ -3140,6 +3350,75 @@ mod replay {
         assert!(!r.text.contains("Nothing was sent"), "{}", r.text);
         assert!(r.text.contains("may have reached the target"), "{}", r.text);
         assert!(r.text.contains("no record of it"), "{}", r.text);
+    }
+
+    /// A refusal's sentence is masked as the audit line's is when the Workbench's words
+    /// quote a secret, and the note counts it; with --no-redact it is shown.
+    #[tokio::test]
+    async fn a_refusal_masks_and_counts_a_secret_the_workbench_quoted() {
+        let failing = || {
+            get_app().answer(Method::Replay, |_, _| {
+                Err(ErrorBody::new(
+                    ErrorCode::SendFailed,
+                    "No response from https://app.example.test/login?token=wb-S3cret within \
+                     30 seconds.",
+                ))
+            })
+        };
+        let replay = json!({"exchange": handle(UID_A, 1)});
+
+        let b = bench_with(base(""), failing()).await;
+        let r =
+            b.t.call(
+                &FakePeer::new(Elicit::None),
+                "workbench_replay",
+                replay.clone(),
+            )
+            .await;
+        assert_eq!(reason(&r), "request_failed", "{}", r.text);
+        assert!(!r.text.contains("wb-S3cret"), "{}", r.text);
+        assert!(r.text.contains("token=[redacted]"), "{}", r.text);
+        let d: serde_json::Value = serde_json::from_str(r.text.lines().last().unwrap()).unwrap();
+        assert_eq!(d["redacted"]["count"], 1, "{d}");
+        assert_eq!(d["redacted"]["at"], json!(["message"]), "{d}");
+
+        let b = bench_with(base("").no_redact(), failing()).await;
+        let r =
+            b.t.call(&FakePeer::new(Elicit::None), "workbench_replay", replay)
+                .await;
+        assert!(r.text.contains("token=wb-S3cret"), "{}", r.text);
+        let d: serde_json::Value = serde_json::from_str(r.text.lines().last().unwrap()).unwrap();
+        assert!(d.get("redacted").is_none(), "{d}");
+    }
+
+    /// The audit line masks the sentence too, and what it hides there is not counted for
+    /// the client: a mask the Workbench's words held already is not said to be hidden.
+    #[tokio::test]
+    async fn a_mask_in_the_workbenchs_words_is_not_counted_in_a_refusal() {
+        let failing = || {
+            get_app().answer(Method::Replay, |_, _| {
+                Err(ErrorBody::new(
+                    ErrorCode::SendFailed,
+                    "No response from https://app.example.test/login?token=wb-S3cret after \
+                     sending [redacted] as its body.",
+                ))
+            })
+        };
+        let replay = json!({"exchange": handle(UID_A, 1)});
+        for (settings, count) in [(base(""), json!(1)), (base("").no_redact(), json!(null))] {
+            let b = bench_with(settings, failing()).await;
+            let r =
+                b.t.call(
+                    &FakePeer::new(Elicit::None),
+                    "workbench_replay",
+                    replay.clone(),
+                )
+                .await;
+            assert_eq!(reason(&r), "request_failed", "{}", r.text);
+            let d: serde_json::Value =
+                serde_json::from_str(r.text.lines().last().unwrap()).unwrap();
+            assert_eq!(d["redacted"]["count"], count, "{d}");
+        }
     }
 
     #[tokio::test]
@@ -4074,7 +4353,11 @@ mod injection_elsewhere {
             )
             .await;
         assert_eq!(reason(&r), "engine_unavailable", "{}", r.text);
-        assert!(r.text.contains("only on Linux"), "{}", r.text);
+        assert!(
+            r.text.contains("does not say who owns a loopback port"),
+            "{}",
+            r.text
+        );
         assert!(plessor.ops().is_empty());
     }
 }

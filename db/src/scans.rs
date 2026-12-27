@@ -30,8 +30,8 @@ impl Status {
 }
 
 /// Parts of a name that mark what it holds as a credential: a key, a header or a query
-/// parameter whose name, in lower case, contains one of them. A harmless setting whose
-/// name happens to contain one is not kept either.
+/// parameter whose name, in lower case and with `_` for `-`, contains one of them. A
+/// harmless setting whose name happens to contain one is not kept either.
 const SECRET_PARTS: &[&str] = &[
     "token",
     "secret",
@@ -39,6 +39,8 @@ const SECRET_PARTS: &[&str] = &[
     "auth",
     "apikey",
     "api_key",
+    "access_key",
+    "subscription_key",
     "session",
     "credential",
     "cookie",
@@ -55,12 +57,13 @@ const SECRET_PARAMS: &[&str] = &["sig", "key", "code", "pass", "pwd"];
 /// Whether `name`, a key, a header or a query parameter, names a credential (see
 /// [`SECRET_PARTS`]).
 pub fn secret_name(name: &str) -> bool {
-    let name = name.to_ascii_lowercase();
+    let name = name.to_ascii_lowercase().replace('-', "_");
     SECRET_PARTS.iter().any(|part| name.contains(part))
 }
 
-/// `url` without a user or password in it, and without the value of any query parameter
-/// that carries a credential. Text that is not a URL comes back as it was.
+/// `url` without a user or password in it, and without the value of any parameter in its
+/// query or its fragment that carries a credential. Text that is not a URL comes back as
+/// it was.
 pub fn safe_url(url: &str) -> String {
     clean_url(url, None)
 }
@@ -72,33 +75,62 @@ pub fn safe_url_keeping(url: &str, placeholder: &str) -> String {
     clean_url(url, Some(placeholder))
 }
 
+/// `reference`, an address as a Location header gives it, made safe as [`safe_url`] makes a
+/// URL. It can be written relative to the page, as `home.php?token=...` or `#token=...`
+/// are, which [`safe_url`] takes for text that is no URL.
+pub fn safe_reference(reference: &str) -> String {
+    let safe = clean_tail(reference, None);
+    match safe.strip_prefix("//") {
+        Some(rest) => format!("//{}", clean_host_on(rest, None)),
+        None => clean_url(&safe, None),
+    }
+}
+
 fn clean_url(url: &str, placeholder: Option<&str>) -> String {
     let Some((scheme, rest)) = url.split_once("://") else {
-        // A path with a query, as a request line or a link gives one, has its query made
-        // safe the same way.
-        return match url.split_once('?') {
-            Some((path, query)) if url.starts_with('/') => {
-                format!("{path}?{}", clean_query(query, placeholder))
-            }
-            _ => url.to_string(),
+        // A path, as a request line or a link gives one, is made safe the same way.
+        return match url.starts_with('/') {
+            true => clean_tail(url, placeholder),
+            false => url.to_string(),
         };
     };
+    format!("{scheme}://{}", clean_host_on(rest, placeholder))
+}
+
+/// `rest`, what a URL has after its `//`, with no user or password before its host, and
+/// what follows the host made safe.
+fn clean_host_on(rest: &str, placeholder: Option<&str>) -> String {
     let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let (authority, tail) = rest.split_at(end);
     let host = authority
         .rsplit_once('@')
         .map_or(authority, |(_, host)| host);
-    let (before, fragment) = match tail.split_once('#') {
-        Some((before, fragment)) => (before, Some(fragment)),
-        None => (tail, None),
-    };
-    let tail = match before.split_once('?') {
+    format!("{host}{}", clean_tail(tail, placeholder))
+}
+
+/// `tail`, what a URL has after its host, with its query and its fragment made safe (see
+/// [`clean_query`]). A fragment can be written as a query is, as a sign-in's answer gives
+/// its token, or be a path with a query of its own, as a page's routes are, and such a path
+/// can hold a `=` too.
+fn clean_tail(tail: &str, placeholder: Option<&str>) -> String {
+    let with_query = |text: &str| match text.split_once('?') {
         Some((path, query)) => format!("{path}?{}", clean_query(query, placeholder)),
-        None => before.to_string(),
+        None => text.to_string(),
     };
-    match fragment {
-        Some(fragment) => format!("{scheme}://{host}{tail}#{fragment}"),
-        None => format!("{scheme}://{host}{tail}"),
+    match tail.split_once('#') {
+        Some((before, fragment)) => {
+            let route = fragment.split('?').next().unwrap_or_default();
+            let fragment = match route.contains('=') {
+                true => fragment
+                    .split('&')
+                    .map(|pair| with_query(&clean_query(pair, placeholder)))
+                    .collect::<Vec<_>>()
+                    .join("&"),
+                false => with_query(fragment),
+            };
+            format!("{}#{fragment}", with_query(before))
+        }
+        None => with_query(tail),
     }
 }
 
@@ -141,7 +173,8 @@ fn clean_text(text: &str, placeholder: Option<&str>) -> String {
             }
             line.split(' ')
                 .map(|word| {
-                    if word.contains("://") || (word.starts_with('/') && word.contains('?')) {
+                    if word.contains("://") || (word.starts_with('/') && word.contains(['?', '#']))
+                    {
                         // Punctuation after a URL, as in "(url)" or "url,", is not part of it.
                         let url = word.trim_end_matches([')', ']', '>', ',', '.', ';', '"', '\'']);
                         format!("{}{}", clean_url(url, placeholder), &word[url.len()..])
@@ -245,19 +278,23 @@ fn strip(value: &mut serde_json::Value, placeholder: Option<&str>) -> bool {
 /// it made safe as [`safe_text`] makes it, so each URL loses its userinfo and its
 /// credentials' values and a header line that carries a credential loses its value, and
 /// the value of a key or of a `[name, value]` pair whose name marks a credential replaced
-/// with `[not kept]`. What the node relays to Cloud is what an engine sends, so this is
-/// what keeps a secret in a target's URL, or in a header a scan sent, off the stream. A
-/// slot a proof names in place of a value (`{{slot:...}}`) is kept, as it is none.
+/// with `[not kept]`. A pair is one of a list of them, as headers are: two texts right
+/// under a key are a list of their own, such as the names of a form's fields. What the node
+/// relays to Cloud is what an engine sends, so this is what keeps a secret in a target's URL,
+/// or in a header a scan sent, off the stream. A slot a proof names in place of a value
+/// (`{{slot:...}}`) is kept, as it is none, and so are its `matchers`: they are the check's
+/// own words and patterns, and a replay is judged by them.
 pub fn safe_stream(event: &serde_json::Value) -> serde_json::Value {
     use serde_json::Value;
     fn hidden(value: &str) -> bool {
         value.is_empty() || value.starts_with("{{slot:") || value == NOT_KEPT
     }
-    fn clean(value: &mut Value) {
+    fn clean(value: &mut Value, listed: bool, of_a_proof: bool) {
         match value {
             Value::String(text) => *text = safe_text(text),
             Value::Array(items) => {
-                if let [Value::String(name), Value::String(held)] = items.as_mut_slice()
+                if listed
+                    && let [Value::String(name), Value::String(held)] = items.as_mut_slice()
                     && !name.contains([' ', ':'])
                     && secret_name(name)
                     && !hidden(held)
@@ -265,7 +302,7 @@ pub fn safe_stream(event: &serde_json::Value) -> serde_json::Value {
                     *held = NOT_KEPT.to_string();
                     return;
                 }
-                items.iter_mut().for_each(clean);
+                items.iter_mut().for_each(|v| clean(v, true, false));
             }
             Value::Object(map) => {
                 for (key, v) in map.iter_mut() {
@@ -273,7 +310,8 @@ pub fn safe_stream(event: &serde_json::Value) -> serde_json::Value {
                         Value::String(held) if secret_name(key) && !hidden(held) => {
                             *held = NOT_KEPT.to_string();
                         }
-                        _ => clean(v),
+                        Value::Array(_) if of_a_proof && key == "matchers" => {}
+                        _ => clean(v, false, key == "proof"),
                     }
                 }
             }
@@ -281,7 +319,7 @@ pub fn safe_stream(event: &serde_json::Value) -> serde_json::Value {
         }
     }
     let mut event = event.clone();
-    clean(&mut event);
+    clean(&mut event, false, false);
     event
 }
 
@@ -412,13 +450,26 @@ pub async fn start(
     key: Key<'_>,
     fresh: bool,
 ) -> Result<Running, sqlx::Error> {
+    start_within(pool, asked, key, fresh, None).await
+}
+
+/// [`start`], taking up only a scan that last changed within `within`, when it is given.
+pub async fn start_within(
+    pool: &PgPool,
+    asked: Asked<'_>,
+    key: Key<'_>,
+    fresh: bool,
+    within: Option<std::time::Duration>,
+) -> Result<Running, sqlx::Error> {
     let mut lock = pool.acquire().await?.detach();
     if let (Key::Settings(hash), false) = (key, fresh) {
         let candidates: Vec<String> = sqlx::query_scalar(
             "SELECT id FROM scans WHERE config_hash = md5($1) AND status IN ('stopped', 'running') \
+             AND ($2::float8 IS NULL OR updated_at > now() - make_interval(secs => $2)) \
              ORDER BY updated_at DESC",
         )
         .bind(hash)
+        .bind(within.map(|w| w.as_secs_f64()))
         .fetch_all(&mut lock)
         .await?;
         for id in candidates {
@@ -576,6 +627,23 @@ pub async fn take_up(
     }
 }
 
+/// Clear what an earlier run of `scan`, taken up again, found, said and got to, for an
+/// engine that runs it again from the start. The count of what it sent stays, as its
+/// target was sent that too.
+pub async fn start_over(scan: &mut Running) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "WITH found AS (DELETE FROM findings WHERE scan_id = $1), \
+         said AS (DELETE FROM logs WHERE scan_id = $1) \
+         UPDATE scans SET progress = CASE WHEN progress ? 'requests' \
+         THEN jsonb_build_object('requests', progress->'requests') ELSE '{}' END \
+         WHERE id = $1",
+    )
+    .bind(&scan.id)
+    .execute(&mut scan.lock)
+    .await
+    .map(|_| ())
+}
+
 /// Why scan `id`, with `status` and the `settings` it was kept with, cannot be taken up
 /// again by a request that gave its settings again (`given`) or none, or None when it can.
 fn refusal(
@@ -633,15 +701,27 @@ impl Listed {
         }
     }
 
-    /// As a daemon answers with it, `why_not` being why it cannot be taken up, if not.
+    /// As a daemon lists it, `why_not` being why it cannot be taken up, if not. Of its
+    /// settings only [`LISTED_SETTINGS`] are said, its ports as the ranges they cover: the
+    /// rest, such as a scope file's whole list of hosts, would make a long list too long to
+    /// read, and `scan_info` gives them.
     pub fn to_json(&self, why_not: Option<String>) -> serde_json::Value {
+        let settings: serde_json::Map<String, serde_json::Value> = LISTED_SETTINGS
+            .iter()
+            .filter_map(|k| {
+                let said = self.settings.get(k)?;
+                let ranges = (*k == "ports").then(|| port_ranges(said)).flatten();
+                let said = ranges.map_or_else(|| said.clone(), |r| serde_json::json!(r));
+                Some((k.to_string(), said))
+            })
+            .collect();
         serde_json::json!({
             "id": self.id,
             "target": self.target,
             "status": self.status,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
-            "settings": self.settings,
+            "settings": settings,
             "progress": self.progress,
             "findings": self.findings,
             "by_severity": self.by_severity,
@@ -651,10 +731,16 @@ impl Listed {
     }
 }
 
-/// How many scans a daemon lists, the latest first.
+/// The settings a listed scan says, which are those crossfyre mcp reads: what the scan did,
+/// what crossfyre mcp said of it when it started it, and the ports it tried.
+const LISTED_SETTINGS: [&str; 3] = ["operation", "mcp", "ports"];
+
+/// How many scans a daemon lists, the latest first, beside those of the last hour.
 const LISTED: i64 = 200;
 
-/// What a daemon answers a `scans` request with: its latest scans, each with why it
+/// What a daemon answers a `scans` request with: its latest scans, and every one started
+/// in the last hour or not over yet, however many came after it, which crossfyre mcp
+/// counts toward the scope file's hourly and concurrent scan caps. Each comes with why it
 /// cannot be taken up again when it cannot, as `why_not` tells for the engine.
 pub async fn answer_scans(
     pool: &PgPool,
@@ -672,8 +758,85 @@ pub async fn answer_scans(
     }
 }
 
-/// The latest `limit` scans, the latest first.
-pub async fn list(pool: &PgPool, limit: i64) -> Result<Vec<Listed>, sqlx::Error> {
+/// The most scans a `sent` answer holds, and about how long it gets at most.
+const SENT: i64 = 200;
+const SENT_BYTES: usize = 1024 * 1024;
+
+/// What a daemon answers a `sent` request with: every scan whose row has a count of
+/// requests, however old, in the order of their ids from the one following `after`, each
+/// with its count, its target, the ranges of ports it tried and when it last changed.
+/// `more` says whether there are scans past these. crossfyre mcp counts them against the
+/// scope file's request budget, which a scan missing from here would get back.
+pub async fn answer_sent(pool: &PgPool, after: Option<&str>) -> serde_json::Value {
+    type Row = (
+        String,
+        String,
+        String,
+        serde_json::Value,
+        Option<serde_json::Value>,
+    );
+    let rows: Result<Vec<Row>, sqlx::Error> = sqlx::query_as(
+        "SELECT id, target, \
+         to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), \
+         progress->'requests', params->'ports' FROM scans \
+         WHERE progress->'requests' IS NOT NULL AND ($1::text IS NULL OR id > $1) \
+         ORDER BY id LIMIT $2",
+    )
+    .bind(after)
+    .bind(SENT + 1)
+    .fetch_all(pool)
+    .await;
+    let rows = match rows {
+        Ok(rows) => rows,
+        Err(e) => {
+            return serde_json::json!({
+                "status": "error",
+                "message": format!("could not read what the scans sent: {e}"),
+            });
+        }
+    };
+    let found = rows.len();
+    let mut sent = Vec::new();
+    let mut bytes = 0;
+    for (id, target, updated_at, requests, ports) in rows.into_iter().take(SENT as usize) {
+        let row = serde_json::json!({
+            "id": id,
+            "target": target,
+            "updated_at": updated_at,
+            "requests": requests,
+            "ports": ports.as_ref().and_then(port_ranges),
+        });
+        bytes += row.to_string().len();
+        if bytes > SENT_BYTES && !sent.is_empty() {
+            break;
+        }
+        sent.push(row);
+    }
+    serde_json::json!({"status": "completed", "more": sent.len() < found, "sent": sent})
+}
+
+/// A list of ports as the ranges it covers, `[[first, last], ...]`, or None when `ports`
+/// is not a list of them.
+fn port_ranges(ports: &serde_json::Value) -> Option<Vec<(u16, u16)>> {
+    let mut all = ports
+        .as_array()?
+        .iter()
+        .map(|p| p.as_u64().and_then(|p| u16::try_from(p).ok()))
+        .collect::<Option<Vec<u16>>>()?;
+    all.sort_unstable();
+    let mut ranges: Vec<(u16, u16)> = Vec::new();
+    for p in all {
+        match ranges.last_mut() {
+            Some((_, last)) if p <= last.saturating_add(1) => *last = p,
+            _ => ranges.push((p, p)),
+        }
+    }
+    Some(ranges)
+}
+
+/// The latest `limit` scans, and every one started in the last hour or still running or
+/// queued, the latest first.
+pub(crate) async fn list(pool: &PgPool, limit: i64) -> Result<Vec<Listed>, sqlx::Error> {
     type Row = (
         String,
         String,
@@ -693,7 +856,11 @@ pub async fn list(pool: &PgPool, limit: i64) -> Result<Vec<Listed>, sqlx::Error>
          (SELECT coalesce(jsonb_object_agg(sev, n), '{}') FROM \
              (SELECT data->>'severity' AS sev, count(*) AS n FROM findings f \
               WHERE f.scan_id = s.id AND data->>'severity' IS NOT NULL GROUP BY 1) bs) \
-         FROM scans s ORDER BY created_at DESC, id LIMIT $1",
+         FROM scans s \
+         WHERE s.id IN (SELECT id FROM scans ORDER BY created_at DESC, id LIMIT $1) \
+            OR s.created_at > now() - interval '1 hour' \
+            OR s.status IN ('running', 'queued') \
+         ORDER BY created_at DESC, id",
     )
     .bind(limit)
     .fetch_all(pool)
@@ -728,16 +895,26 @@ pub async fn list(pool: &PgPool, limit: i64) -> Result<Vec<Listed>, sqlx::Error>
         .collect())
 }
 
-/// Say where scan `running` ended, and let it go.
+/// How long [`finish`] waits for the database.
+const FINISH_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Say where scan `running` ended, and let it go. The answer to a cancel waits for this, so a
+/// database that does not answer in [`FINISH_WITHIN`] is not waited for: the scan's
+/// connection is dropped, and the lock goes with it.
 pub async fn finish(running: Running, status: Status) -> Result<(), sqlx::Error> {
     let Running { id, mut lock, .. } = running;
-    let done = sqlx::query("UPDATE scans SET status = $2, updated_at = now() WHERE id = $1")
-        .bind(&id)
-        .bind(status.as_str())
-        .execute(&mut lock)
-        .await;
-    let released = let_go(lock, Some(&id)).await;
-    done.map(|_| ()).and(released)
+    let ended = async move {
+        let done = sqlx::query("UPDATE scans SET status = $2, updated_at = now() WHERE id = $1")
+            .bind(&id)
+            .bind(status.as_str())
+            .execute(&mut lock)
+            .await;
+        let released = let_go(lock, Some(&id)).await;
+        done.map(|_| ()).and(released)
+    };
+    tokio::time::timeout(FINISH_WITHIN, ended)
+        .await
+        .unwrap_or_else(|_| Err(sqlx::Error::Io(std::io::ErrorKind::TimedOut.into())))
 }
 
 /// Close `lock`, first letting go of scan `held`'s lock when it holds it. On a closed
@@ -760,11 +937,12 @@ async fn let_go(mut lock: sqlx::PgConnection, held: Option<&str>) -> Result<(), 
 /// taken up again: a scan whose lock nobody holds, and the operations it ran. A daemon
 /// calls this as it starts, before it takes any request. A scan another daemon on the same
 /// database is running is left as it is. An operation that ran no scan has no lock to
-/// tell, so it is taken for stopped once nothing has moved it for a day.
+/// tell, so it is taken for stopped once nothing has moved it for a day. When a scan last
+/// changed is left as it was, since the daemon can start long after the scan broke off.
 pub async fn stop_abandoned(pool: &PgPool) -> Result<u64, sqlx::Error> {
     let mut tx = pool.begin().await?;
     let stopped = sqlx::query(&format!(
-        "UPDATE scans SET status = 'stopped', updated_at = now() \
+        "UPDATE scans SET status = 'stopped' \
          WHERE status IN ('queued', 'running') \
          AND pg_try_advisory_xact_lock({})",
         SCAN_LOCK.replace("$1", "id")
@@ -800,7 +978,8 @@ pub async fn log(
     sqlx::query("INSERT INTO logs (scan_id, level, message) VALUES ($1, $2, $3)")
         .bind(scan)
         .bind(level)
-        .bind(safe_text(message))
+        // PostgreSQL keeps no text that holds a NUL, which a line said of a target can.
+        .bind(safe_text(message).replace('\0', "\u{FFFD}"))
         .execute(pool)
         .await?;
     Ok(())
@@ -948,6 +1127,9 @@ mod tests {
             "count": 3,
             "auth_checks": false,
             "request": "GET /search?q=1&token=r-secret-7 HTTP/1.1",
+            "matchers": [{"words": ["Set-Cookie: sid=m-secret-8"]}],
+            "proof": {"matchers": [{"regex": ["\"setup-token\"\\s*:\\s*\"[a-f0-9-]{36}\""]}],
+                      "fired": [{"evidence": "Set-Cookie: sid=f-secret-9"}]},
         }});
         let safe = safe_stream(&event);
         let text = safe.to_string();
@@ -959,6 +1141,8 @@ mod tests {
             "h-secret-5",
             "p-secret-6",
             "r-secret-7",
+            "m-secret-8",
+            "f-secret-9",
         ] {
             assert!(!text.contains(secret), "{secret} in {text}");
         }
@@ -969,8 +1153,21 @@ mod tests {
         assert_eq!(safe["data"]["fields"][2][1], "{{slot:auth.cookie}}");
         assert_eq!(safe["data"]["count"], 3);
         assert_eq!(safe["data"]["auth_checks"], false);
+        let of_the_check = |v: &serde_json::Value| v["data"]["proof"]["matchers"].clone();
+        assert_eq!(of_the_check(&safe), of_the_check(&event));
         let plain = serde_json::json!({"type": "progress", "processed": 2, "total": 9});
         assert_eq!(safe_stream(&plain), plain);
+    }
+
+    /// The names of a form's fields and of a URL's parameters are names, and leave the
+    /// engine whole when there are two of them and the first is named as a credential is.
+    #[test]
+    fn two_field_names_are_not_a_name_and_its_value() {
+        let event = serde_json::json!({
+            "type": "url", "url": "https://app.test/comments",
+            "params": ["csrf", "q"], "body_params": ["_token", "comment"],
+        });
+        assert_eq!(safe_stream(&event), event);
     }
 
     use super::*;
@@ -1094,6 +1291,8 @@ mod tests {
         );
     }
 
+    /// A listed scan says why it cannot be taken up, and of its settings only those a list
+    /// is read for, not the hosts its scope file named.
     #[test]
     fn only_a_stopped_scan_given_no_credential_is_taken_up_from_what_was_kept() {
         let scan = |status: &str, settings: serde_json::Value| Listed {
@@ -1124,14 +1323,25 @@ mod tests {
             Some("it is completed")
         );
         assert_eq!(
-            scan("stopped", serde_json::json!({"tasks": 4})).to_json(None),
+            scan(
+                "stopped",
+                serde_json::json!({
+                    "operation": "scan", "mcp": {"tool": "scan_ports"},
+                    "ports": (1..=u16::MAX).collect::<Vec<_>>(),
+                    "tasks": 4, "scope": ["app.example"], "rate_cap": {"hosts": ["app.example"]},
+                })
+            )
+            .to_json(None),
             serde_json::json!({
                 "id": "s-1",
                 "target": "app.example",
                 "status": "stopped",
                 "created_at": "2026-11-19T10:00:00Z",
                 "updated_at": "2026-11-19T11:00:00Z",
-                "settings": {"tasks": 4},
+                "settings": {
+                    "operation": "scan", "mcp": {"tool": "scan_ports"},
+                    "ports": [[1, 65535]],
+                },
                 "progress": {},
                 "findings": 0,
                 "by_severity": {},
@@ -1153,8 +1363,87 @@ mod tests {
         );
         assert_eq!(safe_text("Set-Cookie: sid=abc"), "Set-Cookie: [not kept]");
         assert_eq!(safe_text("x-session-id: 42"), "x-session-id: [not kept]");
+        for name in ["X-Api-Key", "api-key", "Ocp-Apim-Subscription-Key"] {
+            assert_eq!(
+                safe_text(&format!("{name}: k-1")),
+                format!("{name}: [not kept]")
+            );
+        }
         assert_eq!(safe_text("Server: nginx"), "Server: nginx");
         assert_eq!(safe_text("example.com"), "example.com");
+    }
+
+    /// A key's name can be written with hyphens, and a sign-in gives its token in the
+    /// fragment. A fragment that is a place on the page, or a page's route, is kept.
+    #[test]
+    fn a_hyphenated_key_and_a_token_in_a_fragment_are_not_kept() {
+        for (url, safe) in [
+            ("?api-key=k-1&x=1", "?api-key=&x=1"),
+            ("?X-Api-Key=k-1", "?X-Api-Key="),
+            ("?x-access-key=k-1", "?x-access-key="),
+            ("?subscription-key=k-1", "?subscription-key="),
+            ("cb#access_token=k-1?&state=s", "cb#access_token=&state=s"),
+            ("cb?x=1#id_token=k-1", "cb?x=1#id_token="),
+            ("#/cb?code=k-1&x=1", "#/cb?code=&x=1"),
+            (
+                "#/org=acme/cb?access_token=k-1&x=1",
+                "#/org=acme/cb?access_token=&x=1",
+            ),
+            ("#/org=acme/cb?x=1&code=k-1", "#/org=acme/cb?x=1&code="),
+            ("a?q=1#f", "a?q=1#f"),
+            ("#/route", "#/route"),
+            ("#/route?x=1", "#/route?x=1"),
+        ] {
+            for host in ["https://app.test/", "/"] {
+                let (url, safe) = (format!("{host}{url}"), format!("{host}{safe}"));
+                assert_eq!(safe_url(&url), safe);
+                assert_eq!(safe_text(&format!("to {url}")), format!("to {safe}"));
+            }
+        }
+        let event = serde_json::json!({"fields": [["X-Api-Key", "k-1"]],
+            "location": "/cb#access_token=k-1&state=s"});
+        assert_eq!(
+            safe_stream(&event),
+            serde_json::json!({"fields": [["X-Api-Key", "[not kept]"]],
+                "location": "/cb#access_token=&state=s"})
+        );
+        assert!(carries_credentials(
+            r#"{"target": "https://app.test/?api-key=k-1"}"#
+        ));
+    }
+
+    /// A Location can be written relative to the page, and name another URL in its query.
+    #[test]
+    fn an_address_relative_to_the_page_keeps_no_credential() {
+        for (reference, safe) in [
+            ("home.php?session_id=k-1&x=1", "home.php?session_id=&x=1"),
+            ("cb#access_token=k-1&state=s", "cb#access_token=&state=s"),
+            ("?code=k-1", "?code="),
+            ("#access_token=k-1", "#access_token="),
+            ("/cb?code=k-1", "/cb?code="),
+            (
+                "cb?next=https://app.test/&token=k-1",
+                "cb?next=https://app.test/&token=",
+            ),
+            (
+                "/cb?token=k-1&next=https://app.test/",
+                "/cb?token=&next=https://app.test/",
+            ),
+            (
+                "cb?next=https://u:k-1@app.test/",
+                "cb?next=https://app.test/",
+            ),
+            ("//u:k-1@app.test/cb?code=k-1", "//app.test/cb?code="),
+            (
+                "https://u:k-1@app.test/cb?code=k-1",
+                "https://app.test/cb?code=",
+            ),
+            ("home.php?x=1#top", "home.php?x=1#top"),
+            ("home", "home"),
+            ("", ""),
+        ] {
+            assert_eq!(safe_reference(reference), safe);
+        }
     }
 
     async fn status(pool: &PgPool, id: &str) -> String {
@@ -1440,6 +1729,14 @@ mod tests {
             .unwrap();
             finish(scan, Status::Stopped).await.unwrap();
         }
+        // The first is over an hour old and past the latest two.
+        sqlx::query(
+            "UPDATE scans SET created_at = now() - interval '2 hours' \
+             WHERE target = 'first.example'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
         let listed = list(&pool, 2).await.unwrap();
         assert_eq!(
             listed.iter().map(|s| s.target.as_str()).collect::<Vec<_>>(),
@@ -1451,6 +1748,105 @@ mod tests {
             "{stamp}"
         );
         assert_eq!(listed[0].status, "stopped");
+        db.done().await;
+    }
+
+    /// A daemon's answer holds every scan started in the last hour and every one still
+    /// running, past the latest 200, so crossfyre mcp's scan caps count them all.
+    #[tokio::test]
+    #[ignore = "needs PostgreSQL's programs"]
+    async fn the_scans_of_the_last_hour_are_listed_past_the_latest_200() {
+        let db = database().await;
+        let pool = db.pool.clone();
+        sqlx::query(
+            "INSERT INTO scans (id, target, params, status, created_at) VALUES \
+             ('two-hours', 'two-hours.example', '{}', 'completed', now() - interval '2 hours'), \
+             ('running', 'running.example', '{}', 'running', now() - interval '3 hours'), \
+             ('this-hour', 'this-hour.example', '{}', 'completed', now() - interval '50 minutes')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO scans (id, target, params, status, created_at) \
+             SELECT 'n-' || n, 'n.example', '{}', 'completed', now() - interval '1 second' * n \
+             FROM generate_series(1, 200) n",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let answer = answer_scans(&pool, Listed::why_not).await;
+        let ids: Vec<&str> = answer["scans"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids.len(), 202, "{ids:?}");
+        assert_eq!(ids[200..], ["this-hour", "running"]);
+        db.done().await;
+    }
+
+    #[test]
+    fn a_list_of_ports_is_said_as_its_ranges() {
+        let ranges = |v| port_ranges(&v);
+        assert_eq!(
+            ranges(serde_json::json!([443, 80, 81, 80, 82, 65535, 65534])),
+            Some(vec![(80, 82), (443, 443), (65534, 65535)])
+        );
+        assert_eq!(ranges(serde_json::json!([])), Some(vec![]));
+        assert_eq!(ranges(serde_json::json!([80, 70000])), None);
+        assert_eq!(ranges(serde_json::json!("80")), None);
+    }
+
+    /// Every scan that has a count is in the `sent` answers, however many came after it
+    /// and however long ago it ended, and one with none is in none of them.
+    #[tokio::test]
+    #[ignore = "needs PostgreSQL's programs"]
+    async fn every_scan_that_sent_something_is_said_whatever_its_age() {
+        let db = database().await;
+        let pool = db.pool.clone();
+        sqlx::query(
+            "INSERT INTO scans (id, target, params, status, progress, created_at, updated_at) \
+             VALUES ('old', 'old.example', '{\"ports\": [80, 81, 443]}', 'completed', \
+                     '{\"requests\": 7}', now() - interval '9 days', '2026-01-02 03:04:05Z'), \
+                    ('uncounted', 'x.example', '{}', 'completed', '{\"processed\": 3}', \
+                     now(), now())",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO scans (id, target, params, status, progress) \
+             SELECT 'n-' || n, 'n.example', '{}', 'completed', '{\"requests\": 1}' \
+             FROM generate_series(1, 450) n",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let mut all = Vec::new();
+        let mut pages = 0;
+        loop {
+            let after = all
+                .last()
+                .map(|r: &serde_json::Value| r["id"].as_str().unwrap().to_string());
+            let answer = answer_sent(&pool, after.as_deref()).await;
+            assert_eq!(answer["status"], "completed", "{answer}");
+            all.extend(answer["sent"].as_array().unwrap().iter().cloned());
+            pages += 1;
+            if answer["more"] == false {
+                break;
+            }
+        }
+        assert_eq!((pages, all.len()), (3, 451));
+        assert!(all.iter().all(|r| r["id"] != "uncounted"));
+        let old = all.iter().find(|r| r["id"] == "old").expect("the old scan");
+        assert_eq!(
+            *old,
+            serde_json::json!({"id": "old", "target": "old.example", "requests": 7,
+                               "updated_at": "2026-01-02T03:04:05Z",
+                               "ports": [[80, 81], [443, 443]]})
+        );
         db.done().await;
     }
 

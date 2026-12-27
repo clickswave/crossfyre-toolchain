@@ -17,9 +17,12 @@ pub(crate) enum NodeService {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Part {
     pub name: String,
+    /// Whether it works: an engine that runs and does not answer does not.
     pub running: bool,
     /// The command that starts it when it is not running.
     pub start: String,
+    /// Why it does not work although it runs, when it said.
+    pub why: Option<String>,
 }
 
 /// What `node init` left running.
@@ -63,16 +66,21 @@ impl Summary {
     /// One row for the node and one for each part: running, or not running and the
     /// command that starts it.
     pub fn rows(&self) -> Vec<String> {
-        let node = ("node", self.node == NodeService::Running, NODE_UP);
+        let node = ("node", self.node == NodeService::Running, NODE_UP, None);
         std::iter::once(node)
-            .chain(
-                self.parts
-                    .iter()
-                    .map(|p| (p.name.as_str(), p.running, p.start.as_str())),
-            )
-            .map(|(name, running, start)| {
+            .chain(self.parts.iter().map(|p| {
+                (
+                    p.name.as_str(),
+                    p.running,
+                    p.start.as_str(),
+                    p.why.as_deref(),
+                )
+            }))
+            .map(|(name, running, start, why)| {
                 let line = if running {
                     row(&check(), name, "running", "")
+                } else if let Some(why) = why {
+                    row(&cross(), name, "not working", why)
                 } else {
                     row(
                         &cross(),
@@ -151,7 +159,26 @@ mod tests {
             name: name.to_string(),
             running,
             start: start.to_string(),
+            why: None,
         }
+    }
+
+    /// An engine that waits for its database runs, and is no use.
+    #[test]
+    fn an_engine_that_runs_and_does_not_answer_is_not_working_and_init_fails() {
+        let mut waits = part("voyage", false, "crossfyre extension start voyage");
+        waits.why = Some("waiting for its database: PostgreSQL is not installed".to_string());
+        let s = Summary {
+            node: NodeService::Running,
+            parts: vec![waits],
+        };
+        assert_eq!(
+            rows(&s)[1],
+            "    \u{2717} voyage     not working   waiting for its database: PostgreSQL is not \
+             installed"
+        );
+        assert_eq!(s.verdict(), "Node running, but voyage is not");
+        assert!(!s.succeeded());
     }
 
     #[test]

@@ -1,3 +1,4 @@
+use super::{ask, unread};
 use serde::Deserialize;
 use std::collections::HashSet;
 use transport::Client;
@@ -17,18 +18,10 @@ struct Page {
     domain: Option<String>,
 }
 
-pub async fn fetch(
-    reqwest_client: &Client,
-    domain: &str,
-) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+pub async fn fetch(reqwest_client: &Client, domain: &str) -> Result<Vec<String>, String> {
     let url = format!("https://urlscan.io/api/v1/search/?q=domain:{domain}");
-    // Unlike most providers, a non-2xx is an error here so the caller
-    // logs it: the keyless API rate-limits hard, and a 429 should show up as a
-    // warning rather than as a silent empty result.
-    let response = reqwest_client.get(&url).send().await?.error_for_status()?;
-    let body = response.text().await?;
-
-    Ok(parse(&body, domain)?)
+    let body = ask(reqwest_client.get(&url)).await?;
+    parse(&body, domain).map_err(unread)
 }
 
 /// Extract the label prefixes of `domain`'s subdomains from a search response.

@@ -79,6 +79,9 @@ struct ScanParams {
     /// the wizard's "Delay between probes" setting.
     #[serde(default)]
     delay: u64,
+    /// The longest one request may take, in ms, its body included.
+    #[serde(default = "default_timeout_ms")]
+    timeout_ms: u64,
     #[serde(default)]
     follow_redirects: bool,
     #[serde(default = "default_follow_redirects_depth")]
@@ -204,6 +207,9 @@ fn default_method() -> String {
 fn default_tasks() -> usize {
     4
 }
+fn default_timeout_ms() -> u64 {
+    crate::libs::cli_args::REQUEST_TIMEOUT_MS
+}
 fn default_follow_redirects_depth() -> u64 {
     5
 }
@@ -250,12 +256,12 @@ fn default_follow_redirects() -> bool {
 /// indistinguishable from a crashed engine and made every web_crawl fail with
 /// nothing useful attached. It owns the bind because it answers on the socket
 /// while it waits, so there is deliberately no variant here that binds for you.
-/// Loopback unless an operator opts out: this channel carries no per-request
-/// credential of its own, so the bind address is the boundary.
-pub async fn run_on(listener: TcpListener, db: AmbuloDb) -> Result<(), Box<dyn std::error::Error>> {
-    let addr = listener.local_addr()?;
-    let gate = dguard::Gate::from_env();
-    gate.announce("Ambulo", addr);
+pub async fn run_on(
+    listener: TcpListener,
+    gate: dguard::Gate,
+    db: AmbuloDb,
+) -> Result<(), Box<dyn std::error::Error>> {
+    dguard::announce("Ambulo", listener.local_addr()?);
     dguard::exit_when_idle("ambulo");
     eprintln!("[ambulo] {}", cfx_pacing::load().say());
 
@@ -270,9 +276,8 @@ pub async fn run_on(listener: TcpListener, db: AmbuloDb) -> Result<(), Box<dyn s
     // Background task: delete expired probe_results + GC old scans every 5 min.
     {
         let db_cleanup = Arc::clone(&db);
-        // Scans older than this are deleted (see AmbuloDb::delete_old_scans). Default
-        // 7 days: comfortably longer than any real scan (so a running/paused scan
-        // is never touched) while still bounding the table. Tunable per node.
+        // Scans that have not changed for this long are deleted, unless they run (see
+        // AmbuloDb::delete_old_scans). Default 7 days. Tunable per node.
         let retention_hours: i64 = std::env::var("CROSSFYRE_AMBULO_SCAN_RETENTION_HOURS")
             .ok()
             .and_then(|v| v.parse::<i64>().ok())
@@ -289,7 +294,7 @@ pub async fn run_on(listener: TcpListener, db: AmbuloDb) -> Result<(), Box<dyn s
                 }
                 match db_cleanup.delete_old_scans(retention_hours).await {
                     Ok(n) if n > 0 => {
-                        println!("GC: deleted {n} scan(s) older than {retention_hours}h")
+                        println!("GC: deleted {n} scan(s) unchanged for {retention_hours}h")
                     }
                     Err(e) => eprintln!("GC: scan sweep failed: {e}"),
                     _ => {}
@@ -425,6 +430,16 @@ async fn handle_connection(
         if req.operation == "scans" {
             let answer = cfx_db::scans::answer_scans(db.pool(), cfx_db::scans::Listed::why_not);
             write_json(&mut writer, &answer.await).await?;
+            continue;
+        }
+        // What every scan that kept a count of its requests sent, for a request budget.
+        if req.operation == "sent" {
+            let after = req.params["after"].as_str();
+            write_json(
+                &mut writer,
+                &cfx_db::scans::answer_sent(db.pool(), after).await,
+            )
+            .await?;
             continue;
         }
         if req.operation == "scan_info" {
@@ -606,40 +621,85 @@ async fn handle_stream_scan(
     ack["scan"] = serde_json::json!(running.id);
     write_json(&mut writer, &ack).await?;
 
-    // Create event channel and run the scan
+    let ran = run_kept(scanner, running, &db, &operation_id, Some(&mut writer)).await;
+    if req.save {
+        let why = ran.results.as_ref().err().map(String::as_str);
+        let _ = cfx_db::scans::finish_operation(db.pool(), &operation_id, ran.status, why).await;
+    }
+    ran.served
+}
+
+/// How a scan that was run and kept ended.
+struct Ran {
+    /// What it found, or why it broke off.
+    results: Result<crate::scanner::ScanResults, String>,
+    /// How its row says it ended.
+    status: cfx_db::scans::Status,
+    /// Whether the client got all of it.
+    served: Result<(), Box<dyn std::error::Error + Send + Sync>>,
+}
+
+/// Run `scanner` as the scan `running` and keep what it finds and how far it got, as every
+/// engine does: a path found is a finding, one tried and not found is not. Its log lines the
+/// scan keeps itself. Each event goes to `writer` too, when somebody waits for them.
+async fn run_kept(
+    scanner: Scanner<ScanStore>,
+    running: cfx_db::scans::Running,
+    db: &Arc<AmbuloDb>,
+    operation_id: &str,
+    mut writer: Option<&mut OwnedWriteHalf>,
+) -> Ran {
     let (tx, mut rx) = mpsc::unbounded_channel::<StreamEvent>();
+    // The scanner holds its cap itself. This hold of the same cap only counts what the
+    // scan sends, for its row, and ends with the scan.
+    let counted = scanner.rate_cap().cloned().map(transport::limit::hold);
+    let mut keeper = cfx_db::found::Keeper::new(db.pool(), Some(running.id.as_str()))
+        .counting(counted.as_ref().map(transport::limit::Held::sends));
 
-    let oid = operation_id.clone();
-    let save = req.save;
-    let db_clone = Arc::clone(&db);
-    // What the scan found and how far it got, as every engine keeps it: a path found is a
-    // finding, one tried and not found is not. Its log lines the scan keeps itself.
-    let mut keeper = cfx_db::found::Keeper::new(db.pool(), Some(running.id.as_str()));
-
-    dguard::spawn_busy(async move {
-        let ran = scanner.run_headless_stream(tx).await;
-        // Stopped when the caller went away before every request was sent, so that the
-        // same scan again takes it up where it was.
-        let _ = db_clone.end_scan(running, ran.is_err()).await;
-        if save {
-            let (status, result) = match &ran {
-                Ok(_) => (cfx_db::scans::Status::Completed, None),
-                Err(e) => (cfx_db::scans::Status::Failed, Some(e.as_str())),
-            };
-            let _ = cfx_db::scans::finish_operation(db_clone.pool(), &oid, status, result).await;
-        }
+    let scan = dguard::spawn_busy(async move {
+        let _counted = counted;
+        scanner.run_headless_stream(tx).await
     });
 
-    // Forward all events to the TCP stream
-    while let Some(event) = rx.recv().await {
+    // Forward all events to the client. One that went away closes the channel, which stops
+    // the scan, and what it still says is kept.
+    let mut served = Ok(());
+    while let Some(event) = keeper.next(&mut rx).await {
         if kept(&event) {
-            keeper.event(&serde_json::to_value(&event)?).await;
+            keeper.event(&serde_json::json!(event)).await;
         }
-        write_json(&mut writer, &event).await?;
+        if let (Some(writer), Ok(())) = (&mut writer, &served) {
+            served = write_json(writer, &event).await;
+            if served.is_err() {
+                rx.close();
+            }
+        }
     }
-    let _ = keeper.flush().await;
-
-    Ok(())
+    let results = scan.await.unwrap_or_else(|e| Err(e.to_string()));
+    // A scan that broke off sent no `done`: whoever reads it is told why, as an answer
+    // that only ended would look like a scan cut short on its way.
+    if let Err(why) = &results {
+        let error = serde_json::json!({
+            "type": "error",
+            "operation_id": operation_id,
+            "message": why,
+        });
+        keeper.event(&error).await;
+        if let (Some(writer), Ok(())) = (&mut writer, &served) {
+            served = write_json(writer, &error).await;
+        }
+    }
+    // Once nothing more is sent, and before the scan can be taken up again, which adds
+    // to the count its row has.
+    keeper.end().await;
+    // Stopped when the caller went away before every request was sent, so that the
+    // same scan again takes it up where it was.
+    let ended = db.end_scan(running, results.is_err()).await;
+    Ran {
+        results,
+        status: ended.unwrap_or(cfx_db::scans::Status::Failed),
+        served,
+    }
 }
 
 /// Whether `event` is kept with its scan as every engine keeps one: a path found, and
@@ -678,7 +738,7 @@ async fn handle_stream_crawl(
         }
     };
 
-    let (tx, mut rx) = mpsc::unbounded_channel::<crate::crawler::CrawlEvent>();
+    let (tx, mut rx) = crate::crawler::events();
     dguard::spawn_busy(async move {
         crate::crawler::run_stream(params, tx).await;
     });
@@ -827,18 +887,13 @@ async fn run_scan_instant(
     db: Arc<AmbuloDb>,
     save: bool,
 ) -> DaemonResponse {
-    match run_scan(&params, &db).await {
-        Ok(results) => {
+    match run_scan(&params, &db, &operation_id).await {
+        Ok((results, ended)) => {
             let result_json = serde_json::to_value(&results.found).unwrap_or(Value::Null);
             if save {
                 let s = serde_json::to_string(&result_json).unwrap_or_default();
-                let _ = cfx_db::scans::finish_operation(
-                    db.pool(),
-                    &operation_id,
-                    cfx_db::scans::Status::Completed,
-                    Some(&s),
-                )
-                .await;
+                let _ = cfx_db::scans::finish_operation(db.pool(), &operation_id, ended, Some(&s))
+                    .await;
             }
             DaemonResponse {
                 operation_id,
@@ -868,16 +923,11 @@ async fn run_scan_instant(
 }
 
 async fn run_scan_background(operation_id: String, params: ScanParams, db: Arc<AmbuloDb>) {
-    match run_scan(&params, &db).await {
-        Ok(results) => {
+    match run_scan(&params, &db, &operation_id).await {
+        Ok((results, ended)) => {
             let s = serde_json::to_string(&results.found).unwrap_or_default();
-            let _ = cfx_db::scans::finish_operation(
-                db.pool(),
-                &operation_id,
-                cfx_db::scans::Status::Completed,
-                Some(&s),
-            )
-            .await;
+            let _ =
+                cfx_db::scans::finish_operation(db.pool(), &operation_id, ended, Some(&s)).await;
         }
         Err(e) => {
             let _ = cfx_db::scans::finish_operation(
@@ -1078,18 +1128,23 @@ async fn scan_on(
     Ok((scanner, total as usize, running))
 }
 
+/// Run a scan nobody reads as it goes: what it found, and how it ended.
 async fn run_scan(
     params: &ScanParams,
     db: &Arc<AmbuloDb>,
-) -> Result<crate::scanner::ScanResults, Box<dyn std::error::Error + Send + Sync>> {
+    operation_id: &str,
+) -> Result<
+    (crate::scanner::ScanResults, cfx_db::scans::Status),
+    Box<dyn std::error::Error + Send + Sync>,
+> {
     if params.wordlist_follows.is_some() {
         return Err("words can follow only a stream scan's request".into());
     }
     let (scanner, _, running) =
         prepare_scan(params, db, Begin::Asked(ScanWords::Named(&params.wordlist))).await?;
-    let ran = scanner.run_headless().await;
-    let _ = db.end_scan(running, ran.is_err()).await;
-    ran.map_err(|e| format!("Scan: {e}").into())
+    let ran = run_kept(scanner, running, db, operation_id, None).await;
+    let results = ran.results.map_err(|e| format!("Scan: {e}"))?;
+    Ok((results, ran.status))
 }
 
 // ---------------------------------------------------------------------------
@@ -1122,6 +1177,7 @@ fn build_args(params: &ScanParams, endpoint: String, http_method: HttpMethod) ->
         follow_redirects_depth: params.follow_redirects_depth,
         http_method,
         interval: params.delay,
+        timeout: params.timeout_ms,
         tasks: params.tasks,
         fresh_start: params.fresh_start,
         resume: params.resume.clone(),
@@ -1207,22 +1263,35 @@ async fn run_probe(params: ProbeParams, client: Arc<Client>, db: Arc<AmbuloDb>) 
     }
 }
 
-/// Answer a caller while the database is not ready: one error line saying `why`, and
-/// then the end of the connection. What the caller sent is read meanwhile, until it hangs
-/// up or a few seconds pass: a connection closed with any of it unread is reset, and
-/// Windows then gives the caller the reset in place of the line.
-pub(crate) async fn answer_not_ready(sock: TcpStream, why: String) {
+/// Answer a caller while the database is not ready: one error line, and then the end of
+/// the connection. A request `gate` lets through is told `why`, which can name the
+/// database's address, user and configuration file; any other line gets the gate's
+/// refusal, and a caller that sends none in a few seconds gets nothing. What else the
+/// caller sent is read meanwhile, until it hangs up or a few seconds pass: a connection
+/// closed with any of it unread is reset, and Windows then gives the caller the reset in
+/// place of the line.
+pub(crate) async fn answer_not_ready(sock: TcpStream, gate: dguard::Gate, why: String) {
     use tokio::io::AsyncReadExt;
+    const WAIT: std::time::Duration = std::time::Duration::from_secs(5);
     let (mut reader, mut writer) = sock.into_split();
-    let msg = serde_json::json!({
-        "type": "error",
-        "message": format!("ambulo is not ready, waiting for its database: {why}"),
-    });
-    let msg = cfx_db::scans::safe_stream(&msg);
-    let _ = writer.write_all(format!("{msg}\n").as_bytes()).await;
+    let mut lines = dguard::Lines::new(BufReader::new(&mut reader));
+    let Ok(Ok(Some(line))) = tokio::time::timeout(WAIT, lines.next_line()).await else {
+        return;
+    };
+    let reply = match gate.refusal(&line) {
+        Some(refusal) => refusal.to_string(),
+        None => {
+            let msg = serde_json::json!({
+                "type": "error",
+                "message": format!("ambulo is not ready, waiting for its database: {why}"),
+            });
+            format!("{}\n", cfx_db::scans::safe_stream(&msg))
+        }
+    };
+    let _ = writer.write_all(reply.as_bytes()).await;
     let _ = writer.shutdown().await;
     let mut sent = [0u8; 8192];
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    let _ = tokio::time::timeout(WAIT, async {
         while matches!(reader.read(&mut sent).await, Ok(n) if n > 0) {}
     })
     .await;
@@ -1259,6 +1328,88 @@ mod kept_tests {
         }
     }
 
+    /// A daemon on `pool`, and its port.
+    async fn serving(pool: &sqlx::PgPool) -> u16 {
+        let db = Arc::new(AmbuloDb::new(pool.clone()));
+        let follow = Arc::new(build_probe_client(true, &transport::Egress::Inherit).unwrap());
+        let stay = Arc::new(build_probe_client(false, &transport::Egress::Inherit).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(handle_connection(
+                    stream,
+                    dguard::Gate::default(),
+                    Arc::clone(&db),
+                    Arc::clone(&follow),
+                    Arc::clone(&stay),
+                ));
+            }
+        });
+        port
+    }
+
+    /// A content discovery that cannot begin sends no `done`. It says why in place of one,
+    /// without the credential, which is what was wrong with it, and keeps no more.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs PostgreSQL's programs"]
+    async fn a_scan_that_breaks_off_says_why() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let scratch = cfx_db::testing::Scratch::new(&crate::libs::ambulo_db::ENGINE).await;
+        let port = serving(&scratch.pool).await;
+        for (auth, wrong) in [
+            (
+                serde_json::json!({"headers": {"X-Api-Key": "saved\nsecret"}}),
+                "X-Api-Key",
+            ),
+            (serde_json::json!({"basic_auth": "secret"}), "basic_auth"),
+            (
+                serde_json::json!({"headers": {"Authorization Bearer secret": "a"}}),
+                "header name",
+            ),
+        ] {
+            let stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .unwrap();
+            let (r, mut w) = stream.into_split();
+            let ask = serde_json::json!({
+                "operation": "scan", "response": "stream", "save": true,
+                "endpoint": "http://127.0.0.1:9/::FUZZ::", "wordlist_follows": "words",
+                "auth": auth,
+            });
+            for line in [
+                ask,
+                serde_json::json!({"words": ["admin"]}),
+                serde_json::json!({"words": []}),
+            ] {
+                w.write_all(format!("{line}\n").as_bytes()).await.unwrap();
+            }
+            let mut lines = BufReader::new(r).lines();
+            let mut events: Vec<Value> = Vec::new();
+            while let Ok(Ok(Some(l))) =
+                tokio::time::timeout(std::time::Duration::from_secs(60), lines.next_line()).await
+            {
+                events.push(serde_json::from_str(&l).unwrap());
+            }
+            assert_eq!(events[0]["type"], "ack", "{events:?}");
+            let last = events.last().unwrap();
+            assert_eq!(last["type"], "error", "{events:?}");
+            let why = last["message"].as_str().unwrap();
+            assert!(why.contains(wrong), "{why}");
+            assert!(!why.contains("secret"), "{why}");
+        }
+        let kept: String = sqlx::query_scalar(
+            "SELECT string_agg(t, ' ') FROM (SELECT l::text t FROM logs l \
+             UNION ALL SELECT o::text FROM operations o UNION ALL SELECT s::text FROM scans s) k",
+        )
+        .fetch_one(&scratch.pool)
+        .await
+        .unwrap();
+        assert!(kept.contains("basic_auth"), "{kept}");
+        assert!(!kept.contains("secret"), "{kept}");
+        scratch.done().await;
+    }
+
     /// A path found is kept with its scan; one not found, and a log line, which the scan
     /// keeps itself, are not.
     #[test]
@@ -1267,6 +1418,310 @@ mod kept_tests {
         assert!(!kept(&event("result", Some("not_found"))));
         assert!(!kept(&event("log", None)));
         assert!(kept(&event("progress", None)));
+    }
+
+    /// A target that answers 200 for `/admin` and 404 for any other path, and nothing for one
+    /// that says `held`. Its address.
+    async fn target() -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let (status, body) = match head.split_whitespace().nth(1) {
+                    Some(path) if path.contains("held") => {
+                        held.push(sock);
+                        continue;
+                    }
+                    Some("/admin") => ("200 OK", "the console"),
+                    _ => ("404 Not Found", "no"),
+                };
+                let answer = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(answer.as_bytes()).await;
+            }
+        });
+        base
+    }
+
+    /// A wordlist file of `words` in a directory of the test's own, where a daemon reads one.
+    fn wordlist(test: &str, words: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let of = format!(
+            "{}ambulo-{test}-{}",
+            dguard::HANDOFF_PREFIX,
+            std::process::id()
+        );
+        let dir = std::env::temp_dir().join(of);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("wl.txt");
+        std::fs::write(&file, words).unwrap();
+        (dir, file)
+    }
+
+    /// Whether `of` comes true in the database within ten seconds.
+    async fn comes_true(pool: &sqlx::PgPool, of: &str) -> bool {
+        for _ in 0..100 {
+            if sqlx::query_scalar(of).fetch_one(pool).await.unwrap() {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        false
+    }
+
+    /// What a scan nobody reads finds is kept with it, whether it is answered at the end or
+    /// left to run, and why it broke off when it did.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs PostgreSQL's programs"]
+    async fn a_scan_nobody_reads_keeps_what_it_found_and_why_it_broke_off() {
+        let scratch = cfx_db::testing::Scratch::new(&crate::libs::ambulo_db::ENGINE).await;
+        let port = serving(&scratch.pool).await;
+        let base = target().await;
+        let (dir, words) = wordlist("found", "admin\nother\n");
+        for (response, answered) in [("instant", "completed"), ("queue", "queued")] {
+            let ask = |auth: Value| {
+                serde_json::json!({
+                    "operation": "scan", "response": response, "save": true, "fresh_start": true,
+                    "endpoint": format!("{base}/::FUZZ::"), "wordlist": words,
+                    "evasive": false, "auth": auth,
+                })
+            };
+            let said = answer(port, ask(serde_json::json!({}))).await;
+            assert_eq!(said["status"], answered, "{said}");
+            // A header no request can hold breaks the scan off.
+            answer(
+                port,
+                ask(serde_json::json!({"headers": {"X-Api-Key": "a\nb"}})),
+            )
+            .await;
+        }
+        for of in [
+            "SELECT count(*) = 2 FROM findings WHERE data->>'url' LIKE '%/admin'",
+            "SELECT count(*) = 2 FROM operations WHERE status = 'completed'",
+            "SELECT count(*) = 2 FROM operations WHERE status = 'failed' \
+             AND result LIKE '%X-Api-Key%'",
+            "SELECT count(*) = 2 AND count(DISTINCT scan_id) = 2 FROM logs \
+             WHERE level = 'error' AND message LIKE '%X-Api-Key%'",
+        ] {
+            assert!(comes_true(&scratch.pool, of).await, "{of}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+        scratch.done().await;
+    }
+
+    /// The row of a scan left to run says that it is still at it, so that the clean-up, which
+    /// goes by when a row last changed, does not take it for an old one when it breaks off.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs PostgreSQL's programs"]
+    async fn a_scan_left_to_run_marks_its_row() {
+        let scratch = cfx_db::testing::Scratch::new(&crate::libs::ambulo_db::ENGINE).await;
+        // Every start of a scan is eight days ago here.
+        sqlx::raw_sql(
+            "CREATE FUNCTION long_ago() RETURNS trigger LANGUAGE plpgsql AS \
+             'BEGIN NEW.updated_at := now() - interval ''8 days''; RETURN NEW; END'; \
+             CREATE TRIGGER long_ago BEFORE INSERT OR UPDATE OF status ON scans \
+             FOR EACH ROW EXECUTE FUNCTION long_ago()",
+        )
+        .execute(&scratch.pool)
+        .await
+        .unwrap();
+        let port = serving(&scratch.pool).await;
+        let base = target().await;
+        let (dir, words) = wordlist("marked", "held\n");
+        let ask = serde_json::json!({
+            "operation": "scan", "response": "queue", "endpoint": format!("{base}/::FUZZ::"),
+            "wordlist": words, "evasive": false, "timeout_ms": 60000,
+        });
+        assert_eq!(answer(port, ask).await["status"], "queued");
+        let marked = "SELECT coalesce(bool_and(status = 'running' \
+                      AND updated_at > now() - interval '1 day'), false) FROM scans";
+        assert!(comes_true(&scratch.pool, marked).await);
+        std::fs::remove_dir_all(dir).unwrap();
+        scratch.done().await;
+    }
+
+    /// A capped content discovery keeps on its row how many requests its cap let through,
+    /// calibration included, which is what the target was sent.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs PostgreSQL's programs"]
+    async fn a_capped_scan_keeps_its_request_count_on_its_row() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let scratch = cfx_db::testing::Scratch::new(&crate::libs::ambulo_db::ENGINE).await;
+        let port = serving(&scratch.pool).await;
+        let fx = cfx_tunnel::recorder::Fixture::http("text/html", "<html>x</html>".into()).await;
+        let stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let (r, mut w) = stream.into_split();
+        let ask = serde_json::json!({
+            "operation": "scan", "response": "stream",
+            "endpoint": format!("{}/::FUZZ::", fx.base()),
+            "wordlist_follows": "words", "evasive": false,
+            "rate_cap": {"per_second": 50, "parallel": 2,
+                         "hosts": [format!("127.0.0.1:{}", fx.port)]},
+        });
+        for line in [
+            ask,
+            serde_json::json!({"words": ["admin", "login", "backup"]}),
+            serde_json::json!({"words": []}),
+        ] {
+            w.write_all(format!("{line}\n").as_bytes()).await.unwrap();
+        }
+        let mut lines = BufReader::new(r).lines();
+        let mut id = String::new();
+        while let Ok(Ok(Some(l))) =
+            tokio::time::timeout(std::time::Duration::from_secs(60), lines.next_line()).await
+        {
+            let ev: Value = serde_json::from_str(&l).unwrap_or(Value::Null);
+            if let Some(scan) = ev["scan"].as_str() {
+                id = scan.to_string();
+            }
+            if ev["type"] == "done" || ev["type"] == "error" {
+                break;
+            }
+        }
+        assert!(!id.is_empty(), "the ack named no scan");
+        let mut row = Value::Null;
+        for _ in 0..50 {
+            let scans = answer(port, serde_json::json!({"operation": "scans"})).await;
+            row = scans["scans"]
+                .as_array()
+                .and_then(|a| a.iter().find(|r| r["id"] == id.as_str()))
+                .cloned()
+                .unwrap_or(Value::Null);
+            if row["status"] == "completed" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert_eq!(row["status"], "completed", "{row}");
+        let sent = fx.requests().len();
+        assert!(sent >= 3, "the target was sent {sent}");
+        assert_eq!(row["progress"]["requests"], sent, "{row}");
+        // The same count is in what the daemon answers a request budget with.
+        let said = answer(port, serde_json::json!({"operation": "sent"})).await;
+        assert_eq!(
+            (
+                &said["more"],
+                &said["sent"][0]["id"],
+                &said["sent"][0]["requests"]
+            ),
+            (&false.into(), &id.as_str().into(), &sent.into()),
+            "{said}"
+        );
+        scratch.done().await;
+    }
+
+    /// A daemon on `pool`, with a capped content discovery of 200 words started on it: its
+    /// port, the scan's id, and the client's connection. At 20 requests a second the scan
+    /// takes ten seconds.
+    async fn discovering(
+        pool: &sqlx::PgPool,
+        fx: &cfx_tunnel::recorder::Fixture,
+    ) -> (u16, String, tokio::net::TcpStream) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let port = serving(pool).await;
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let words: Vec<String> = (0..200).map(|n| format!("w{n}")).collect();
+        let ask = serde_json::json!({
+            "operation": "scan", "response": "stream", "save": true,
+            "endpoint": format!("{}/::FUZZ::", fx.base()),
+            "wordlist_follows": "words", "evasive": false,
+            "rate_cap": {"per_second": 20, "parallel": 2,
+                         "hosts": [format!("127.0.0.1:{}", fx.port)]},
+        });
+        for line in [
+            ask,
+            serde_json::json!({"words": words}),
+            serde_json::json!({"words": []}),
+        ] {
+            stream
+                .write_all(format!("{line}\n").as_bytes())
+                .await
+                .unwrap();
+        }
+        let mut ack = Vec::new();
+        while ack.last() != Some(&b'\n') {
+            ack.push(stream.read_u8().await.unwrap());
+        }
+        let ack: Value = serde_json::from_slice(&ack).unwrap();
+        let id = ack["scan"].as_str().expect("the scan is kept").to_string();
+        (port, id, stream)
+    }
+
+    /// Scan `id` as the daemon on `port` gives it back.
+    async fn scan_of(port: u16, id: &str) -> Value {
+        let ask = serde_json::json!({"operation": "scan_info", "id": id});
+        answer(port, ask).await["scan"].clone()
+    }
+
+    /// A running content discovery has what it sent so far on its row, though it says no
+    /// progress until it is done.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs PostgreSQL's programs"]
+    async fn a_running_scan_has_its_request_count_on_its_row() {
+        let scratch = cfx_db::testing::Scratch::new(&crate::libs::ambulo_db::ENGINE).await;
+        let fx = cfx_tunnel::recorder::Fixture::http("text/html", "<html>x</html>".into()).await;
+        let (port, id, client) = discovering(&scratch.pool, &fx).await;
+        let mut scan = Value::Null;
+        for _ in 0..60 {
+            scan = scan_of(port, &id).await;
+            if scan["progress"]["requests"].as_u64() >= Some(20) || scan["status"] != "running" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert_eq!(scan["status"], "running", "{scan}");
+        let counted = scan["progress"]["requests"].as_u64().unwrap_or(0);
+        assert!(counted >= 20, "{scan}");
+        drop(client);
+        for _ in 0..100 {
+            if scan_of(port, &id).await["status"] != "running" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        scratch.done().await;
+    }
+
+    /// A content discovery whose client goes away part way, as crossfyre mcp's does when
+    /// its scan is cancelled, is kept as stopped with the count of all it sent.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs PostgreSQL's programs"]
+    async fn a_scan_left_part_way_keeps_its_request_count() {
+        let scratch = cfx_db::testing::Scratch::new(&crate::libs::ambulo_db::ENGINE).await;
+        let fx = cfx_tunnel::recorder::Fixture::http("text/html", "<html>x</html>".into()).await;
+        let (port, id, client) = discovering(&scratch.pool, &fx).await;
+        while fx.requests().len() < 10 {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        drop(client);
+        let mut scan = Value::Null;
+        for _ in 0..100 {
+            scan = scan_of(port, &id).await;
+            if scan["status"] != "running" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert_eq!(scan["status"], "stopped", "{scan}");
+        // So is the operation that asked for it.
+        let operation = "SELECT status = 'stopped' FROM operations";
+        assert!(comes_true(&scratch.pool, operation).await);
+        // Long enough for ten more, had it gone on.
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let sent = fx.requests().len();
+        assert!((10..200).contains(&sent), "{sent} requests, {scan}");
+        assert_eq!(scan["progress"]["requests"], sent, "{scan}");
+        scratch.done().await;
     }
 
     /// The paths a scan kept are what the daemon's `findings` and `scan_info` answers give
@@ -1295,22 +1750,7 @@ mod kept_tests {
         cfx_db::scans::finish(running, cfx_db::scans::Status::Completed)
             .await
             .unwrap();
-        let db = Arc::new(AmbuloDb::new(scratch.pool.clone()));
-        let follow = Arc::new(build_probe_client(true, &transport::Egress::Inherit).unwrap());
-        let stay = Arc::new(build_probe_client(false, &transport::Egress::Inherit).unwrap());
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
-                tokio::spawn(handle_connection(
-                    stream,
-                    dguard::Gate::default(),
-                    Arc::clone(&db),
-                    Arc::clone(&follow),
-                    Arc::clone(&stay),
-                ));
-            }
-        });
+        let port = serving(&scratch.pool).await;
         let found = answer(port, serde_json::json!({"operation": "findings"})).await;
         let rows = found["findings"].as_array().expect("rows");
         assert_eq!(rows.len(), 1, "{found}");
@@ -1335,18 +1775,48 @@ mod not_ready_tests {
     /// connection was reset, and on Windows the caller saw only that.
     #[tokio::test]
     async fn a_caller_while_the_database_is_not_ready_reads_why() {
+        let line =
+            first_line("{\"operation\":\"scan\",\"wordlist_follows\":true,\"token\":\"sekrit\"}\n")
+                .await;
+        assert!(
+            line.contains(
+                "ambulo is not ready, waiting for its database: PostgreSQL is not installed here"
+            ),
+            "{line}"
+        );
+    }
+
+    /// The reason can hold the database's address and user, which are not for another
+    /// account on the machine.
+    #[tokio::test]
+    async fn a_caller_without_the_token_is_not_told_why() {
+        for (request, answer) in [
+            ("{\"operation\":\"capabilities\"}\n", "unauthorized"),
+            (
+                "{\"operation\":\"capabilities\",\"token\":\"guess\"}\n",
+                "unauthorized",
+            ),
+            ("POST / HTTP/1.1\r\n", "not a JSON request"),
+        ] {
+            let line = first_line(request).await;
+            assert!(line.contains(answer), "{request}: {line}");
+            assert!(!line.contains("PostgreSQL"), "{request}: {line}");
+        }
+    }
+
+    /// The one line a daemon that holds a token answers `request` with, sent with many
+    /// lines of words after it.
+    async fn first_line(request: &str) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = tokio::spawn(async move {
             let (sock, _) = listener.accept().await.unwrap();
-            answer_not_ready(sock, "PostgreSQL is not installed here".to_string()).await;
+            let gate = dguard::Gate::with_token("sekrit".to_string());
+            answer_not_ready(sock, gate, "PostgreSQL is not installed here".to_string()).await;
         });
         let client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
         let (reader, mut writer) = client.into_split();
-        writer
-            .write_all(b"{\"operation\":\"scan\",\"wordlist_follows\":true}\n")
-            .await
-            .unwrap();
+        writer.write_all(request.as_bytes()).await.unwrap();
         let words = tokio::spawn(async move {
             let chunk = format!("{{\"words\":[{}]}}\n", vec!["\"word\""; 512].join(","));
             for _ in 0..64 {
@@ -1357,16 +1827,7 @@ mod not_ready_tests {
         });
         let mut reader = BufReader::new(reader);
         let mut line = String::new();
-        reader
-            .read_line(&mut line)
-            .await
-            .expect("the line saying why");
-        assert!(
-            line.contains(
-                "ambulo is not ready, waiting for its database: PostgreSQL is not installed here"
-            ),
-            "{line}"
-        );
+        reader.read_line(&mut line).await.expect("the answer");
         // And then the end of the connection, not a reset, which Windows reports in place
         // of the line it discards.
         let mut rest = String::new();
@@ -1376,6 +1837,7 @@ mod not_ready_tests {
         );
         words.await.unwrap();
         server.await.unwrap();
+        line
     }
 }
 

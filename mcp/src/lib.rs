@@ -14,6 +14,7 @@
 //! protocol on loopback. Nothing here links an engine.
 
 mod audit;
+mod budget;
 mod cloud;
 mod confirm;
 mod core;
@@ -26,6 +27,7 @@ mod limits;
 mod oast;
 mod peer;
 mod redact;
+mod saved;
 mod scope_file;
 mod server;
 mod tools;
@@ -116,7 +118,7 @@ impl std::fmt::Display for StartError {
 
 impl std::error::Error for StartError {}
 
-fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+pub(crate) fn create_private_dir(dir: &Path) -> std::io::Result<()> {
     let mut b = std::fs::DirBuilder::new();
     b.recursive(true);
     #[cfg(unix)]
@@ -129,8 +131,15 @@ fn create_private_dir(dir: &Path) -> std::io::Result<()> {
 
 /// Where the scope file is, made absolute. The directory holding it is where the audit
 /// log lives, so the record of what was done sits with the permission it was done under.
-fn scope_path(opts: &Options) -> Result<(PathBuf, PathBuf), StartError> {
-    match &opts.scope_file {
+///
+/// `create` makes the default directory when it is missing, as the server does; a read
+/// of the file alone leaves it missing and the file with it.
+fn scope_path(
+    scope_file: Option<&Path>,
+    default_dir: &Path,
+    create: bool,
+) -> Result<(PathBuf, PathBuf), StartError> {
+    match scope_file {
         Some(p) => {
             let name = p.file_name().ok_or_else(|| {
                 StartError(format!("--scope-file {} does not name a file", p.display()))
@@ -147,25 +156,76 @@ fn scope_path(opts: &Options) -> Result<(PathBuf, PathBuf), StartError> {
             })?;
             Ok((dir.join(name), dir))
         }
+        None if !create && !default_dir.exists() => {
+            Ok((default_dir.join("scope.toml"), default_dir.to_path_buf()))
+        }
         None => {
-            create_private_dir(&opts.default_dir).map_err(|e| {
-                StartError(format!(
-                    "could not create {}: {e}",
-                    opts.default_dir.display()
-                ))
-            })?;
-            let dir = std::fs::canonicalize(&opts.default_dir).map_err(|e| {
-                StartError(format!("{} is not usable: {e}", opts.default_dir.display()))
-            })?;
+            if create {
+                create_private_dir(default_dir).map_err(|e| {
+                    StartError(format!("could not create {}: {e}", default_dir.display()))
+                })?;
+            }
+            let dir = std::fs::canonicalize(default_dir)
+                .map_err(|e| StartError(format!("{} is not usable: {e}", default_dir.display())))?;
             Ok((dir.join("scope.toml"), dir))
         }
     }
 }
 
+/// `crossfyre mcp scope status`: the scope file as the server would load it, and the
+/// list hash an `authorised_by` answer in it names, for a person to read outside a
+/// client. Found and read as `serve` does, with the same hash, so the two never
+/// disagree. Sends nothing anywhere and writes nothing.
+pub fn scope_status(scope_file: Option<&Path>, default_dir: &Path) -> Result<Vec<String>, String> {
+    let (path, _) = scope_path(scope_file, default_dir, false).map_err(|e| e.0)?;
+    let s = scope_file::load(&path)?;
+    let mut lines = vec![format!("scope file: {}", path.display())];
+    if !s.has_entries() {
+        lines.push(format!(
+            "state: {}. Every traffic tool refuses until the file lists destinations; \
+             get_scope shows an example.",
+            s.state.as_str()
+        ));
+        return Ok(lines);
+    }
+    lines.push(format!(
+        "state: loaded, sha256 {}, entries {}, exclusions {}",
+        s.short_sha(),
+        s.entries.len(),
+        s.exclude.len()
+    ));
+    lines.push(format!("list_sha256: {}", s.list_sha256));
+    match &s.statement {
+        scope_file::Statement::InForce { by } => {
+            lines.push(format!("authorised_by: in force ({by})"));
+        }
+        scope_file::Statement::Stale { by } => {
+            lines.push(format!(
+                "authorised_by: written for another list ({by}), so it answers for none of \
+                 this one. If you are authorised to test every destination on the list as it \
+                 is now, set this in the file by hand and restart the MCP server:"
+            ));
+            lines.push(format!("authorised_list_sha256 = \"{}\"", s.list_sha256));
+        }
+        scope_file::Statement::None => {
+            lines.push(
+                "authorised_by: none written. If your client does not show you the \
+                 authorisation question, and you are authorised to test every destination on \
+                 this list, add these two lines to the file by hand, above every [table] line \
+                 such as [request_headers], and restart the MCP server:"
+                    .into(),
+            );
+            lines.push("authorised_by = \"<your name>, <YYYY-MM-DD>\"".into());
+            lines.push(format!("authorised_list_sha256 = \"{}\"", s.list_sha256));
+        }
+    }
+    Ok(lines)
+}
+
 /// Build the server state: scope, audit and job store, in that order, each a reason
 /// not to start if it fails.
 fn build(opts: Options, resolver: Arc<dyn guard::Resolver>) -> Result<core::Mcp, StartError> {
-    let (path, dir) = scope_path(&opts)?;
+    let (path, dir) = scope_path(opts.scope_file.as_deref(), &opts.default_dir, true)?;
     let scope = scope_file::load(&path).map_err(StartError)?;
     let audit_path = dir.join("audit.jsonl");
     let audit = audit::Audit::open(&audit_path).map_err(|e| {
@@ -247,6 +307,10 @@ pub async fn serve(opts: Options) -> Result<(), StartError> {
         "entries": mcp.scope.entries.len(),
         "allow_writes": mcp.scope.allow_writes,
         "allow_private": mcp.scope.allow_private,
+        // Whose answer to the authorisation question the file carries, and for which list,
+        // kept here since the file can be edited later.
+        "authorised": mcp.scope.statement.to_json(),
+        "list_sha256": mcp.scope.list_sha256,
         "redaction": mcp.settings.redact,
         "pacing": pacing.label(),
     });
@@ -275,6 +339,17 @@ pub async fn serve(opts: Options) -> Result<(), StartError> {
         mcp.scope.short_sha(),
         mcp.audit.path().display()
     );
+    match &mcp.scope.statement {
+        scope_file::Statement::None => {}
+        scope_file::Statement::InForce { by } => {
+            eprintln!("crossfyre mcp: the scope file answers the authorisation question ({by})")
+        }
+        scope_file::Statement::Stale { by } => eprintln!(
+            "crossfyre mcp: the scope file's authorised_by ({by}) was written for another list \
+             and answers for none of this one; this list's hash is {}",
+            mcp.scope.list_sha256
+        ),
+    }
 
     let handler = server::Server {
         mcp: Arc::clone(&mcp),

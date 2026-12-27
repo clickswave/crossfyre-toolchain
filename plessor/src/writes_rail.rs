@@ -5,7 +5,7 @@
 //! sending one is never a test of whether it could be sent, and the default has
 //! to be not to. Both authorization engines carried that rail. Injection,
 //! discovery and structure fuzzing did not, and the rule was sitting in prose
-//! beside the engines that had it the whole time: `names_an_action` argues in
+//! beside the engines that had it the whole time: `is_an_action` argues in
 //! full that testing a button "can also log the scan out, harden the target, or
 //! delete a customer's data; the second outcome is not worth the first", three
 //! hundred lines from code that sent 118 DELETE requests at a record.
@@ -34,8 +34,8 @@
 //! delete against a live wger.
 
 use serde_json::json;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
@@ -208,5 +208,205 @@ async fn and_every_one_of_them_still_works_when_asked() {
             sent > 0,
             "{name} sent nothing even with writes ON, so the rail is not what was stopping it"
         );
+    }
+}
+
+/// A listener that answers every request with the same page and keeps the decoded body of
+/// each POST and QUERY.
+async fn form_target() -> (String, Arc<Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&seen);
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let log = Arc::clone(&log);
+            tokio::spawn(async move {
+                let mut got = Vec::new();
+                let mut buf = [0u8; 8192];
+                // The head, then as much body as it declares.
+                let (head, start) = loop {
+                    match sock.read(&mut buf).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => got.extend_from_slice(&buf[..n]),
+                    }
+                    if let Some(end) = got.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break (
+                            String::from_utf8_lossy(&got[..end]).to_ascii_lowercase(),
+                            end + 4,
+                        );
+                    }
+                };
+                let length = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:"))
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                while got.len() < start + length {
+                    match sock.read(&mut buf).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => got.extend_from_slice(&buf[..n]),
+                    }
+                }
+                if head.starts_with("post ") || head.starts_with("query ") {
+                    let body = String::from_utf8_lossy(&got[start..]).replace('+', " ");
+                    log.lock().unwrap().push(crate::probe::pct_decode(&body));
+                }
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 7\r\n\
+                          Connection: close\r\n\r\nremoved",
+                    )
+                    .await;
+            });
+        }
+    });
+    (format!("http://{addr}"), seen)
+}
+
+/// Every form body the injection pass sent to a POST that removes the rows `name` gives, for
+/// an endpoint recorded with `method`, if any.
+async fn bodies_sent(method: Option<&str>, name: &str, value: &str, writes: bool) -> Vec<String> {
+    let (base, seen) = form_target().await;
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut endpoint = json!({
+        "url": format!("{base}/cart/remove"),
+        "body": [{"name": name, "value": value}],
+        "body_type": "form",
+    });
+    if let Some(method) = method {
+        endpoint["method"] = json!(method);
+    }
+    let params = serde_json::from_value(json!({
+        "target": base, "evasive": false, "timeout_ms": 2000, "tasks": 1,
+        "test_writes": writes, "classes": ["sqli", "cmdi"],
+        "endpoints": [endpoint],
+    }))
+    .expect("inject params");
+    crate::inject::run(params, tx).await;
+    let mut said = String::new();
+    while let Ok(event) = rx.try_recv() {
+        said.push_str(event["message"].as_str().unwrap_or_default());
+    }
+    assert_eq!(said.contains("reach more rows"), !writes, "{said}");
+    // And it names an option there is.
+    assert_eq!(said.contains("inject --test-writes`"), !writes, "{said}");
+    seen.lock().unwrap().clone()
+}
+
+/// `id` may sit in `DELETE FROM items WHERE id=5 AND owner=3`. With writes off, nothing
+/// sent there adds rows to the condition or cuts the rest of the statement off. The body of
+/// an endpoint recorded as a GET, or with no method, is sent there too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_post_is_not_sent_a_payload_that_reaches_other_rows_by_default() {
+    let widens = |b: &&String| {
+        let b = b.to_ascii_uppercase();
+        b.contains(" OR ") || b.contains("-- ") || b.contains('#') || b.contains(';')
+    };
+    for method in [Some("POST"), Some("GET"), Some("get"), None] {
+        let sent = bodies_sent(method, "id", "5", false).await;
+        let wide: Vec<&String> = sent.iter().filter(widens).collect();
+        assert!(wide.is_empty(), "{method:?}: {wide:#?}");
+        // The parameter is still tested: with conditions that narrow, delays and commands.
+        for payload in [
+            "id=5 AND 1=2",
+            "id=5' AND '1'='2",
+            "id=5 AND SLEEP(5)",
+            "id=5' AND SLEEP(5) AND '1'='1",
+            "id=5|sleep 5",
+        ] {
+            assert!(
+                sent.iter().any(|b| b == payload),
+                "{method:?} {payload}: {sent:#?}"
+            );
+        }
+    }
+
+    let sent = bodies_sent(Some("POST"), "id", "5", true).await;
+    for payload in ["id=5 OR 1=1-- -", "id=5 AND 1=1-- -", "id=5;sleep 5"] {
+        assert!(sent.iter().any(|b| b == payload), "{payload}: {sent:#?}");
+    }
+}
+
+/// `ids` sits in `DELETE FROM items WHERE id IN (5)`, where `5 AND 1=1` is row 1. With
+/// writes off a list is sent nothing that is a condition or a delay.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_list_of_ids_in_a_post_is_sent_no_condition_by_default() {
+    let selects = |b: &&String| b.to_ascii_uppercase().contains("AND");
+    for (name, value) in [("ids", "5"), ("id[]", "5"), ("chosen", "5,6")] {
+        let sent = bodies_sent(Some("POST"), name, value, false).await;
+        let wide: Vec<&String> = sent.iter().filter(selects).collect();
+        assert!(wide.is_empty(), "{wide:#?}");
+        // Still tested for the errors a quote gives, and for commands.
+        for payload in ["'", "|sleep 5"] {
+            let body = format!("{name}={value}{payload}");
+            assert!(sent.contains(&body), "{body}: {sent:#?}");
+        }
+    }
+    let sent = bodies_sent(Some("POST"), "ids", "5", true).await;
+    assert!(sent.iter().any(|b| b == "ids=5 AND 1=1"), "{sent:#?}");
+}
+
+/// Whether the injection pass sent a NoSQL operator in this JSON body, and what it said.
+async fn operator_sent(method: &str, writes: bool, classes: &[&str]) -> (bool, String) {
+    let (base, seen) = form_target().await;
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let params = serde_json::from_value(json!({
+        "target": base, "evasive": false, "timeout_ms": 2000, "tasks": 1,
+        "test_writes": writes, "classes": classes,
+        "endpoints": [{
+            "method": method,
+            "url": format!("{base}/orders"),
+            "body": [{"name": "status", "value": "open"}],
+            "body_type": "json",
+        }],
+    }))
+    .expect("inject params");
+    crate::inject::run(params, tx).await;
+    let mut said = String::new();
+    while let Ok(event) = rx.try_recv() {
+        said.push_str(event["message"].as_str().unwrap_or_default());
+    }
+    let bodies = seen.lock().unwrap();
+    assert!(
+        bodies.iter().any(|b| b == r#"{"status":"open"}"#),
+        "the pass never reached the endpoint: {bodies:#?}"
+    );
+    (bodies.iter().any(|b| b.contains(r#"{"$"#)), said)
+}
+
+/// `status` may sit in `orders.deleteMany({status})`, where `{"$gt": ""}` is every order.
+/// An endpoint recorded as a GET sends its body as a POST, and no class named is every one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_post_is_not_sent_an_operator_that_matches_every_record_by_default() {
+    for (method, classes) in [("POST", &["nosql"][..]), ("GET", &["nosql"]), ("GET", &[])] {
+        let (sent, said) = operator_sent(method, false, classes).await;
+        assert!(
+            !sent,
+            "{method} {classes:?}: an operator went out with writes off"
+        );
+        assert!(
+            said.contains("NoSQL injection is not tested"),
+            "{method} {classes:?}: {said}"
+        );
+        if classes == ["nosql"] {
+            // It names the ways there are, the tool that keeps to the scope file first,
+            // within what an MCP client is shown of a note.
+            let note = said.split("NoSQL injection").nth(1).unwrap();
+            let shown: String = note.chars().take(300 - "NoSQL injection".len()).collect();
+            assert!(shown.contains(crate::inject::WITH_WRITES), "{shown}");
+            let tool = shown.find("test_writes: set it on the same crossfyre mcp tool");
+            assert!(
+                tool.is_some() && tool < shown.find("plessor exec"),
+                "{shown}"
+            );
+        }
+    }
+
+    // Asked for, or on a method that only reads, the check runs and nothing is missing.
+    for (method, writes) in [("POST", true), ("GET", true), ("QUERY", false)] {
+        let (sent, said) = operator_sent(method, writes, &["nosql"]).await;
+        assert!(sent, "{method} with writes {writes} was not tested");
+        assert!(!said.contains("NoSQL"), "{method}: {said}");
     }
 }

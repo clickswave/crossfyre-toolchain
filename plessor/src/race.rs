@@ -200,7 +200,7 @@ pub fn eligible(ep: &InjEndpoint) -> bool {
 /// Render the endpoint's own baseline body: every field at the value discovery
 /// captured. No payload, no marker, nothing the application did not already
 /// expect - the request under test is the ordinary one.
-fn baseline_body(ep: &InjEndpoint) -> Option<(String, &'static str)> {
+pub(crate) fn baseline_body(ep: &InjEndpoint) -> Option<(String, &'static str)> {
     if ep.body.is_empty() {
         return None;
     }

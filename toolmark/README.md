@@ -63,7 +63,9 @@ folder (`cve-dataset.json.gz` in the `toolmark` folder of the toolchain director
 built into toolmark. toolmark fetches nothing itself: the daemon reads what is there as
 it starts, and again when `crossfyre update` tells it to. Each lead says which data it
 came from, and one for a build a distribution made says the fix may have been
-backported.
+backported. A product that shows only the start of its version, as Drupal's `10` or an
+Apache told to say `2.4`, may be any version that starts so: a CVE that affects some of
+them and not others is marked possible.
 
 ## Signatures
 
@@ -118,7 +120,8 @@ is present the version lies from `since` on and before `until`, the ranges of al
 leaves that are present hold together, and an exact version, when one is read, wins. A
 `distro` list, the same shape as `version`, reads the tag of the distribution that built
 the product, as OpenSSH's banner gives it after the version, which says the build may
-carry fixes its version does not.
+carry fixes its version does not. A tag counts only beside the version reported: one
+beside another version is another copy's.
 
 A `path`, a `script` or a `not_found` is a request the landing page did not need, so it
 is sent from the standard depth tier up, and only when its answer could still change

@@ -1,3 +1,4 @@
+use super::{ask, unread};
 use serde::Deserialize;
 use std::collections::HashSet;
 use transport::Client;
@@ -12,20 +13,10 @@ struct PassiveDnsRecord {
     hostname: String,
 }
 
-pub async fn fetch(
-    reqwest_client: &Client,
-    domain: &str,
-) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+pub async fn fetch(reqwest_client: &Client, domain: &str) -> Result<Vec<String>, String> {
     let url = format!("https://otx.alienvault.com/api/v1/indicators/domain/{domain}/passive_dns");
-
-    let response = reqwest_client.get(&url).send().await?;
-
-    if !response.status().is_success() {
-        return Ok(vec![]);
-    }
-
-    let body = response.text().await?;
-    Ok(parse(&body, domain)?)
+    let body = ask(reqwest_client.get(&url)).await?;
+    parse(&body, domain).map_err(unread)
 }
 
 /// Extract `domain`'s subdomains from a passive DNS response. Unlike the other

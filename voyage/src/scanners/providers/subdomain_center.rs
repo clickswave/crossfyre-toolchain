@@ -1,17 +1,11 @@
+use super::{ask, unread};
 use std::collections::HashSet;
 use transport::Client;
 
-pub async fn fetch(
-    reqwest_client: &Client,
-    domain: &str,
-) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+pub async fn fetch(reqwest_client: &Client, domain: &str) -> Result<Vec<String>, String> {
     let url = format!("https://api.subdomain.center/?domain={domain}");
-    // A non-2xx is an error so the caller logs it as a warning: the keyless API
-    // rate-limits, and a 429 should not look like a silent empty result.
-    let response = reqwest_client.get(&url).send().await?.error_for_status()?;
-    let body = response.text().await?;
-
-    Ok(parse(&body, domain)?)
+    let body = ask(reqwest_client.get(&url)).await?;
+    parse(&body, domain).map_err(unread)
 }
 
 /// Extract the label prefixes of `domain`'s subdomains from a response, which

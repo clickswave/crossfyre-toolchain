@@ -8,6 +8,7 @@
 //! send take a `&Clearance`, so a tool that skipped the guard would not compile.
 
 use crate::audit::{Audit, now_rfc3339};
+use crate::budget::{Budget, Scanned, Spent};
 use crate::confirm::{Confirmations, WriteAsk};
 use crate::engine::{EngineConn, EngineWriter, Support};
 use crate::guard::{self, AddrRefusal, Dest, Resolver};
@@ -51,6 +52,13 @@ pub(crate) enum Reason {
     Declined,
     RateLimited,
     ScanLimit,
+    /// The scope file's request budget is spent, ever or for this hour.
+    BudgetSpent,
+    /// The scope file sets a request budget and its count could not be kept.
+    BudgetUnavailable,
+    /// The scope file sets request headers, and what would send the requests cannot be
+    /// given them.
+    HeadersUnavailable,
     AuditUnavailable,
     EngineUnavailable,
     EngineError,
@@ -111,6 +119,9 @@ impl Reason {
             Reason::Declined => "declined",
             Reason::RateLimited => "rate_limited",
             Reason::ScanLimit => "scan_limit",
+            Reason::BudgetSpent => "budget_spent",
+            Reason::BudgetUnavailable => "budget_unavailable",
+            Reason::HeadersUnavailable => "headers_unavailable",
             Reason::AuditUnavailable => "audit_unavailable",
             Reason::EngineUnavailable => "engine_unavailable",
             Reason::EngineError => "engine_error",
@@ -286,7 +297,19 @@ pub(crate) struct Cleared {
 /// Passed scope, address, intent, limits and audit health; not yet confirmed.
 pub(crate) struct Pending {
     cleared: Vec<Cleared>,
+    /// The requests counted against the budget once the person has confirmed.
+    charge: Vec<(String, u16)>,
 }
+
+impl Pending {
+    /// The destinations that passed, in the order they were asked for.
+    pub(crate) fn cleared(&self) -> &[Cleared] {
+        &self.cleared
+    }
+}
+
+/// How many names a list has looked up at once.
+const LOOKUPS_AT_ONCE: usize = 16;
 
 /// Permission to send to these destinations. Only this module can make one.
 pub(crate) struct Clearance {
@@ -328,6 +351,9 @@ pub(crate) struct TrafficRequest<'a> {
     pub point: Point,
     /// Hold to the per-destination pace.
     pub pace: bool,
+    /// How many requests to each destination count against the budget here. None of a
+    /// scan's do, which its engine keeps on the scan's row: it only needs some left.
+    pub requests: usize,
     /// Check the scan caps.
     pub scan_start: bool,
 }
@@ -406,6 +432,8 @@ pub(crate) struct Mcp {
     pub audit: Audit,
     pub calls: CallBucket,
     pub pacer: HostPacer,
+    /// The requests counted against the scope file's budget, when it sets one.
+    pub budget: Budget,
     pub confirms: Confirmations,
     pub resolver: Arc<dyn Resolver>,
     pub session: String,
@@ -442,6 +470,7 @@ impl Mcp {
     ) -> Self {
         let guard = scope.guard();
         let pacer = HostPacer::new(scope.requests_per_second_per_host);
+        let budget = Budget::new(&dir, scope.max_requests_total, scope.max_requests_per_hour);
         let calls = CallBucket::new(settings.call_burst, settings.calls_per_minute);
         // With the backend off no Workbench is looked for at all.
         let workbench = crate::workbench::Registry::new(
@@ -461,6 +490,7 @@ impl Mcp {
             audit,
             calls,
             pacer,
+            budget,
             confirms: Confirmations::new(),
             resolver,
             session: jobs::new_id("m"),
@@ -594,8 +624,8 @@ impl Mcp {
                 Reason::EngineUnavailable,
                 format!(
                     "{name} on 127.0.0.1:{port} did not answer as an engine daemon ({}), so \
-                     nothing was sent. If the daemons require CFX_DAEMON_TOKEN, the MCP server \
-                     needs it too; otherwise restart it with `crossfyre extension restart \
+                     nothing was sent. If CFX_DAEMON_TOKEN is set for the daemons, the MCP \
+                     server needs it too; otherwise restart it with `crossfyre extension restart \
                      {name}`.",
                     untrusted::clean(&why, 200)
                 ),
@@ -618,6 +648,18 @@ impl Mcp {
     // The call path
 
     pub(crate) async fn call(
+        &self,
+        tool: &str,
+        args: Value,
+        peer: &dyn ClientPeer,
+        ct: CancellationToken,
+    ) -> CallOutput {
+        // The masks this server makes are counted as it makes them, so a note on what was
+        // hidden counts none a target wrote itself.
+        redact::counting(self.answer(tool, args, peer, ct)).await
+    }
+
+    async fn answer(
         &self,
         tool: &str,
         args: Value,
@@ -674,7 +716,7 @@ impl Mcp {
             crate::tools::Dispatched::Refused(r) => (
                 r.reason.decision(),
                 Some(r.reason.as_str()),
-                Some(redact::redact_text(&r.message)),
+                Some(redact::audit_text(&r.message)),
                 r.refused.clone(),
             ),
             crate::tools::Dispatched::Unknown => (
@@ -718,7 +760,8 @@ impl Mcp {
         }
 
         match outcome {
-            crate::tools::Dispatched::Done(d) => {
+            crate::tools::Dispatched::Done(mut d) => {
+                redact::add_note(&mut d.value, self.settings.redact);
                 let text = untrusted::mirror(&d.summary, &d.value);
                 CallOutput::Result(ToolResult {
                     structured: Some(d.value),
@@ -726,7 +769,9 @@ impl Mcp {
                     is_error: false,
                 })
             }
-            crate::tools::Dispatched::Refused(r) => CallOutput::Result(refusal_result(&r)),
+            crate::tools::Dispatched::Refused(r) => {
+                CallOutput::Result(refusal_result(&r, self.settings.redact))
+            }
             crate::tools::Dispatched::Unknown => {
                 CallOutput::InvalidParams(format!("unknown tool: {}", untrusted::clean(tool, 64)))
             }
@@ -812,21 +857,34 @@ impl Mcp {
         // The addresses are not named: which internal address a name points at is
         // worth something to whoever is mapping a network.
         let r = match e {
+            AddrRefusal::Excluded(by) => Refusal::new(
+                if at == "redirect_hop" {
+                    Reason::RedirectOutOfScope
+                } else {
+                    Reason::OutOfScope
+                },
+                format!(
+                    "Out of scope: {host}:{} resolves to an address the scope file {} excludes \
+                     (excluded by {by}) and to none that may be reached, so nothing was sent.",
+                    d.port,
+                    self.scope.path.display()
+                ),
+            ),
             AddrRefusal::Private => Refusal::new(
                 Reason::PrivateAddress,
                 format!(
-                    "{host}:{} resolves only to private, loopback or link-local addresses, so \
-                     nothing was sent. A name reaches such an address only when the scope file \
-                     sets allow_private = true or lists the address itself.",
+                    "The host {host}:{} resolves only to private, loopback or link-local \
+                     addresses, so nothing was sent. A name reaches such an address only when \
+                     the scope file sets allow_private = true or lists the address itself.",
                     d.port
                 ),
             ),
             AddrRefusal::Metadata => Refusal::new(
                 Reason::MetadataAddress,
                 format!(
-                    "{host}:{} resolves to a cloud metadata address, so nothing was sent. That \
-                     is refused even with allow_private unless the scope file lists the address \
-                     itself.",
+                    "The host {host}:{} resolves to a cloud metadata address, so nothing was \
+                     sent. That is refused even with allow_private unless the scope file lists \
+                     the address itself.",
                     d.port
                 ),
             ),
@@ -844,6 +902,26 @@ impl Mcp {
     /// Scope, address, intent, limits and audit health, in that order. Nothing is sent
     /// to a target or an engine before this returns `Ok`.
     pub(crate) async fn precheck(&self, req: TrafficRequest<'_>) -> Result<Pending, Refusal> {
+        self.check(req, false).await.map(|(pending, _)| pending)
+    }
+
+    /// [`Mcp::precheck`] for a list of hosts, where a name that does not resolve, or
+    /// resolves only to addresses that may not be dialled, is left out with its refusal
+    /// instead of refusing the rest. A wildcard program's names include some that no
+    /// longer resolve. Every one is still checked against the scope first, and one out of
+    /// it refuses the whole list. The names are looked up several at once.
+    pub(crate) async fn precheck_list(
+        &self,
+        req: TrafficRequest<'_>,
+    ) -> Result<(Pending, Vec<(Dest, Refusal)>), Refusal> {
+        self.check(req, true).await
+    }
+
+    async fn check(
+        &self,
+        req: TrafficRequest<'_>,
+        leave_out: bool,
+    ) -> Result<(Pending, Vec<(Dest, Refusal)>), Refusal> {
         if !self.scope.has_entries() {
             return Err(self.no_scope());
         }
@@ -890,17 +968,39 @@ impl Mcp {
         }
 
         let mut cleared = Vec::new();
-        for d in dests {
-            match guard::resolve_checked(
-                &*self.resolver,
-                &d,
-                &self.scope.scope,
-                self.scope.allow_private,
-            )
-            .await
+        let mut left_out = Vec::new();
+        if leave_out {
+            for (d, found) in dests.iter().cloned().zip(self.look_up(&dests).await) {
+                match found {
+                    Ok(addrs) => cleared.push(Cleared { dest: d, addrs }),
+                    Err(e) => {
+                        let r = self.address_refusal(&d, e, "address");
+                        left_out.push((d, r));
+                    }
+                }
+            }
+            if cleared.is_empty()
+                && let Some((_, first)) = left_out.first()
             {
-                Ok(addrs) => cleared.push(Cleared { dest: d, addrs }),
-                Err(e) => return Err(self.address_refusal(&d, e, "address")),
+                let refused = left_out
+                    .iter()
+                    .flat_map(|(_, r)| r.refused.clone())
+                    .collect();
+                return Err(first.clone().with_refused(refused));
+            }
+        } else {
+            for d in dests {
+                match guard::resolve_checked(
+                    &*self.resolver,
+                    &d,
+                    &self.scope.scope,
+                    self.scope.allow_private,
+                )
+                .await
+                {
+                    Ok(addrs) => cleared.push(Cleared { dest: d, addrs }),
+                    Err(e) => return Err(self.address_refusal(&d, e, "address")),
+                }
             }
         }
 
@@ -911,6 +1011,22 @@ impl Mcp {
                  does not set allow_writes = true. Nothing was sent.",
             ));
         }
+        let charge: Vec<(String, u16)> = cleared
+            .iter()
+            .flat_map(|c| std::iter::repeat_n((c.dest.host.clone(), c.dest.port), req.requests))
+            .collect();
+        let scanned = self
+            .scan_requests()
+            .await
+            .map_err(|s| self.budget_refusal(s))?;
+        self.budget
+            .check(
+                &self.scope.scope,
+                charge.len() as u64,
+                &scanned,
+                jobs::now_ms(),
+            )
+            .map_err(|s| self.budget_refusal(s))?;
         if req.scan_start {
             self.check_scan_caps().await?;
         }
@@ -924,7 +1040,38 @@ impl Mcp {
         if !self.audit.healthy() {
             return Err(audit_down());
         }
-        Ok(Pending { cleared })
+        Ok((Pending { cleared, charge }, left_out))
+    }
+
+    /// The addresses each of `dests` may be dialled at, in their order, looked up
+    /// [`LOOKUPS_AT_ONCE`] at a time.
+    async fn look_up(&self, dests: &[Dest]) -> Vec<Result<Vec<SocketAddr>, AddrRefusal>> {
+        let scope = Arc::new(self.scope.scope.clone());
+        let allow_private = self.scope.allow_private;
+        let mut found: Vec<Option<Result<Vec<SocketAddr>, AddrRefusal>>> = vec![None; dests.len()];
+        let mut asking = tokio::task::JoinSet::new();
+        let mut next = dests.iter().cloned().enumerate();
+        loop {
+            while asking.len() < LOOKUPS_AT_ONCE {
+                let Some((i, d)) = next.next() else { break };
+                let (resolver, scope) = (Arc::clone(&self.resolver), Arc::clone(&scope));
+                asking.spawn(async move {
+                    let r = guard::resolve_checked(&*resolver, &d, &scope, allow_private).await;
+                    (i, r)
+                });
+            }
+            match asking.join_next().await {
+                Some(Ok((i, r))) => found[i] = Some(r),
+                Some(Err(_)) => {}
+                None => break,
+            }
+        }
+        found
+            .into_iter()
+            .map(|r| {
+                r.unwrap_or_else(|| Err(AddrRefusal::Unresolvable("the lookup failed".into())))
+            })
+            .collect()
     }
 
     /// The person's confirmation, after every other check has passed so nobody is
@@ -941,14 +1088,7 @@ impl Mcp {
         let asked = async {
             let kind = match self.confirms.scope(peer, &self.scope).await {
                 Ok(kind) => kind,
-                Err(r) => {
-                    let kind = if r.reason == Reason::Declined {
-                        "declined"
-                    } else {
-                        "not_answered"
-                    };
-                    return (Some(kind), Err(r));
-                }
+                Err((kind, r)) => return (Some(kind), Err(r)),
             };
             if let Some(w) = write
                 && let Err(r) = self.confirms.write(peer, w).await
@@ -963,6 +1103,14 @@ impl Mcp {
         };
         note.confirmation = kind;
         answer?;
+        // Counted only now, so a request nobody confirmed does not spend the budget, and
+        // with what the scans sent while the question waited.
+        let charge: Vec<(&str, u16)> = pending
+            .charge
+            .iter()
+            .map(|(h, p)| (h.as_str(), *p))
+            .collect();
+        self.spend(&charge).await?;
         Ok(Clearance {
             cleared: pending.cleared,
             _seal: (),
@@ -1017,17 +1165,127 @@ impl Mcp {
                 _ = ct.cancelled() => return Err(cancelled_before_sending()),
             }
         }
+        self.spend(&[(&dest.host, dest.port)])
+            .await
+            .map_err(|r| r.with_refused(refused()))?;
         Ok(Clearance {
             cleared: vec![Cleared { dest, addrs }],
             _seal: (),
         })
     }
 
+    /// Count a request to each of `dests` against the scope file's budget, or refuse them
+    /// all. With none, as for a scan, it asks only whether the budget has any left.
+    async fn spend(&self, dests: &[(&str, u16)]) -> Result<(), Refusal> {
+        let take = async {
+            let scanned = self.scan_requests().await?;
+            self.budget
+                .take(&self.scope.scope, dests, &scanned, jobs::now_ms())
+        };
+        take.await.map_err(|s| self.budget_refusal(s))
+    }
+
+    /// What the scans inside the scope sent, as their engines kept it. Each counts the
+    /// most it was ever seen here to have sent, so one deleted from its engine still
+    /// counts. An installed engine that does not say makes the count unavailable, as it
+    /// may have sent more since it last did. Nothing is asked of the engines when the
+    /// scope file sets no budget.
+    pub(crate) async fn scan_requests(&self) -> Result<Scanned, Spent> {
+        if !self.budget.is_set() {
+            return Ok(Scanned::default());
+        }
+        let mut said = Vec::new();
+        let mut silent = None;
+        for (engine, sent) in crate::kept::sent(self).await {
+            match sent {
+                Some(sent) => said.extend(sent),
+                None => silent = silent.or(Some(engine)),
+            }
+        }
+        // What the others said is kept first, whether or not one said nothing.
+        let scanned = self.budget.scans(
+            &said,
+            |s| crate::kept::sent_in_scope(self, s),
+            jobs::now_ms(),
+        )?;
+        match silent {
+            None => Ok(scanned),
+            Some(engine) => Err(Spent::Unavailable(format!(
+                "{engine} is installed and did not say what its scans sent; start it with \
+                 `crossfyre extension start {engine}` and call again"
+            ))),
+        }
+    }
+
+    /// Why the scope file's request budget lets nothing more go.
+    pub(crate) fn budget_refusal(&self, spent: Spent) -> Refusal {
+        match spent {
+            Spent::Total {
+                max,
+                counted,
+                asked,
+            } => Refusal::new(
+                Reason::BudgetSpent,
+                format!(
+                    "The request budget is spent: {counted} requests to the scope file's hosts \
+                     are counted, in {} and on the scans the engines kept, this needs {asked} \
+                     more, and the scope file allows max_requests_total = {max}. \
+                     Nothing was sent. Only the person who wrote the scope file can raise it, \
+                     and the server reads it only when it starts.",
+                    self.budget.path().display()
+                ),
+            ),
+            Spent::Hour {
+                max,
+                counted,
+                asked,
+                retry_after,
+            } => {
+                let said = format!(
+                    "{counted} requests to the scope file's hosts were counted in the last hour, \
+                     this needs {asked} more, and the scope file allows max_requests_per_hour = \
+                     {max}. Nothing was sent."
+                );
+                match retry_after {
+                    Some(s) => {
+                        Refusal::new(Reason::BudgetSpent, format!("{said} Try again in {s} s."))
+                            .with_detail(json!({"retry_after_seconds": s}))
+                    }
+                    None => Refusal::new(
+                        Reason::BudgetSpent,
+                        format!("{said} It is more than an hour ever allows."),
+                    ),
+                }
+            }
+            Spent::Unavailable(why) => Refusal::new(
+                Reason::BudgetUnavailable,
+                format!(
+                    "The scope file sets a request budget and the count of requests could not \
+                     be kept ({}), so nothing was sent.",
+                    untrusted::clean(&why, 300)
+                ),
+            ),
+        }
+    }
+
     /// Whether one more scan may start: how many this scope file's servers have running,
-    /// and have started in the last hour, as the engines keep them.
+    /// and have started in the last hour, as the engines keep them. None may while a running
+    /// engine's list of scans cannot be read, since those on it would not be counted.
     pub(crate) async fn check_scan_caps(&self) -> Result<(), Refusal> {
         let now = jobs::now_ms();
-        let scans = crate::kept::scans(self).await;
+        let crate::kept::Listed { scans, unread, .. } = crate::kept::listed(self).await;
+        if let Some((engine, why)) = unread.first() {
+            return Err(Refusal::new(
+                Reason::EngineError,
+                format!(
+                    "{engine}'s list of scans could not be read ({why}), so its scans cannot be \
+                     counted against max_concurrent_scans and max_scan_starts_per_hour, and no \
+                     scan was started. A list that is too long gets shorter once its longest \
+                     scans are an hour old and behind 200 later ones, or when the person running \
+                     this server deletes them with `crossfyre db purge --scan ID`."
+                ),
+            ));
+        }
         let running = crate::kept::running(self, &scans);
         let max = self.scope.max_concurrent_scans as usize;
         if running >= max {
@@ -1040,7 +1298,7 @@ impl Mcp {
                 ),
             ));
         }
-        let starts = crate::kept::starts_since(self, &scans, &jobs::SCAN_TOOLS, now - 3_600_000);
+        let starts = crate::kept::starts_since(self, &scans, now - 3_600_000);
         let max = self.scope.max_scan_starts_per_hour as usize;
         if starts >= max {
             return Err(Refusal::new(
@@ -1184,9 +1442,9 @@ async fn stop(running: &RunningMap, job: &Arc<RunningJob>) -> &'static str {
             return "stopped";
         }
     }
-    // The engine cannot stop the operation, or did not confirm it had. Closing the
-    // connection stops a current plessor at its next write; an older one keeps
-    // going, which is why this is reported as `requested` and not `stopped`.
+    // The engine does not answer a cancel line, or did not confirm it had stopped.
+    // Closing the connection stops the scan once the engine finds nobody reads what it
+    // sends, which nothing here hears, so this is `requested` and not `stopped`.
     job.writer.lock().await.take();
     let pump = job.pump.lock().ok().and_then(|mut p| p.take());
     if let Some(h) = pump {
@@ -1199,8 +1457,8 @@ async fn stop(running: &RunningMap, job: &Arc<RunningJob>) -> &'static str {
         m.finish(jobs::CANCELLED);
         m.cancel = Some("requested".into());
         m.note(
-            "cancellation was requested; this engine version keeps running until it \
-             finishes, so update it to stop scans on request"
+            "cancellation was requested; the engine did not confirm it, and stops the scan \
+             once it finds its connection closed"
                 .into(),
         );
     }
@@ -1214,7 +1472,7 @@ fn rate_limited_host(d: &Dest, retry: u64) -> Refusal {
     Refusal::new(
         Reason::RateLimited,
         format!(
-            "{} is being sent requests as fast as the scope file's \
+            "The host {} is being sent requests as fast as the scope file's \
              requests_per_second_per_host allows. Try again in {retry} s.",
             untrusted::clean(&d.key(), 200)
         ),
@@ -1237,17 +1495,37 @@ fn audit_down() -> Refusal {
     )
 }
 
-pub(crate) fn refusal_result(r: &Refusal) -> ToolResult {
+/// A refusal as the client reads it: the sentence, then its reason and detail as JSON,
+/// with a `redacted` note there when either shows a masked value.
+pub(crate) fn refusal_result(r: &Refusal, redact_on: bool) -> ToolResult {
     let mut j = json!({"reason": r.reason.as_str(), "refused": r.refused});
     if let (Some(o), Some(Value::Object(d))) = (j.as_object_mut(), &r.detail) {
         for (k, v) in d {
             o.insert(k.clone(), v.clone());
         }
     }
-    let text = if j.get("target_data").is_some() {
-        format!("{}\n{}\n{}", r.message, untrusted::UNTRUSTED_SENTENCE, j)
+    // The sentence can quote what a Workbench or an engine said, so it is masked as the
+    // audit line's is, and read for the note as `message`. What the Cloud said is beside
+    // it, in these two.
+    let message = if redact_on {
+        for said in ["cloud_message", "cloud_errors"] {
+            if let Some(v) = j.get_mut(said) {
+                crate::cloud::shape::mask(v);
+            }
+        }
+        redact::redact_text(&r.message)
     } else {
-        format!("{}\n{}", r.message, j)
+        r.message.clone()
+    };
+    let mut shown = j.clone();
+    shown["message"] = json!(message);
+    if let (Some(n), Some(o)) = (redact::note(&shown, redact_on), j.as_object_mut()) {
+        o.insert("redacted".into(), n);
+    }
+    let text = if j.get("target_data").is_some() {
+        format!("{message}\n{}\n{j}", untrusted::UNTRUSTED_SENTENCE)
+    } else {
+        format!("{message}\n{j}")
     };
     ToolResult {
         structured: None,

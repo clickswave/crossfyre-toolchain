@@ -179,7 +179,7 @@ impl Drop for TestToolchainDir {
 /// the engines read one config.toml: `~/.config/crossfyre` on Linux whatever
 /// XDG_CONFIG_HOME says.
 pub fn default_toolchain_dir() -> Option<PathBuf> {
-    if let Some((_, _, home, _)) = super::sudo_user::sudo_user_info() {
+    if let Some((_, _, home, _)) = super::sudo_user::operator() {
         return Some(super::sudo_user::config_root_in(&home).join("crossfyre"));
     }
     dguard::toolchain_dir()
@@ -306,6 +306,23 @@ pub fn engine_port(ext: &str) -> u16 {
     port
 }
 
+/// The token the engine daemons on this machine take: the one [`dguard::TOKEN_ENV`] sets,
+/// or the one they keep in their toolchain directory. That is this one, except that
+/// systemd runs them with no `--data-dir`, on the default one. Read as config.toml is, as
+/// the node service does it as root in the operator's home.
+pub fn engine_token() -> Option<String> {
+    #[cfg(test)]
+    let dirs = TEST_TOOLCHAIN_DIR.with(|d| d.borrow().clone());
+    #[cfg(not(test))]
+    let dirs = std::iter::once(get_toolchain_dir()).chain(default_toolchain_dir());
+    dguard::secret::from_env().or_else(|| {
+        dirs.into_iter().find_map(|dir| {
+            let text = super::sudo_user::read_to_string(&dir.join(dguard::secret::FILE)).ok()?;
+            dguard::secret::parse(&text)
+        })
+    })
+}
+
 /// `127.0.0.1:<port>` for an extension daemon, ready to hand to `TcpStream::connect`.
 pub fn engine_addr(ext: &str) -> String {
     format!("127.0.0.1:{}", engine_port(ext))
@@ -315,7 +332,8 @@ pub fn engine_addr(ext: &str) -> String {
 /// is a flat map of service name to port, e.g.
 /// `{ "postgres": 4440, "ambulo": 4441, "doorward": 4443 }`: "postgres" targets the
 /// database, every other key an engine daemon by its name. Missing or unknown keys
-/// keep their current value. Ensures `config.toml` exists first, and only writes when
+/// keep their current value, and so does the port of a database that is not crossfyre's
+/// own, which listens where `crossfyre db external` was told. Ensures `config.toml` exists first, and only writes when
 /// something actually changed. Returns the services whose port moved (so a live
 /// re-apply can restart exactly those), postgres included.
 pub fn apply_ports_from_json(
@@ -336,7 +354,9 @@ pub(crate) fn apply_ports_from_json_at(
     };
     let mut changed: Vec<String> = Vec::new();
 
-    if let Some(p) = obj.get("postgres").and_then(|v| v.as_u64()) {
+    if config.postgres.backend == cfx_db::Backend::Local
+        && let Some(p) = obj.get("postgres").and_then(|v| v.as_u64())
+    {
         let p = p as u16;
         if p != 0 && config.postgres.port != p {
             config.postgres.port = p;
@@ -514,6 +534,25 @@ mod tests {
         );
     }
 
+    /// The dashboard keeps a database port for every node made on its deploy page, and
+    /// that one took the place of an external server's at each start of the node.
+    #[test]
+    fn a_ports_map_leaves_an_external_database_s_port_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "[postgres]\nbackend = \"external\"\nhost = \"db.internal\"\nport = 5432\n\
+             user = \"postgres\"\ndb_name = \"crossfyre\"\n",
+        )
+        .unwrap();
+        let ports = serde_json::json!({"postgres": 4440, "ambulo": 4541});
+        assert_eq!(apply_ports_from_json_at(&path, &ports).unwrap(), ["ambulo"]);
+        let cfg = load_config_at(&path).unwrap();
+        assert_eq!(cfg.postgres.port, 5432);
+        assert_eq!(cfg.extensions.get("ambulo"), 4541);
+    }
+
     #[cfg(unix)]
     fn mode(path: &std::path::Path) -> u32 {
         use std::os::unix::fs::PermissionsExt;
@@ -588,6 +627,25 @@ mod test_guard_tests {
         assert_eq!(engine_port("toolmark"), 24444);
         drop(dir);
         assert!(std::panic::catch_unwind(get_toolchain_dir).is_err());
+    }
+
+    /// An engine takes no request without the token kept in the toolchain directory, so
+    /// what the node sends one carries it.
+    #[test]
+    fn what_an_engine_is_sent_carries_the_toolchains_token() {
+        let dir = TestToolchainDir::new();
+        let sent = || {
+            let req = serde_json::json!({"operation": "scan"});
+            let line = crate::egress::state::encode_for_engine(&req, None);
+            serde_json::from_str::<serde_json::Value>(&line).unwrap()["token"].clone()
+        };
+        assert!(sent().is_null());
+        let kept = dir.path().join("daemon.token");
+        std::fs::write(&kept, "7c".repeat(32)).unwrap();
+        assert_eq!(sent(), "7c".repeat(32));
+        // Whatever else the file holds is not sent anywhere.
+        std::fs::write(&kept, "root:x:0:0").unwrap();
+        assert!(sent().is_null());
     }
 
     /// A test build refuses the bins origin: a test serves its own.

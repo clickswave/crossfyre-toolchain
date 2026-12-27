@@ -1,6 +1,6 @@
 [package]
 name = "ambulo"
-version = "0.0.30"
+version = "0.0.34"
 edition = "2024"
 license.workspace = true
 publish.workspace = true
@@ -29,6 +29,8 @@ adaptive = { path = "../adaptive" }
 cfx_pacing = { path = "../pacing" }
 transport = { path = "../transport" }
 cfx_browser = { path = "../browser" }
+# Which URLs perform an action, so the crawler does not follow them.
+cfx_surface = { path = "../surface" }
 tokio = { version = "1.47.1", features = ["rt", "rt-multi-thread", "macros", "net", "io-util", "process", "time"] }
 clap = { version = "4.5.42", features = ["derive"] }
 clap_complete = "4.6.9"
@@ -48,8 +50,12 @@ dialoguer = "0.11"
 [dev-dependencies]
 # A database of a test's own, for what the engine keeps.
 cfx_db = { path = "../db", features = ["testing"] }
+dguard = { path = "../dguard", features = ["testing"] }
 # A recording SOCKS5 proxy and counting listeners for the egress tests.
 cfx_tunnel = { path = "../tunnel", features = ["recorder"] }
+# A site on https that a crawl is moved to from http.
+rcgen = "0.14"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 
 [target.'cfg(unix)'.dev-dependencies]
 # The wordlist tests make a FIFO.

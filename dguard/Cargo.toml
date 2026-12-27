@@ -16,9 +16,15 @@ clap = { version = "4.5.42", features = ["derive"] }
 # The per-user config directory the toolchain directory is found in.
 dirs = "6"
 serde_json = "1"
+# The daemons' token.
+getrandom = "0.3"
 # config.toml's [extensions], where an engine's port is moved.
 toml = "1.0.3"
 tokio = { version = "1", features = ["time", "macros", "rt", "net", "io-util", "fs"] }
+
+[features]
+# A daemon that says what a test has it say, for the engines' tests of their commands.
+testing = []
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

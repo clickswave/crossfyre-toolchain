@@ -8,7 +8,7 @@
 //! format unless the server runs with `--no-redact`.
 
 mod inject;
-mod replay;
+pub(crate) mod replay;
 
 use super::{parse_args, result_size};
 use crate::WorkbenchMode;

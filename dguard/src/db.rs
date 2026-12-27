@@ -93,9 +93,16 @@ pub async fn ask(
     daemon: &Daemon,
     request: &serde_json::Value,
 ) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
-    let stream = daemon.connect().await?;
+    exchange(daemon.connect().await?, crate::encode(request)).await
+}
+
+/// Send `line`, a request as a daemon takes it, on `stream`, whose listener was checked,
+/// and give the answer as [`ask`] does.
+pub async fn exchange(
+    stream: tokio::net::TcpStream,
+    mut line: String,
+) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
     let (reader, mut writer) = tokio::io::split(stream);
-    let mut line = crate::encode(request);
     line.push('\n');
     writer.write_all(line.as_bytes()).await?;
     let answer = BufReader::new(reader)
@@ -154,10 +161,10 @@ mod tests {
         let (daemon, asked) =
             answering(r#"{"status": "completed", "scans": [{"id": "s-1"}]}"#).await;
         assert_eq!(list_scans(&daemon).await.unwrap(), [json!({"id": "s-1"})]);
-        assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&asked.await.unwrap()).unwrap(),
-            json!({"operation": "scans", "response": "instant"})
-        );
+        let mut asked: serde_json::Value = serde_json::from_str(&asked.await.unwrap()).unwrap();
+        // The token of the engines on the machine it runs on, if it has any.
+        asked.as_object_mut().unwrap().remove("token");
+        assert_eq!(asked, json!({"operation": "scans", "response": "instant"}));
         let (daemon, _) = answering(r#"{"status": "error", "message": "no database"}"#).await;
         assert_eq!(
             list_scans(&daemon).await.unwrap_err().to_string(),

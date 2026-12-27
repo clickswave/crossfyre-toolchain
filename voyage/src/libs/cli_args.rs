@@ -212,6 +212,13 @@ pub struct ScanArgs {
     #[arg(long, default_value_t = false)]
     pub active_random_user_agent: bool,
 
+    /// Look up the A, AAAA and CNAME records of each name found and show them with it.
+    /// A name whose CNAMEs end in a name that does not exist is graded low. The names
+    /// the passive sources found are looked up for at most 10 minutes; any left then are
+    /// shown without records
+    #[arg(long, default_value_t = false)]
+    pub resolve_names: bool,
+
     /// Minimum log level
     #[arg(long, value_enum, default_value_t = LogLevel::Info)]
     pub log_level: LogLevel,

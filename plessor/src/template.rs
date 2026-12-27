@@ -26,11 +26,73 @@ pub struct Template {
 }
 
 impl Template {
-    /// The template `text` holds, or None when it is not one this engine reads.
-    fn parse(text: &str) -> Option<Template> {
-        let mut template: Template = serde_yaml::from_str(text).ok()?;
+    /// The template `text` holds, or why it is not one plessor runs.
+    fn parse(text: &str) -> Result<Template, String> {
+        let mut template: Template = serde_yaml::from_str(text).map_err(|e| e.to_string())?;
+        if let Some(why) = template.checks_nothing() {
+            return Err(why);
+        }
+        if let Some(field) = unread_field(text) {
+            return Err(format!(
+                "it has `{field}`, which plessor does not read, so it would not be run as written"
+            ));
+        }
         template.source = text.to_string();
-        Some(template)
+        Ok(template)
+    }
+
+    /// Why running it would say nothing of the target: it has no request, a request with no
+    /// path, as one written in `raw` has, one judged by what an extractor finds, a matcher
+    /// plessor cannot judge an answer by, or nothing that can match.
+    fn checks_nothing(&self) -> Option<String> {
+        if self.http.is_empty() {
+            return Some("it has no request".to_string());
+        }
+        if self.http.iter().any(|h| h.path.is_empty()) {
+            return Some(
+                "a request of it has no `path`, and plessor reads no other form, `raw` included"
+                    .to_string(),
+            );
+        }
+        for h in &self.http {
+            // A later request is sent what an `internal` one finds, and one with no matcher
+            // matches when it finds something. Any other only adds to what a finding says.
+            if h.extractors.iter().any(|e| e.internal)
+                || (!h.extractors.is_empty() && h.matchers.is_empty() && !references_oob(h))
+            {
+                return Some(
+                    "it depends on what an extractor finds, and plessor runs none".to_string(),
+                );
+            }
+            if let Some(name) = h.unfilled() {
+                return Some(format!(
+                    "plessor does not fill {{{{{name}}}}} where a request of it has it"
+                ));
+            }
+            if let Some(name) = h.empty_payload() {
+                return Some(format!(
+                    "its payload list {name:?} is empty, so no request of it would be sent"
+                ));
+            }
+            let method = h.method.to_uppercase();
+            if transport::Method::from_bytes(method.as_bytes()).is_err()
+                || (method == "CONNECT" && !h.unsafe_raw)
+            {
+                return Some(format!("plessor does not send the method {:?}", h.method));
+            }
+            let unjudged = |m: &Matcher| m.unknown().or_else(|| m.unjudged());
+            let why = if references_oob(h) {
+                h.matchers.iter().find_map(Matcher::unknown)
+            } else {
+                h.matchers.iter().find_map(unjudged)
+            };
+            if why.is_some() {
+                return why;
+            }
+        }
+        (self.http.iter())
+            .all(|h| h.matchers.is_empty() && !references_oob(h))
+            .then(|| "it has no matcher, so nothing it is answered can match".to_string())
     }
 
     /// Whether it checks `cve`, as its `info.classification.cve-id` names one or a list.
@@ -41,6 +103,42 @@ impl Template {
             Some(one) => named(one),
             None => false,
         }
+    }
+
+    /// The first of its paths that is not on the target whatever fills it in: one that
+    /// does not begin `{{BaseURL}}` or `{{RootURL}}` and then `/` or end there. Anything
+    /// else after the marker can still change the host.
+    fn path_off_target(&self) -> Option<&str> {
+        let mut paths = self.http.iter().flat_map(|h| &h.path);
+        paths
+            .find(|p| {
+                ["{{BaseURL}}", "{{RootURL}}"]
+                    .iter()
+                    .filter_map(|marker| p.strip_prefix(marker))
+                    .all(|rest| !rest.is_empty() && !rest.starts_with('/'))
+            })
+            .map(String::as_str)
+    }
+
+    /// What it reports is what anyone can reach: an exposed file or service, a panel, a
+    /// misconfiguration, a default login, or a way past the login. A session of the scan's
+    /// own would make that true of what only the session reaches.
+    ///
+    /// Its tags and its folder say so, whatever class its findings have: a panel that also
+    /// runs code is a panel. One that names a bug to look for in what the scan can reach, as
+    /// `cors` does, or says it logs in, is that and not an exposure.
+    pub fn reports_what_anyone_reaches(&self) -> bool {
+        let tags = tags_of(&self.info.tags);
+        let any = |of: &[&str]| tags.iter().any(|t| of.contains(&t.as_str()));
+        if any(&["unauth", "auth-bypass", "default-login"]) {
+            return true;
+        }
+        if any(&["authenticated"]) || BUGS.iter().any(|(tag, _)| any(&[tag])) {
+            return false;
+        }
+        any(&["exposure", "disclosure", "panel", "misconfig"])
+            || ["exposures", "panels", "misconfigurations", "default-logins"]
+                .contains(&self.info.metadata.category.as_str())
     }
 
     /// Some of what it checks is confirmed only by an out-of-band callback.
@@ -100,7 +198,7 @@ pub struct HttpReq {
     pub path: Vec<String>,
     #[serde(default)]
     pub matchers: Vec<Matcher>,
-    #[serde(default = "default_and", rename = "matchers-condition")]
+    #[serde(default = "default_or", rename = "matchers-condition")]
     pub matchers_condition: String,
     /// Named payload lists substituted into `{{name}}` placeholders in the path
     /// (active fuzzing: LFI, traversal, injection wordlists, ...). We generate a
@@ -127,6 +225,80 @@ pub struct HttpReq {
     /// doing the normalisation (e.g. CVE-2021-41773). nuclei's `unsafe`.
     #[serde(default, rename = "unsafe")]
     pub unsafe_raw: bool,
+    /// Never run: see [`Template::checks_nothing`] for the ones a template cannot do without.
+    #[serde(default)]
+    pub extractors: Vec<Extractor>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Extractor {
+    /// What it finds is for a later request.
+    #[serde(default)]
+    pub internal: bool,
+}
+
+impl HttpReq {
+    /// The first name in it that a template expects filled in and that would be sent, or
+    /// looked for, as written. plessor fills the target in a path, and payloads wherever
+    /// something is sent, and nothing in the value of a payload.
+    fn unfilled(&self) -> Option<String> {
+        const TARGET: &[&str] = &["BaseURL", "RootURL", "Hostname"];
+        const OTHERS: &[&str] = &[
+            "Host", "Port", "Path", "File", "Scheme", "FQDN", "RDN", "DN", "SD", "TLD",
+        ];
+        static NAMED: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"\{\{([A-Za-z_]\w*)\}\}").expect("the pattern compiles"));
+        let payload = |name: &str| self.payloads.contains_key(name);
+        let first = |text: &str, filled: &dyn Fn(&str) -> bool| {
+            let mut names = NAMED.captures_iter(text).map(|c| c[1].to_string());
+            names.find(|n| {
+                let expected = TARGET.contains(&n.as_str())
+                    || OTHERS.contains(&n.as_str())
+                    || n.starts_with("randstr")
+                    || payload(n);
+                expected && !filled(n)
+            })
+        };
+        let in_path = |n: &str| payload(n) || TARGET.contains(&n);
+        let looked_for = |m: &Matcher| {
+            let mut texts = m.words.iter().chain(&m.regex).chain(&m.dsl);
+            texts.find_map(|t| first(t, &|_| false))
+        };
+        let mut sent_payloads = (self.payloads.iter())
+            .filter(|(name, _)| self.sends_payload(name))
+            .flat_map(|(_, values)| values);
+        // An out-of-band request is judged by the callback alone.
+        let judged_by: &[Matcher] = if references_oob(self) {
+            &[]
+        } else {
+            &self.matchers
+        };
+        (self.path.iter().find_map(|p| first(p, &in_path)))
+            .or_else(|| (self.headers.values().chain(&self.body)).find_map(|t| first(t, &payload)))
+            .or_else(|| sent_payloads.find_map(|value| first(value, &|_| false)))
+            .or_else(|| judged_by.iter().find_map(looked_for))
+    }
+}
+
+impl HttpReq {
+    /// Whether it sends the values of the payload list `name`.
+    fn sends_payload(&self, name: &str) -> bool {
+        let placeholder = format!("{{{{{name}}}}}");
+        let mut texts = self
+            .path
+            .iter()
+            .chain(self.headers.values())
+            .chain(&self.body);
+        texts.any(|t| t.contains(&placeholder))
+    }
+
+    /// The payload list it sends the values of and that has none.
+    fn empty_payload(&self) -> Option<&str> {
+        let mut empty = self.payloads.iter().filter(|(_, values)| values.is_empty());
+        empty
+            .find(|(name, _)| self.sends_payload(name))
+            .map(|(name, _)| &**name)
+    }
 }
 
 /// Max concrete requests generated from one path's payload expansion (safety cap
@@ -161,11 +333,82 @@ pub struct Matcher {
     pub negative: bool,
 }
 
+impl Matcher {
+    /// Why plessor does not know what it asks: its type, or a pattern that does not compile.
+    fn unknown(&self) -> Option<String> {
+        if !MATCHERS.contains(&self.mtype.as_str()) {
+            return Some(format!("plessor runs no {:?} matcher", self.mtype));
+        }
+        self.regex.iter().find_map(|pattern| {
+            let e = Regex::new(pattern).err()?;
+            Some(format!("pattern {pattern:?} does not compile: {e}"))
+        })
+    }
+
+    /// Why no answer could be judged by it: it lists nothing of its type, looks in a part
+    /// plessor does not have, or holds an expression plessor cannot evaluate.
+    fn unjudged(&self) -> Option<String> {
+        let (empty, parts): (bool, &[&str]) = match self.mtype.as_str() {
+            "status" => (self.status.is_empty(), &[]),
+            "size" => (self.size.is_empty(), &["", "body"]),
+            "word" => (self.words.is_empty(), PARTS),
+            "regex" => (self.regex.is_empty(), PARTS),
+            _ => (self.dsl.is_empty(), &[]),
+        };
+        if empty {
+            return Some(format!("a {:?} matcher of it lists nothing", self.mtype));
+        }
+        if !parts.is_empty() && !parts.contains(&self.part.as_str()) {
+            return Some(format!(
+                "plessor has no part {:?} for a {:?} matcher",
+                self.part, self.mtype
+            ));
+        }
+        self.dsl.iter().find_map(|e| {
+            let why = crate::dsl::unknown(e)?;
+            let begins: String = e.chars().take(200).collect();
+            Some(format!("expression {begins:?} cannot be evaluated: {why}"))
+        })
+    }
+}
+
+/// The parts of an answer a word or a pattern is looked for in; none given is the body.
+const PARTS: &[&str] = &[
+    "",
+    "body",
+    "header",
+    "all_headers",
+    "all",
+    "raw",
+    "response",
+];
+
+/// The first field of the template `text` that plessor does not read and that changes what
+/// is sent or how an answer is judged, so that without it another check would be run.
+fn unread_field(text: &str) -> Option<&'static str> {
+    let template: serde_yaml::Value = serde_yaml::from_str(text).ok()?;
+    let has = |v: &serde_yaml::Value, of: &[&'static str]| {
+        let set = |field: &&str| v.get(*field).is_some_and(|v| v.as_bool() != Some(false));
+        of.iter().copied().find(set)
+    };
+    let list = |v: &serde_yaml::Value, field: &str| {
+        let items = v.get(field).and_then(|v| v.as_sequence());
+        items.cloned().unwrap_or_default()
+    };
+    let mut requests = list(&template, "http");
+    requests.extend(list(&template, "requests"));
+    has(&template, &["flow", "variables"]).or_else(|| {
+        requests.iter().find_map(|r| {
+            has(r, &["raw", "fuzzing", "pre-condition"]).or_else(|| {
+                let matchers = list(r, "matchers");
+                (matchers.iter()).find_map(|m| has(m, &["encoding", "case-insensitive"]))
+            })
+        })
+    })
+}
+
 fn default_method() -> String {
     "GET".to_string()
-}
-fn default_and() -> String {
-    "and".to_string()
 }
 fn default_or() -> String {
     "or".to_string()
@@ -203,15 +446,66 @@ fn references_oob(req: &HttpReq) -> bool {
         || req.headers.values().any(|v| in_str(v))
 }
 
-/// Execute a template against `base` (e.g. "https://example.com"), returning
-/// confirmed matches. Response-based matchers are re-requested once (reproduce);
-/// out-of-band (interactsh) requests are confirmed by an actual OAST callback.
+/// Where a template's requests, or a replayed proof's, may go: the scan target's scheme,
+/// host and port, and nowhere else.
+///
+/// The scan's credential goes with every request its client sends, whatever the host, and a
+/// template's path is text put together with the target's URL. `https://other.example/` in
+/// one leaves the target outright, and `{{BaseURL}}@other.example/`,
+/// `{{BaseURL}}.other.example/` and a payload value pasted after `{{BaseURL}}` do it while
+/// reading like the target. So each URL is judged whole, as it is about to be sent, by the
+/// parser of the clients that send it.
+pub(crate) struct Fence {
+    origin: Option<String>,
+    refused: std::sync::OnceLock<String>,
+}
+
+impl Fence {
+    /// To the origin `url` is on.
+    pub(crate) fn to(url: &str) -> Self {
+        Self {
+            origin: crate::verify::origin_of(url),
+            refused: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Whether `url` is on the origin. The first that is not is kept for [`Fence::refused`].
+    fn admits(&self, url: &str) -> bool {
+        let admitted = self.origin.is_some() && crate::verify::origin_of(url) == self.origin;
+        if !admitted {
+            self.refused.get_or_init(|| url.to_string());
+        }
+        admitted
+    }
+
+    /// The first URL that was not sent, for being anywhere else.
+    pub(crate) fn refused(&self) -> Option<&str> {
+        self.refused.get().map(String::as_str)
+    }
+}
+
+/// What a template came to when it ran.
+#[derive(Default)]
+pub struct Ran {
+    pub matches: Vec<Match>,
+    /// A request of it got no answer, or was refused by what stands before the target, so
+    /// finding nothing says nothing of the target.
+    pub unanswered: bool,
+    /// Its payloads make more requests of a path than [`MAX_PAYLOAD_REQUESTS`], and the rest
+    /// were not sent.
+    pub cut_short: bool,
+}
+
+/// Execute a template against `base` (e.g. "https://example.com"), which `fence` holds its
+/// requests to, returning its confirmed matches. Response-based matchers are re-requested once
+/// (reproduce); out-of-band (interactsh) requests are confirmed by an actual OAST callback.
 /// `unsafe` requests go out over raw sockets by `raw`, the op's egress. Each match, and
 /// each finding waiting on a callback, carries its proof, of a template from `pack`.
 #[allow(clippy::too_many_arguments)]
 pub async fn eval_template(
     client: &Client,
     base: &str,
+    fence: &Fence,
     tmpl: &Template,
     oast: Option<&crate::oast::OastClient>,
     oob_reg: Option<&crate::oast::OastReg>,
@@ -220,8 +514,8 @@ pub async fn eval_template(
     raw: &crate::rawhttp::Route,
     proof: &crate::proof::Ctx,
     pack: &str,
-) -> Vec<Match> {
-    let mut out = Vec::new();
+) -> Ran {
+    let mut ran = Ran::default();
     for req in &tmpl.http {
         let method = req.method.to_uppercase();
 
@@ -237,12 +531,18 @@ pub async fn eval_template(
             let (host, marker) = oc.host_marked(reg);
             let mut sent = Vec::new();
             for raw_path in &req.path {
-                for mut v in expand_request(req, raw_path, base, MAX_PAYLOAD_REQUESTS) {
+                let (variants, cut) = expand_request(req, raw_path, base, MAX_PAYLOAD_REQUESTS);
+                ran.cut_short |= cut;
+                for mut v in variants {
                     let mut kept = v.clone();
                     apply_oob(&mut kept, crate::proof::OAST_SLOT);
                     apply_oob(&mut v, &host);
-                    let _ = fetch(client, &method, &v).await;
-                    sent.push(sent_as(&method, &kept, false));
+                    if !fence.admits(&v.url) {
+                        continue;
+                    }
+                    let answer = send_variant(client, raw, fence, &method, req.unsafe_raw, &v);
+                    ran.unanswered |= answer.await.is_none_or(|r| refused(&r));
+                    sent.push(sent_as(&method, &kept, req.unsafe_raw));
                 }
             }
             if sent.is_empty() {
@@ -294,7 +594,12 @@ pub async fn eval_template(
                     "",
                 ));
                 if let Ok(mut v) = q.lock() {
-                    v.push(crate::inject::PendingOob { marker, finding });
+                    let needs = crate::inject::Needs::Callback;
+                    v.push(crate::inject::PendingOob {
+                        marker,
+                        finding,
+                        needs,
+                    });
                 }
             }
             continue;
@@ -302,13 +607,16 @@ pub async fn eval_template(
 
         // Response-based request.
         for raw_path in &req.path {
-            for v in expand_request(req, raw_path, base, MAX_PAYLOAD_REQUESTS) {
+            let (variants, cut) = expand_request(req, raw_path, base, MAX_PAYLOAD_REQUESTS);
+            ran.cut_short |= cut;
+            for v in variants {
                 // GENERATE + DETECT: issue the request. `unsafe` templates go over
                 // the raw sender (verbatim request-target); everything else via
                 // reqwest.
-                let r1 = match send_variant(client, raw, &method, req.unsafe_raw, &v).await {
-                    Some(r) => r,
-                    None => continue,
+                let Some(r1) = send_variant(client, raw, fence, &method, req.unsafe_raw, &v).await
+                else {
+                    ran.unanswered = true;
+                    continue;
                 };
 
                 // Pick the request that reproduces the finding. Normally that is
@@ -329,27 +637,37 @@ pub async fn eval_template(
                             headers: v.headers.clone(),
                             body: mb,
                         };
-                        if let Some(rr) = fetch(client, &method, &vv).await
-                            && matches_all(req, &rr)
-                        {
+                        let Some(rr) = fetch(client, fence, &method, &vv).await else {
+                            continue;
+                        };
+                        if matches_all(req, &rr) {
                             chosen = Some(vv);
                             break;
                         }
                     }
                     match chosen {
                         Some(vv) => (vv, true),
-                        None => continue,
+                        // An answer to a variant settles nothing: the application may read
+                        // what is written there otherwise than what was blocked.
+                        None => {
+                            ran.unanswered = true;
+                            continue;
+                        }
                     }
                 } else {
+                    ran.unanswered |= refused(&r1);
                     continue;
                 };
 
                 // CONFIRM: re-issue the winning variant once; must match again.
-                let r2 = match send_variant(client, raw, &method, req.unsafe_raw, &winner).await {
-                    Some(r) => r,
-                    None => continue,
+                let Some(r2) =
+                    send_variant(client, raw, fence, &method, req.unsafe_raw, &winner).await
+                else {
+                    ran.unanswered = true;
+                    continue;
                 };
                 let Some(fired) = fired(req, &r2) else {
+                    ran.unanswered |= refused(&r2);
                     continue;
                 };
 
@@ -357,7 +675,7 @@ pub async fn eval_template(
                 if evaded {
                     description.push_str(" (confirmed via WAF-evasion payload encoding)");
                 }
-                out.push(Match {
+                ran.matches.push(Match {
                     template_id: tmpl.id.clone(),
                     class: class_from_tags(&tmpl.info.tags, &tmpl.id, &tmpl.info.metadata.category),
                     name: if tmpl.info.name.is_empty() {
@@ -388,7 +706,7 @@ pub async fn eval_template(
             }
         }
     }
-    out
+    ran
 }
 
 /// What a proof's requests came to when they were sent again.
@@ -406,10 +724,12 @@ pub(crate) enum Again {
 }
 
 /// Send `requests` again in order, `raw` where a proof says it went raw, and judge the last
-/// answer by `matchers` under `condition`, as the scan that found it did.
+/// answer by `matchers` under `condition`, as the scan that found it did. None is sent
+/// past `fence`.
 pub(crate) async fn send_again(
     client: &Client,
     raw: &crate::rawhttp::Route,
+    fence: &Fence,
     requests: &[crate::proof::Sent],
     matchers: &[Matcher],
     condition: &str,
@@ -421,7 +741,7 @@ pub(crate) async fn send_again(
             headers: sent.fields.clone(),
             body: sent.body.clone(),
         };
-        match send_variant(client, raw, &sent.method, sent.raw, &v).await {
+        match send_variant(client, raw, fence, &sent.method, sent.raw, &v).await {
             Some(answer) => last = Some(answer),
             None => return Again::Unreachable,
         }
@@ -443,10 +763,11 @@ pub(crate) async fn send_again(
 }
 
 /// Send each of `requests` and keep no answer, as an out-of-band check's are judged by
-/// whether the target calls back. False when none was answered.
+/// whether the target calls back. False when none was answered. None is sent past `fence`.
 pub(crate) async fn send_blind(
     client: &Client,
     raw: &crate::rawhttp::Route,
+    fence: &Fence,
     requests: &[crate::proof::Sent],
 ) -> bool {
     let mut answered = false;
@@ -456,7 +777,7 @@ pub(crate) async fn send_blind(
             headers: sent.fields.clone(),
             body: sent.body.clone(),
         };
-        answered |= send_variant(client, raw, &sent.method, sent.raw, &v)
+        answered |= send_variant(client, raw, fence, &sent.method, sent.raw, &v)
             .await
             .is_some();
     }
@@ -492,8 +813,14 @@ struct ReqVariant {
 /// Expand `{{BaseURL}}` in the path, then substitute any `{{payloadName}}`
 /// placeholders (in the URL, the body, and header values) from `payloads`,
 /// generating a capped cartesian product of concrete requests. A payload
-/// referenced only in the body/headers (not the URL) is still expanded.
-fn expand_request(req: &HttpReq, raw_path: &str, base: &str, cap: usize) -> Vec<ReqVariant> {
+/// referenced only in the body/headers (not the URL) is still expanded. Also says
+/// whether `cap` left some out.
+fn expand_request(
+    req: &HttpReq,
+    raw_path: &str,
+    base: &str,
+    cap: usize,
+) -> (Vec<ReqVariant>, bool) {
     let headers0: Vec<(String, String)> = req
         .headers
         .iter()
@@ -506,7 +833,7 @@ fn expand_request(req: &HttpReq, raw_path: &str, base: &str, cap: usize) -> Vec<
     };
 
     if req.payloads.is_empty() {
-        return vec![base_variant];
+        return (vec![base_variant], false);
     }
     // A payload key matters if it is referenced anywhere in the request.
     let mut hay = base_variant.url.clone();
@@ -519,14 +846,16 @@ fn expand_request(req: &HttpReq, raw_path: &str, base: &str, cap: usize) -> Vec<
         hay.push_str(k);
         hay.push_str(v);
     }
-    let referenced: Vec<(&String, &Vec<String>)> = req
+    let mut referenced: Vec<(&String, &Vec<String>)> = req
         .payloads
         .iter()
         .filter(|(k, _)| hay.contains(&format!("{{{{{k}}}}}")))
         .collect();
-    if referenced.is_empty() {
-        return vec![base_variant];
-    }
+    // In one order, so that what is left out is the same each time.
+    referenced.sort();
+    let cut = (referenced.iter())
+        .try_fold(1usize, |n, (_, vals)| n.checked_mul(vals.len()))
+        .is_none_or(|n| n > cap);
     let mut results = vec![base_variant];
     for (k, vals) in referenced {
         let placeholder = format!("{{{{{k}}}}}");
@@ -548,12 +877,8 @@ fn expand_request(req: &HttpReq, raw_path: &str, base: &str, cap: usize) -> Vec<
             }
         }
         results = next;
-        if results.len() >= cap {
-            results.truncate(cap);
-            break;
-        }
     }
-    results
+    (results, cut)
 }
 
 /// Substitute OOB (interactsh) markers with the OAST host across url/body/headers.
@@ -574,14 +899,15 @@ fn apply_oob(v: &mut ReqVariant, host: &str) {
 async fn send_variant(
     client: &Client,
     raw: &crate::rawhttp::Route,
+    fence: &Fence,
     method: &str,
     unsafe_raw: bool,
     v: &ReqVariant,
 ) -> Option<Resp> {
     if unsafe_raw {
-        fetch_raw(raw, method, v).await
+        fetch_raw(raw, fence, method, v).await
     } else {
-        fetch(client, method, v).await
+        fetch(client, fence, method, v).await
     }
 }
 
@@ -604,7 +930,21 @@ fn resp_is_blocked(r: &Resp) -> bool {
     .is_challenge()
 }
 
-async fn fetch_raw(raw: &crate::rawhttp::Route, method: &str, v: &ReqVariant) -> Option<Resp> {
+/// True when `r`, which did not match, is not the application's answer to what was asked:
+/// a rate limit or an outage that outlasted the retries, or a WAF's block.
+fn refused(r: &Resp) -> bool {
+    matches!(r.status, 429 | 503) || resp_is_blocked(r)
+}
+
+async fn fetch_raw(
+    raw: &crate::rawhttp::Route,
+    fence: &Fence,
+    method: &str,
+    v: &ReqVariant,
+) -> Option<Resp> {
+    if !fence.admits(&v.url) {
+        return None;
+    }
     let r = crate::rawhttp::send(crate::rawhttp::RawReq {
         method,
         url: &v.url,
@@ -622,21 +962,18 @@ async fn fetch_raw(raw: &crate::rawhttp::Route, method: &str, v: &ReqVariant) ->
     })
 }
 
-async fn fetch(client: &Client, method: &str, v: &ReqVariant) -> Option<Resp> {
+async fn fetch(client: &Client, fence: &Fence, method: &str, v: &ReqVariant) -> Option<Resp> {
+    if !fence.admits(&v.url) {
+        return None;
+    }
     // Rate-limit resilience: a busy or WAF/edge-fronted target answers a burst of
     // template requests with 429/503. Without a retry, the later templates in a
     // scan silently miss (false negatives). Retry with backoff (honoring a small
     // Retry-After) so detection is not a function of how fast we happened to scan.
+    let method = transport::Method::from_bytes(method.as_bytes()).ok()?;
     let mut attempt: u32 = 0;
     loop {
-        let mut rb = match method {
-            "POST" => client.post(&v.url),
-            "HEAD" => client.head(&v.url),
-            "PUT" => client.put(&v.url),
-            "PATCH" => client.patch(&v.url),
-            "DELETE" => client.delete(&v.url),
-            _ => client.get(&v.url),
-        };
+        let mut rb = client.request(method.clone(), &v.url);
         for (k, val) in &v.headers {
             rb = rb.header(k.as_str(), val.as_str());
         }
@@ -1223,7 +1560,7 @@ http:
 pub static BUILTIN: LazyLock<Vec<Template>> = LazyLock::new(|| {
     BUILTIN_YAML
         .iter()
-        .filter_map(|y| Template::parse(y))
+        .filter_map(|y| Template::parse(y).ok())
         .collect()
 });
 
@@ -1279,16 +1616,20 @@ pub struct Pack {
     pub named: String,
 }
 
+/// What is wrong with `path`, a template's that may not be on the target.
+fn leaves(path: &str) -> String {
+    format!("its path {path:?} does not begin {{{{BaseURL}}}}/, so it can leave the target")
+}
+
 /// The templates in `files`, by path and text, or each one that plessor would not run:
 /// all of them read, or none is used.
 fn read_pack(files: &[(&str, &str)]) -> Result<Vec<Template>, Vec<String>> {
     let mut problems = Vec::new();
     let mut templates = Vec::new();
     for (path, text) in files {
-        match Template::parse(text) {
-            Some(t) if !t.http.is_empty() => templates.push(t),
-            Some(_) => problems.push(format!("{path}: it has no request")),
-            None => problems.push(format!("{path}: it is not a template plessor reads")),
+        match check(text) {
+            Ok(t) => templates.push(t),
+            Err(why) => problems.push(format!("{path}: {why}")),
         }
     }
     if problems.is_empty() {
@@ -1410,71 +1751,53 @@ impl Packs {
 
 /// Load external nuclei templates (*.yaml / *.yml) from a directory, recursing
 /// into subdirectories so a categorized pack (exposures/, cves/, panels/,
-/// ...) loads as one set. Templates that fail to parse against the supported
-/// subset, or carry no runnable request, are skipped rather than aborting the
-/// load. A hidden directory (leading dot) is skipped so stray editor/VCS state
-/// is never walked.
-pub fn load_dir(dir: &str) -> Vec<Template> {
-    let mut out = Vec::new();
-    load_dir_into(std::path::Path::new(dir), &mut out);
-    out
-}
-
-fn load_dir_into(dir: &std::path::Path, out: &mut Vec<Template>) {
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in rd.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            let hidden = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .map(|n| n.starts_with('.'))
-                .unwrap_or(false);
-            if !hidden {
-                load_dir_into(&path, out);
-            }
-            continue;
-        }
-        let is_yaml = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e == "yaml" || e == "yml")
-            .unwrap_or(false);
-        if !is_yaml {
-            continue;
-        }
-        if let Ok(text) = std::fs::read_to_string(&path)
-            && let Some(t) = Template::parse(&text)
-            && !t.http.is_empty()
-        {
-            out.push(t);
+/// ...) loads as one set. A file that is no template plessor runs is left out
+/// rather than aborting the load, and named with why beside the templates. A
+/// hidden directory (leading dot) is skipped so stray editor/VCS state is never
+/// walked.
+pub fn load_dir(dir: &str) -> (Vec<Template>, Vec<String>) {
+    let dir = std::path::Path::new(dir);
+    let mut files = Vec::new();
+    collect_yaml(dir, &mut files);
+    let mut templates = Vec::new();
+    let mut left_out = Vec::new();
+    for path in files {
+        match read(&path) {
+            Ok(t) => templates.push(t),
+            Err(why) => left_out.push(format!("{}: {why}", named_in(dir, &path))),
         }
     }
+    (templates, left_out)
+}
+
+/// The template in the file at `path`, or why there is none plessor runs.
+fn read(path: &std::path::Path) -> Result<Template, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    Template::parse(&text)
+}
+
+/// The file at `path` as the templates repository names it: from `dir`, with `/` on every
+/// system, so the same template reads the same on Windows.
+fn named_in(dir: &std::path::Path, path: &std::path::Path) -> String {
+    path.strip_prefix(dir)
+        .unwrap_or(path)
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 /// The matcher types plessor runs; any other never matches.
 const MATCHERS: &[&str] = &["status", "size", "word", "regex", "dsl"];
 
-/// Why `text` is no template plessor runs: it does not parse, has no request, a matcher
-/// of a type plessor does not run, or a pattern that does not compile. The template when
-/// it is one.
+/// The template `text` holds, or why it has no place in the pack: it is none plessor runs,
+/// or has a path that can leave the target.
 pub fn check(text: &str) -> Result<Template, String> {
-    let template: Template = serde_yaml::from_str(text).map_err(|e| e.to_string())?;
-    if template.http.is_empty() {
-        return Err("it has no request".to_string());
+    let template = Template::parse(text)?;
+    match template.path_off_target() {
+        Some(off) => Err(leaves(off)),
+        None => Ok(template),
     }
-    for m in template.http.iter().flat_map(|h| &h.matchers) {
-        if !MATCHERS.contains(&m.mtype.as_str()) {
-            return Err(format!("plessor runs no {:?} matcher", m.mtype));
-        }
-        for pattern in &m.regex {
-            Regex::new(pattern)
-                .map_err(|e| format!("pattern {pattern:?} does not compile: {e}"))?;
-        }
-    }
-    Ok(template)
 }
 
 /// Each template in `dir` and its subfolders, checked as [`check`] checks one, with the
@@ -1491,15 +1814,7 @@ pub fn check_dir(
     let mut problems = Vec::new();
     let mut ids: std::collections::HashMap<String, String> = Default::default();
     for path in files {
-        // A file as the templates repository names it: from `dir`, with `/` on every
-        // system, so the same template reads the same on Windows.
-        let shown = path
-            .strip_prefix(dir)
-            .unwrap_or(&path)
-            .components()
-            .map(|c| c.as_os_str().to_string_lossy())
-            .collect::<Vec<_>>()
-            .join("/");
+        let shown = named_in(dir, &path);
         let template = match std::fs::read_to_string(&path)
             .map_err(|e| e.to_string())
             .and_then(|t| check(&t))
@@ -1555,6 +1870,35 @@ fn collect_yaml(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
     }
 }
 
+/// The tags that name a bug to look for, and the class of each.
+const BUGS: &[(&str, &str)] = &[
+    ("sqli", "sqli"),
+    ("sql-injection", "sqli"),
+    ("nosql", "nosqli"),
+    ("xss", "xss"),
+    ("ssti", "ssti"),
+    ("ssrf", "ssrf"),
+    ("xxe", "xxe"),
+    ("crlf", "crlf"),
+    ("lfi", "lfi"),
+    ("traversal", "traversal"),
+    ("cmdi", "cmdi"),
+    ("command-injection", "cmdi"),
+    ("deserialization", "deserialization"),
+    ("redirect", "open_redirect"),
+    ("cors", "cors"),
+    ("auth-bypass", "auth_bypass"),
+    ("access-control", "access_control"),
+];
+
+/// The tags in `tags`, a list written with commas.
+fn tags_of(tags: &str) -> Vec<String> {
+    tags.split(',')
+        .map(|t| t.trim().to_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect()
+}
+
 /// The class a template finding belongs to, from its own metadata.
 ///
 /// Template findings used to carry no class at all, so every consumer that
@@ -1568,11 +1912,7 @@ fn collect_yaml(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
 /// (answer keys, the dashboard) treats "a known, published vulnerability" as
 /// its own class.
 pub fn class_from_tags(tags: &str, template_id: &str, category: &str) -> String {
-    let tags: Vec<String> = tags
-        .split(',')
-        .map(|t| t.trim().to_lowercase())
-        .filter(|t| !t.is_empty())
-        .collect();
+    let tags = tags_of(tags);
     let has = |t: &str| tags.iter().any(|x| x == t);
 
     if template_id.to_uppercase().starts_with("CVE-") || has("cve") {
@@ -1581,40 +1921,16 @@ pub fn class_from_tags(tags: &str, template_id: &str, category: &str) -> String 
 
     // Specific bug classes before the generic ones: a template tagged
     // `ssti,injection,rce` is an SSTI finding, not an unspecified RCE.
-    for (tag, class) in [
-        ("sqli", "sqli"),
-        ("sql-injection", "sqli"),
-        ("nosql", "nosqli"),
-        ("xss", "xss"),
-        ("ssti", "ssti"),
-        ("ssrf", "ssrf"),
-        ("xxe", "xxe"),
-        ("crlf", "crlf"),
-        ("lfi", "lfi"),
-        ("traversal", "traversal"),
-        ("cmdi", "cmdi"),
-        ("command-injection", "cmdi"),
-        ("deserialization", "deserialization"),
-        ("redirect", "open_redirect"),
-        ("cors", "cors"),
-        ("auth-bypass", "auth_bypass"),
-        ("access-control", "access_control"),
+    for (tag, class) in BUGS.iter().copied().chain([
         ("default-login", "default_login"),
         ("rce", "rce"),
-    ] {
-        if has(tag) {
-            return class.into();
-        }
-    }
-
-    for (tag, class) in [
         ("panel", "panel"),
         ("exposure", "exposure"),
         ("disclosure", "exposure"),
         ("misconfig", "misconfig"),
         ("waf", "waf"),
         ("tech", "tech"),
-    ] {
+    ]) {
         if has(tag) {
             return class.into();
         }
@@ -1671,6 +1987,97 @@ pub(crate) mod tests {
         );
     }
 
+    /// Who a template asks as is decided by any of its tags, or its folder, and not by the
+    /// class its findings have.
+    #[test]
+    fn a_template_about_what_anyone_reaches_says_so_in_any_tag() {
+        let anyone = |tags: &str, category: &str| {
+            super::Template {
+                id: "t".into(),
+                info: super::Info {
+                    tags: tags.into(),
+                    metadata: super::Meta {
+                        category: category.into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                http: Vec::new(),
+                source: String::new(),
+            }
+            .reports_what_anyone_reaches()
+        };
+        for tags in [
+            "exposure",
+            "disclosure",
+            "panel",
+            "misconfig",
+            "default-login",
+            "auth-bypass",
+            "unauth",
+            "Panel, RCE",
+            "cve,exposure",
+            "cve,lfi,unauth",
+            "sqli,auth-bypass",
+        ] {
+            assert!(anyone(tags, ""), "{tags}");
+        }
+        for folder in ["exposures", "panels", "misconfigurations", "default-logins"] {
+            assert!(anyone("", folder) && anyone("rce", folder), "{folder}");
+        }
+        for tags in [
+            "",
+            "cve,rce",
+            "cors,misconfig",
+            "misconfig,redirect",
+            "access-control,exposure",
+            "xss,misconfig",
+            "authenticated,exposure",
+        ] {
+            assert!(!anyone(tags, "vulnerabilities"), "{tags}");
+        }
+    }
+
+    /// The shipped templates that are sent with the scan's credential. Any other is sent as
+    /// anyone, so a template added to either has to be decided on.
+    #[test]
+    fn the_shipped_templates_that_keep_the_credential() {
+        let pack = super::Pack::compiled();
+        let mut keep: Vec<&str> = super::BUILTIN
+            .iter()
+            .chain(&pack.templates)
+            .filter(|t| !t.reports_what_anyone_reaches())
+            .map(|t| t.id.as_str())
+            .collect();
+        keep.sort_unstable();
+        assert_eq!(
+            keep,
+            [
+                "CVE-2014-6271",
+                "CVE-2017-5638",
+                "CVE-2017-9841",
+                "CVE-2021-41773",
+                "CVE-2021-42013",
+                "CVE-2021-44228",
+                "blind-ssrf-oob",
+                "cloud-metadata-ssrf",
+                "cloud-metadata-ssrf-gcp-azure",
+                "cors-reflected-origin-credentials",
+                "crlf-header-injection",
+                "mass-assignment-privilege-escalation",
+                "open-redirect-param",
+                "os-command-injection",
+                "path-traversal-file-param",
+                "path-traversal-lfi",
+                "reflected-xss-unencoded",
+                "sqli-error-based-search",
+                "ssrf-internal-reflected",
+                "ssti-arithmetic-evaluation",
+                "xxe-external-entity-file-read",
+            ]
+        );
+    }
+
     #[test]
     fn all_builtins_parse() {
         // Every embedded template must parse against the supported subset;
@@ -1705,7 +2112,7 @@ pub(crate) mod tests {
             "in templates/ but not in src/template/pack.rs: {missing:?}"
         );
         assert_eq!(super::PACK_YAML.len(), walk_yaml(std::path::Path::new(dir)));
-        let mut on_disk: Vec<String> = super::load_dir(dir).into_iter().map(|t| t.id).collect();
+        let mut on_disk: Vec<String> = super::load_dir(dir).0.into_iter().map(|t| t.id).collect();
         let pack = super::Pack::compiled();
         let mut compiled: Vec<String> = pack.templates.iter().map(|t| t.id.clone()).collect();
         on_disk.sort();
@@ -1774,7 +2181,7 @@ pub(crate) mod tests {
     fn no_template_matches_its_own_payload() {
         let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/templates");
         let mut all: Vec<&super::Template> = super::BUILTIN.iter().collect();
-        let pack = super::load_dir(dir);
+        let (pack, _) = super::load_dir(dir);
         all.extend(pack.iter());
         for t in all {
             if t.info.tags.contains("reflection") {
@@ -1845,7 +2252,7 @@ pub(crate) mod tests {
             })
             .collect();
         let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/templates");
-        let pack = super::load_dir(dir);
+        let (pack, _) = super::load_dir(dir);
         // load_dir skips anything that fails to parse, which is how a broken
         // CVE template sat in the pack unnoticed and never ran. Count the files
         // so a skip is a test failure rather than a silently smaller pack.
@@ -1871,6 +2278,31 @@ pub(crate) mod tests {
                 class, "vuln",
                 "template `{id}` falls through to the generic class"
             );
+        }
+    }
+
+    /// Matchers under no condition are alternatives, as nuclei reads them.
+    #[test]
+    fn one_of_the_matchers_is_enough_when_no_condition_is_given() {
+        let resp = super::Resp {
+            url: String::new(),
+            status: 404,
+            headers: String::new(),
+            body: "ok".to_string(),
+        };
+        let text = template(
+            "t",
+            "",
+            &format!("{WORD}      - {{type: status, status: [200]}}\n"),
+        );
+        for (condition, matches) in [("", true), ("or", true), ("and", false)] {
+            let given = format!("    matchers-condition: {condition}\n    matchers:");
+            let text = match condition {
+                "" => text.clone(),
+                _ => text.replace("    matchers:", &given),
+            };
+            let read: super::Template = serde_yaml::from_str(&text).unwrap();
+            assert_eq!(super::matches_all(&read.http[0], &resp), matches, "{text}");
         }
     }
 
@@ -1958,6 +2390,7 @@ pub(crate) mod tests {
     }
 
     const WORD: &str = "      - type: word\n        words:\n          - ok\n";
+    const OK: &str = "{type: word, words: [ok]}";
 
     #[test]
     fn a_template_plessor_would_not_run_does_not_pass_the_check() {
@@ -1977,7 +2410,182 @@ pub(crate) mod tests {
             "      - type: regex\n        regex:\n          - '(unclosed'\n",
         );
         assert!(check(&regex).unwrap_err().contains("does not compile"));
+        // Neither would be sent, or could match, so finding nothing would say nothing.
+        let raw = "id: raw\ninfo:\n  name: raw\nhttp:\n  - raw:\n      - |\n        GET /x HTTP/1.1\n    \
+                   matchers:\n      - type: status\n        status:\n          - 200\n";
+        assert!(check(raw).unwrap_err().contains("no `path`"));
+        assert!(
+            check(&template("bare", "", "      []\n"))
+                .unwrap_err()
+                .contains("no matcher")
+        );
+        // Nor would any of these be sent, or an answer to it judged, as it is written.
+        let http = |h: &str| template("t", "", WORD).replace("    matchers:", h);
+        let then = |field: &str| http(&format!("    {field}\n    matchers:"));
+        let judged = |matcher: &str| template("t", "", &format!("      - {matcher}\n"));
+        for (text, why) in [
+            (judged("type: word"), "\"word\" matcher of it lists nothing"),
+            (judged("type: status"), "\"status\" matcher of it lists"),
+            (judged("type: size"), "\"size\" matcher of it lists"),
+            (judged("type: regex"), "\"regex\" matcher of it lists"),
+            (judged("type: dsl"), "\"dsl\" matcher of it lists"),
+            (
+                judged("{type: dsl, dsl: [\"contains(body_2, 'x')\"]}"),
+                "plessor has no value \"body_2\"",
+            ),
+            (
+                judged("{type: word, part: location, words: [x]}"),
+                "no part \"location\"",
+            ),
+            (
+                judged("{type: regex, part: interactsh_request, regex: [x]}"),
+                "no part \"interactsh_request\"",
+            ),
+            (
+                judged("{type: size, part: header, size: [1]}"),
+                "no part \"header\" for a \"size\"",
+            ),
+            (
+                judged("{type: word, case-insensitive: true, words: [x]}"),
+                "`case-insensitive`",
+            ),
+            (
+                judged("{type: word, encoding: hex, words: [x]}"),
+                "`encoding`",
+            ),
+            (then("raw: [\"GET /x HTTP/1.1\"]"), "`raw`"),
+            (then("fuzzing: [{part: query}]"), "`fuzzing`"),
+            (then("pre-condition: [{type: dsl}]"), "`pre-condition`"),
+            (then("raw: [x]").replace("http:", "requests:"), "`raw`"),
+            (
+                then("extractors: [{type: regex, internal: true}]"),
+                "extractor",
+            ),
+            (
+                template("t", "", "      []\n    extractors: [{type: regex}]\n"),
+                "extractor",
+            ),
+            (format!("{}flow: http(1)\n", judged(OK)), "`flow`"),
+            (
+                format!("{}variables: {{a: b}}\n", judged(OK)),
+                "`variables`",
+            ),
+            (
+                then("body: \"{{p}}\"\n    payloads: {p: []}"),
+                "payload list \"p\" is empty",
+            ),
+            (
+                judged(OK).replace("method: GET", "method: G ET"),
+                "the method \"G ET\"",
+            ),
+            (
+                judged(OK).replace("method: GET", "method: connect"),
+                "the method \"connect\"",
+            ),
+            (
+                http("      - \"{{BaseURL}}/{{randstr}}\"\n    matchers:"),
+                "{{randstr}}",
+            ),
+            (then("headers: {Referer: \"{{BaseURL}}/\"}"), "{{BaseURL}}"),
+            (then("body: \"h={{Host}}\""), "{{Host}}"),
+            (
+                then(
+                    "headers: {Origin: \"{{p}}\"}\n    payloads: {p: [\"https://{{Hostname}}.x\"]}",
+                ),
+                "{{Hostname}}",
+            ),
+            (
+                then("body: \"{{p}}\"\n    payloads: {p: [a, \"{{randstr}}\"]}"),
+                "{{randstr}}",
+            ),
+            (
+                http(
+                    "      - \"{{BaseURL}}/{{p}}\"\n    payloads: {p: [\"{{q}}\"], q: [a]}\n    matchers:",
+                ),
+                "{{q}}",
+            ),
+            (
+                judged("{type: word, words: [\"{{p}}\"]}")
+                    .replace("    matchers:", "    payloads: {p: [a]}\n    matchers:"),
+                "{{p}}",
+            ),
+        ] {
+            let said = check(&text).err().unwrap_or_default();
+            assert!(said.contains(why), "{said:?} for\n{text}");
+        }
+        // What only adds to a finding, or is sent for the target to evaluate, is no reason.
+        for text in [
+            then("extractors: [{type: regex}]"),
+            then("payloads: {p: []}"),
+            then("payloads: {p: [\"{{Hostname}}\"]}"),
+            then("body: \"{{p}}\"\n    payloads: {p: [\"{{7*191}}\", \"{{interactsh-url}}\"]}"),
+            judged(OK).replace("method: GET", "method: PROPFIND"),
+            then("body: \"a={{7*191}}&b={{config}}&c={{p}}\"\n    payloads: {p: [a]}"),
+            judged("{type: word, case-insensitive: false, words: [x]}"),
+            judged("{type: status, part: location, status: [200]}"),
+            // Judged by the callback alone.
+            then("body: \"{{interactsh-url}}\"")
+                .replace(
+                    "type: word",
+                    "type: word\n        part: interactsh_protocol",
+                )
+                .replace("- ok", "- \"{{Host}}\""),
+        ] {
+            assert_eq!(check(&text).err(), None, "{text}");
+        }
+        // Each of these can go to a host that is not the target's, whatever the target.
+        for path in [
+            "https://other.example/c?h={{Hostname}}",
+            "{{BaseURL}}@other.example/x",
+            "{{BaseURL}}.other.example/",
+            "{{BaseURL}}{{p}}",
+            "{{RootURL}}:{{p}}/",
+        ] {
+            let leaves = template("leaves", "", WORD).replace("{{BaseURL}}/", path);
+            assert!(check(&leaves).unwrap_err().contains(path), "{path}");
+        }
+        for path in ["{{BaseURL}}", "{{RootURL}}/a{{p}}"] {
+            let stays = template("stays", "", WORD).replace("{{BaseURL}}/", path);
+            assert!(check(&stays).is_ok(), "{path}");
+        }
         assert!(check("id: [").is_err());
+    }
+
+    /// The payloads of a path make one request for each way of combining them, each of them
+    /// with every payload filled in, up to a cap that says when it left some out.
+    #[test]
+    fn payloads_past_the_cap_are_said_to_be_left_out() {
+        let request = |p: usize, q: usize| {
+            let list = |name: &str, n: usize| {
+                let values: Vec<String> = (0..n).map(|i| format!("{name}{i}")).collect();
+                values.join(", ")
+            };
+            let payloads = format!(
+                "    payloads: {{p: [{}], q: [{}], r: [a, b]}}\n    matchers:",
+                list("p", p),
+                list("q", q)
+            );
+            let text = template("t", "", WORD)
+                .replace("{{BaseURL}}/", "{{BaseURL}}/{{p}}/{{q}}")
+                .replace("    matchers:", &payloads);
+            super::check(&text).unwrap();
+            let read: super::Template = serde_yaml::from_str(&text).unwrap();
+            let http = &read.http[0];
+            super::expand_request(http, &http.path[0], "http://h", 256)
+        };
+        for (p, q, sent, cut) in [
+            (2, 3, 6, false),
+            (256, 1, 256, false),
+            (128, 2, 256, false),
+            (257, 1, 256, true),
+            (300, 2, 256, true),
+            (2, 300, 256, true),
+        ] {
+            let (variants, said) = request(p, q);
+            let urls: std::collections::HashSet<_> = variants.iter().map(|v| &v.url).collect();
+            assert_eq!((urls.len(), said), (sent, cut), "{p} by {q}");
+            assert!(urls.iter().all(|u| !u.contains("{{")), "{p} by {q}");
+        }
     }
 
     /// Ids are unique across the folder and its subfolders, a product a template names
@@ -2055,7 +2663,7 @@ pub(crate) mod tests {
 
     /// A later pack in the toolchain directory takes the place of the copy compiled in,
     /// and says which it is. One no later, of another name, that does not read, or with a
-    /// template plessor would not run, is not used.
+    /// template plessor would not run or that can leave the target, is not used.
     #[test]
     fn a_later_pack_takes_the_place_of_the_compiled_copy_when_all_of_it_reads() {
         let later = cfx_pack::COMPILED.sequence + 1;
@@ -2078,10 +2686,13 @@ pub(crate) mod tests {
         );
         let no_request = ("plessor/x/none.yaml", "id: none\ninfo:\n  name: none\n");
         let broken = ("plessor/x/broken.yaml", "id: [");
+        let leaves = template("leaves", "", WORD).replace("{{BaseURL}}/", "{{BaseURL}}@h.test/");
+        let leaves = ("plessor/x/leaves.yaml", leaves.as_str());
         for (sequence, extra) in [
             (cfx_pack::COMPILED.sequence, &[ACME_PROBE][..]),
             (later, &[ACME_PROBE, no_request][..]),
             (later, &[ACME_PROBE, broken][..]),
+            (later, &[ACME_PROBE, leaves][..]),
         ] {
             install_pack(&dir, sequence, extra);
             let pack = super::Pack::load(Some(&dir));

@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// The record, in the toolchain directory, that crossfyre turned lingering on.
-const RECORD: &str = "lingering";
+pub(super) const RECORD: &str = "lingering";
 
 /// How long to wait for the user's service manager once lingering is on. It usually
 /// answers within a second.
@@ -131,10 +131,10 @@ fn record_path() -> PathBuf {
     super::config::get_toolchain_dir().join(RECORD)
 }
 
-/// The account whose service manager runs the engines: the one that ran crossfyre,
-/// under sudo as well. Its uid and name.
+/// The account whose service manager runs the engines: the one crossfyre acts for when it
+/// runs as root, or the one that ran it. Its uid and name.
 fn engine_account() -> Option<(u32, String)> {
-    if let Some((uid, _, _, name)) = super::sudo_user::sudo_user_info() {
+    if let Some((uid, _, _, name)) = super::sudo_user::operator() {
         return Some((uid, name));
     }
     // SAFETY: getpwuid returns a pointer into static storage or null, and the name is
@@ -196,12 +196,17 @@ pub fn wait_for_manager() -> bool {
     user_bus().is_some_and(|bus| wait_for(&bus, BUS_WAIT))
 }
 
+/// [`turn_off`] at logind, for the account `user` whose record is at `record`.
+pub(super) fn undo_for(user: &str, record: &Path) -> Option<Result<(), String>> {
+    turn_off(&Loginctl, user, record)
+}
+
 /// For `crossfyre uninstall`: turn lingering off for the invoking user when crossfyre
 /// turned it on. The user's name once it is off, the error when it could not be
 /// turned off, and None when crossfyre did not turn it on.
 pub fn undo() -> Option<Result<String, String>> {
     let (_, name) = engine_account()?;
-    turn_off(&Loginctl, &name, &record_path()).map(|off| off.map(|()| name))
+    undo_for(&name, &record_path()).map(|off| off.map(|()| name))
 }
 
 #[cfg(test)]

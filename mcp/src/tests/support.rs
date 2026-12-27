@@ -5,7 +5,7 @@
 use crate::audit::Audit;
 use crate::core::{CallOutput, Mcp, Settings, ToolResult};
 use crate::guard::{BoxFut, Resolver};
-use crate::peer::{Answer, ClientPeer};
+use crate::peer::{Answer, ClientPeer, Question};
 use crate::scope_file;
 use crate::{EngineInfo, WorkbenchMode};
 use serde_json::{Value, json};
@@ -67,6 +67,8 @@ pub(crate) enum Reply {
         body: String,
     },
     Redirect(String),
+    /// A 307 to here, which keeps the method and the body.
+    Temporary(String),
     /// Read the request and never answer.
     Silent,
 }
@@ -112,6 +114,9 @@ pub(crate) async fn listener(reply: Reply) -> Listener {
         Reply::Redirect(loc) => {
             format!("HTTP/1.1 302 Found\r\nLocation: {loc}\r\nContent-Length: 0\r\n\r\n")
         }
+        Reply::Temporary(loc) => format!(
+            "HTTP/1.1 307 Temporary Redirect\r\nLocation: {loc}\r\nContent-Length: 0\r\n\r\n"
+        ),
         Reply::Silent => String::new(),
     };
     let (c, la) = (Arc::clone(&conns), Arc::clone(&last));
@@ -170,6 +175,8 @@ pub(crate) struct StubOpts {
     pub no_scan_pins: bool,
     /// Play an engine from before scans could be held to a rate cap.
     pub no_rate_cap: bool,
+    /// Play a toolmark from before it took a list of targets.
+    pub no_targets: bool,
     /// What a `verify` is answered with. Absent means a reproduced finding.
     pub verify: Option<Value>,
     /// A pause before each of `events`, so a client sees them arrive one at a time.
@@ -187,7 +194,7 @@ pub(crate) struct Stub {
 }
 
 /// An engine's kept scans and findings, answering the reads an engine daemon answers
-/// (`scans`, `scan_info`, `findings`, `finding`) in the shapes cfx_db gives them, and
+/// (`scans`, `sent`, `scan_info`, `findings`, `finding`) in the shapes cfx_db gives them, and
 /// toolmark's `inventory` and `lead_answers`.
 #[derive(Default)]
 pub(crate) struct FakeKept {
@@ -200,6 +207,16 @@ pub(crate) struct FakeKept {
     pub words: Vec<String>,
     /// The `lead_answers` requests toolmark was handed.
     pub lead_answers: Vec<Value>,
+    /// The most scans one `sent` answer holds, 0 for all of them.
+    pub sent_page: usize,
+    /// The scans cannot be listed, as when the engine's database is away.
+    pub no_list: bool,
+    /// No answer can hold a finding past this id, as when one is too large to read.
+    pub unread_past: Option<i64>,
+    /// How many more reads are answered before the engine stops, when it does.
+    pub answers_left: Option<usize>,
+    /// The task that takes the engine's connections.
+    accepting: Option<tokio::task::AbortHandle>,
 }
 
 impl FakeKept {
@@ -263,10 +280,51 @@ impl FakeKept {
                 self.lead_answers.push(op.clone());
                 json!({"status": "completed", "kept": op["answers"].as_array().map(Vec::len)})
             }
+            "scans" if self.no_list => {
+                json!({"status": "error", "message": "could not list the scans: no database"})
+            }
             "scans" => {
+                // The latest 200, those of the last hour and those not over, each with the
+                // settings a list says, as an engine's store answers.
                 let mut rows: Vec<Value> = self.scans.iter().map(|s| self.row(s)).collect();
+                rows.sort_by_key(|s| s["created_at"].as_str().unwrap_or_default().to_string());
                 rows.reverse();
+                let hour_ago = (chrono::Utc::now() - chrono::Duration::hours(1))
+                    .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+                let mut place = 0;
+                rows.retain(|s| {
+                    place += 1;
+                    place <= 200
+                        || s["created_at"].as_str().is_some_and(|at| *at > *hour_ago)
+                        || s["status"] == "running"
+                });
+                for s in &mut rows {
+                    if let Some(settings) = s["settings"].as_object_mut() {
+                        settings.retain(|k, _| ["operation", "mcp", "ports"].contains(&k.as_str()));
+                    }
+                }
                 json!({"status": "completed", "scans": rows})
+            }
+            "sent" => {
+                let after = op["after"].as_str().unwrap_or_default();
+                let mut rows: Vec<Value> = self
+                    .scans
+                    .iter()
+                    .filter(|s| !s["progress"]["requests"].is_null())
+                    .filter(|s| s["id"].as_str().unwrap_or_default() > after)
+                    .map(|s| {
+                        json!({"id": s["id"], "target": s["target"],
+                               "updated_at": s["updated_at"],
+                               "requests": s["progress"]["requests"],
+                               "ports": s["port_ranges"]})
+                    })
+                    .collect();
+                rows.sort_by_key(|r| r["id"].as_str().unwrap_or_default().to_string());
+                let all = rows.len();
+                if self.sent_page > 0 {
+                    rows.truncate(self.sent_page);
+                }
+                json!({"status": "completed", "more": rows.len() < all, "sent": rows})
             }
             "scan_info" => match self.scans.iter().find(|s| s["id"] == op["id"]) {
                 Some(s) => {
@@ -283,7 +341,8 @@ impl FakeKept {
             },
             "findings" => {
                 let after = op["after"].as_i64().unwrap_or(0);
-                let limit = op["limit"].as_u64().unwrap_or(200) as usize;
+                // At most 500, as an engine's store answers.
+                let limit = (op["limit"].as_u64().unwrap_or(200) as usize).min(500);
                 let rows: Vec<Value> = self
                     .findings
                     .iter()
@@ -295,6 +354,10 @@ impl FakeKept {
                     .take(limit)
                     .cloned()
                     .collect();
+                let last = rows.last().and_then(|f| f["id"].as_i64());
+                if self.unread_past.is_some_and(|n| last > Some(n)) {
+                    return json!({"status": "error", "message": "could not read the findings"});
+                }
                 json!({"status": "completed", "findings": rows})
             }
             "finding" => match self.findings.iter().find(|f| f["id"] == op["id"]) {
@@ -311,7 +374,20 @@ pub(crate) fn now_utc() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }
 
+/// Stop the engine that keeps `kept`: once this returns, its port takes no connection.
+async fn stop(kept: &Mutex<FakeKept>) {
+    let accepting = kept.lock().unwrap().accepting.take();
+    let Some(accepting) = accepting else { return };
+    accepting.abort();
+    while !accepting.is_finished() {
+        tokio::task::yield_now().await;
+    }
+}
+
 impl Stub {
+    pub(crate) async fn stop(&self) {
+        stop(&self.kept).await;
+    }
     pub(crate) fn ops(&self) -> Vec<Value> {
         self.ops.lock().unwrap().clone()
     }
@@ -359,7 +435,7 @@ pub(crate) async fn stub_engine(opts: StubOpts) -> Stub {
     let cancels = Arc::new(AtomicUsize::new(0));
     let kept = Arc::new(Mutex::new(FakeKept::default()));
     let (o, c, k) = (Arc::clone(&ops), Arc::clone(&cancels), Arc::clone(&kept));
-    tokio::spawn(async move {
+    let accepting = tokio::spawn(async move {
         loop {
             let Ok((sock, _)) = l.accept().await else {
                 return;
@@ -382,21 +458,28 @@ pub(crate) async fn stub_engine(opts: StubOpts) -> Stub {
                     } else if opts.no_verify_certs {
                         json!({"type": "capabilities", "cancel": true,
                                "inject": ["follow_redirects", "resolve", "rate_cap"],
-                               "fingerprint": ["resolve", "block_internal", "rate_cap"]})
+                               "fingerprint": ["resolve", "block_internal", "rate_cap", "targets", "scope", "allow_private"]})
                     } else {
                         json!({"type": "capabilities", "cancel": true,
                                "inject": ["follow_redirects", "resolve", "verify_certs", "rate_cap"],
-                               "fingerprint": ["resolve", "block_internal", "rate_cap"]})
+                               "fingerprint": ["resolve", "block_internal", "rate_cap", "targets", "scope", "allow_private"]})
                     };
                     if !opts.old {
                         answer["pacing"] = json!("module stub 1");
                     }
                     if !opts.old && !opts.no_scan_pins {
                         // What plessor, doorward and ambulo each list under `scan`, together.
-                        answer["scan"] =
-                            json!(["follow_redirects", "resolve", "block_internal", "rate_cap"]);
+                        answer["scan"] = json!([
+                            "follow_redirects",
+                            "resolve",
+                            "block_internal",
+                            "rate_cap",
+                            "challenge_solver"
+                        ]);
                         answer["verify"] = json!(["follow_redirects", "resolve", "rate_cap"]);
                         answer["enum"] =
+                            json!(["scope", "follow_redirects", "block_internal", "rate_cap"]);
+                        answer["takeover"] =
                             json!(["scope", "follow_redirects", "block_internal", "rate_cap"]);
                     }
                     if opts.no_rate_cap
@@ -406,6 +489,11 @@ pub(crate) async fn stub_engine(opts: StubOpts) -> Stub {
                             list.retain(|o| o != "rate_cap");
                         }
                     }
+                    if opts.no_targets
+                        && let Some(list) = answer["fingerprint"].as_array_mut()
+                    {
+                        list.retain(|o| o != "targets");
+                    }
                     let mut a = answer.to_string();
                     a.push('\n');
                     if w.write_all(a.as_bytes()).await.is_err() {
@@ -414,6 +502,7 @@ pub(crate) async fn stub_engine(opts: StubOpts) -> Stub {
                 };
                 let local = [
                     "scans",
+                    "sent",
                     "scan_info",
                     "findings",
                     "finding",
@@ -422,8 +511,15 @@ pub(crate) async fn stub_engine(opts: StubOpts) -> Stub {
                 ]
                 .contains(&op["operation"].as_str().unwrap_or_default());
                 if local {
-                    let mut a = k.lock().unwrap().answer(&op).to_string();
+                    let (mut a, last) = {
+                        let mut k = k.lock().unwrap();
+                        k.answers_left = k.answers_left.map(|n| n.saturating_sub(1));
+                        (k.answer(&op).to_string(), k.answers_left == Some(0))
+                    };
                     a.push('\n');
+                    if last {
+                        stop(&k).await;
+                    }
                     let _ = w.write_all(a.as_bytes()).await;
                     return;
                 }
@@ -463,11 +559,13 @@ pub(crate) async fn stub_engine(opts: StubOpts) -> Stub {
                     .iter()
                     .find_map(|k| op[*k].as_str().map(str::to_string))
                     .or_else(|| {
-                        op["targets"].as_array().map(|t| {
-                            t.iter()
-                                .filter_map(|h| h.as_str())
-                                .collect::<Vec<_>>()
-                                .join(", ")
+                        ["targets", "hosts"].iter().find_map(|k| {
+                            op[*k].as_array().map(|t| {
+                                t.iter()
+                                    .filter_map(|h| h.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            })
                         })
                     })
                     .unwrap_or_default();
@@ -540,6 +638,7 @@ pub(crate) async fn stub_engine(opts: StubOpts) -> Stub {
             });
         }
     });
+    kept.lock().unwrap().accepting = Some(accepting.abort_handle());
     Stub {
         port,
         ops,
@@ -602,6 +701,10 @@ pub(crate) struct FakePeer {
     pub url: Elicit,
     /// Every URL a person was sent to.
     pub urls: Mutex<Vec<String>>,
+    /// What each was sent there with.
+    pub url_messages: Mutex<Vec<String>>,
+    /// How long a person takes to answer a confirmation. None, unless a test sets it.
+    pub answer_after: Duration,
 }
 
 impl FakePeer {
@@ -616,6 +719,8 @@ impl FakePeer {
             list_changed: AtomicUsize::new(0),
             url: Elicit::None,
             urls: Mutex::new(Vec::new()),
+            url_messages: Mutex::new(Vec::new()),
+            answer_after: Duration::ZERO,
         }
     }
     pub(crate) fn asked(&self) -> usize {
@@ -632,16 +737,17 @@ impl ClientPeer for FakePeer {
     }
     fn confirm<'a>(
         &'a self,
-        message: String,
+        question: Question,
         _: &'static str,
         _: &'static str,
     ) -> BoxFut<'a, Answer> {
         Box::pin(async move {
             self.asked.fetch_add(1, Ordering::SeqCst);
-            self.questions.lock().unwrap().push(message);
+            self.questions.lock().unwrap().push(question.into_text());
             if self.elicit == Elicit::Hang {
                 std::future::pending::<()>().await;
             }
+            tokio::time::sleep(self.answer_after).await;
             match self.elicit {
                 Elicit::Accept => Answer::Yes,
                 Elicit::Dismiss => Answer::Dismissed,
@@ -663,9 +769,13 @@ impl ClientPeer for FakePeer {
     fn can_elicit_url(&self) -> bool {
         self.url != Elicit::None
     }
-    fn open_url<'a>(&'a self, _: String, url: String, _: String) -> BoxFut<'a, Answer> {
+    fn open_url<'a>(&'a self, message: Question, url: String, _: String) -> BoxFut<'a, Answer> {
         Box::pin(async move {
+            self.url_messages.lock().unwrap().push(message.into_text());
             self.urls.lock().unwrap().push(url);
+            if self.url == Elicit::Hang {
+                std::future::pending::<()>().await;
+            }
             match self.url {
                 Elicit::Accept => Answer::Yes,
                 Elicit::Decline => Answer::No,
@@ -963,6 +1073,14 @@ pub(crate) fn reason(r: &ToolResult) -> String {
     let last = r.text.lines().last().unwrap_or("");
     let v: Value = serde_json::from_str(last).expect("refusal ends in JSON");
     v["reason"].as_str().unwrap_or("").to_string()
+}
+
+/// A refusal whose sentence reaches the client whole, with nothing said to be hidden.
+pub(crate) fn assert_said_whole(r: &ToolResult, sentence: &str) {
+    assert_eq!(r.text.lines().next(), Some(sentence), "{}", r.text);
+    let last = r.text.lines().last().unwrap_or("");
+    let v: Value = serde_json::from_str(last).expect("refusal ends in JSON");
+    assert!(v.get("redacted").is_none(), "{v}");
 }
 
 pub(crate) fn refused_list(r: &ToolResult) -> Vec<Value> {

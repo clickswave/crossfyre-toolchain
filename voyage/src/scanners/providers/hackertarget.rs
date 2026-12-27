@@ -1,24 +1,24 @@
+use super::{ask, quoted};
 use std::collections::HashSet;
 use transport::Client;
 
-pub async fn fetch(
-    reqwest_client: &Client,
-    domain: &str,
-) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+pub async fn fetch(reqwest_client: &Client, domain: &str) -> Result<Vec<String>, String> {
     let url = format!("https://api.hackertarget.com/hostsearch/?q={domain}");
-    let response = reqwest_client.get(&url).send().await?;
-
-    if !response.status().is_success() {
-        return Ok(vec![]);
-    }
-
-    let body = response.text().await?;
-    Ok(parse(&body, domain))
+    parse(&ask(reqwest_client.get(&url)).await?, domain)
 }
 
 /// Extract the label prefixes of `domain`'s subdomains from a hostsearch body,
-/// which is one `host,ip` pair per line.
-fn parse(body: &str, domain: &str) -> Vec<String> {
+/// which is one `host,ip` pair per line. Its limit and its errors come as a success with a
+/// line that is no pair, so they are told from an answer by what they say.
+fn parse(body: &str, domain: &str) -> Result<Vec<String>, String> {
+    let first = body.trim_start().lines().next().unwrap_or_default();
+    if !first.contains(',')
+        && ["api count exceeded", "error"]
+            .iter()
+            .any(|said| first.to_ascii_lowercase().starts_with(said))
+    {
+        return Err(format!("it answered: {}", quoted(first)));
+    }
     let dot_suffix = format!(".{domain}");
     let mut unique_subdomains = HashSet::new();
 
@@ -37,7 +37,7 @@ fn parse(body: &str, domain: &str) -> Vec<String> {
         }
     }
 
-    unique_subdomains.into_iter().collect()
+    Ok(unique_subdomains.into_iter().collect())
 }
 
 #[cfg(test)]
@@ -45,7 +45,7 @@ mod tests {
     use super::parse;
 
     fn parsed(body: &str) -> Vec<String> {
-        let mut prefixes = parse(body, "example.com");
+        let mut prefixes = parse(body, "example.com").unwrap();
         prefixes.sort();
         prefixes
     }
@@ -80,6 +80,22 @@ mod tests {
 
     #[test]
     fn ignores_lines_that_are_not_host_ip_pairs() {
-        assert!(parsed("API count exceeded - Increase Quota with Membership").is_empty());
+        assert!(parsed("No DNS A records found").is_empty());
+        assert_eq!(
+            parsed("error.example.com,93.184.216.34\n--"),
+            ["error"],
+            "a name is no error"
+        );
+    }
+
+    #[test]
+    fn its_limit_and_its_errors_are_no_answer() {
+        for body in [
+            "API count exceeded - Increase Quota with Membership",
+            "error check your search parameter",
+        ] {
+            let why = parse(body, "example.com").unwrap_err();
+            assert_eq!(why, format!("it answered: {body}"));
+        }
     }
 }

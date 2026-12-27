@@ -92,11 +92,18 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     {
         cfx_core::toolchain::packaging::set_cli(PathBuf::from(path));
     }
+    // Before the data directory is looked for, which this can move. A node goes on without
+    // engines rather than not at all.
+    if let Cmd::Supervise { .. } = cli.command
+        && let Err(e) = cfx_core::toolchain::service_account::ensure()
+    {
+        eprintln!("[boot] {e}");
+    }
     let base = cfx_core::resolve_data_dir(cli.data_dir.as_deref())?;
     // Off Linux the toolchain directory is the data directory, as it is for the CLI. On
     // Windows the service runs as LocalSystem, whose own profile is not the operator's;
     // on macOS it keeps `--data-dir` meaning the same thing to the node as to the CLI.
-    // Linux keeps finding it through SUDO_USER, as it always has.
+    // Linux finds it in the home of the account the node acts for.
     if !cfg!(target_os = "linux") {
         cfx_core::toolchain::config::set_toolchain_dir(base.clone());
     }

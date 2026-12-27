@@ -14,6 +14,7 @@
 use super::config::{ext_bin_path, file_name, get_bin_dir};
 use super::packaging::{self, Manager, remove_note, update_note};
 use super::release_http::{Purpose, http_client};
+use super::scratch::scratch_dir;
 use super::service;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -39,12 +40,24 @@ pub const BASE_URL: &str = match option_env!("CROSSFYRE_BINS_ORIGIN") {
 /// can reach only an origin it serves itself, never the published releases.
 pub(crate) fn bins_origin() -> &'static str {
     #[cfg(test)]
-    panic!(
-        "a test asked for the bins origin {BASE_URL}: a test reaches only an origin it \
-         serves itself"
-    );
+    return TEST_ORIGIN.get().unwrap_or_else(|| {
+        panic!(
+            "a test asked for the bins origin {BASE_URL}: a test reaches only an origin it \
+             serves itself"
+        )
+    });
     #[cfg(not(test))]
     BASE_URL
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The origin a test serves itself, for the thread it runs on.
+    pub(super) static TEST_ORIGIN: std::cell::Cell<Option<&'static str>> =
+        const { std::cell::Cell::new(None) };
+    /// What [`show_detail`] and [`warn`] printed on the thread of a test.
+    static TEST_PRINTED: std::cell::RefCell<Vec<String>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 // Terminal styling now lives in the shared `super::ui` module so every command
@@ -72,13 +85,18 @@ fn installed_ext_version(ext: &str) -> Option<String> {
 /// The version in `sidecar`, or when there is none, the version the binary at `bin`
 /// reports. The installer places the CLI, the node and cfx-script without a sidecar, and
 /// an update that read the missing record as an old binary downloaded the same version
-/// again and counted it as updated.
-fn recorded_or_reported(sidecar: &Path, name: &str, command: Command) -> Option<String> {
+/// again and counted it as updated. `command` gives what starts the binary, or `None`
+/// when it may not be started, which does not matter to one with a record.
+fn recorded_or_reported(
+    sidecar: &Path,
+    name: &str,
+    command: impl FnOnce() -> Option<Command>,
+) -> Option<String> {
     let recorded = fs::read_to_string(sidecar)
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    recorded.or_else(|| reported_version(command, name))
+    recorded.or_else(|| reported_version(command()?, name))
 }
 
 /// What `command --version` says the version is, when it answers `<name> <version>` and
@@ -143,11 +161,9 @@ fn installed_node_version() -> Option<String> {
     if !bin.exists() {
         return None;
     }
-    recorded_or_reported(
-        &get_bin_dir().join("node.version"),
-        "node",
-        Command::new(&bin),
-    )
+    recorded_or_reported(&get_bin_dir().join("node.version"), "node", || {
+        Some(Command::new(&bin))
+    })
 }
 
 /// The version of the cfx-script in the bin directory, if there is one.
@@ -156,8 +172,9 @@ fn installed_helper_version() -> Option<String> {
     if !bin.exists() {
         return None;
     }
-    let command = crate::executor::helper_command(&bin);
-    recorded_or_reported(&ext_version_file(CFX_SCRIPT), CFX_SCRIPT, command)
+    recorded_or_reported(&ext_version_file(CFX_SCRIPT), CFX_SCRIPT, || {
+        crate::executor::probe_command(&bin).ok()
+    })
 }
 
 /// The record of a cfx-script release that was downloaded and could not start on this
@@ -414,20 +431,28 @@ pub(crate) fn verify_artifact_bytes(artifact: &Artifact, bytes: &[u8]) -> Result
 
 /// Unpack a release archive into `extract_dir` with the system `tar`: a tar.gz on Linux
 /// and macOS, which the installer checks `tar` for, and a zip on Windows. Windows has had
-/// bsdtar, which reads zip archives, in System32 since Windows 10 1803; it is named by
-/// its full path so that another `tar` on PATH, which may not read zip at all, is not
-/// the one run.
+/// bsdtar, which reads zip archives, in System32 since Windows 10 1803. It is named by its
+/// full path, and GNU tar given the same directories to find gzip in, so that another one
+/// on PATH is not what root runs.
 fn extract_archive(archive: &Path, extract_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
     fs::create_dir_all(extract_dir)?;
     #[cfg(windows)]
-    let (tar, read) = {
-        let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
-        (Path::new(&root).join("System32").join("tar.exe"), "-xf")
+    let (tar, mut command) = {
+        let tar = super::win::system_tar()?;
+        let mut command = Command::new(&tar);
+        command.arg("-xf");
+        (tar, command)
     };
     #[cfg(not(windows))]
-    let (tar, read) = (PathBuf::from("tar"), "-xzf");
-    let status = Command::new(&tar)
-        .arg(read)
+    let (tar, mut command) = {
+        let tar = crate::os::system_program("tar").ok_or("tar is not installed")?;
+        let mut command = Command::new(&tar);
+        command
+            .env("PATH", std::env::join_paths(crate::os::system_path())?)
+            .arg("-xzf");
+        (tar, command)
+    };
+    let status = command
         .arg(archive)
         .arg("-C")
         .arg(extract_dir)
@@ -567,7 +592,7 @@ fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
 fn helper_starts(path: &Path) -> Result<(), String> {
     let mut busy = 0;
     let out = loop {
-        let run = crate::executor::helper_command(path)
+        let run = crate::executor::probe_command(path)?
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -656,6 +681,10 @@ pub enum HelperOutcome {
     /// The release's cfx-script cannot start on this host, so it was not installed and
     /// whatever was there before is left as it was. `output` is what it wrote.
     CannotStart { version: String, output: String },
+    /// cfx-script may not be started here, for the reason given, whatever its version (see
+    /// `executor::probe_command`). Nothing was downloaded or recorded: it is about this
+    /// host, and the next update asks again.
+    Refused(String),
     /// A package manager installed cfx-script, so it is that manager's to update.
     Owned(Manager),
 }
@@ -685,8 +714,11 @@ pub async fn install_cfx_script(
     if !force && let Some(output) = still_cannot_start(&version) {
         return Ok(HelperOutcome::CannotStart { version, output });
     }
+    if let Err(why) = crate::executor::probe_command(&dest) {
+        return Ok(HelperOutcome::Refused(why));
+    }
 
-    let tmp_dir = tempfile::tempdir()?;
+    let tmp_dir = scratch_dir("cfx-install-")?;
     let archive = tmp_dir.path().join(&artifact.file);
     let purpose = Purpose::replacing(replaced.is_some() || dest.exists());
     download_verified(artifact, &archive, purpose).await?;
@@ -714,6 +746,19 @@ fn without_new_helper() -> &'static str {
     }
 }
 
+/// What to say of a cfx-script this host refused to start as root: `why`, and what is left.
+/// One already installed is refused for the same reason, so it is no use either.
+fn refused_note(why: &str) -> String {
+    format!("{why}. Until then, .cfx scripts will not run as root; scans and everything else work.")
+}
+
+/// A warning in plain lines, for what goes on without what it is about.
+fn warn(text: &str) {
+    #[cfg(test)]
+    TEST_PRINTED.with_borrow_mut(|p| p.push(text.to_string()));
+    eprintln!("[!] {text}");
+}
+
 /// Say what became of the cfx-script helper, in the plain lines `node init` and the node's
 /// own update print.
 fn report_cfx_script(result: Result<HelperOutcome, Box<dyn std::error::Error>>) {
@@ -722,18 +767,19 @@ fn report_cfx_script(result: Result<HelperOutcome, Box<dyn std::error::Error>>) 
             "Installed cfx-script {version} to {} (runs .cfx scripts)",
             ext_bin_path(CFX_SCRIPT).display()
         )),
-        Ok(HelperOutcome::CannotStart { version, output }) => eprintln!(
-            "[!] cfx-script {version} cannot start here, so it was not installed and {}. {}",
+        Ok(HelperOutcome::CannotStart { version, output }) => warn(&format!(
+            "cfx-script {version} cannot start here, so it was not installed and {}. {}",
             without_new_helper(),
             cannot_start_note(&output)
-        ),
+        )),
+        Ok(HelperOutcome::Refused(why)) => warn(&refused_note(&why)),
         Ok(
             HelperOutcome::Current { .. } | HelperOutcome::NotInRelease | HelperOutcome::Owned(_),
         ) => {}
-        Err(e) => eprintln!(
-            "[!] could not install cfx-script: {e}. Until it installs, {}.",
+        Err(e) => warn(&format!(
+            "could not install cfx-script: {e}. Until it installs, {}.",
             without_new_helper()
-        ),
+        )),
     }
 }
 
@@ -866,7 +912,8 @@ async fn install_one(
         working(&format!("Downloading {ext} {}", dim(&comp.version)));
     }
 
-    let tmp_dir = tempfile::tempdir().map_err(|e| format!("Failed to create temp dir: {e}"))?;
+    let tmp_dir =
+        scratch_dir("cfx-install-").map_err(|e| format!("Failed to create temp dir: {e}"))?;
     let archive = tmp_dir.path().join(&artifact.file);
     let purpose = Purpose::replacing(super::config::is_extension_installed(ext));
     download_verified(artifact, &archive, purpose).await?;
@@ -1133,6 +1180,8 @@ fn show_result(line: &str) {
 
 /// A second line under a component's row, for what a short status cannot say.
 fn show_detail(text: &str) {
+    #[cfg(test)]
+    TEST_PRINTED.with_borrow_mut(|p| p.push(text.to_string()));
     println!("      {}", super::ui::dim(text));
 }
 
@@ -1343,7 +1392,6 @@ fn print_heading() {
 /// data manifest on the bins origin (`data_update`), and the engines told to read them
 /// again. Its rows go under their own heading, and count in `out`.
 async fn update_data(out: &mut Updated) {
-    use super::data_update::Outcome;
     use super::ui::*;
     println!("  {}", dim("Data"));
     let dir = super::config::get_toolchain_dir();
@@ -1358,13 +1406,11 @@ async fn update_data(out: &mut Updated) {
         now,
     )
     .await;
-    let report = match fetched {
+    match fetched {
         Ok(report) if !report.published => {
             println!("{}", row(&check(), "data", "", &dim("none published yet")));
-            println!();
-            return;
         }
-        Ok(report) => report,
+        Ok(report) => print_report(&report, out),
         Err(why) => {
             println!(
                 "{}",
@@ -1376,10 +1422,19 @@ async fn update_data(out: &mut Updated) {
                 )
             );
             out.failed += 1;
-            println!();
-            return;
         }
-    };
+    }
+    // What is here may have been taken by an earlier run that an engine did not hear of.
+    for (engine, said) in super::data_update::reload_engines(&dir).await {
+        println!("{}", reload_row(&engine, &said, out));
+    }
+    println!();
+}
+
+/// The rows for what an update of the data did, counted in `out`.
+fn print_report(report: &super::data_update::Report, out: &mut Updated) {
+    use super::data_update::Outcome;
+    use super::ui::*;
     for (name, outcome) in [("templates", &report.pack), ("dataset", &report.dataset)] {
         let line = match outcome {
             None => continue,
@@ -1426,15 +1481,24 @@ async fn update_data(out: &mut Updated) {
             ))
         );
     }
-    for (engine, said) in super::data_update::reload_engines(&report).await {
-        let status = match said {
-            Some(Ok(_)) => dim("read it again"),
-            Some(Err(why)) => format!("{YELLOW}did not read it again{RESET} {}", dim(&why)),
-            None => dim("not running: reads it when it starts"),
-        };
-        println!("{}", row(&check(), engine, "", &status));
-    }
-    println!();
+}
+
+/// The row for an engine told to read the data again. One that did not scans on with the
+/// data it had, so it counts in `out` as a failure.
+fn reload_row(engine: &str, said: &super::data_update::Reloaded, out: &mut Updated) -> String {
+    use super::ui::*;
+    let (symbol, status) = match said {
+        Some(Ok(())) => (check(), dim("read it again")),
+        Some(Err(why)) => {
+            out.failed += 1;
+            (
+                bang(),
+                format!("{YELLOW}did not read it again{RESET} {}", dim(why)),
+            )
+        }
+        None => (check(), dim("not running: reads it when it starts")),
+    };
+    row(&symbol, engine, "", &status)
 }
 
 /// The lines `update` closes with: the summary, and the command that finishes what this
@@ -1730,13 +1794,8 @@ async fn update_with(
                     dim("cannot start on this host")
                 ),
             );
-            let skipped_note = |output: &str| {
-                format!(
-                    "{} Until it can, {}.",
-                    cannot_start_note(output),
-                    without_new_helper()
-                )
-            };
+            let skipped_note =
+                |note: &str| format!("{note} Until it can, {}.", without_new_helper());
             if let Some(m) = packaging::owner(CFX_SCRIPT) {
                 println!("{}", row(&check(), CFX_SCRIPT, "", &dim(&update_note(m))));
                 out.current += 1;
@@ -1759,7 +1818,7 @@ async fn update_with(
                     out.failed += 1;
                 } else if let Some(output) = still_cannot_start(&hwant).filter(|_| !force) {
                     println!("{skipped_row}");
-                    show_detail(&skipped_note(&output));
+                    show_detail(&skipped_note(&cannot_start_note(&output)));
                     out.skipped += 1;
                 } else if !writable {
                     println!(
@@ -1795,7 +1854,12 @@ async fn update_with(
                         }
                         Ok(HelperOutcome::CannotStart { output, .. }) => {
                             show_result(&skipped_row);
-                            show_detail(&skipped_note(&output));
+                            show_detail(&skipped_note(&cannot_start_note(&output)));
+                            out.skipped += 1;
+                        }
+                        Ok(HelperOutcome::Refused(why)) => {
+                            show_result(&skipped_row);
+                            show_detail(&refused_note(&why));
                             out.skipped += 1;
                         }
                         Err(e) => {
@@ -1935,7 +1999,7 @@ pub async fn self_update(
             current_version, comp.version
         );
     }
-    let tmp_dir = tempfile::tempdir()?;
+    let tmp_dir = scratch_dir("cfx-install-")?;
     let archive = tmp_dir.path().join(&artifact.file);
     // The CLI asking is the installed copy, so this always replaces one.
     download_verified(artifact, &archive, Purpose::Update).await?;
@@ -1997,11 +2061,9 @@ fn cli_targets(exe: &Path, stable: &Path) -> Vec<PathBuf> {
 pub fn installed_cli_version() -> String {
     let dir = get_bin_dir();
     let bin = dir.join(file_name("crossfyre"));
-    recorded_or_reported(
-        &dir.join("crossfyre.version"),
-        "crossfyre",
-        Command::new(&bin),
-    )
+    recorded_or_reported(&dir.join("crossfyre.version"), "crossfyre", || {
+        Some(Command::new(&bin))
+    })
     .unwrap_or_default()
 }
 
@@ -2048,7 +2110,7 @@ pub async fn download_node(
         return Ok(false); // already current
     }
 
-    let tmp_dir = tempfile::tempdir()?;
+    let tmp_dir = scratch_dir("cfx-install-")?;
     let archive = tmp_dir.path().join(&artifact.file);
     download_verified(artifact, &archive, Purpose::replacing(stable.exists())).await?;
     let extract_dir = tmp_dir.path().join("extracted");
@@ -2108,6 +2170,10 @@ pub async fn ensure_node_installed() -> Result<(), Box<dyn std::error::Error>> {
     if !helper.exists()
         && let Some(sib) = sibling_of_this_binary(CFX_SCRIPT)
     {
+        if let Err(why) = crate::executor::probe_command(&sib) {
+            report_cfx_script(Ok(HelperOutcome::Refused(why)));
+            return Ok(());
+        }
         // From the same build as a node beside it. Its version is unknown, so none is
         // recorded, and the next update replaces it with the manifest's.
         let _ = fs::remove_file(ext_version_file(CFX_SCRIPT));
@@ -2116,12 +2182,12 @@ pub async fn ensure_node_installed() -> Result<(), Box<dyn std::error::Error>> {
                 "Installed cfx-script to {} (runs .cfx scripts)",
                 helper.display()
             )),
-            Ok(Some(output)) => eprintln!(
-                "[!] {} cannot start here, so it was not installed and {}. {}",
+            Ok(Some(output)) => warn(&format!(
+                "{} cannot start here, so it was not installed and {}. {}",
                 sib.display(),
                 without_new_helper(),
                 cannot_start_note(&output)
-            ),
+            )),
             Err(e) => report_cfx_script(Err(e)),
         }
         return Ok(());
@@ -2156,7 +2222,8 @@ fn sibling_of_this_binary(name: &str) -> Option<PathBuf> {
 /// What the dashboard's update did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DashboardUpdate {
-    /// The CLI was replaced, and the node should restart to run it.
+    /// The node worker or the CLI was replaced, now or since the node started, and the
+    /// node should restart to run it.
     pub restart: bool,
     /// The package manager the CLI belongs to, when one does. The update left the CLI
     /// alone, and the dashboard can say which manager updates it.
@@ -2165,16 +2232,55 @@ pub struct DashboardUpdate {
     pub data: super::data_update::Status,
 }
 
-/// The update the dashboard asks a node for: the crossfyre CLI and the cfx-script helper,
-/// from the release manifest, and then the data the engines read. A component a package
-/// manager installed is left to it. A new helper needs no restart, since every job starts
-/// it afresh.
-pub async fn update_for_dashboard() -> Result<DashboardUpdate, Box<dyn std::error::Error>> {
+/// The update the dashboard asks a node for: the node worker, the crossfyre CLI and the
+/// cfx-script helper, from the release manifest, and then the data the engines read. The
+/// node that asks was started from `node_exe` and is at `node_version`.
+pub async fn update_for_dashboard(
+    node_exe: &Path,
+    node_version: &str,
+) -> Result<DashboardUpdate, Box<dyn std::error::Error>> {
     let manifest = fetch_manifest().await?;
+    let (restart, cli_managed_by) =
+        update_binaries_for_dashboard(&manifest, node_exe, node_version).await?;
+    // Then the data, as `crossfyre update` takes it after the components.
+    let (data, lines) = super::data_update::refresh_here().await;
+    for line in lines {
+        println!("[update] data: {line}");
+    }
+    Ok(DashboardUpdate {
+        restart,
+        cli_managed_by,
+        data,
+    })
+}
+
+/// Whether the file at `node_exe`, which a running node at `node_version` was started
+/// from, is the bin directory's node and is now of another version, as after a
+/// `crossfyre update` by hand where no service was there to restart. The file is asked,
+/// and not its record, so a record that is wrong does not restart the node each time.
+fn node_replaced_since_it_started(node_exe: &Path, node_version: &str) -> bool {
+    let bin = ext_bin_path("node");
+    let same = match (fs::canonicalize(node_exe), fs::canonicalize(&bin)) {
+        (Ok(running), Ok(installed)) => running == installed,
+        _ => false,
+    };
+    same && reported_version(Command::new(&bin), "node").is_some_and(|v| v != node_version)
+}
+
+/// The binaries of [`update_for_dashboard`]: whether the node should restart to run what
+/// was replaced, and the package manager the CLI belongs to, when one does. A component a
+/// package manager installed is left to it. A new helper needs no restart, since every job
+/// starts it afresh. An error leaves what was already replaced in place, and the next
+/// update goes on from there.
+async fn update_binaries_for_dashboard(
+    manifest: &Manifest,
+    node_exe: &Path,
+    node_version: &str,
+) -> Result<(bool, Option<Manager>), Box<dyn std::error::Error>> {
     // The dashboard has no --allow-downgrade: an older release is taken by hand.
     let rules = Rules::default();
     let older = |name: &str, have: Option<&str>| {
-        let want = manifest_version(&manifest, name);
+        let want = manifest_version(manifest, name);
         (rules.verdict(have, &want) == Verdict::Downgrade).then(|| {
             format!(
                 "the release's {name} {want} is older than the {} installed here, so the \
@@ -2185,32 +2291,40 @@ pub async fn update_for_dashboard() -> Result<DashboardUpdate, Box<dyn std::erro
     };
     match older(CFX_SCRIPT, installed_helper_version().as_deref()) {
         Some(why) => println!("[update] {why}"),
-        None => report_cfx_script(install_cfx_script(&manifest, false).await),
+        None => report_cfx_script(install_cfx_script(manifest, false).await),
     }
-    let managed = packaging::owner("crossfyre");
-    let restart = match managed {
-        Some(m) => {
-            println!("[update] crossfyre is {}", update_note(m));
-            false
-        }
-        None => {
-            let have = installed_cli_version();
-            if let Some(why) = older("crossfyre", Some(&have)) {
-                return Err(why.into());
-            }
-            self_update(&manifest, &have, false, false).await?
-        }
-    };
-    // Then the data, as `crossfyre update` takes it after the components.
-    let (data, lines) = super::data_update::refresh_here().await;
-    for line in lines {
-        println!("[update] data: {line}");
+
+    let node_managed = packaging::owner("node");
+    let cli_managed = packaging::owner("crossfyre");
+    // As in `crossfyre update`, a node that is not in the bin directory is not put there.
+    let update_node = node_managed.is_none() && ext_bin_path("node").exists();
+    let cli_have = installed_cli_version();
+    // Both are looked at before either is replaced, so a refusal leaves both as they were.
+    if update_node && let Some(why) = older("node", installed_node_version().as_deref()) {
+        return Err(why.into());
     }
-    Ok(DashboardUpdate {
-        restart,
-        cli_managed_by: managed,
-        data,
-    })
+    if cli_managed.is_none()
+        && let Some(why) = older("crossfyre", Some(&cli_have))
+    {
+        return Err(why.into());
+    }
+
+    let mut restart = false;
+    if let Some(m) = node_managed {
+        println!("[update] node is {}", update_note(m));
+    } else if update_node {
+        restart |= download_node(manifest, false, false).await?;
+    }
+    if let Some(m) = cli_managed {
+        println!("[update] crossfyre is {}", update_note(m));
+    } else {
+        restart |= self_update(manifest, &cli_have, false, false).await?;
+    }
+    if !restart && node_replaced_since_it_started(node_exe, node_version) {
+        println!("[update] node was replaced since this one started");
+        restart = true;
+    }
+    Ok((restart, cli_managed))
 }
 
 #[cfg(test)]
@@ -2289,6 +2403,56 @@ mod tests {
         assert_eq!(
             fs::read(out.join("python").join("lib").join("os.py")).unwrap(),
             b"its library"
+        );
+    }
+
+    /// A `tar`, or the `gzip` GNU tar starts, that comes first on the PATH root was handed
+    /// is not run. Run again in a child process, which has that PATH.
+    #[cfg(unix)]
+    #[test]
+    fn a_release_archive_is_not_unpacked_by_a_tar_or_gzip_planted_on_path() {
+        use std::os::unix::fs::PermissionsExt;
+        const NAME: &str = "toolchain::install::tests::a_release_archive_is_not_unpacked_by_a_tar_or_gzip_planted_on_path";
+        const CHILD: &str = "CFX_TEST_UNPACK_IN";
+        if let Some(dir) = std::env::var_os(CHILD).map(PathBuf::from) {
+            extract_archive(&dir.join("a.tar.gz"), &dir.join("out")).expect("it unpacks");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let planted = dir.path().join("planted");
+        fs::create_dir(&planted).unwrap();
+        for name in ["tar", "gzip"] {
+            let script = format!("#!/bin/sh\necho > '{}/ran-{name}'\n", dir.path().display());
+            fs::write(planted.join(name), script).unwrap();
+            fs::set_permissions(planted.join(name), fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        fs::write(dir.path().join("plessor"), b"the binary").unwrap();
+        let made = Command::new("tar")
+            .arg("-czf")
+            .arg(dir.path().join("a.tar.gz"))
+            .arg("-C")
+            .arg(dir.path())
+            .arg("plessor")
+            .status()
+            .unwrap();
+        assert!(made.success());
+
+        let inherited = std::env::var_os("PATH").unwrap_or_default();
+        let path = std::iter::once(planted).chain(std::env::split_paths(&inherited));
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--test-threads=1"])
+            .env(CHILD, dir.path())
+            .env("PATH", std::env::join_paths(path).unwrap())
+            .output()
+            .unwrap();
+        for name in ["tar", "gzip"] {
+            let ran = dir.path().join(format!("ran-{name}")).exists();
+            assert!(!ran, "the {name} first on PATH ran");
+        }
+        assert!(child.status.success(), "{child:?}");
+        assert_eq!(
+            fs::read(dir.path().join("out").join("plessor")).unwrap(),
+            b"the binary"
         );
     }
 
@@ -2881,6 +3045,191 @@ exit 127"#;
         assert_eq!(installed_node_version().as_deref(), Some("9.9.9"));
     }
 
+    /// A loopback origin for this test's thread, with a release at `v` that has `names`,
+    /// which print that version, and the release's manifest.
+    #[cfg(unix)]
+    async fn release_origin(s: &Scratch, v: &str, names: &[&str]) -> Manifest {
+        use tokio::io::AsyncWriteExt;
+        let mut manifest = full_manifest(v);
+        let mut files = std::collections::HashMap::new();
+        for &name in names {
+            let src = s.join(&format!("release-{name}"));
+            fs::create_dir_all(&src).expect("mkdir");
+            reports(&src, name, v);
+            let archive = s.join(&format!("{name}.tar.gz"));
+            let made = Command::new("tar")
+                .arg("-czf")
+                .arg(&archive)
+                .arg("-C")
+                .arg(&src)
+                .arg(name)
+                .status()
+                .expect("tar");
+            assert!(made.success());
+            let bytes = fs::read(&archive).expect("archive");
+            let sha = format!("{:x}", Sha256::digest(&bytes));
+            let file = format!("{name}.tar.gz");
+            let of = manifest.components.get_mut(name).expect("component");
+            of.artifacts.insert(platform_key(), artifact(&file, &sha));
+            files.insert(format!("/{file}"), bytes);
+        }
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let base = format!("http://{}", l.local_addr().expect("addr"));
+        TEST_ORIGIN.set(Some(base.leak()));
+        tokio::spawn(async move {
+            while let Ok((mut c, _)) = l.accept().await {
+                let Some((path, _)) = crate::egress::testkit::read_http_request(&mut c).await
+                else {
+                    continue;
+                };
+                let (code, body) = match files.get(&path) {
+                    Some(b) => (200, b.as_slice()),
+                    None => (404, &b""[..]),
+                };
+                let head = format!(
+                    "HTTP/1.1 {code} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = c.write_all(head.as_bytes()).await;
+                let _ = c.write_all(body).await;
+            }
+        });
+        manifest
+    }
+
+    /// What the binary called `name` in the bin directory says its version is.
+    #[cfg(unix)]
+    fn says(name: &str) -> Option<String> {
+        reported_version(Command::new(ext_bin_path(name)), name)
+    }
+
+    /// The dashboard's update replaced the CLI alone, said it had updated the node and
+    /// restarted it into the worker it already was.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_dashboards_update_replaces_the_node_and_the_cli() {
+        let s = Scratch::new("dashboard-update");
+        bin_dir_at(&s.0);
+        reports(&s.0, "crossfyre", "0.1.0");
+        reports(&s.0, "node", "0.1.0");
+        reports(&s.0, CFX_SCRIPT, "9.9.9");
+        let release = release_origin(&s, "9.9.9", &["crossfyre", "node"]).await;
+        let node = s.join("node");
+        let update = async |running: &str| {
+            update_binaries_for_dashboard(&release, &node, running)
+                .await
+                .expect("runs")
+        };
+        assert_eq!(update("0.1.0").await, (true, None));
+        assert_eq!(says("node").as_deref(), Some("9.9.9"));
+        assert_eq!(says("crossfyre").as_deref(), Some("9.9.9"));
+        assert_eq!(installed_node_version().as_deref(), Some("9.9.9"));
+        // Asked again, there is nothing to replace or to restart for.
+        assert_eq!(update("9.9.9").await, (false, None));
+
+        // A node left behind by an update that replaced the CLI alone.
+        reports(&s.0, "node", "0.1.0");
+        fs::write(s.join("node.version"), "0.1.0").expect("its version");
+        assert_eq!(update("0.1.0").await, (true, None));
+        assert_eq!(says("node").as_deref(), Some("9.9.9"));
+    }
+
+    /// `crossfyre update` by hand replaces the files, and with no service it restarts
+    /// nothing. The dashboard's update then found them current, answered that there was
+    /// nothing to do, and the node stayed the version it was.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_dashboards_update_restarts_a_node_replaced_since_it_started() {
+        let s = Scratch::new("dashboard-stale");
+        bin_dir_at(&s.0);
+        for name in ["crossfyre", "node", CFX_SCRIPT] {
+            reports(&s.0, name, "9.9.9");
+        }
+        let release = release_origin(&s, "9.9.9", &["crossfyre", "node"]).await;
+        let update = async |exe: &Path, running: &str| {
+            update_binaries_for_dashboard(&release, exe, running)
+                .await
+                .expect("runs")
+        };
+        let node = s.join("node");
+        assert_eq!(update(&node, "0.1.0").await, (true, None));
+        assert_eq!(update(&node, "9.9.9").await, (false, None));
+        // Started from another file, it would start from that one again.
+        let other = s.join("elsewhere");
+        fs::create_dir_all(&other).expect("mkdir");
+        reports(&other, "node", "0.1.0");
+        assert_eq!(update(&other.join("node"), "0.1.0").await, (false, None));
+        // A record that is wrong is no reason to restart.
+        reports(&s.0, "node", "0.1.0");
+        fs::write(s.join("node.version"), "9.9.9").expect("its record");
+        assert_eq!(update(&node, "0.1.0").await, (false, None));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_dashboards_update_leaves_what_a_package_installed_and_a_node_not_there() {
+        let s = Scratch::new("dashboard-packaged");
+        let owned = |name: &str| {
+            packaged(&format!(
+                r#"{{"manager":"brew","owns":["{name}"],"bin_dir":"{}"}}"#,
+                s.0.display()
+            ))
+        };
+        reports(&s.0, "crossfyre", "0.1.0");
+        reports(&s.0, "node", "0.1.0");
+        reports(&s.0, CFX_SCRIPT, "9.9.9");
+        let release = release_origin(&s, "9.9.9", &["crossfyre", "node"]).await;
+        let node = s.join("node");
+        let update = async || {
+            update_binaries_for_dashboard(&release, &node, "0.1.0")
+                .await
+                .expect("runs")
+        };
+
+        // The node is the release's to replace where only the CLI is the package's.
+        owned("crossfyre");
+        assert_eq!(update().await, (true, Some(Manager::Brew)));
+        assert_eq!(says("node").as_deref(), Some("9.9.9"));
+        assert_eq!(says("crossfyre").as_deref(), Some("0.1.0"));
+
+        owned("node");
+        reports(&s.0, "node", "0.1.0");
+        fs::remove_file(s.join("node.version")).expect("its record");
+        assert_eq!(update().await, (true, None));
+        assert_eq!(says("node").as_deref(), Some("0.1.0"));
+        assert_eq!(says("crossfyre").as_deref(), Some("9.9.9"));
+
+        // A worker that runs from elsewhere is not put in the bin directory.
+        bin_dir_at(&s.0);
+        fs::remove_file(s.join("node")).expect("remove");
+        assert_eq!(update().await, (false, None));
+        assert!(!s.join("node").exists());
+    }
+
+    /// A node newer than the release is left, and so is the CLI beside it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_dashboards_update_takes_no_older_node() {
+        let s = Scratch::new("dashboard-older");
+        bin_dir_at(&s.0);
+        reports(&s.0, "crossfyre", "0.1.0");
+        reports(&s.0, "node", "9.9.9");
+        reports(&s.0, CFX_SCRIPT, "9.9.8");
+        let release = release_origin(&s, "9.9.8", &["crossfyre", "node"]).await;
+        let err = update_binaries_for_dashboard(&release, &s.join("node"), "9.9.9")
+            .await
+            .expect_err("refused");
+        assert_eq!(
+            err.to_string(),
+            "the release's node 9.9.8 is older than the 9.9.9 installed here, so the \
+             dashboard's update does not take it"
+        );
+        assert_eq!(says("node").as_deref(), Some("9.9.9"));
+        assert_eq!(says("crossfyre").as_deref(), Some("0.1.0"));
+    }
+
     /// What update does with a component: current when it is the release's, refused when
     /// the release's is older and nothing lets it take that, else installed; --force
     /// reinstalls what is current, and only --allow-downgrade takes an older one.
@@ -3186,6 +3535,104 @@ exit 127"#;
         assert_eq!(installed_helper_version().as_deref(), Some("9.9.8"));
     }
 
+    /// Have this test's thread be root on a Mac whose first Python is one another user could
+    /// change, which the file at `python` becomes. Until what is returned is dropped.
+    #[cfg(unix)]
+    fn refuse_the_python(python: &Path) -> impl Drop + use<> {
+        use crate::executor::TEST_PYTHONS;
+        use std::os::unix::fs::PermissionsExt;
+        struct Undo {
+            _root: crate::toolchain::sudo_user::ActAsRoot,
+        }
+        impl Drop for Undo {
+            fn drop(&mut self) {
+                TEST_PYTHONS.set(None);
+            }
+        }
+        fs::write(python, "").expect("write");
+        fs::set_permissions(python, fs::Permissions::from_mode(0o666)).expect("chmod");
+        let path: &'static str = python.display().to_string().leak();
+        TEST_PYTHONS.set(Some(vec![path].leak()));
+        Undo {
+            _root: crate::toolchain::sudo_user::act_as_root(),
+        }
+    }
+
+    /// The version recorded for the installed cfx-script needs no start of it. An update
+    /// took one that could not be started for one with no version.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_recorded_version_of_a_helper_that_may_not_start_is_known() {
+        let s = Scratch::new("refused-version");
+        bin_dir_at(&s.0);
+        old_helper(&s.0);
+        fs::write(s.join("cfx-script.version"), "9.9.9").expect("write");
+        let _refused = refuse_the_python(&s.join("Python"));
+        assert_eq!(installed_helper_version().as_deref(), Some("9.9.9"));
+        let outcome = install_cfx_script(&full_manifest("9.9.9"), false).await;
+        assert!(
+            matches!(&outcome, Ok(HelperOutcome::Current { version }) if version == "9.9.9"),
+            "{outcome:?}"
+        );
+    }
+
+    /// A Python that root may not load is this host's, and not a fault of the release, so
+    /// the release is not recorded as one that cannot start here. Recorded, it was passed
+    /// over after the Python was put right.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_refusal_over_the_python_is_not_recorded_against_the_release() {
+        let s = Scratch::new("refused-python");
+        bin_dir_at(&s.0);
+        reports(&s.0, "node", "9.9.9");
+        old_helper(&s.0);
+        let manifest = release_origin(&s, "9.9.9", &[CFX_SCRIPT]).await;
+        let refused = refuse_the_python(&s.join("Python"));
+        // The cfx-script installed is refused as well, so it is not said to be of use.
+        let printed_the_refusal = || {
+            let printed = TEST_PRINTED.take();
+            let [note] = &printed[..] else {
+                panic!("{printed:?}");
+            };
+            assert!(note.contains("python.org"), "{note}");
+            assert!(note.contains(".cfx scripts will not run as root"), "{note}");
+            assert!(!note.contains("stays in use"), "{note}");
+        };
+        for force in [false, true] {
+            let outcome = install_cfx_script(&manifest, force).await;
+            assert!(
+                matches!(&outcome, Ok(HelperOutcome::Refused(_))),
+                "{outcome:?}"
+            );
+            report_cfx_script(outcome);
+            printed_the_refusal();
+        }
+        let out = update_with(&manifest, Some("self"), "9.9.9", Rules::default(), false)
+            .await
+            .expect("runs");
+        assert_eq!(
+            out,
+            Updated {
+                current: 2,
+                skipped: 1,
+                ..Updated::default()
+            }
+        );
+        printed_the_refusal();
+        assert!(
+            !cannot_start_file().exists(),
+            "recorded against the release"
+        );
+
+        // The Python is put right, and an update takes the release without being forced.
+        drop(refused);
+        let outcome = install_cfx_script(&manifest, false).await;
+        assert!(
+            matches!(&outcome, Ok(HelperOutcome::Installed { version, .. }) if version == "9.9.9"),
+            "{outcome:?}"
+        );
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn a_user_who_may_not_write_the_bin_directory_is_told_it_needs_root() {
@@ -3368,6 +3815,20 @@ exit 127"#;
             parse_reported_version(r#"{"type":"log","job_id":""}"#, CFX_SCRIPT),
             None
         );
+    }
+
+    /// An engine that did not read the new data scans on with the old, so the update that
+    /// fetched it has not succeeded. One that is not running reads it as it starts.
+    #[test]
+    fn an_engine_that_did_not_read_the_data_again_is_a_failure() {
+        let mut out = Updated::default();
+        reload_row("toolmark", &Some(Ok(())), &mut out);
+        reload_row("plessor", &None, &mut out);
+        assert!(out.succeeded());
+        let row = reload_row("plessor", &Some(Err("unauthorized".into())), &mut out);
+        assert!(row.contains("did not read it again") && row.contains("unauthorized"));
+        assert_eq!(out.failed, 1);
+        assert!(!out.succeeded());
     }
 
     #[test]

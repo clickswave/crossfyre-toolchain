@@ -748,6 +748,15 @@ where
     );
     s.write_all(req.as_bytes()).await.unwrap();
     s.flush().await.unwrap();
+    read_head(s).await
+}
+
+/// Read a response head on `s`, and only the head, so whatever follows it stays on the
+/// connection. Returns the status and the head's headers, names lowercased.
+async fn read_head<S>(s: &mut S) -> (u16, Vec<(String, String)>)
+where
+    S: AsyncReadExt + Unpin,
+{
     let mut head = Vec::new();
     let mut byte = [0u8; 1];
     // One byte at a time so nothing past the head is consumed. A head is short, and a
@@ -953,6 +962,109 @@ async fn a_101_to_a_request_that_asked_for_no_upgrade_is_still_refused() {
         Some(501),
         "the history must not show a 101 that never became a tunnel"
     );
+}
+
+/// What a refused switch is checked for: our 501 on the client's connection, a record
+/// that says 501, and a request written behind the handshake held like any other rather
+/// than carried straight to the origin.
+async fn assert_switch_refused(handshake: &str, reply: &[u8]) {
+    let (origin_port, _log) = upgrading_origin(reply.to_vec());
+    let kept = Arc::new(KeptExchanges::default());
+    let (cfg, held) = gated(InterceptDecision::Forward);
+    let cfg = CaptureCfg {
+        sink: Some(kept.clone()),
+        ..cfg
+    };
+    let mut f = front(origin_port, cfg, 1).await;
+
+    let mut s = TcpStream::connect(("127.0.0.1", f.port)).await.unwrap();
+    s.write_all(handshake.as_bytes()).await.unwrap();
+    let (status, _) = read_head(&mut s).await;
+    let answer = String::from_utf8_lossy(reply);
+    assert_eq!(status, 501, "refused with our own answer, not:\n{answer}");
+    let ev = within("the event", f.events.recv())
+        .await
+        .expect("an event");
+    assert_eq!(ev.status, Some(501), "the history shows the refusal");
+    assert_eq!(
+        kept.0.lock().unwrap()[0].status,
+        501,
+        "the store shows the refusal, not a 101"
+    );
+
+    // Joined sockets would carry this to the origin with nobody asked, and the echoing
+    // origin would send it straight back.
+    let behind = b"POST /behind HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n";
+    s.write_all(behind).await.unwrap();
+    s.flush().await.unwrap();
+    let back = read_until_quiet(&mut s, CLIENT_IDLE).await;
+    assert!(
+        !String::from_utf8_lossy(&back).contains("POST /behind"),
+        "a request behind the refused switch was relayed to the origin and echoed"
+    );
+    assert_eq!(
+        held.lock().unwrap().last().map(String::as_str),
+        Some("POST http://x/behind"),
+        "a request behind the refused switch is held like any other"
+    );
+}
+
+/// A handshake offering `upgrade`, with the headers a WebSocket or an h2c client sends.
+fn upgrade_request(upgrade: &str) -> String {
+    format!(
+        "GET /socket HTTP/1.1\r\nHost: x\r\nUpgrade: {upgrade}\r\n\
+         Connection: Upgrade, HTTP2-Settings\r\nHTTP2-Settings: AAMAAABkAARAAAAAAAIAAAAA\r\n\
+         Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+    )
+}
+
+#[tokio::test]
+async fn an_h2c_upgrade_is_refused_and_a_request_behind_it_is_held() {
+    let reply = b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\n";
+    assert_switch_refused(&upgrade_request("h2c"), reply).await;
+}
+
+#[tokio::test]
+async fn an_h2c_request_answered_by_a_websocket_101_is_refused() {
+    assert_switch_refused(&upgrade_request("h2c"), WEBSOCKET_101).await;
+}
+
+#[tokio::test]
+async fn a_request_for_a_protocol_that_only_contains_websocket_is_refused() {
+    assert_switch_refused(&upgrade_request("not-websocket"), WEBSOCKET_101).await;
+}
+
+#[tokio::test]
+async fn an_upgrade_that_connection_does_not_name_is_refused() {
+    // `Upgrade` counts only when `Connection` has `upgrade` as a whole token. hyper hands
+    // over the client's connection for either of these, so the refusal has to be ours.
+    for connection in ["HTTP2-Settings", "not-upgrade, HTTP2-Settings"] {
+        let handshake = upgrade_request("websocket").replace(
+            "Connection: Upgrade, HTTP2-Settings",
+            &format!("Connection: {connection}"),
+        );
+        assert_switch_refused(&handshake, WEBSOCKET_101).await;
+    }
+}
+
+#[tokio::test]
+async fn a_websocket_request_answered_by_a_101_for_another_protocol_is_refused() {
+    let reply = String::from_utf8_lossy(WEBSOCKET_101)
+        .replace("Upgrade: websocket", "Upgrade: not-websocket");
+    assert_switch_refused(&upgrade_request("websocket"), reply.as_bytes()).await;
+}
+
+#[tokio::test]
+async fn a_101_that_names_another_protocol_beside_websocket_is_refused() {
+    // A 101 lists what the connection now speaks, so neither of these is a plain
+    // WebSocket. The client offers both, which it may.
+    for named in [
+        "Upgrade: h2c, websocket",
+        "Upgrade: websocket\r\nUpgrade: h2c",
+    ] {
+        let reply = String::from_utf8_lossy(WEBSOCKET_101).replace("Upgrade: websocket", named);
+        assert_switch_refused(&upgrade_request("h2c, websocket"), reply.as_bytes()).await;
+    }
 }
 
 #[tokio::test]

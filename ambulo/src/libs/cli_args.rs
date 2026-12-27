@@ -102,6 +102,10 @@ pub struct Cli {
 /// `--event-poll-timeout` says otherwise.
 pub const EVENT_POLL_TIMEOUT_MS: u64 = 1000;
 
+/// How long one request of a scan may take, its body included, unless `--timeout`
+/// says otherwise.
+pub const REQUEST_TIMEOUT_MS: u64 = 10_000;
+
 #[derive(Subcommand, Debug)]
 // clap subcommand enum: the large variant is the fully-populated scan config,
 // constructed once per process. Boxing it would only move an allocation that
@@ -196,6 +200,11 @@ pub struct ScanArgs {
     /// Interval in ms between requests per task
     #[arg(short, long, default_value_t = 0)]
     pub interval: u64,
+
+    /// Longest one request may take in ms, its body included, at least 1000. A target
+    /// that has not answered by then is recorded as an error
+    #[arg(long, default_value_t = REQUEST_TIMEOUT_MS)]
+    pub timeout: u64,
 
     /// Number of concurrent tasks (threads)
     #[arg(short, long, default_value_t = 2)]

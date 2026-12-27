@@ -1023,3 +1023,338 @@ async fn version_ranges_hold_together_and_an_exact_version_wins() {
     let none = range(Some("6.10"), None).and(&range(None, Some("6.9")));
     assert_eq!(none, None);
 }
+
+/// A product found, its version and its distro.
+type Named = (String, Option<String>, Option<String>);
+
+/// What the shipped signatures find on a landing page with `headers` and `cookies`.
+fn shipped(headers: &[(&str, &str)], cookies: &[&str]) -> Vec<Named> {
+    let headers: Vec<(String, String)> = headers
+        .iter()
+        .map(|(name, value)| (name.to_string(), value.to_string()))
+        .collect();
+    let cookies: Vec<String> = cookies.iter().map(ToString::to_string).collect();
+    Host::new(
+        crate::knowledge::compiled_signatures_for_tests(),
+        "http://host.test/",
+        &headers,
+        &cookies,
+        "",
+        STANDARD,
+    )
+    .detections()
+    .into_iter()
+    .map(|d| (d.name, d.version, d.distro))
+    .collect()
+}
+
+/// The version and distro of `name` among `found`, when it is there.
+fn named(name: &str, found: &[Named]) -> Option<(Option<String>, Option<String>)> {
+    found
+        .iter()
+        .find(|(n, _, _)| n == name)
+        .map(|(_, version, distro)| (version.clone(), distro.clone()))
+}
+
+/// PHP that a distribution built writes the package's revision after its version, in
+/// X-Powered-By and in Server: Debian's and Ubuntu's, deb.sury.org's, an RPM release. The
+/// version stays the upstream release the CVE data is filed under, and the revision is
+/// its distro. A version with nothing after it, PHP's own -dev, or a tag on another
+/// product in Server names no distribution, nor does a revision beside another version
+/// than the one read. What Server says of Apache and nginx is read as before.
+#[test]
+fn php_names_the_package_revision_a_distribution_built() {
+    let found = |headers: &[(&str, &str)]| shipped(headers, &["PHPSESSID=1"]);
+    let read = |name: &str, found: &[Named]| {
+        named(name, found).unwrap_or_else(|| panic!("no {name} in {found:?}"))
+    };
+    let powered = |value| [("server", "Apache"), ("x-powered-by", value)];
+    for (headers, version, distro) in [
+        (
+            powered("PHP/5.5.9-1ubuntu4.14"),
+            "5.5.9",
+            Some("1ubuntu4.14"),
+        ),
+        (powered("PHP/7.0.33-0+deb9u12"), "7.0.33", Some("0+deb9u12")),
+        (
+            powered("PHP/5.3.3-7+squeeze19"),
+            "5.3.3",
+            Some("7+squeeze19"),
+        ),
+        (
+            powered("PHP/7.4.33-1+ubuntu20.04.1+deb.sury.org+1"),
+            "7.4.33",
+            Some("1+ubuntu20.04.1+deb.sury.org+1"),
+        ),
+        (powered("PHP/5.4.16-46.el7"), "5.4.16", Some("46.el7")),
+        (
+            powered("PHP/5.5.9-1ubuntu4.14, ASP.NET"),
+            "5.5.9",
+            Some("1ubuntu4.14"),
+        ),
+        (powered("PHP/7.4.3"), "7.4.3", None),
+        (powered("PHP/8.4.0-dev"), "8.4.0", None),
+        (powered("PHP/7.4.3, PHP/5.5.9-1ubuntu4.14"), "7.4.3", None),
+        (
+            powered("PHP/5.5.9-1ubuntu4.14, PHP/7.4.3"),
+            "5.5.9",
+            Some("1ubuntu4.14"),
+        ),
+        (
+            [
+                ("server", "Apache/2.4.41 (Unix) PHP/5.4.16"),
+                ("x-powered-by", "PHP/8.1.2-1ubuntu2.14"),
+            ],
+            "5.4.16",
+            None,
+        ),
+        (
+            [
+                ("server", "Apache/2.4.6 (CentOS) PHP/5.4.16"),
+                ("x-powered-by", "PHP/5.4.16-46.el7"),
+            ],
+            "5.4.16",
+            Some("46.el7"),
+        ),
+        (
+            [
+                (
+                    "server",
+                    "Apache/2.2.22 (Debian) PHP/5.4.45-0+deb7u14 OpenSSL/1.0.1t",
+                ),
+                ("x-cache", "MISS"),
+            ],
+            "5.4.45",
+            Some("0+deb7u14"),
+        ),
+        (
+            [
+                (
+                    "server",
+                    "Apache/2.4.6 (CentOS) OpenSSL/1.0.2k-fips PHP/5.4.16",
+                ),
+                ("x-powered-by", "PHP/5.4.16"),
+            ],
+            "5.4.16",
+            None,
+        ),
+    ] {
+        assert_eq!(
+            read("PHP", &found(&headers)),
+            (Some(version.to_string()), distro.map(str::to_string)),
+            "{headers:?}"
+        );
+    }
+    for (server, name, version) in [
+        ("Apache/2.4.7 (Ubuntu)", "Apache HTTP Server", "2.4.7"),
+        ("nginx/1.18.0 (Ubuntu)", "Nginx", "1.18.0"),
+        (
+            "Apache/2.4.6 (CentOS) OpenSSL/1.0.2k-fips",
+            "Apache HTTP Server",
+            "2.4.6",
+        ),
+    ] {
+        let found = found(&[
+            ("server", server),
+            ("x-powered-by", "PHP/5.5.9-1ubuntu4.14"),
+        ]);
+        let (read_version, read_distro) = read(name, &found);
+        assert_eq!(read_version.as_deref(), Some(version), "{server}");
+        assert_ne!(read_distro.as_deref(), Some("1ubuntu4.14"), "{server}");
+        assert_eq!(
+            read("PHP", &found).1.as_deref(),
+            Some("1ubuntu4.14"),
+            "{server}"
+        );
+    }
+}
+
+/// PHP that Apache's mod_php names in Server is found from Server alone, with no
+/// X-Powered-By and no PHPSESSID, beside the Apache it runs in, each with its own version.
+/// A name that only ends in php, as mod_suphp's, is not PHP, and gives PHP found another
+/// way no version.
+#[test]
+fn php_named_only_in_server_is_found() {
+    let server = |value| shipped(&[("server", value)], &[]);
+    for (header, apache, php, distro) in [
+        (
+            "Apache/2.4.7 (Ubuntu) PHP/5.5.9-1ubuntu4.14",
+            "2.4.7",
+            "5.5.9",
+            Some("1ubuntu4.14"),
+        ),
+        (
+            "Apache/2.4.7 (Ubuntu) PHP/5.5.9-1ubuntu4.14 OpenSSL/1.0.1f",
+            "2.4.7",
+            "5.5.9",
+            Some("1ubuntu4.14"),
+        ),
+        ("Apache/2.4.41 (Unix) PHP/7.4.3", "2.4.41", "7.4.3", None),
+        (
+            "Apache/2.4.6 (CentOS) OpenSSL/1.0.2k-fips PHP/5.4.16",
+            "2.4.6",
+            "5.4.16",
+            None,
+        ),
+    ] {
+        let found = server(header);
+        assert_eq!(
+            named("Apache HTTP Server", &found).and_then(|(v, _)| v),
+            Some(apache.to_string()),
+            "{header}: {found:?}"
+        );
+        assert_eq!(
+            named("PHP", &found),
+            Some((Some(php.to_string()), distro.map(str::to_string))),
+            "{header}: {found:?}"
+        );
+    }
+    for header in [
+        "Apache/2.4.62 (Unix) OpenSSL/3.0.13",
+        "nginx/1.18.0 (Ubuntu)",
+        "Apache/2.2.22 (Debian) mod_suphp/0.7.1",
+        "PHP",
+    ] {
+        let found = server(header);
+        assert_eq!(named("PHP", &found), None, "{header}: {found:?}");
+    }
+    let suphp = shipped(
+        &[("server", "Apache/2.2.22 (Debian) mod_suphp/0.7.1")],
+        &["PHPSESSID=1"],
+    );
+    assert_eq!(named("PHP", &suphp), Some((None, None)), "{suphp:?}");
+}
+
+/// A page of many tags, each beside a version that is not the one reported, is read in one
+/// pass and not once for each tag.
+#[test]
+fn a_page_of_other_versions_tags_is_read_once() {
+    let body = "<address>Apache/1 (Debian) Server at ".repeat(4000);
+    let headers = [("server".to_string(), "Apache/9".to_string())];
+    let signatures = crate::knowledge::compiled_signatures_for_tests();
+    let mut page = Host::new(signatures, "http://host.test/", &headers, &[], "", STANDARD);
+    page.not_found_page = Some(Answered::new(404, false, body.as_bytes()));
+    let asked = std::time::Instant::now();
+    let found = page.detections();
+    let took = asked.elapsed();
+    let apache = found.iter().find(|d| d.name == "Apache HTTP Server");
+    assert_eq!(
+        apache.map(|d| (d.version.as_deref(), d.distro.as_deref())),
+        Some((Some("9"), None))
+    );
+    assert!(took.as_secs() < 10, "{took:?}");
+}
+
+/// Evidence is cut to a part of its text that shows what matched: the start, or when the
+/// match or the version it runs into ends past that, the part that ends there. A cut
+/// falls between characters.
+#[test]
+fn evidence_cut_short_shows_what_matched() {
+    let filler = "a".repeat(100);
+    let accents = "é".repeat(60);
+    let cases = [
+        ("Php/8.3.4 b".to_string(), "Php/8.3.4 b".to_string()),
+        (
+            format!("Php/8.3.4 {filler}"),
+            format!("Php/8.3.4 {}…", "a".repeat(70)),
+        ),
+        (
+            format!("{filler} Php/8.3.4"),
+            format!("…{} Php/8.3.4", "a".repeat(70)),
+        ),
+        (
+            format!("{filler} Php/8.3.4 {filler}"),
+            format!("…{} Php/8.3.4…", "a".repeat(70)),
+        ),
+        (
+            format!("{} Php/8.3.4 b", "a".repeat(74)),
+            format!("…{} Php/8.3.4…", "a".repeat(70)),
+        ),
+        (
+            format!("b Php/8{filler}"),
+            format!("…Php/8{}…", "a".repeat(75)),
+        ),
+        (
+            format!("{accents}  Php/8.3.4"),
+            format!("…{}  Php/8.3.4", "é".repeat(34)),
+        ),
+    ];
+    let shown = Regex::new("Php/[0-9]").unwrap();
+    for (text, expected) in cases {
+        let matched = shown.find(&text).unwrap();
+        assert_eq!(around(&text, matched, 80), expected, "{text}");
+    }
+    // A pattern that matches the name alone shows the version after it as well.
+    let named = Regex::new("Php").unwrap();
+    for (text, expected) in [
+        (
+            format!("{filler} Php/8.3.4, b"),
+            format!("…{} Php/8.3.4…", "a".repeat(70)),
+        ),
+        (
+            format!("{filler} Php 8.3.4 1 b"),
+            format!("…{} Php 8.3.4…", "a".repeat(70)),
+        ),
+        (
+            format!("{filler} Php b"),
+            format!("…{} Php…", "a".repeat(76)),
+        ),
+    ] {
+        let matched = named.find(&text).unwrap();
+        assert_eq!(around(&text, matched, 80), expected, "{text}");
+    }
+}
+
+/// Each kind of evidence that quotes the page shows a match that comes late in its text.
+#[test]
+fn evidence_that_quotes_the_page_shows_a_late_match() {
+    let files = [
+        file(
+            "header",
+            "{ header: { name: server, regex: 'Late/[0-9]' } }",
+        ),
+        file("meta", "{ meta: { name: generator, regex: 'Late/[0-9]' } }"),
+        file("script", "{ script_src: { regex: 'late-[0-9]' } }"),
+        file("tls", "{ tls: { name: subject, regex: 'Late/[0-9]' } }"),
+        file("banner", "{ banner: { name: ssh, regex: 'Late/[0-9]' } }"),
+    ];
+    let files: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(name, text)| (name.as_str(), text.as_str()))
+        .collect();
+    let signatures = set(&files);
+    let filler = "a".repeat(150);
+    let late = format!("{filler} Late/1.2");
+    let headers = [("server".to_string(), late.clone())];
+    let body = format!(
+        r#"<meta name="generator" content="{late}"><script src="/{filler}/late-1.2.js"></script>"#
+    );
+    let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+    params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "Late/1.2");
+    params
+        .distinguished_name
+        .push(rcgen::DnType::OrganizationName, filler.as_str());
+    let key = rcgen::KeyPair::generate().unwrap();
+    let mut page = Host::new(&signatures, "https://host.test/", &headers, &[], &body, 0);
+    page.certificate(params.self_signed(&key).unwrap().der());
+    let service = Host::service(&signatures, "ssh", &late);
+    let evidence: Vec<String> = page
+        .detections()
+        .into_iter()
+        .chain(service.detections())
+        .flat_map(|d| d.evidence)
+        .collect();
+    let quoted = format!("…{} Late/1.2", "a".repeat(71));
+    assert_eq!(
+        evidence,
+        [
+            format!("header server: {quoted}"),
+            format!("meta generator: {quoted}"),
+            format!("script src …{}/late-1.2.js", "a".repeat(108)),
+            format!("certificate subject: …{},CN=Late/1.2", "a".repeat(68)),
+            format!("ssh banner: {quoted}"),
+        ]
+    );
+}

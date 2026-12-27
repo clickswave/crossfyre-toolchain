@@ -17,7 +17,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Lines longer than this lose their arguments and are flagged.
+/// Lines longer than this lose their arguments and are flagged. One that is still longer
+/// keeps what says which call it was and what it started.
 const LINE_MAX: usize = 16 * 1024;
 /// Over this at start, the log moves to `audit.jsonl.1` and a new one begins.
 const ROTATE_AT: u64 = 50 * 1024 * 1024;
@@ -78,16 +79,24 @@ impl Audit {
             }
             text = line.to_string();
             if text.len() > LINE_MAX {
-                text = json!({
-                    "ts": line.get("ts"),
-                    "event": line.get("event"),
-                    "seq": line.get("seq"),
-                    "tool": line.get("tool"),
-                    "decision": line.get("decision"),
-                    "reason": line.get("reason"),
-                    "truncated": true,
-                })
-                .to_string();
+                let kept = [
+                    "ts",
+                    "event",
+                    "session",
+                    "seq",
+                    "tool",
+                    "scope_sha256",
+                    "decision",
+                    "reason",
+                    "scan_id",
+                    "approval_id",
+                    "cloud_call_id",
+                    "truncated",
+                ];
+                if let Some(o) = line.as_object_mut() {
+                    o.retain(|k, _| kept.contains(&k.as_str()));
+                }
+                text = line.to_string();
             }
         }
         text.push('\n');

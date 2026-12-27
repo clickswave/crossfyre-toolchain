@@ -5,13 +5,18 @@
 //! followed only when asked, by this code rather than the client, so every hop goes
 //! through the guard before anything is sent to it.
 
+use super::graphql::{self, Carried};
 use super::overrides::{self, Asked, Via};
+use super::workbench::replay::{
+    NAME_MAX, SHOWN_ENTRIES, SHOWN_MAX, forwarded_names, forwarding, names_dest, plain_host, quoted,
+};
 use super::{in_range, parse_args, result_size};
 use crate::confirm::{AskKind, WriteAsk};
 use crate::core::{CallNote, Clearance, Done, Intent, Mcp, Reason, Refusal, TrafficRequest};
 use crate::guard;
 use crate::peer::ClientPeer;
 use crate::redact;
+use crate::saved;
 use crate::untrusted::{self, RESULT_CAP};
 use cfx_scope::Point;
 use regex::Regex;
@@ -63,6 +68,8 @@ struct Args {
     timeout_seconds: Option<u64>,
     #[serde(default)]
     max_body_bytes: Option<u64>,
+    #[serde(default)]
+    save_to: Option<String>,
 }
 
 pub(crate) fn safe(method: &str) -> bool {
@@ -87,12 +94,178 @@ pub(crate) fn overriding_write(
     overrides::first_write(from_headers.chain(from_query).chain(from_body))
 }
 
-/// How a write question names the request: `DELETE request`, or `GET request that
-/// asks for DELETE through the X-HTTP-Method-Override header`.
-pub(crate) fn described(method: &str, overridden: Option<&Asked>) -> String {
-    match overridden {
-        Some(a) => a.describe(method),
-        None => format!("{method} request"),
+/// Whether a request only reads, as this tool counts it.
+struct Reading {
+    reads: bool,
+    /// The override that asks a read method for a write, when one does.
+    overridden: Option<Asked>,
+    /// Why a POST is not a GraphQL read, when it is a POST and is not one.
+    not_graphql: Option<&'static str>,
+    /// What a GET, HEAD or OPTIONS carries that makes it a GraphQL write.
+    carried: Option<Carried>,
+}
+
+impl Reading {
+    /// How a write question names the request.
+    fn described(&self, method: &str) -> String {
+        described(method, self.overridden.as_ref(), self.carried)
+    }
+}
+
+/// What a request by a method `safe` counts as a read carries, in its query string or
+/// its body, that a GraphQL server could run as a write (see `graphql::carried`). Other
+/// methods are writes already, so they are not looked at here.
+pub(crate) fn graphql_write(
+    method: &str,
+    url: &str,
+    headers: &[(String, String)],
+    body: Option<&str>,
+) -> Option<Carried> {
+    if safe(method) {
+        graphql::carried(url, headers, body)
+    } else {
+        None
+    }
+}
+
+/// GET, HEAD and OPTIONS read, and so does a POST of GraphQL queries (see `graphql`),
+/// unless the request asks for a write method by override, or a GET, HEAD or OPTIONS
+/// carries a GraphQL write in its query string or its body.
+fn reading(method: &str, url: &str, headers: &[(String, String)], body: Option<&str>) -> Reading {
+    let graphql = (method == "POST").then(|| graphql::reads(url, headers, body));
+    let carried = graphql_write(method, url, headers, body);
+    let read_method = (safe(method) && carried.is_none()) || graphql == Some(Ok(()));
+    let overridden = if safe(method) || graphql == Some(Ok(())) {
+        overriding_write(url, headers, body)
+    } else {
+        None
+    };
+    Reading {
+        reads: read_method && overridden.is_none(),
+        overridden,
+        not_graphql: graphql.and_then(Result::err),
+        carried,
+    }
+}
+
+/// A request refused as a write says what about GraphQL made it one: for a POST, what
+/// would have made it a read, and for a GET, HEAD or OPTIONS, what it carries.
+fn with_graphql_hint(mut r: Refusal, method: &str, reading: &Reading) -> Refusal {
+    if r.reason != Reason::WritesNotAllowed {
+        return r;
+    }
+    if let Some(why) = reading.not_graphql {
+        r.message.push_str(&format!(
+            " A POST is a read when it sends only GraphQL queries: to a path ending in \
+             /graphql, /graphql.json or /gql with no query string, as application/json, with \
+             a body of query, operationName and variables, or a list of them. This one is \
+             not: {why}."
+        ));
+    }
+    with_carried(r, method, reading.carried)
+}
+
+/// A read method refused as a write says what it carries that made it one.
+pub(crate) fn with_carried(mut r: Refusal, method: &str, carried: Option<Carried>) -> Refusal {
+    if let (Reason::WritesNotAllowed, Some(Carried { place, what })) = (r.reason, carried) {
+        r.message.push_str(&format!(
+            " This {method} is a write: its {place} carries {what}."
+        ));
+    }
+    r
+}
+
+/// How a write question names the request: `DELETE request`, `GET request that asks
+/// for DELETE through the X-HTTP-Method-Override header`, or `GET request whose query
+/// string carries a GraphQL mutation or subscription`. A request that does both is named
+/// by both, so a yes to it covers nothing the question left out.
+pub(crate) fn described(
+    method: &str,
+    overridden: Option<&Asked>,
+    carried: Option<Carried>,
+) -> String {
+    let asked = overridden.map(|a| a.describe(method));
+    match (asked, carried) {
+        (Some(asked), Some(Carried { place, what })) => {
+            format!("{asked}, and whose {place} carries {what}")
+        }
+        (Some(asked), None) => asked,
+        (None, Some(Carried { place, what })) => {
+            format!("{method} request whose {place} carries {what}")
+        }
+        (None, None) => format!("{method} request"),
+    }
+}
+
+/// What a write question asks for: the host and port a request goes to, with every other
+/// host its Host and forwarding headers name, since a front end routes by those.
+struct WriteTo {
+    /// The key a yes is remembered under, which holds those headers as they are sent.
+    remember: String,
+    /// ` with Host "b.example"`, or empty when they name no other host. A forwarding value
+    /// that is not a plain host name is said to be one and not shown, so the request cannot
+    /// write its own text into the question.
+    with: String,
+}
+
+impl WriteTo {
+    fn of(headers: &[(String, String)], dest: &guard::Dest) -> Result<WriteTo, Refusal> {
+        let (mut shown, mut sent) = (Vec::new(), Vec::new());
+        for (k, v) in headers {
+            let named: Vec<String> = if k.eq_ignore_ascii_case("host") {
+                let named = (!names_dest(v, dest, &[])).then(|| format!("Host {}", quoted(v)));
+                named.into_iter().collect()
+            } else if let Some(f) = forwarding(k) {
+                forwarded_names(f, v)
+                    .iter()
+                    .filter(|name| !names_dest(name, dest, &[]))
+                    .map(|name| match plain_host(name) {
+                        Some(_) if name.len() <= NAME_MAX => format!("{f} {name}"),
+                        _ => format!("{f} (not a plain host name)"),
+                    })
+                    .collect()
+            } else {
+                continue;
+            };
+            if !named.is_empty() {
+                sent.push(format!("{k} {}", quoted(v)));
+            }
+            for n in named {
+                if !shown.contains(&n) {
+                    shown.push(n);
+                }
+            }
+        }
+        if shown.len() > SHOWN_ENTRIES || shown.iter().any(|n| n.len() > SHOWN_MAX) {
+            return Err(Refusal::invalid(format!(
+                "The Host and forwarding headers name more than a question can show: at most \
+                 {SHOWN_ENTRIES} other hosts, of at most {SHOWN_MAX} characters each. Nothing \
+                 was sent."
+            )));
+        }
+        Ok(if shown.is_empty() {
+            WriteTo {
+                remember: dest.key(),
+                with: String::new(),
+            }
+        } else {
+            WriteTo {
+                remember: format!("{} with {sent:?}", dest.key()),
+                with: format!(" with {}", shown.join(", ")),
+            }
+        })
+    }
+
+    /// The sentence a question has beside the host when another is named.
+    fn note(&self) -> String {
+        if self.with.is_empty() {
+            return String::new();
+        }
+        format!(
+            " It goes out{}, so a server that routes by Host or a forwarding header can hand it \
+             to another site.",
+            self.with
+        )
     }
 }
 
@@ -223,12 +396,26 @@ pub(crate) async fn run(
     let follow = a.follow_redirects.unwrap_or(false);
     let max_redirects = in_range("max_redirects", a.max_redirects.unwrap_or(5), 1, 5)? as usize;
     let timeout = in_range("timeout_seconds", a.timeout_seconds.unwrap_or(20), 1, 60)?;
-    let max_body = in_range(
-        "max_body_bytes",
-        a.max_body_bytes.unwrap_or(8192),
-        1,
-        32_768,
-    )? as usize;
+    let max_body = match &a.save_to {
+        Some(_) if a.max_body_bytes.is_some() => {
+            return Err(Refusal::invalid(
+                "max_body_bytes is for a body that is returned; with save_to the body is \
+                 saved whole, up to 16 MiB",
+            ));
+        }
+        Some(l) if !saved::label_ok(l) => {
+            return Err(Refusal::invalid(
+                "save_to is a label of 1 to 40 characters of a-z, 0-9 and -",
+            ));
+        }
+        Some(_) => saved::FILE_MAX,
+        None => in_range(
+            "max_body_bytes",
+            a.max_body_bytes.unwrap_or(8192),
+            1,
+            32_768,
+        )? as usize,
+    };
     if a.body.as_ref().is_some_and(|b| b.len() > 64 * 1024) {
         return Err(Refusal::invalid("body is limited to 64 KiB"));
     }
@@ -286,12 +473,8 @@ pub(crate) async fn run(
 
     // A framework can be asked to act on another method than the request line's. A GET
     // that asks for DELETE that way is a write here too.
-    let overridden = if safe(&method) {
-        overriding_write(&dest.url, &headers, a.body.as_deref())
-    } else {
-        None
-    };
-    let intent = if safe(&method) && overridden.is_none() {
+    let first = reading(&method, &dest.url, &headers, a.body.as_deref());
+    let intent = if first.reads {
         Intent::Read
     } else {
         Intent::Write
@@ -303,9 +486,11 @@ pub(crate) async fn run(
             intent,
             point: Point::Repeater,
             pace: true,
+            requests: 1,
             scan_start: false,
         })
-        .await?;
+        .await
+        .map_err(|r| with_graphql_hint(r, &method, &first))?;
     // A Host header names a destination too. A virtual host the file does not list is
     // somebody else's site on a shared address.
     if let Some(h) = &host_header {
@@ -333,17 +518,25 @@ pub(crate) async fn run(
             }]));
         }
     }
-    let write = (intent == Intent::Write).then(|| WriteAsk {
-        remember: Some(dest.key()),
-        message: format!(
-            "send_http_request will send a {} to {}. Methods other than GET, HEAD and \
-             OPTIONS can change or destroy data. Allow them to {} for the rest of this session?",
-            described(&method, overridden.as_ref()),
-            untrusted::clean(&dest.origin(), 200),
-            untrusted::clean(&dest.key(), 200)
-        ),
-        kind: AskKind::Write,
-    });
+    let write = if intent == Intent::Write {
+        let to = WriteTo::of(&headers, &dest)?;
+        Some(WriteAsk {
+            message: format!(
+                "send_http_request will send a {} to {}.{} Methods other than GET, HEAD and \
+                 OPTIONS can change or destroy data. Allow them to {}{} for the rest of this \
+                 session?",
+                first.described(&method),
+                untrusted::clean(&dest.origin(), 200),
+                to.note(),
+                untrusted::clean(&dest.key(), 200),
+                to.with
+            ),
+            remember: Some(to.remember),
+            kind: AskKind::Write,
+        })
+    } else {
+        None
+    };
     let mut clearance = mcp.confirm(pending, peer, write, note, ct).await?;
 
     // As the engines resolve it, from the pacing module MCP loaded at start when there is
@@ -367,7 +560,7 @@ pub(crate) async fn run(
             "The call was cancelled before it finished.",
         )
     };
-    let sent = loop {
+    let mut sent = loop {
         let request = Request {
             method: &method,
             url: &current.url,
@@ -437,30 +630,40 @@ pub(crate) async fn run(
         if next.origin() != current.origin() {
             headers.retain(|(k, _)| crosses_origins(k));
         }
-        let overridden = if safe(&method) {
-            overriding_write(&next.url, &headers, body.as_deref())
-        } else {
-            None
-        };
-        let hop_writes = !safe(&method) || overridden.is_some();
+        let hop = reading(&method, &next.url, &headers, body.as_deref());
+        let hop_writes = !hop.reads;
         // The Location can carry a `_method` of its own, and the file may not allow writes.
         if hop_writes && !mcp.scope.allow_writes {
             refused_hop = Some((shown_loc, "writes_not_allowed"));
             break sent;
         }
-        // Asked whenever the hop writes. A yes already given for this host and port
-        // covers it without asking again, and a plain read before it never did.
-        let write = hop_writes.then(|| WriteAsk {
-            remember: Some(next.key()),
-            message: format!(
-                "A redirect asks to send the {} on to {}. Allow write methods to {} for the \
-                 rest of this session?",
-                described(&method, overridden.as_ref()),
-                untrusted::clean(&next.origin(), 200),
-                untrusted::clean(&next.key(), 200)
-            ),
-            kind: AskKind::Write,
-        });
+        // Asked whenever the hop writes. A yes already given for this host and port, and
+        // the Host it goes out under, covers it without asking again, and a plain read
+        // before it never did.
+        let write = if hop_writes {
+            let to = match WriteTo::of(&headers, &next) {
+                Ok(to) => to,
+                Err(r) => {
+                    refused_hop = Some((shown_loc, r.reason.as_str()));
+                    break sent;
+                }
+            };
+            Some(WriteAsk {
+                message: format!(
+                    "A redirect asks to send the {} on to {}.{} Allow write methods to {}{} for \
+                     the rest of this session?",
+                    hop.described(&method),
+                    untrusted::clean(&next.origin(), 200),
+                    to.note(),
+                    untrusted::clean(&next.key(), 200),
+                    to.with
+                ),
+                remember: Some(to.remember),
+                kind: AskKind::Write,
+            })
+        } else {
+            None
+        };
         match mcp.clear_hop(next.clone(), peer, write, ct).await {
             Ok(c) => {
                 hops.push(json!({"status": sent.status, "location": shown_loc}));
@@ -475,10 +678,50 @@ pub(crate) async fn run(
         }
     };
     let total_ms = started.elapsed().as_millis() as u64;
+    let body_bytes_read = sent.body.len();
+
+    // Written whole, under a name this server makes, with the origin it came from so it
+    // is read back only under a scope file that admits that origin.
+    let saved = match &a.save_to {
+        Some(label) => {
+            let (dir, label) = (mcp.dir.clone(), label.clone());
+            let body = std::mem::take(&mut sent.body);
+            let about = json!({"origin": current.origin(), "status": sent.status,
+                               "saved_at": chrono::Utc::now().to_rfc3339()});
+            let written = tokio::task::spawn_blocking(move || {
+                saved::write(&dir, &label, saved::BODY, &body, Some(&about))
+            })
+            .await;
+            match written {
+                Ok(Ok(s)) => Some(s),
+                Ok(Err(e)) => {
+                    return Err(Refusal::new(
+                        Reason::RequestFailed,
+                        format!(
+                            "{} answered HTTP {}, but the body could not be saved: {e}.",
+                            untrusted::clean(&dest.origin(), 200),
+                            sent.status
+                        ),
+                    ));
+                }
+                Err(_) => {
+                    return Err(Refusal::new(
+                        Reason::RequestFailed,
+                        format!(
+                            "{} answered HTTP {}, but the body could not be saved.",
+                            untrusted::clean(&dest.origin(), 200),
+                            sent.status
+                        ),
+                    ));
+                }
+            }
+        }
+        None => None,
+    };
 
     let mut header_pairs = Vec::new();
     let mut header_bytes = 0usize;
-    let mut truncated = sent.truncated;
+    let mut truncated = sent.truncated && saved.is_none();
     for (k, v) in &sent.headers {
         let (v, cut) = untrusted::sanitize(v, HEADER_VALUE_MAX);
         truncated |= cut;
@@ -513,7 +756,7 @@ pub(crate) async fn run(
         "headers": header_pairs,
         "content_type": content_type,
         "body": body_text,
-        "body_bytes_read": sent.body.len(),
+        "body_bytes_read": body_bytes_read,
         "redirects": hops,
         "truncated": truncated,
     });
@@ -526,11 +769,19 @@ pub(crate) async fn run(
         value["redirect_refused"] = json!({"reason": reason});
         target_data["refused_location"] = json!(loc);
     }
+    if let Some(s) = &saved {
+        let mut v = s.json();
+        v["truncated"] = json!(sent.truncated);
+        value["saved"] = v;
+        if let Some(td) = target_data.as_object_mut() {
+            td.remove("body");
+        }
+    }
     value["target_data"] = target_data;
     // The origin asked for, not the one a redirect ended on: under a wildcard entry
     // the target picks that host name, and this line sits outside target_data.
     let summary = format!(
-        "{} {} answered HTTP {} in {} ms{}{}.",
+        "{} {} answered HTTP {} in {} ms{}{}.{}",
         method,
         untrusted::clean(&dest.origin(), 200),
         sent.status,
@@ -542,6 +793,19 @@ pub(crate) async fn run(
         match &refused_hop {
             Some((_, r)) => format!("; a redirect was not followed ({r})"),
             None => String::new(),
+        },
+        match &saved {
+            Some(s) => format!(
+                " The body, {} bytes{}, was saved as {}; extract_saved reads it.",
+                s.bytes,
+                if sent.truncated {
+                    ", cut at 16 MiB"
+                } else {
+                    ""
+                },
+                s.id
+            ),
+            None => String::new(),
         }
     );
     // Escaping can make a body longer as JSON than as text; shorten until it fits.
@@ -551,5 +815,8 @@ pub(crate) async fn run(
         value["target_data"]["truncated"] = json!(true);
     }
     note.result = Some(json!({"status": sent.status, "redirects": hops.len()}));
+    if let (Some(r), Some(s)) = (note.result.as_mut(), &saved) {
+        r["saved"] = json!({"id": s.id, "bytes": s.bytes, "sha256": s.sha256});
+    }
     Ok(Done { value, summary })
 }

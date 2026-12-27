@@ -38,7 +38,7 @@ pub fn engine_port(engine: &str) -> Option<u16> {
 /// entry that is not a port, leaves the protocol's.
 pub fn engine_port_in(dir: Option<&Path>, engine: &str) -> Option<u16> {
     let configured = dir
-        .and_then(|d| std::fs::read_to_string(d.join("config.toml")).ok())
+        .and_then(|d| crate::operator::read_to_string(&d.join("config.toml")).ok())
         .and_then(|text| text.parse::<toml::Table>().ok())
         .and_then(|config| config.get("extensions")?.get(engine)?.as_integer())
         .and_then(|port| u16::try_from(port).ok())

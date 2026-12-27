@@ -68,7 +68,8 @@ async fn an_engine_that_cannot_stop_is_reported_as_requested() {
     let id = start(&t, &peer, target.port).await;
     let v = ok(&t.call(&peer, "cancel_scan", json!({"scan_id": id})).await).clone();
     assert_eq!(v["cancel"], "requested", "{v}");
-    assert!(v["note"].as_str().unwrap().contains("update the engine"));
+    let note = v["note"].as_str().unwrap();
+    assert!(note.contains("finds its connection closed"), "{note}");
     let g = ok(&t.call(&peer, "get_scan", json!({"scan_id": id})).await).clone();
     assert_eq!(g["cancel"], "requested");
 }

@@ -2,8 +2,8 @@
 //! speak it: one JSON request line to `127.0.0.1:<port>`, then a stream of JSON event
 //! lines back. Before the request, the daemon is asked which options it honours, so
 //! an operation is never sent to one that would ignore the options that fence it.
-//! The token, when the daemons require one, is stamped by `dguard::encode` from the
-//! same variable the daemons read.
+//! The daemons' token is stamped by `dguard::encode`, and sent only to a listener it may
+//! be sent to.
 
 use crate::core::Clearance;
 use serde_json::{Value, json};
@@ -27,6 +27,8 @@ pub(crate) struct EngineConn {
     writer: OwnedWriteHalf,
     /// This end and the daemon's, for finding who owns the daemon's.
     ends: Option<(SocketAddr, SocketAddr)>,
+    /// Whether the listener was found to be one the token may be sent to.
+    checked: bool,
 }
 
 /// Connect without sending, so a stopped daemon is found before a person is asked
@@ -45,6 +47,7 @@ pub(crate) async fn connect(port: u16) -> std::io::Result<EngineConn> {
         },
         writer,
         ends,
+        checked: false,
     })
 }
 
@@ -65,6 +68,12 @@ pub(crate) fn not_the_hosts(port: u16) -> u16 {
 pub(crate) static OWNERS: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<u16, u32>>,
 > = std::sync::LazyLock::new(Default::default);
+
+/// Whose listener on `port` a test says it is, if it does.
+#[cfg(all(test, unix))]
+fn said_owner(port: u16) -> Option<u32> {
+    OWNERS.lock().ok()?.get(&port).copied()
+}
 
 /// Whether a daemon honours the options an operation is about to be sent with.
 pub(crate) enum Support {
@@ -91,41 +100,44 @@ impl EngineConn {
             return Err("the connection's addresses could not be read".into());
         };
         #[cfg(all(test, unix))]
-        if let Some(uid) = OWNERS
-            .lock()
-            .ok()
-            .and_then(|o| o.get(&peer.port()).copied())
-        {
+        if let Some(uid) = said_owner(peer.port()) {
             return owned_by_me(&[uid]);
         }
-        #[cfg(target_os = "linux")]
-        {
-            // The daemon's end is in the table as soon as the connect returns, but a
-            // busy machine is given a moment.
-            let mut owners = Vec::new();
-            for _ in 0..5 {
-                owners = owners_on_linux(peer, local);
-                if !owners.is_empty() {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
+        // It reads the kernel's tables and may wait a moment.
+        let owners = tokio::task::spawn_blocking(move || dguard::listener::owners((local, peer)))
+            .await
+            .map_err(|e| e.to_string())?;
+        match owners {
+            #[cfg(unix)]
+            Some(owners) => owned_by_me(&owners),
+            _ => Err("this system does not say who owns a loopback port".into()),
+        }
+    }
+
+    /// Write `op` with the daemons' token, once the listener is one that may have it.
+    async fn send(&mut self, op: &Value) -> std::io::Result<()> {
+        if !self.checked {
+            let ends = self.ends.ok_or_else(|| {
+                std::io::Error::other("the connection's addresses could not be read")
+            })?;
+            #[cfg(all(test, unix))]
+            if let Some(uid) = said_owner(ends.1.port()) {
+                owned_by_me(&[uid])
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
             }
-            owned_by_me(&owners)
+            dguard::listener::before_token(ends).await?;
+            self.checked = true;
         }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = (local, peer);
-            Err("the owner of a loopback port can be checked only on Linux".into())
-        }
+        let mut line = dguard::encode(op);
+        line.push('\n');
+        self.writer.write_all(line.as_bytes()).await
     }
 
     /// Ask whether the daemon honours every one of `options` for `operation`. Nothing
     /// is run by asking, on a daemon of any age, and the connection stays usable for
     /// the operation.
     pub(crate) async fn supports(&mut self, operation: &str, options: &[&str]) -> Support {
-        let mut line = dguard::encode(&json!({"operation": "capabilities"}));
-        line.push('\n');
-        if let Err(e) = self.writer.write_all(line.as_bytes()).await {
+        if let Err(e) = self.send(&json!({"operation": "capabilities"})).await {
             return Support::Failed(e.to_string());
         }
         let answer = tokio::time::timeout(CAPABILITIES_WAIT, async {
@@ -168,8 +180,9 @@ impl EngineConn {
     /// of the CVE leads it was given. Any other operation is refused here, as it needs a
     /// [`Clearance`] and goes through [`EngineConn::start`].
     pub(crate) async fn local(mut self, op: &Value) -> std::io::Result<Value> {
-        const LOCAL: [&str; 6] = [
+        const LOCAL: [&str; 7] = [
             "scans",
+            "sent",
             "scan_info",
             "findings",
             "finding",
@@ -181,11 +194,13 @@ impl EngineConn {
                 "not an operation that sends nothing anywhere",
             ));
         }
-        let mut line = dguard::encode(op);
-        line.push('\n');
-        self.writer.write_all(line.as_bytes()).await?;
+        self.send(op).await?;
         match tokio::time::timeout(LOCAL_WAIT, self.reader.next()).await {
             Ok(Ok(Some(Line::Event(v)))) => Ok(v),
+            Ok(Ok(Some(Line::TooLong))) => Err(std::io::Error::other(format!(
+                "the engine's answer is over {} MiB",
+                LINE_MAX >> 20
+            ))),
             Ok(Ok(_)) => Err(std::io::Error::other("the engine gave no answer")),
             Ok(Err(e)) => Err(e),
             Err(_) => Err(std::io::Error::other("the engine did not answer in time")),
@@ -199,9 +214,7 @@ impl EngineConn {
         _cleared: &Clearance,
         op: &Value,
     ) -> std::io::Result<(LineReader, EngineWriter)> {
-        let mut line = dguard::encode(op);
-        line.push('\n');
-        self.writer.write_all(line.as_bytes()).await?;
+        self.send(op).await?;
         Ok((self.reader, EngineWriter { inner: self.writer }))
     }
 }
@@ -300,98 +313,23 @@ pub(crate) fn event_type(v: &Value) -> &str {
     v.get("type").and_then(|t| t.as_str()).unwrap_or("")
 }
 
-/// Every uid found has to be this process's, and at least one has to be found.
-#[cfg(any(all(test, unix), target_os = "linux"))]
+/// Every uid found has to be this process's, or for root itself the one the engines run
+/// as, and at least one has to be found.
+#[cfg(unix)]
 fn owned_by_me(owners: &[u32]) -> Result<(), String> {
     // SAFETY: geteuid has no preconditions and cannot fail.
     let me = unsafe { libc::geteuid() };
-    match owners.iter().find(|u| **u != me) {
+    let service = dguard::operator::service().map(|(uid, ..)| uid);
+    match owners.iter().find(|u| **u != me && Some(**u) != service) {
         _ if owners.is_empty() => Err("the kernel lists no socket for it".into()),
         Some(u) => Err(format!("it belongs to uid {u}, not to uid {me}")),
         None => Ok(()),
     }
 }
 
-/// The owners the kernel lists for the socket whose own address is `at` and whose
-/// remote address is `from`: the daemon's end of a connection this process made.
-#[cfg(target_os = "linux")]
-fn owners_on_linux(at: SocketAddr, from: SocketAddr) -> Vec<u32> {
-    ["/proc/net/tcp", "/proc/net/tcp6"]
-        .iter()
-        .filter_map(|p| std::fs::read_to_string(p).ok())
-        .flat_map(|t| owners_in(&t, at, from))
-        .collect()
-}
-
-/// [`owners_on_linux`] for one table's text.
-#[cfg(any(test, target_os = "linux"))]
-fn owners_in(table: &str, at: SocketAddr, from: SocketAddr) -> Vec<u32> {
-    table
-        .lines()
-        .skip(1)
-        .filter_map(|line| {
-            let f: Vec<&str> = line.split_whitespace().collect();
-            let (local, remote, uid) = (f.get(1)?, f.get(2)?, f.get(7)?);
-            (table_addr(local)? == at && table_addr(remote)? == from)
-                .then(|| uid.parse().ok())
-                .flatten()
-        })
-        .collect()
-}
-
-/// An address as the kernel's tcp tables print it: the address in hex as the host
-/// stores it, 32 bits at a time, then the port. An IPv4 address mapped into IPv6, as a
-/// dual-stack listener's end shows, is read as the IPv4 address.
-#[cfg(any(test, target_os = "linux"))]
-fn table_addr(field: &str) -> Option<SocketAddr> {
-    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-    let (ip, port) = field.split_once(':')?;
-    let port = u16::from_str_radix(port, 16).ok()?;
-    let word = |i: usize| -> Option<[u8; 4]> {
-        Some(
-            u32::from_str_radix(ip.get(i * 8..i * 8 + 8)?, 16)
-                .ok()?
-                .to_ne_bytes(),
-        )
-    };
-    let ip = match ip.len() {
-        8 => IpAddr::V4(Ipv4Addr::from(word(0)?)),
-        32 => {
-            let mut b = [0u8; 16];
-            for i in 0..4 {
-                b[i * 4..i * 4 + 4].copy_from_slice(&word(i)?);
-            }
-            let v6 = Ipv6Addr::from(b);
-            v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4)
-        }
-        _ => return None,
-    };
-    Some(SocketAddr::new(ip, port))
-}
-
 #[cfg(test)]
 mod unit {
     use super::*;
-
-    /// Lines as a little-endian Linux machine prints them: a daemon on 127.0.0.1:4442
-    /// (0x115A), one connection to it from port 41000 (0xA028), and the client's end.
-    #[cfg(target_endian = "little")]
-    #[test]
-    fn the_daemons_end_is_found_by_both_addresses() {
-        let v4 = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
-             0: 0100007F:115A 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1001        0 1 1 0\n\
-             1: 0100007F:115A 0100007F:A028 01 00000000:00000000 00:00000000 00000000  1001        0 2 1 0\n\
-             2: 0100007F:A028 0100007F:115A 01 00000000:00000000 00:00000000 00000000  1000        0 3 1 0\n";
-        let daemon: SocketAddr = "127.0.0.1:4442".parse().unwrap();
-        let client: SocketAddr = "127.0.0.1:41000".parse().unwrap();
-        assert_eq!(owners_in(v4, daemon, client), vec![1001]);
-        assert_eq!(owners_in(v4, client, daemon), vec![1000]);
-        // A dual-stack listener's end, with both addresses mapped into IPv6.
-        let v6 = "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
-             0: 0000000000000000FFFF00000100007F:115A 0000000000000000FFFF00000100007F:A028 01 00000000:00000000 00:00000000 00000000  1002        0 4 1 0\n";
-        assert_eq!(owners_in(v6, daemon, client), vec![1002]);
-        assert!(owners_in("header\nnot a line\n", daemon, client).is_empty());
-    }
 
     /// No test reaches an engine or database of the machine it runs on. Checked on the
     /// port alone, so nothing is dialled to find out.
@@ -403,6 +341,29 @@ mod unit {
         }
         assert_eq!(not_the_hosts(4439), 4439);
         assert_eq!(not_the_hosts(4447), 4447);
+    }
+
+    /// The daemons' token goes with the first line, so none is sent before the listener is
+    /// known to be one that may have it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn another_users_listener_is_sent_nothing() {
+        use tokio::io::AsyncReadExt;
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let other = unsafe { libc::geteuid() }.wrapping_add(1);
+        OWNERS.lock().unwrap().insert(port, other);
+        let mut conn = connect(port).await.unwrap();
+        let asked = conn.supports("scan", &[]).await;
+        assert!(matches!(asked, Support::Failed(why) if why.contains("belongs to uid")));
+        let scans = json!({"operation": "scans"});
+        assert!(conn.local(&scans).await.is_err());
+        OWNERS.lock().unwrap().remove(&port);
+        let (mut s, _) = l.accept().await.unwrap();
+        let mut got = Vec::new();
+        s.read_to_end(&mut got).await.unwrap();
+        assert!(got.is_empty(), "sent {}", String::from_utf8_lossy(&got));
     }
 
     #[cfg(unix)]

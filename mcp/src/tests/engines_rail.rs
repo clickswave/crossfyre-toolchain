@@ -62,6 +62,8 @@ async fn a_port_scan_tries_only_ports_the_scope_admits_and_is_pinned() {
     );
     assert_eq!(op["block_internal"], true, "{op}");
     assert_eq!(op["mcp"]["tool"], "scan_ports", "{op}");
+    // The same scan stopped before is not taken up: that would count as no new start.
+    assert_eq!(op["fresh_start"], true, "{op}");
     let r = t.call(&peer, "list_scans", json!({})).await;
     assert_eq!(listed(&r)[0]["scan_id"], v["scan_id"], "{}", r.text);
 
@@ -103,6 +105,7 @@ async fn content_discovery_sends_its_words_and_keeps_to_one_origin() {
     assert_eq!(op["block_internal"], true, "{op}");
     assert_eq!(op["follow_redirects"], false, "{op}");
     assert!(op["wordlist_follows"].is_string(), "{op}");
+    assert_eq!(op["fresh_start"], true, "{op}");
     assert_eq!(ambulo.kept.lock().unwrap().words, ["admin", "backup.zip"]);
 
     ok(&t
@@ -160,6 +163,8 @@ async fn subdomains_need_the_domain_listed_and_a_wildcard_for_words() {
     assert_eq!(op["follow_redirects"], false, "{op}");
     assert_eq!(op["block_internal"], true, "{op}");
     assert!(op.get("wordlist_follows").is_none(), "{op}");
+    assert_eq!(op["fresh_start"], true, "{op}");
+    assert_eq!(op["resolve_names"], true, "{op}");
     let r = t.call(&peer, "list_scans", json!({})).await;
     assert_eq!(listed(&r).len(), 1, "{}", r.text);
     let r = t
@@ -184,6 +189,7 @@ async fn subdomains_need_the_domain_listed_and_a_wildcard_for_words() {
         .await);
     let op = &voyage.ops()[1];
     assert_eq!(op["disable_active"], false, "{op}");
+    assert_eq!(op["resolve_names"], true, "{op}");
     assert!(op["wordlist_follows"].is_string(), "{op}");
     assert_eq!(voyage.kept.lock().unwrap().words, ["www", "api.dev"]);
     let r = t.call(&peer, "list_scans", json!({})).await;
@@ -196,22 +202,67 @@ async fn subdomains_need_the_domain_listed_and_a_wildcard_for_words() {
         assert_eq!(reason(&r), "out_of_scope", "{args}: {}", r.text);
     }
     assert_eq!(voyage.ops().len(), 2);
+    ok(&t
+        .call(
+            &peer,
+            "find_subdomains",
+            json!({"domain": "example.test", "resolve": false, "wait_seconds": 5}),
+        )
+        .await);
+    let op = &voyage.ops()[2];
+    assert_eq!(op["resolve_names"], false, "{op}");
+}
+
+/// A name voyage graded counts at its grade while the scan runs, and the rest as info.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_graded_name_counts_at_its_grade() {
+    let voyage = stub_engine(StubOpts {
+        events: vec![
+            json!({"type": "result", "subdomain": "www.example.test", "status": "found",
+                   "dns": {"answer": "resolves", "a": ["93.184.216.34"]}}),
+            json!({"type": "result", "subdomain": "shop.example.test", "status": "found",
+                   "severity": "low", "dns": {"answer": "dangling"}}),
+            json!({"type": "result", "subdomain": "x.example.test", "status": "not_found"}),
+        ],
+        ..Default::default()
+    })
+    .await;
+    let t = scope(&["example.test".into()], "")
+        .engine("voyage", voyage.port)
+        .build();
+    let r = t
+        .call(
+            &FakePeer::new(Elicit::None),
+            "find_subdomains",
+            json!({"domain": "example.test", "wait_seconds": 5}),
+        )
+        .await;
+    let v = ok(&r);
+    assert_eq!(v["counts"]["findings"], 2, "{}", r.text);
+    assert_eq!(
+        v["counts"]["by_severity"],
+        json!({"info": 1, "low": 1}),
+        "{}",
+        r.text
+    );
 }
 
 /// A port scan of a host the file admits on some ports only is listed only when it tried
-/// no other port.
+/// no other port. The list says its ports in ranges and the scan alone one by one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_port_scan_is_listed_only_when_every_port_it_tried_is_in_scope() {
     let doorward = stub_engine(StubOpts::default()).await;
     {
         let mut kept = doorward.kept.lock().unwrap();
-        kept.scan("app.test", "completed", json!({"ports": [22]}), &now_utc());
-        kept.scan(
-            "app.test",
-            "completed",
-            json!({"ports": [22, 3306]}),
-            &now_utc(),
-        );
+        for ports in [
+            json!([[22, 22]]),
+            json!([[22, 23]]),
+            json!([[22, 22], [3306, 3306]]),
+            json!([22]),
+            json!([22, 3306]),
+        ] {
+            kept.scan("app.test", "completed", json!({"ports": ports}), &now_utc());
+        }
     }
     let t = scope(&["app.test:22".into()], "")
         .engine("doorward", doorward.port)
@@ -219,7 +270,7 @@ async fn a_port_scan_is_listed_only_when_every_port_it_tried_is_in_scope() {
     let r = t
         .call(&FakePeer::new(Elicit::None), "list_scans", json!({}))
         .await;
-    assert_eq!(listed(&r).len(), 1, "{}", r.text);
+    assert_eq!(listed(&r).len(), 2, "{}", r.text);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -247,6 +298,7 @@ async fn an_engine_that_cannot_be_fenced_is_not_used() {
             json!({"url": "http://app.test/::FUZZ::", "words": ["x"]}),
         ),
         ("find_subdomains", json!({"domain": "example.test"})),
+        ("check_takeover", json!({"domain": "example.test"})),
     ] {
         let r = t.call(&peer, tool, args).await;
         assert_eq!(reason(&r), "engine_unavailable", "{tool}: {}", r.text);

@@ -1,6 +1,7 @@
 //! `scan_ports`: doorward's connect scan of one host, run as a scan with a handle. Every
 //! port it tries has to be admitted by the scope file for that host, and doorward dials
-//! the host only at the address the guard cleared for it.
+//! the host only at the address the guard cleared for it, on ports the file does not
+//! exclude there.
 
 use super::engine_scan::{Counting, EngineRun, Plan, Run, start_scan};
 use super::{in_range, parse_args};
@@ -114,9 +115,52 @@ pub(crate) async fn run(
             intent: Intent::Read,
             point: Point::Request,
             pace: false,
+            requests: 0,
             scan_start: true,
         })
         .await?;
+    // The guard cleared the address for the first port only, and the file can exclude it on
+    // another one.
+    let kept_out: Vec<(u16, String)> = pending
+        .cleared()
+        .iter()
+        .filter_map(|c| c.addrs.first())
+        .flat_map(|at| {
+            ports.iter().filter_map(|p| {
+                let by = transport::guard::excluding(&mcp.scope.scope, &at.ip(), Some(*p))?;
+                Some((*p, by))
+            })
+        })
+        .collect();
+    if !kept_out.is_empty() {
+        let shown = untrusted::clean(&first.host, 200);
+        let list: Vec<String> = kept_out
+            .iter()
+            .take(20)
+            .map(|(p, by)| format!("{p} (excluded by {by})"))
+            .collect();
+        return Err(Refusal::new(
+            Reason::OutOfScope,
+            format!(
+                "Out of scope: {shown} resolves to an address the scope file {} excludes on \
+                 port{} {}{}. Nothing was sent. Leave them out and scan the rest.",
+                mcp.scope.path.display(),
+                if kept_out.len() == 1 { "" } else { "s" },
+                list.join(", "),
+                if kept_out.len() > 20 { " and more" } else { "" },
+            ),
+        )
+        .with_refused(
+            kept_out
+                .iter()
+                .map(|(p, _)| RefusedDest {
+                    host: shown.clone(),
+                    port: *p,
+                    at: "address",
+                })
+                .collect(),
+        ));
+    }
     let mut fields = Map::new();
     fields.insert("targets".into(), json!([first.host]));
     fields.insert("ports".into(), json!(ports));

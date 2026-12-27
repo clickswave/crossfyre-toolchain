@@ -9,6 +9,7 @@
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
+use transport::guard::is_metadata;
 
 pub(crate) type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -29,10 +30,15 @@ pub(crate) struct Dest {
 }
 
 impl Dest {
+    /// The host and port, one key for a name with and without the dot that ends a full
+    /// one, as the scope admits both.
     pub(crate) fn key(&self) -> String {
         match self.ip {
             Some(IpAddr::V6(_)) => format!("[{}]:{}", self.host, self.port),
-            _ => format!("{}:{}", self.host, self.port),
+            _ => {
+                let host = self.host.strip_suffix('.').unwrap_or(&self.host);
+                format!("{host}:{}", self.port)
+            }
         }
     }
 
@@ -122,25 +128,10 @@ impl Resolver for SystemResolver {
     }
 }
 
-/// Cloud instance metadata. Refused even with `allow_private`, because reaching one
-/// through a name is how a scan of a web app turns into credentials for the account
-/// it runs in. Listing the address explicitly still works.
-pub(crate) fn is_metadata(ip: &IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            *v4 == Ipv4Addr::new(169, 254, 169, 254) || *v4 == Ipv4Addr::new(100, 100, 100, 200)
-        }
-        IpAddr::V6(v6) => {
-            *v6 == Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x254)
-                || v6
-                    .to_ipv4_mapped()
-                    .is_some_and(|m| is_metadata(&IpAddr::V4(m)))
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum AddrRefusal {
+    /// The exclusion that keeps one of its addresses out, as [`cfx_scope`] prints it.
+    Excluded(String),
     Private,
     Metadata,
     Unresolvable(String),
@@ -148,7 +139,8 @@ pub(crate) enum AddrRefusal {
 
 /// The addresses of `dest` that may be dialled.
 ///
-/// An address the scope lists, as itself or inside a listed range, is always kept:
+/// An address the scope excludes on the port is dropped first, whatever else is said of
+/// it. One the scope lists, as itself or inside a listed range, is then always kept:
 /// an explicit address entry is its own permission. Otherwise metadata addresses are
 /// dropped, and private, loopback and link-local ones are dropped unless the file
 /// sets `allow_private`. A name with a public and a private address keeps the public
@@ -170,8 +162,13 @@ pub(crate) async fn resolve_checked(
         return Err(AddrRefusal::Unresolvable("no addresses".into()));
     }
     let mut kept = Vec::new();
+    let mut excluded = None;
     let mut metadata = false;
     for ip in ips {
+        if let Some(by) = transport::guard::excluding(scope, &ip, Some(dest.port)) {
+            excluded.get_or_insert(by);
+            continue;
+        }
         let listed = scope.admits(&ip.to_string(), Some(dest.port));
         if listed {
             kept.push(ip);
@@ -184,10 +181,10 @@ pub(crate) async fn resolve_checked(
         }
     }
     if kept.is_empty() {
-        return Err(if metadata {
-            AddrRefusal::Metadata
-        } else {
-            AddrRefusal::Private
+        return Err(match excluded {
+            Some(by) => AddrRefusal::Excluded(by),
+            None if metadata => AddrRefusal::Metadata,
+            None => AddrRefusal::Private,
         });
     }
     Ok(kept
@@ -222,6 +219,25 @@ mod unit {
         assert_eq!(d.key(), "[fd00::1]:8080");
     }
 
+    /// The scope admits a name with the dot that ends a full one, so both spellings take
+    /// their turn in one queue.
+    #[tokio::test]
+    async fn a_name_and_the_same_with_its_ending_dot_are_paced_as_one_host() {
+        let key = |u: &str| parse_target(u).unwrap().key();
+        let dotted = parse_target("https://App.example.test./x").unwrap();
+        assert_eq!(dotted.host, "app.example.test.", "it is dialled as written");
+        let pacer = crate::limits::HostPacer::new(2);
+        let t = std::time::Instant::now();
+        for _ in 0..2 {
+            pacer.wait(&key("https://app.example.test/")).await.unwrap();
+            pacer.wait(&dotted.key()).await.unwrap();
+        }
+        // Four slots half a second apart: the fourth is 1.5 s after the first.
+        let took = t.elapsed();
+        assert!(took >= std::time::Duration::from_millis(1400), "{took:?}");
+        assert_eq!(key("http://10.0.0.5./"), "10.0.0.5:80");
+    }
+
     #[test]
     fn userinfo_other_schemes_zone_ids_and_long_urls_are_refused() {
         assert!(parse_target("http://in.test@evil.test/").is_err());
@@ -231,18 +247,5 @@ mod unit {
         assert!(parse_target("file:///etc/passwd").is_err());
         assert!(parse_target("http://[fe80::1%25eth0]/").is_err());
         assert!(parse_target(&format!("http://a.test/{}", "a".repeat(2100))).is_err());
-    }
-
-    #[test]
-    fn metadata_addresses() {
-        for a in [
-            "169.254.169.254",
-            "100.100.100.200",
-            "fd00:ec2::254",
-            "::ffff:169.254.169.254",
-        ] {
-            assert!(is_metadata(&a.parse().unwrap()), "{a}");
-        }
-        assert!(!is_metadata(&"169.254.1.1".parse().unwrap()));
     }
 }

@@ -3,8 +3,9 @@
 //! The server checks a name's addresses before anything is sent. An engine that looks
 //! the name up again can be answered with an address the check dropped, and an engine
 //! that follows redirects goes wherever the target points it. So each engine is given
-//! the cleared address and told not to follow redirects, and a daemon too old to honour
-//! either is not used at all.
+//! the cleared address and told not to follow redirects, except toolmark, which is given
+//! the scope file to follow a landing page's redirects inside, and a daemon too old to
+//! honour any of it is not used at all.
 
 use super::support::*;
 use serde_json::json;
@@ -45,7 +46,9 @@ async fn the_engines_are_pinned_to_the_cleared_address_with_redirects_off() {
         json!([["mixed.test", "93.184.216.34:8080"]]),
         "{op}"
     );
-    assert_eq!(op["follow_redirects"], false, "{op}");
+    // Redirects are followed only inside the scope toolmark is sent.
+    assert_eq!(op["follow_redirects"], true, "{op}");
+    assert_eq!(op["scope"], json!(["mixed.test"]), "{op}");
     assert_eq!(op["block_internal"], true, "{op}");
 
     ok(&t
