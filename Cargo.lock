@@ -842,7 +842,7 @@ dependencies = [
  "ed25519-dalek",
  "flate2",
  "futures-util",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "http-body-util",
  "hyper",
  "hyper-util",
@@ -882,7 +882,7 @@ name = "cfx_db"
 version = "0.1.0"
 dependencies = [
  "dguard",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "libc",
  "serde",
  "serde_json",
@@ -1691,7 +1691,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "dirs",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "libc",
  "serde_json",
  "tokio",
